@@ -288,49 +288,17 @@ impl Engine {
         Ok(())
     }
 
-    fn build_checked_request(&self) -> Result<Value, RpcError> {
-        let request = chat::build_request_with_fallback(
-            &self.model.config,
-            &self.messages,
-            &self.definitions,
-            true,
-        )
-        .map_err(|error| {
-            member_error(
-                error.code(),
-                "protocol",
-                "member tool request configuration is unsupported",
-            )
-        })?;
-        let encoded = encode(&request)?;
-        let bytes = encoded.len();
-        let input_tokens = crate::compaction::estimate_tokens(&encoded);
-        let budget = crate::compaction::ContextBudget::new(
-            self.model.capabilities.context_window,
-            self.model.config.max_output_tokens,
-            self.settings.context_budget_tokens,
-        );
-        if bytes > MAX_MEMBER_REQUEST_BYTES || input_tokens > budget.main_strict_limit() {
-            return Err(member_error(
-                "member_context_budget",
-                "budget",
-                "member context budget exhausted",
-            ));
-        }
-        Ok(request)
-    }
-
-    fn compact_oldest_tool_result(&mut self) -> bool {
+    fn compact_oldest_tool_result(messages: &mut [Value]) -> bool {
         // Keep the latest trailing tool-result batch intact even when a
         // tentative trailing user inbox message has been pushed for fitting.
-        let mut protected_from = self.messages.len();
-        while protected_from > 0 && self.messages[protected_from - 1]["role"] == "user" {
+        let mut protected_from = messages.len();
+        while protected_from > 0 && messages[protected_from - 1]["role"] == "user" {
             protected_from -= 1;
         }
-        while protected_from > 0 && self.messages[protected_from - 1]["role"] == "tool" {
+        while protected_from > 0 && messages[protected_from - 1]["role"] == "tool" {
             protected_from -= 1;
         }
-        for message in self.messages[..protected_from].iter_mut() {
+        for message in messages[..protected_from].iter_mut() {
             if message["role"] != "tool" {
                 continue;
             }
@@ -356,21 +324,43 @@ impl Engine {
         false
     }
 
-    fn fitting_request(&mut self, trim_history: bool, keep: usize) -> Result<Value, RpcError> {
+    fn fitting_request(
+        messages: &mut Vec<Value>,
+        config: &ProviderConfig,
+        definitions: &[Value],
+        budget: crate::compaction::ContextBudget,
+        wake_keep: Option<usize>,
+    ) -> Result<Value, RpcError> {
         loop {
-            match self.build_checked_request() {
-                Err(error) if error_parts(&error).1 == "member_context_budget" => {
-                    if trim_history && self.messages.len() > keep {
-                        // Only the first, not-yet-sent wake request may drop old history.
-                        self.messages.remove(1);
-                    } else if self.compact_oldest_tool_result() {
-                        continue;
-                    } else {
-                        return Err(error);
-                    }
+            let request = chat::build_request_with_fallback(config, messages, definitions, true)
+                .map_err(|error| {
+                    member_error(
+                        error.code(),
+                        "protocol",
+                        "member tool request configuration is unsupported",
+                    )
+                })?;
+            let encoded = encode(&request)?;
+            let input_tokens = crate::compaction::estimate_tokens(&encoded);
+            let oversized = encoded.len() > MAX_MEMBER_REQUEST_BYTES;
+            if oversized || input_tokens > budget.hard_trigger_limit() {
+                // Only the first, not-yet-sent wake request may drop old history.
+                if wake_keep.is_some_and(|keep| messages.len() > keep) {
+                    messages.remove(1);
+                    continue;
                 }
-                request => return request,
+                if Self::compact_oldest_tool_result(messages) {
+                    continue;
+                }
             }
+            if oversized || input_tokens > budget.send_limit() {
+                return Err(member_error(
+                    "member_context_budget",
+                    "budget",
+                    "member context budget exhausted",
+                ));
+            }
+            return Ok(request);
         }
     }
 
@@ -383,7 +373,21 @@ impl Engine {
             .db(move |store| store.member_step_deliveries(session, member_id, run_id))
             .await?;
         let first_wake = self.message_wake && self.steps == 0;
-        let mut request = self.fitting_request(first_wake, 2)?;
+        let budget = crate::compaction::ContextBudget::new(
+            self.model.capabilities.context_window,
+            self.model.config.max_output_tokens,
+            self.settings.context_budget_tokens,
+        );
+        let fit = |messages: &mut Vec<Value>, wake_keep| {
+            Self::fitting_request(
+                messages,
+                &self.model.config,
+                &self.definitions,
+                budget,
+                wake_keep,
+            )
+        };
+        let mut request = fit(&mut self.messages, first_wake.then_some(2))?;
         let mut batch = InboxBatch {
             ids: Vec::new(),
             injected_at: now(),
@@ -399,7 +403,7 @@ impl Engine {
             let saved_messages = deferrable.then(|| self.messages.clone());
             self.messages
                 .push(json!({"role":"user","content":rendered}));
-            match self.fitting_request(first_wake && batch.ids.is_empty(), 3) {
+            match fit(&mut self.messages, (!deferrable).then_some(3)) {
                 Ok(fitted) => {
                     request = fitted;
                     batch.ids.push(message.id);
@@ -1774,6 +1778,45 @@ impl RuntimeService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_trims_at_pressure_but_can_send_protected_results_above_it() {
+        let config = ProviderConfig {
+            profile: chat::Profile::OpenAi,
+            max_output_tokens: 128,
+            ..Default::default()
+        };
+        let budget = crate::compaction::ContextBudget::new(18_000, 128, None);
+        let call = |id: &str| {
+            json!({"role":"assistant","tool_calls":[
+                {"id":id,"type":"function","function":{"name":"file_read","arguments":"{}"}}
+            ]})
+        };
+        let mut messages = vec![
+            json!({"role":"user","content":"read both"}),
+            call("old"),
+            json!({"role":"tool","tool_call_id":"old","content":"a".repeat(5_400)}),
+            call("latest"),
+            json!({"role":"tool","tool_call_id":"latest","content":"b".repeat(51_000)}),
+            json!({"role":"user","content":"inbox update"}),
+        ];
+        let raw = chat::build_request_with_fallback(&config, &messages, &[], true).unwrap();
+        let tokens =
+            |request: &Value| crate::compaction::estimate_tokens(&encode(request).unwrap());
+        assert!(tokens(&raw) <= budget.send_limit());
+        let fitted = Engine::fitting_request(&mut messages, &config, &[], budget, None).unwrap();
+        assert!(tokens(&fitted) > budget.hard_trigger_limit());
+        assert!(
+            fitted["messages"][2]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with(MEMBER_COMPACTED_TOOL_MARKER)
+        );
+        assert_eq!(fitted["messages"][4], raw["messages"][4]);
+        messages[5]["content"] = json!("c".repeat(12_000));
+        let error = Engine::fitting_request(&mut messages, &config, &[], budget, None).unwrap_err();
+        assert_eq!(error_parts(&error).1, "member_context_budget");
+    }
 
     #[test]
     fn unfinished_tool_target_distinguishes_read_only_from_effectful() {

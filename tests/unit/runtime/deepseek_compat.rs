@@ -26,6 +26,91 @@ fn deepseek_v017_snapshot_rebuilds_the_original_request() {
 }
 
 #[tokio::test]
+async fn deepseek_manual_summary_uses_selected_model_and_surfaces_failure() {
+    let f = fixture_profile(
+        vec![(503, Value::Null), l2_reply("summary after switching")],
+        RuntimeSettings {
+            compaction: crate::compaction::CompactionSettings {
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Profile::DeepSeek,
+    )
+    .await;
+    let settings = ProviderSettings::new(f._temp.path().join("data"), Default::default());
+    crate::settings_file::write_private(
+        &settings.path(),
+        include_bytes!("fixtures/deepseek-v0.2.17/provider-catalog.json"),
+    )
+    .unwrap();
+    let (mut catalog, source) = settings.startup();
+    let provider = catalog.providers.get_mut("legacy").unwrap();
+    provider.base_url = f.runtime.provider_config.as_ref().unwrap().base_url.clone();
+    provider.plugin = Some("deepseek".into());
+    let mut flash = provider.models["default"].clone();
+    flash.wire_model = "deepseek-v4.1-flash".into();
+    flash.context_window = 1_000_000;
+    flash.max_output_tokens = 128_000;
+    flash.output_tokens = Some(128_000);
+    provider.models.insert("flash".into(), flash);
+    let registry =
+        ProviderRegistry::with_test_lookup(catalog, Arc::new(|_| Some("fake".into()))).unwrap();
+    f.runtime.install_catalog(Arc::new(registry), source);
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    for i in 0..5 {
+        f.runtime
+            .append(
+                f.session,
+                "user.message",
+                old_user_payload(format!("old-{i}-{}", "中文".repeat(60_000))),
+            )
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    for id in ["default", "flash"] {
+        f.runtime
+            .select_model(
+                f.session,
+                Uuid::new_v4(),
+                crate::journal::ModelSelection {
+                    provider_id: "legacy".into(),
+                    model_id: id.into(),
+                },
+            )
+            .await
+            .unwrap();
+        f.runtime.request_compact(f.session).await.unwrap();
+        done(&f).await;
+        let state = f.runtime.state_window(f.session).await.unwrap();
+        let row = &state["usage"]["compaction"]["history"][0];
+        if id == "default" {
+            assert_eq!(row["summary_failure"]["error"]["http_status"], 503, "{row}");
+            assert_eq!(row["summary_failure"]["selection"]["model_id"], "default");
+            assert_eq!(row["summary_failure"]["wire_model"], "deepseek-flash");
+        } else {
+            assert_eq!(row["outcome"], "applied", "{row}");
+        }
+    }
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests[0]["model"], "deepseek-flash");
+    assert_eq!(requests[1]["model"], "deepseek-v4.1-flash");
+    assert_eq!(requests[1]["max_tokens"], 128_000);
+    assert!(
+        requests
+            .iter()
+            .all(|r| r["thinking"]["type"] == "disabled" && r.get("tools").is_none())
+    );
+}
+
+#[tokio::test]
 async fn deepseek_v017_catalog_resumes_a_stopped_tool_step() {
     resume_stopped_tool_step(false).await;
 }

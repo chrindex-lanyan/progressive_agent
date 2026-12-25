@@ -168,11 +168,26 @@ struct L2SummaryRequest {
 }
 
 /// A non-fatal summary request failure. The first attempt reports it through the
-/// existing L2 fallback path; a bounded extension retry silently keeps the
-/// first candidate instead.
+/// existing L2 fallback path. A failed extension keeps the first candidate.
 struct L2AttemptFailure {
     stage: &'static str,
     reason: &'static str,
+    provider: Option<Value>,
+}
+
+impl L2AttemptFailure {
+    fn code(&self) -> &'static str {
+        match self.stage {
+            "snapshot" => "l2_summary_request_invalid",
+            "request" => "l2_summary_request_failed",
+            _ => "l2_summary_invalid_output",
+        }
+    }
+
+    fn detail(&self, step: &Step) -> Value {
+        json!({"stage":self.stage,"reason":self.reason,"error":self.provider,
+            "selection":step.model.selection,"wire_model":step.model.config.model})
+    }
 }
 
 /// Real L2 failure captured on Pass 1 when pinned L1 defers blocking for an
@@ -993,7 +1008,7 @@ impl RuntimeService {
         let budget = Self::context_budget(step);
         let (calibrated, _) = crate::compaction::calibrate_input_tokens(body_input_tokens, anchor);
         if (body_bytes as u64) <= crate::compaction::MAX_MAIN_REQUEST_WIRE_BYTES
-            && calibrated <= budget.main_strict_limit()
+            && calibrated <= budget.send_limit()
         {
             return None;
         }
@@ -1048,6 +1063,9 @@ impl RuntimeService {
             "audit.note",
             json!({
                 "action": "context_blocked",
+                "run_id": detail["run_id"],
+                "mode": detail["mode"],
+                "summary_failure": detail.get("l2").filter(|v| v.get("selection").is_some()),
                 "reason": reason,
                 "gate": match failure { GateFailure::Budget => "budget", GateFailure::Window => "window" },
                 "detail": detail,
@@ -1063,11 +1081,23 @@ impl RuntimeService {
         reason: &str,
         detail: Value,
     ) -> Result<(), RpcError> {
+        self.record_compaction_failure(session, true, reason, detail)
+            .await
+    }
+
+    async fn record_compaction_failure(
+        &self,
+        session: Uuid,
+        manual: bool,
+        reason: &str,
+        detail: Value,
+    ) -> Result<(), RpcError> {
         self.append(
             session,
             "audit.note",
             json!({
-                "action": "manual_compact_failed",
+                "action": if manual { "manual_compact_failed" } else { "automatic_compact_failed" },
+                "summary_failure": detail.get("l2").filter(|v| v.get("selection").is_some()),
                 "reason": reason,
                 "detail": detail,
             }),
@@ -1096,8 +1126,9 @@ impl RuntimeService {
             return Ok(None);
         }
         if fallback_raw {
-            if manual {
-                self.manual_compact_failed(session, reason, detail).await?;
+            if manual || !compaction_skipped(reason) {
+                self.record_compaction_failure(session, manual, reason, detail)
+                    .await?;
             }
             Ok(None)
         } else {
@@ -1242,6 +1273,8 @@ impl RuntimeService {
         overflow_failed_bytes: Option<u64>,
     ) -> Result<Option<PendingCompaction>, RpcError> {
         let overflow_recovery = overflow_failed_bytes.is_some();
+        let meets_recovery_target =
+            |bytes: u64| overflow_failed_bytes.is_none_or(|limit| bytes < limit);
         let settings = &step.settings.compaction;
         let main_view = if settings.enabled {
             let view = self.main_view(session, Some((run, step))).await?;
@@ -1310,11 +1343,12 @@ impl RuntimeService {
         let raw_anchor = Self::scan_protocol_anchor(&history, step, Some(2), checkpoint_id);
         let body_input_tokens = Self::body_input_tokens(&step.model.config, estimate);
         let gate = Self::gate_failure(step, body_bytes, body_input_tokens, raw_anchor);
-        let raw_fits = gate.is_none();
-        let non_blocking = raw_fits || overflow_recovery || standalone;
+        let non_blocking = gate.is_none() || overflow_recovery || standalone;
         let budget = Self::context_budget(step);
         let (under_pressure, threshold, calibrated_input, calibrated_source) =
             Self::compaction_pressure(step, body_input_tokens, raw_anchor);
+        // Maintain the existing pressure policy independently of admission.
+        let raw_below_trigger = gate.is_none() && calibrated_input <= budget.hard_trigger_limit();
         let effective_soft_limit = budget.soft_pressure_token_limit();
         let prev_main_pv = Self::last_main_snapshot_pv(&history, step, checkpoint_id);
         let stay_compacted = matches!(prev_main_pv, Some(3 | 4))
@@ -1323,8 +1357,11 @@ impl RuntimeService {
         let stay_l2 = prev_main_pv == Some(4) && stay_compacted;
         // Below the automatic threshold only keep the manual checkpoint's
         // existing replacements. Never promote newer results into L1 here.
-        let reuse_only =
-            raw_fits && !manual && !under_pressure && !stay_compacted && !overflow_recovery;
+        let reuse_only = raw_below_trigger
+            && !manual
+            && !under_pressure
+            && !stay_compacted
+            && !overflow_recovery;
         if reuse_only {
             let manual_l1 = checkpoint_id
                 .and_then(|id| history.iter().rev().find(|e| e.event_id == id))
@@ -1336,6 +1373,8 @@ impl RuntimeService {
         }
         let failure = gate.unwrap_or(GateFailure::Budget);
         let base_detail = json!({
+            "run_id": run,
+            "mode": if manual { "manual" } else { "automatic" },
             "before_body_bytes": body_bytes as u64,
             "before_estimate_tokens": estimate as u64,
             "pressure_input_tokens": calibrated_input,
@@ -1343,18 +1382,18 @@ impl RuntimeService {
             "pressure_threshold_tokens": threshold,
             "input_estimate_tokens": body_input_tokens.saturating_add(256),
             "input_budget_tokens": budget.input_budget_tokens(),
-            "input_limit_tokens": budget.main_strict_limit(),
+            "input_limit_tokens": budget.send_limit(),
+            "hard_trigger_tokens": budget.hard_trigger_limit(),
             "effective_window_tokens": budget.effective_window(),
             "output_reserve_tokens": budget.output_reserve,
             "model_input_window_tokens": step.model.capabilities.context_window,
             "l1": {"applied": 0, "candidates": 0},
         });
-        if manual && !settings.l2_enabled {
-            // Report the manual outcome even if the ordinary request still
-            // needs automatic L1 to fit.
+        if manual && !settings.l2_enabled && (gate.is_none() || standalone) {
             self.manual_compact_failed(session, "l2_disabled", json!({"stage":"disabled"}))
                 .await?;
-            if raw_fits || standalone {
+            // A queued command must not suppress mandatory L1 work.
+            if standalone || raw_below_trigger || !settings.l1_enabled {
                 return Ok(None);
             }
         }
@@ -1469,7 +1508,7 @@ impl RuntimeService {
                     && after_estimate < estimate
                     && Self::gate_failure(step, after_bytes, after_input_tokens, l1_anchor)
                         .is_none()
-                    && after_input_tokens <= budget.main_strict_limit()
+                    && after_input_tokens <= budget.hard_trigger_limit()
                     && !Self::compaction_pressure(step, after_input_tokens, l1_anchor).0;
                 if sticky_ok
                     && let Ok(mut pending) = Self::finalize_l1_only_plan(
@@ -1541,7 +1580,8 @@ impl RuntimeService {
                         true,
                         false,
                         0,
-                        None,
+                        // A cache miss only starts normal planning.
+                        Some(&mut None),
                     )
                     .await?
                 {
@@ -1588,7 +1628,12 @@ impl RuntimeService {
             // cannot admit the gate (e.g. JSON double-escaping or parallel
             // multi-tool groups), retry once with pure unpinned top-K before
             // pausing with `context_blocked`.
-            let can_retry_unpinned = use_l1_pins && pinned_evicted && !(manual && non_blocking);
+            // Under soft pressure, keep the cached L2 prefix. Defer the
+            // outcome only when this pass can actually be retried.
+            let keep_cached_prefix =
+                raw_below_trigger && !manual && !overflow_recovery && pinned_from_l2;
+            let can_retry_unpinned =
+                use_l1_pins && pinned_evicted && !(manual && non_blocking) && !keep_cached_prefix;
             let saved_for_unpinned = if can_retry_unpinned {
                 Some((pass_history.clone(), pass_view.clone()))
             } else {
@@ -1632,12 +1677,13 @@ impl RuntimeService {
                 if let Some((after_bytes, after_estimate)) = measured {
                     let after_input_tokens =
                         Self::body_input_tokens(&step.model.config, after_estimate);
-                    let l1_needs_l2 =
-                        Self::gate_failure(step, after_bytes, after_input_tokens, l1_anchor)
-                            .is_some()
-                            || after_input_tokens > budget.main_strict_limit()
-                            || after_bytes >= body_bytes
-                            || after_estimate >= estimate;
+                    let l1_input = after_input_tokens.max(
+                        crate::compaction::calibrate_input_tokens(after_input_tokens, l1_anchor).0,
+                    );
+                    let l1_needs_l2 = Self::gate_failure(step, after_bytes, l1_input, None)
+                        .is_some()
+                        || after_bytes >= body_bytes
+                        || after_estimate >= estimate;
                     if l1_needs_l2 {
                         if !settings.l2_enabled {
                             if !pass_non_blocking {
@@ -1685,7 +1731,8 @@ impl RuntimeService {
                         if settings.l2_enabled
                             && (manual
                                 || overflow_recovery
-                                || (raw_fits
+                                || l1_input > budget.hard_trigger_limit()
+                                || (raw_below_trigger
                                     && (stay_l2
                                         || Self::compaction_pressure(
                                             step,
@@ -1711,18 +1758,19 @@ impl RuntimeService {
                                     &base_detail,
                                     failure,
                                     manual,
-                                    non_blocking,
-                                    can_retry_unpinned,
+                                    // L1 fits even if raw cannot be sent.
+                                    true,
+                                    can_retry_unpinned
+                                        && !meets_recovery_target(after_bytes as u64),
                                     overflow_recovery,
                                     max_new_summaries,
                                     Some(&mut prior_l2_failure),
                                 )
                                 .await?;
                             let accepted = pending.as_ref().is_some_and(|p| {
-                                overflow_failed_bytes
-                                    .is_none_or(|limit| p.plan.gate.after_body_bytes < limit)
+                                meets_recovery_target(p.plan.gate.after_body_bytes)
                             });
-                            if accepted || manual {
+                            if accepted || (manual && (standalone || raw_below_trigger)) {
                                 pass_pending = pending;
                                 skip_l1_only = true;
                             }
@@ -1754,17 +1802,15 @@ impl RuntimeService {
                 }
             }
             if let Some(pending) = pass_pending
-                && overflow_failed_bytes
-                    .is_none_or(|limit| pending.plan.gate.after_body_bytes < limit)
+                && meets_recovery_target(pending.plan.gate.after_body_bytes)
             {
+                // L1 rescued the main request. If it had failed, the blocked
+                // record would already describe the manual command.
+                if manual && !settings.l2_enabled && gate.is_some() {
+                    self.manual_compact_failed(session, "l2_disabled", json!({"stage":"disabled"}))
+                        .await?;
+                }
                 return Ok(Some(pending));
-            }
-            // Do not churn the cached L2 prefix solely for soft pressure when
-            // the untouched raw request already fits the local hard gate, but
-            // allow pinned `pv=3` L1-only failures to retry unpinned Pass 2.
-            if raw_fits && !manual && !overflow_recovery && (!can_retry_unpinned || pinned_from_l2)
-            {
-                return Ok(None);
             }
             let Some((next_history, next_view)) = saved_for_unpinned else {
                 return Ok(None);
@@ -1861,56 +1907,16 @@ impl RuntimeService {
         Ok(best)
     }
 
+    // A compacted plan must fit both the frozen replay estimate and the
+    // calibrated input. Crossing the hard trigger alone never invalidates it.
     fn l2_admission(
         step: &Step,
-        before_bytes: usize,
-        before_input: u64,
         after_bytes: usize,
         after_input: u64,
         anchor: Option<crate::compaction::ProtocolTokenAnchor>,
-    ) -> Result<Option<(crate::compaction::L2WindowFallback, u64)>, GateFailure> {
-        let budget = Self::context_budget(step);
-        let strict = budget.main_strict_limit();
-        let (after_calibrated, _) = crate::compaction::calibrate_input_tokens(after_input, anchor);
-        let effective_after = after_input.max(after_calibrated);
-        if (after_bytes as u64) > crate::compaction::MAX_MAIN_REQUEST_WIRE_BYTES {
-            return Err(if budget.exceeds_operator_cap(effective_after) {
-                GateFailure::Budget
-            } else {
-                GateFailure::Window
-            });
-        }
-        if after_input <= strict && after_calibrated <= strict {
-            return Ok(None);
-        }
-        let failure = if budget.exceeds_operator_cap(effective_after) {
-            GateFailure::Budget
-        } else {
-            GateFailure::Window
-        };
-        if failure == GateFailure::Window
-            && step.model.capabilities.context_window_source
-                == crate::providers::catalog::ContextWindowSource::Declared
-            && after_bytes < before_bytes
-            && after_input < before_input
-            && let Some(fallback_limit) = budget.window_fallback_limit()
-            && effective_after <= fallback_limit
-        {
-            if after_input > strict {
-                Ok(Some((
-                    crate::compaction::L2WindowFallback {
-                        explicit_input_cap: budget.operator_cap.map(|cap| cap as u64),
-                    },
-                    fallback_limit,
-                )))
-            } else {
-                // `after_input` satisfies the strict replay invariant while
-                // `after_calibrated` falls within the 1% arbitration margin.
-                Ok(None)
-            }
-        } else {
-            Err(failure)
-        }
+    ) -> Result<(), GateFailure> {
+        let (calibrated, _) = crate::compaction::calibrate_input_tokens(after_input, anchor);
+        Self::gate_failure(step, after_bytes, after_input.max(calibrated), None).map_or(Ok(()), Err)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1926,8 +1932,6 @@ impl RuntimeService {
         auxiliary: &[Value],
         initial: &L2Input,
         max_input: usize,
-        before_bytes: usize,
-        before_input: u64,
         anchor: Option<crate::compaction::ProtocolTokenAnchor>,
         manual: bool,
         fallback_raw: bool,
@@ -2055,15 +2059,11 @@ impl RuntimeService {
                             .await?;
                         let previous_input =
                             Self::body_input_tokens(&step.model.config, previous_estimate);
-                        Self::l2_admission(
-                            step,
-                            before_bytes,
-                            before_input,
-                            previous_bytes,
-                            previous_input,
-                            anchor,
-                        )
-                        .is_err()
+                        let calibrated =
+                            crate::compaction::calibrate_input_tokens(previous_input, anchor).0;
+                        previous_bytes as u64 > crate::compaction::MAX_MAIN_REQUEST_WIRE_BYTES
+                            || previous_input.max(calibrated)
+                                > Self::context_budget(step).hard_trigger_limit()
                             || (fallback_raw
                                 && Self::compaction_pressure(step, previous_input, anchor).0)
                     };
@@ -2142,6 +2142,7 @@ impl RuntimeService {
                 return Ok(Err(L2AttemptFailure {
                     stage: "snapshot",
                     reason: "request_invalid",
+                    provider: None,
                 }));
             }
         };
@@ -2167,6 +2168,9 @@ impl RuntimeService {
                 return Ok(Err(L2AttemptFailure {
                     stage: "request",
                     reason: "provider_error",
+                    provider: error
+                        .data
+                        .and_then(|data| data.get("summary_provider_error").cloned()),
                 }));
             }
         };
@@ -2196,6 +2200,7 @@ impl RuntimeService {
                 return Ok(Err(L2AttemptFailure {
                     stage: "output",
                     reason,
+                    provider: None,
                 }));
             }
         };
@@ -2265,7 +2270,6 @@ impl RuntimeService {
         };
         let checkpoint_id = Self::checkpoint_id_for_view(ids, &history);
         let anchor = Self::scan_protocol_anchor(&history, step, Some(4), checkpoint_id);
-        let before_input = Self::body_input_tokens(&step.model.config, before_estimate);
         let fail_non_blocking = fallback_raw || defer_block;
         let fail_manual = manual && !defer_block;
         let mut base_detail = raw_detail.clone();
@@ -2386,8 +2390,6 @@ impl RuntimeService {
                 auxiliary,
                 &initial,
                 max_summary_input,
-                before_body_bytes,
-                before_input,
                 anchor,
                 manual,
                 fallback_raw,
@@ -2531,12 +2533,14 @@ impl RuntimeService {
                     ),
                     Err(failed) => {
                         let mut detail = base_detail.clone();
-                        detail["l2"] = json!({"stage": failed.stage, "reason": failed.reason});
-                        let reason = match failed.stage {
-                            "snapshot" => "l2_summary_request_invalid",
-                            "request" => "l2_summary_request_failed",
-                            _ => "l2_summary_invalid_output",
-                        };
+                        detail["l2"] = failed.detail(step);
+                        let reason = failed.code();
+                        // A speculative pass defers the gate verdict, but an
+                        // actual failed request must survive a successful retry.
+                        if defer_block {
+                            self.record_compaction_failure(session, manual, reason, detail.clone())
+                                .await?;
+                        }
                         return self
                             .l2_failure(
                                 session,
@@ -2594,16 +2598,16 @@ impl RuntimeService {
                     .await;
             }
         };
-        // Automatic continuation still requires a strict gate failure. An
+        // Automatic continuation still requires hard pressure. An
         // explicit command may spend its second request under soft pressure.
         let mut extension_retry: Option<Value> = None;
         let after_input = Self::body_input_tokens(&step.model.config, after_estimate);
-        let needs_strict_retry = Self::gate_failure(step, after_bytes, after_input, anchor)
-            .is_some()
-            || after_input > budget.main_strict_limit();
+        let needs_extension = after_bytes as u64 > crate::compaction::MAX_MAIN_REQUEST_WIRE_BYTES
+            || after_input.max(crate::compaction::calibrate_input_tokens(after_input, anchor).0)
+                > budget.hard_trigger_limit();
         if first_was_new
             && max_new_summaries >= 2
-            && (needs_strict_retry
+            && (needs_extension
                 || (manual && Self::compaction_pressure(step, after_input, anchor).0))
             && after_bytes < before_body_bytes
         {
@@ -2670,8 +2674,6 @@ impl RuntimeService {
                                 if second_bytes < after_bytes
                                     && Self::l2_admission(
                                         step,
-                                        before_body_bytes,
-                                        before_input,
                                         second_bytes,
                                         Self::body_input_tokens(
                                             &step.model.config,
@@ -2708,6 +2710,15 @@ impl RuntimeService {
                         }
                     }
                     Err(failed) => {
+                        let mut detail = failed.detail(step);
+                        detail["extension"] = json!(true);
+                        self.record_compaction_failure(
+                            session,
+                            manual,
+                            failed.code(),
+                            json!({"l2":detail}),
+                        )
+                        .await?;
                         extension_retry = Some(json!({
                             "attempted": true,
                             "outcome": "failed",
@@ -2742,38 +2753,28 @@ impl RuntimeService {
         // The retry is decided; the original full view is no longer needed.
         drop(l1_view);
         let final_after_input = Self::body_input_tokens(&step.model.config, after_estimate);
-        let (window_fallback, fallback_limit) = match Self::l2_admission(
-            step,
-            before_body_bytes,
-            before_input,
-            after_bytes,
-            final_after_input,
-            anchor,
-        ) {
-            Ok(Some((fallback, limit))) => (Some(fallback), Some(limit)),
-            Ok(None) => (None, None),
-            Err(after_failure) => {
-                let mut detail = base_detail.clone();
-                detail["after_body_bytes"] = json!(after_bytes as u64);
-                detail["after_estimate_tokens"] = json!(after_estimate as u64);
-                let mut l2_detail = json!({"stage": "gate", "reason": "still_over_budget"});
-                if let Some(retry) = extension_retry {
-                    l2_detail["extension_retry"] = retry;
-                }
-                detail["l2"] = l2_detail;
-                return self
-                    .l2_failure(
-                        session,
-                        after_failure,
-                        "l2_summary_insufficient",
-                        detail,
-                        fail_non_blocking,
-                        fail_manual,
-                        deferred_failure.filter(|_| defer_block),
-                    )
-                    .await;
+        if let Err(after_failure) = Self::l2_admission(step, after_bytes, final_after_input, anchor)
+        {
+            let mut detail = base_detail.clone();
+            detail["after_body_bytes"] = json!(after_bytes as u64);
+            detail["after_estimate_tokens"] = json!(after_estimate as u64);
+            let mut l2_detail = json!({"stage": "gate", "reason": "still_over_budget"});
+            if let Some(retry) = extension_retry {
+                l2_detail["extension_retry"] = retry;
             }
-        };
+            detail["l2"] = l2_detail;
+            return self
+                .l2_failure(
+                    session,
+                    after_failure,
+                    "l2_summary_insufficient",
+                    detail,
+                    fail_non_blocking,
+                    fail_manual,
+                    deferred_failure.filter(|_| defer_block),
+                )
+                .await;
+        }
         let summary_bytes = summary.into_bytes();
         let summary_asset = self.asset(summary_bytes.clone()).await?;
         let covered_ids: std::collections::BTreeSet<Uuid> = coverage
@@ -2800,7 +2801,7 @@ impl RuntimeService {
         // Record the effective total context window so `validate_plan` enforces
         // the exact same output-reserving boundary as runtime admission.
         let gate = crate::compaction::PlanGate {
-            input_limit_bytes: fallback_limit.unwrap_or_else(|| budget.main_strict_limit()),
+            input_limit_bytes: budget.send_limit(),
             budget_tokens: budget.effective_window(),
             window_tokens: u64::from(budget.model_window),
             output_reserve_tokens: u64::from(budget.output_reserve),
@@ -2809,15 +2810,11 @@ impl RuntimeService {
             before_estimate_tokens: before_estimate as u64,
             after_estimate_tokens: after_estimate as u64,
             estimator: crate::compaction::ESTIMATOR.into(),
-            window_fallback,
+            window_fallback: None,
         };
         let summary_bytes_len = summary_bytes.len() as u64;
         let plan = crate::compaction::Plan {
-            version: if gate.window_fallback.is_some() {
-                crate::compaction::PLAN_FORMAT_VERSION_V3
-            } else {
-                crate::compaction::PLAN_FORMAT_VERSION_V2
-            },
+            version: crate::compaction::PLAN_FORMAT_VERSION_V2,
             created_at: now(),
             reason: crate::compaction::REASON_BUDGET.into(),
             contract: crate::compaction::PlanContract {
@@ -3111,9 +3108,9 @@ impl RuntimeService {
         prefix: MainPrefix,
     ) -> Result<PendingCompaction, crate::compaction::PlanError> {
         // Record the effective total context window so `input_limit_bytes`
-        // deducts output_reserve_tokens + 256 and matches `main_strict_limit()`.
+        // deducts output_reserve_tokens + 256 and matches `send_limit()`.
         let gate = crate::compaction::PlanGate {
-            input_limit_bytes: budget.main_strict_limit(),
+            input_limit_bytes: budget.send_limit(),
             budget_tokens: budget.effective_window(),
             window_tokens: u64::from(budget.model_window),
             output_reserve_tokens: u64::from(budget.output_reserve),
@@ -3851,7 +3848,7 @@ impl RuntimeService {
                 &json!({
                     "before_body_bytes": body_bytes.len(),
                     "pressure_input_tokens": input,
-                    "input_limit_tokens": Self::context_budget(step).main_strict_limit(),
+                    "input_limit_tokens": Self::context_budget(step).send_limit(),
                 }),
             ));
         }
@@ -4036,7 +4033,11 @@ impl RuntimeService {
             .model
             .client
             .with_generation_config(config)
-            .map_err(|_| problem("context summary provider configuration is invalid"))?;
+            .map_err(|error| {
+                problem("context summary provider configuration is invalid").with_data(
+                    json!({"summary_provider_error":{"kind":error.kind(),"code":error.code()}}),
+                )
+            })?;
         self.model_with(session, run, step, &client, snapshot, false, false)
             .await
     }
@@ -4208,6 +4209,11 @@ impl RuntimeService {
                     self.append(session, "model.failed", failure).await?;
                     if !retryable {
                         let mut data = json!({"model_failure_attempt_id": attempt_id});
+                        if purpose == "context_summary" {
+                            data["summary_provider_error"] = json!({
+                                "kind":error.kind(),"code":error.code(),"http_status":error.http_status()
+                            });
+                        }
                         if error.code() == "context_window_exceeded" {
                             data["provider_code"] = json!(error.code());
                         }

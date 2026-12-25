@@ -211,7 +211,7 @@ test('local input headroom, window balance and recent main estimates stay distin
   assert.equal(f.node('usage-budget-card').hidden,true);
   assert.match(f.node('usage-warning').textContent,/本地发送余量不足/);
   assert.doesNotMatch(f.node('usage-warning').textContent,/compact/);
-  assert.match(f.node('usage-compaction-history-list').children[0].textContent,/发送受阻.*硬上限.*近期保护窗口/);
+  assert.match(f.node('usage-compaction-history-list').children[0].textContent,/发送受阻.*强制压缩阈值.*近期保护窗口/);
   assert.equal(f.node('pulse-context-label').textContent,'发送占用');
   assert.equal(f.node('pulse-context').textContent,'~99.9%');
   Object.assign(usage.budget,{current_input_tokens:800_100,current_input_estimated:true,remaining_input_tokens:0});
@@ -753,7 +753,7 @@ test('compaction predicted trigger renders token units with protocol provenance 
   }});
   const trigger = f.node('usage-compaction-trigger').textContent;
   assert.match(trigger, /软阈值 782K tok/);
-  assert.match(trigger, /硬上限 869K tok/);
+  assert.match(trigger, /强制压缩阈值 869K tok/);
   assert.match(trigger, /当前 31\.7K tok（协议回传，软阈值的 4\.0%）/);
   const rowText = f.node('usage-compaction-history-list').children[0].textContent;
   assert.match(rowText, /820K → 180K tok \(-78%\)/);

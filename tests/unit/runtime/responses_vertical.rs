@@ -891,7 +891,9 @@ async fn responses_protected_checkpoint_resumes_at_the_local_limit_and_replays()
         let summary = json!({"goal":"retain old","constraints":[],"completed":[],"open":[],"risks":[],"next":[]});
         let mut frames = vec![
             metered_reply("first", 600000),
-            metered_reply("second", 799118),
+            // Cross the actual send limit (1M - 64 - 256) to exercise
+            // pause / manual recovery. 800K alone only triggers compaction.
+            metered_reply("second", if manual { 999_118 } else { 799_118 }),
         ];
         if manual {
             frames.push(text_reply("malformed summary"));
@@ -919,7 +921,7 @@ async fn responses_protected_checkpoint_resumes_at_the_local_limit_and_replays()
         done(&f).await;
         submit(&f, "more work").await;
         done(&f).await;
-        submit(&f, &"add enough text to cross the hard gate ".repeat(360)).await;
+        submit(&f, &"add enough text to cross the threshold ".repeat(360)).await;
         done(&f).await;
         if manual {
             assert!(history(&f).iter().any(|e| e.kind == "run.finished"

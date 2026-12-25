@@ -336,10 +336,12 @@ fn local_input_headroom_is_distinct_from_window_and_blocked_attempts() {
     let projected = project(&history, &config, &RuntimeSettings::default());
     let budget = &projected["budget"];
     assert_eq!(budget["remaining_context_tokens"], 200_882);
-    assert_eq!(budget["input_limit_tokens"], 800_000);
-    assert_eq!(budget["remaining_input_tokens"], 882);
+    assert_eq!(budget["input_limit_tokens"], 871_744);
+    assert_eq!(budget["remaining_input_tokens"], 72_626);
     assert_eq!(projected["requests"], 1);
     let blocked = &projected["compaction"]["history"][0];
+    assert_eq!(blocked["mode"], "automatic");
+    assert!(blocked["run_id"].is_null());
     assert_eq!(blocked["trigger"], "hard_gate");
     assert_eq!(blocked["outcome"], "blocked");
     assert_eq!(blocked["reason"], "provider_continuation_protected");
@@ -363,7 +365,7 @@ fn local_input_limit_uses_current_reserve_without_repricing_old_requests() {
         "output_reserve_tokens":8_192
     });
     let initial = project(&[], &config, &settings);
-    assert_eq!(initial["budget"]["input_limit_tokens"], 80_000);
+    assert_eq!(initial["budget"]["input_limit_tokens"], 91_552);
     assert_eq!(initial["budget"]["max_output_tokens"], 32_768);
 
     let history = [event(
@@ -392,7 +394,7 @@ fn local_input_limit_uses_current_reserve_without_repricing_old_requests() {
         .remove("output_reserve_tokens");
     assert_eq!(
         project(&history, &config, &settings)["budget"]["input_limit_tokens"],
-        80_000
+        91_552
     );
     assert_eq!(
         project(&[], &config, &settings)["budget"]["input_limit_tokens"],
@@ -704,7 +706,7 @@ fn standalone_checkpoint_keeps_reported_usage_and_survives_skipped_commands() {
     assert_eq!(usage["budget"]["last_prompt_tokens"], 500_000);
     assert_eq!(usage["budget"]["compacted_input_tokens"], 70_000);
     assert_eq!(usage["budget"]["remaining_context_tokens"], 930_000);
-    assert_eq!(usage["budget"]["remaining_input_tokens"], 730_000);
+    assert_eq!(usage["budget"]["remaining_input_tokens"], 801_744);
     let comp = &usage["compaction"];
     assert_eq!(comp["predicted_trigger"]["current_input_tokens"], 70_000);
     // The new checkpoint reserves 128K, not the previous request's 256K.
@@ -1012,7 +1014,7 @@ fn predicted_trigger_prefers_protocol_prompt_tokens_and_calibrates() {
     assert_eq!(trig2["current_input_tokens"], 41_686);
     assert_eq!(
         projected2["budget"]["remaining_input_tokens"],
-        800_000 - 41_686
+        1_000_000 - 131_072 - 256 - 41_686
     );
     assert_eq!(trig2["current_source"], "protocol_calibrated");
 }

@@ -308,7 +308,7 @@ pub fn schema() -> Value {
             "runtime.approval_timeout_seconds": integer(1, 2_592_000, "seconds", "Deadline for a human approval."),
             "runtime.skills.extra_dirs": {"type":"object","max_items":8,"description":"Named additional read-only Skills roots. Save absolute paths; aliases keep identities stable."},
             "runtime.skills.disabled": {"type":"array","description":"Source-qualified skill identities disabled for new steps."},
-            "runtime.compaction.enabled": boolean("Enable context compaction for new steps (default on). Hard gate uses min(effective_window - output_reserve - 256, 80% of model context window). Automatic soft pressure uses 85% of the hard gate (capped at 500,000 tokens on large windows without an explicit context_budget_tokens) unless overridden by soft_trigger_pct."),
+            "runtime.compaction.enabled": boolean("Enable context compaction for new steps (default on). Mandatory compaction starts above min(effective_window - output_reserve - 256, 80% of model context window). Sending is limited by the effective window minus output reserve and 256 tokens. Automatic soft pressure uses 85% of the mandatory threshold (capped at 500,000 tokens on large windows without an explicit context_budget_tokens) unless overridden by soft_trigger_pct."),
             "runtime.compaction.l1_enabled": boolean("Enable L1 result truncation when compaction is enabled."),
             "runtime.compaction.l2_enabled": boolean("Enable automatic and manual L2 summary compaction when compaction is enabled; false never calls the summary model."),
             "runtime.compaction.soft_trigger_pct": {

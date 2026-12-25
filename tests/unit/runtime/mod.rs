@@ -418,6 +418,9 @@ async fn fixture_profile_seeded_with_output<T: Send + 'static>(
     let address = listener.local_addr().unwrap();
     let app = Router::new()
         .route("/chat/completions", post(mock_chat))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            crate::compaction::MAX_MAIN_REQUEST_WIRE_BYTES as usize,
+        ))
         .with_state(mock.clone());
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -4509,7 +4512,7 @@ async fn manual_compact_failure_falls_back_uncompressed_without_budget_exhaustio
 }
 
 #[tokio::test]
-async fn manual_compact_over_budget_failure_keeps_automatic_blocked_semantics() {
+async fn queued_manual_compact_failure_retains_its_mode_when_blocked() {
     let f = fixture(
         vec![text("not valid summary json"), text("unused")],
         RuntimeSettings {
@@ -4555,6 +4558,17 @@ async fn manual_compact_over_budget_failure_keeps_automatic_blocked_semantics() 
         .find(|event| event.kind == "audit.note" && event.payload["action"] == "context_blocked")
         .unwrap();
     assert_eq!(blocked.payload["reason"], "l2_summary_invalid_output");
+    let finished = history
+        .iter()
+        .find(|event| event.kind == "run.finished")
+        .unwrap();
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    let rows = state["usage"]["compaction"]["history"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["mode"], "manual");
+    assert_eq!(rows[0]["trigger"], "manual");
+    assert_eq!(rows[0]["outcome"], "blocked");
+    assert_eq!(rows[0]["run_id"], finished.payload["run_id"]);
 }
 
 #[tokio::test]
@@ -4785,11 +4799,11 @@ async fn manual_compact_over_budget_with_l2_disabled_blocks_without_a_summary_ca
         .find(|event| event.kind == "audit.note" && event.payload["action"] == "context_blocked")
         .unwrap();
     assert_eq!(blocked.payload["reason"], "l2_disabled");
-    assert!(history.iter().any(|event| {
-        event.kind == "audit.note"
-            && event.payload["action"] == "manual_compact_failed"
-            && event.payload["reason"] == "l2_disabled"
-    }));
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    let rows = state["usage"]["compaction"]["history"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["mode"], "manual");
+    assert_eq!(rows[0]["outcome"], "blocked");
 }
 
 #[path = "plan_tools.rs"]

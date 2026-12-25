@@ -186,8 +186,8 @@ export function compactionView(usage) {
     } else if (soft !== null || strict !== null) {
       const parts = [];
       if (soft !== null) parts.push(`软阈值 ${compactTokens(soft)} ${unit}`);
-      if (strict !== null && (!tokenMode || strict !== usage.budget?.input_limit_tokens)) {
-        parts.push(`硬上限 ${compactTokens(strict)} ${unit}`);
+      if (strict !== null) {
+        parts.push(`强制压缩阈值 ${compactTokens(strict)} ${unit}`);
       }
       if (current !== null) {
         const meta = [];
@@ -332,11 +332,12 @@ export function sessionPulseView(data) {
 const compactAmount = new Intl.NumberFormat('zh-CN', {notation: 'compact', maximumFractionDigits: 2});
 const COMPACTION_HISTORY_INITIAL = 5;
 const COMPACTION_HISTORY_STEP = 10;
-const TRIGGER_LABELS = {manual: '手动', hard_gate: '硬上限', soft_pressure: '软压力', overflow_recovery: '溢出恢复', automatic: '自动'};
+const TRIGGER_LABELS = {manual: '手动', hard_gate: '强制压缩阈值', soft_pressure: '软压力', overflow_recovery: '溢出恢复', automatic: '自动'};
 const SOURCE_LABELS = {protocol: '协议回传', protocol_calibrated: '协议校准', script_heuristic: '分语种估算', byte_heuristic: '字节估算', checkpoint_estimate: '压缩后估算'};
 const OUTCOME_LABELS = {applied: '已应用', reused: '复用摘要', skipped: '已跳过', failed: '失败', rejected: '已拒绝', blocked: '发送受阻'};
 const OUTCOME_TONES = {applied: 'is-ok', reused: 'is-ok', skipped: 'is-warn', failed: 'is-error', rejected: 'is-error', blocked: 'is-error'};
 function compactionOutcomeLabel(row, outKey) {
+  if (outKey === 'failed' && row.summary_failure?.extension) return '追加摘要失败';
   if (outKey === 'reused') {
     const isL2 = row.projection_version === 4 || (firstInteger(row.l2_covered_count) ?? 0) > 0;
     return isL2 ? '复用摘要' : '沿用 L1';
@@ -364,6 +365,7 @@ const COMPACTION_REASONS = {
   l2_input_limit: '待压缩的历史超出摘要模型的输入上限',
   l2_recent_window: '需保留近期保护窗口内的消息及配对的工具调用',
   l2_no_new_history: '上次压缩后没有新增可摘要的历史',
+  l2_planning_failed: '无法确定可摘要的历史范围',
   l2_plan_invalid: '摘要未满足压缩要求，已保留原文',
   l2_summary_request_failed: '摘要模型请求失败',
   l2_summary_invalid_output: '摘要模型返回内容无效',
@@ -371,9 +373,19 @@ const COMPACTION_REASONS = {
   l2_summary_request_invalid: '无法构造有效的摘要请求',
   l2_summary_input_failed: '无法整理待摘要的历史',
 };
+const tag=value=>typeof value==='string'&&/^[a-z][a-z0-9_]{0,79}$/.test(value)?value:'';
+export function modelFailureTags(failure) {
+  if (!failure) return '';
+  const {http_status,kind,code}=failure;
+  return [Number.isInteger(http_status)&&http_status>=400&&http_status<=599?'HTTP '+http_status:'',tag(kind),tag(code)].filter(Boolean).join(' · ');
+}
 export function compactionReason(row) {
   const reason = safeText(row.reason, 64);
-  return reason && Object.hasOwn(COMPACTION_REASONS, reason) ? COMPACTION_REASONS[reason] : '';
+  if (!reason || !Object.hasOwn(COMPACTION_REASONS, reason)) return '';
+  const failure = row.summary_failure;
+  const model = safeText(failure?.wire_model) || safeText(failure?.selection?.model_id);
+  const detail = modelFailureTags(failure?.error) || tag(failure?.reason);
+  return [COMPACTION_REASONS[reason], model, detail].filter(Boolean).join(' · ');
 }
 export function compactionSize(row) {
   const before = firstInteger(row.before_bytes), after = firstInteger(row.after_bytes);

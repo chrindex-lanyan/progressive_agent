@@ -432,6 +432,28 @@ test('pasting an API key into a 0-model provider auto-discovers and adds only th
   assert.equal(discoverCalls(f).length, 1);
 });
 
+test('a late discovery result updates its own provider without switching the active editor', async t => {
+  const pending = deferred();
+  const f = fixture(t, {
+    capabilities: [...SETTINGS_CAPABILITIES, MODEL_DISCOVERY_CAPABILITY, 'provider.settings.credentials'],
+    discover: () => pending.promise,
+  });
+  await f.view.load();
+  f.view.addProviderPreset('openai');
+  const [first, added] = f.view.draft().providers;
+  const input = descendants(f.node('settings-providers'))
+    .find(item => item.id === 'settings-provider-' + added.key + '-api-key');
+  input.value = oneTimeSecret;
+  input.oninput({target:input, inputType:'insertFromPaste'});
+  assert.equal(discoverCalls(f).length, 1);
+  const firstButton = () => descendants(f.node('settings-provider-rail')).find(n => n.dataset?.providerKey === first.key);
+  firstButton().onclick();
+  pending.resolve(success('openai', [row('new-model', 'New model')]));
+  await flush();
+  assert.equal(added.models.length, 1);
+  assert.equal(firstButton().getAttribute('aria-pressed'), 'true');
+});
+
 test('paste auto-discovery redacts errors, ignores stale replies/401, and cleans up paste timers safely', async t => {
   const pending = deferred();
   const f = fixture(t, {

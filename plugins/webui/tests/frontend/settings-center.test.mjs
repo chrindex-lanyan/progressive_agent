@@ -464,13 +464,13 @@ test('about tab renders version, protocol, runtime mode, hides footer writes and
   assert.ok(f.calls.some(c => c.method === 'harness.settings.get'), 'about tab loads moved harness environment facts');
   assert.equal(f.node('settings-system-ingress').textContent, 'loopback');
 });
-test('provider rail is visible only on the provider tab', async t => {
+test('a single provider needs no switcher and the settings navigation stays visible', async t => {
   const f = fixture(t, [...SETTINGS_CAPABILITIES, ...HARNESS_CAPABILITIES]);
   f.view.sync();
   assert.equal(f.node('settings-provider-rail').hidden, true);
   f.view.open();
   await settle();
-  assert.equal(f.node('settings-provider-rail').hidden, false);
+  assert.equal(f.node('settings-provider-rail').hidden, true);
   assert.equal(f.node('settings-sidebar').hidden, false);
   await f.view.selectTab('runtime');
   await settle();

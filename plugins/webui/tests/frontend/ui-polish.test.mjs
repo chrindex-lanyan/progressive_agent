@@ -116,9 +116,9 @@ test('provider settings stay compact, measurable in browser and WebKitGTK, and e
   assert.match(styles, /:root\[data-style="material-design"\] \.settings-nav-group\{[^}]*font-size:13px;[^}]*font-weight:700/);
   assert.match(theme, /\.settings-nav-group \{ color: var\(--text\); \}/);
   assert.match(styles, /\.settings-provider-body\{[^}]*grid-template-columns:minmax\(270px,\.85fr\) minmax\(0,1\.15fr\)/);
-  assert.match(styles, /\.settings-provider-rail-item\{[^}]*min-height:30px/);
+  assert.match(styles, /\.settings-provider-rail-item\{[^}]*min-height:32px/);
   assert.match(styles, /\.settings-providers>\.settings-provider:not\(\.is-active\)\{display:none\}/);
-  assert.match(styles, /@media\(max-width:700px\)\{[\s\S]*?\.settings-providers>\.settings-provider:not\(\.is-active\)\{display:block\}/);
+  assert.doesNotMatch(styles, /\.settings-providers>\.settings-provider:not\(\.is-active\)\{display:block\}/);
   assert.match(styles, /\.settings-model-tabs\{[^}]*display:flex/);
   assert.match(styles, /\.settings-model-pane\[hidden\],\.settings-model-tab\[hidden\]\{display:none!important\}/);
   assert.match(styles, /\.settings-dialog select\{height:auto;padding:6px 28px 6px 10px;line-height:1\.35\}/);
@@ -130,7 +130,7 @@ test('provider settings stay compact, measurable in browser and WebKitGTK, and e
   assert.match(styles, /\.settings-thinking-add-toggle\{[^}]*border-radius:999px/);
   assert.match(styles, /\.settings-thinking-add-panel\{[^}]*border:1px solid var\(--line-soft\)/);
   assert.match(styles, /\.settings-thinking-add-row>select,/);
-  assert.match(html, /<div id="settings-sidebar" class="settings-sidebar">[\s\S]*?<nav id="settings-tabs"[\s\S]*?<aside id="settings-provider-rail"/);
+  assert.match(html, /id="settings-panel-provider"[\s\S]*?id="settings-provider-rail"[^>]*><\/div>\s*<div id="settings-providers"/);
 });
 
 test('WebKitGTK fallbacks normalize native select heights without overlaying field hints', () => {
@@ -741,7 +741,7 @@ test('WebKitGTK font sharpness, list clipping guards, and bundled font notices s
   // List items & badges keep descender headroom, disclosure chevrons stay visible, and footer menus stay unpolluted.
   assert.match(styles, /\.wf-tree-name\{[^}]*line-height:1\.45;\s*padding-block:1px;[^}]*text-overflow:ellipsis;/);
   assert.match(styles, /\.wf-viewer-title-row \.badge\{[^}]*flex:none;\s*white-space:nowrap[;}]/);
-  assert.match(styles, /\.settings-provider-rail-item \.badge\{[^}]*flex:none;\s*white-space:nowrap[;}]/);
+  assert.match(styles, /\.settings-provider-rail-item\{[^}]*text-overflow:ellipsis/);
   assert.match(styles, /\.settings-compaction-range::-webkit-slider-runnable-track\{[^}]*height:24px;/);
   assert.match(styles, /\.composer-thinking-range::-webkit-slider-thumb\{[^}]*margin-top:4px;/);
   assert.match(styles, /\.composer-footer button:not\(\.composer-picker-option\):not\(\.run-action\)\{/);

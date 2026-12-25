@@ -1106,7 +1106,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
   const collapsedProviders = new Set(), collapsedModels = new Set(), deletedProviders = [], probeStates = new Map();
   const providerViews = new Map(), modelViews = new Map(), modelPanes = new Map();
   const automaticModelIds = new WeakSet(), pausedThinking = new WeakMap();
-  let railProviderKey = null, railModelKey = null;
+  let railProviderKey = null;
   const doc = globalThis.document;
   const settingsScrollBody = () => doc?.querySelector?.('#settings-dialog > .settings-body');
   const callGlobalOrScoped = (method, params, timeout) => callGlobalOrScopedRpc(state, rpc, method, params, timeout, SETTINGS_CAPABILITIES);
@@ -1713,17 +1713,14 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       }
       const view = providerViews.get(targetProvider.key);
       if (view) {
-        view.setCollapsed(false);
+        if (railProviderKey === targetProvider.key) view.setCollapsed(false);
         view.refreshModels();
-        selectRailProvider(targetProvider.key, null);
-        renderProviderRail();
+        syncProviderRail();
       } else {
-        collapsedProviders.delete(targetProvider.key);
-        railProviderKey = targetProvider.key; railModelKey = null;
         renderProviders();
       }
       recomputeDirty(); renderDefaults();
-      status('settings-status', '已自动检测到 ' + normalized.models.length + ' 个模型，并添加了第一个「'
+      status('settings-status', (targetProvider.name || providerId) + ' 已自动检测到 ' + normalized.models.length + ' 个模型，并添加了第一个「'
         + (addedModel.label || addedModel.id) + '」（点「发现模型」可添加更多）。', 'is-ok');
       return true;
     } catch (error) {
@@ -1827,7 +1824,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       return false;
     }
     collapsedProviders.delete(provider.key);
-    railProviderKey = provider.key; railModelKey = null;
+    railProviderKey = provider.key;
     recomputeDirty();
     closeDiscovery({silent: true});
     renderProviders(); renderDefaults();
@@ -2087,6 +2084,10 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     if (previousCredentials || field === 'id' || field === 'base_url') syncCredentialDot(provider);
     recomputeDirty();
     if (field === 'name') renderDefaults();
+    if (['name','id','enabled'].includes(field)) {
+      providerViews.get(provider.key)?.updateTitle();
+      syncProviderRail();
+    }
     if (field === 'profile' || field === 'plugin' || field === 'web_search') renderProviders();
     if (field === 'profile' || field === 'plugin') $(fieldId(provider, field))?.focus?.({preventScroll:true});
   }
@@ -2145,7 +2146,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       if (field === 'context_window' || field === 'max_output_tokens') syncModelOutputPlaceholders(model);
     }
     modelViews.get(provider.key + '\u0000' + model.key)?.refresh(field);
-    if (['id','wire_model','label'].includes(field)) renderProviderRail();
+    if (['id','wire_model','label'].includes(field)) providerViews.get(provider.key)?.updateCount();
     recomputeDirty();
   }
   function providerNode(provider, {canEditCredentials, canDiscoverModels}) {
@@ -2154,7 +2155,11 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     const collapsed = collapsedProviders.has(provider.key);
     const head = el(doc, 'header', 'settings-provider-head');
     const identity = el(doc, 'div', 'settings-provider-identity');
-    const title = el(doc, 'h3', '', '服务商 ' + (provider.name || provider.id || '（新）'));
+    const title = el(doc, 'h3');
+    const toggle = el(doc, 'button', 'settings-provider-toggle');
+    const nameLabel = el(doc, 'span');
+    toggle.append(nameLabel);
+    title.append(toggle);
     const dot = el(doc, 'span', 'settings-credential-dot');
     dot.id = 'settings-provider-' + provider.key + '-credential-summary';
     dot.setAttribute?.('role', 'img');
@@ -2163,26 +2168,44 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     titleRow.append(title, dot);
     identity.append(titleRow);
     const badges = el(doc, 'div', 'settings-provider-badges');
-    if (provider.enabled === false) badges.append(el(doc, 'span', 'badge is-warn', '已停用'));
+    const disabledBadge = el(doc, 'span', 'badge is-warn', '已停用');
+    badges.append(disabledBadge);
     const profileTag = PROFILE_SHORT_LABELS[provider.profile];
-    if (profileTag) badges.append(el(doc, 'span', 'badge', profileTag));
-    const enabledModels = provider.models.filter(m => m.enabled !== false).length;
-    const modelsBadge = el(doc, 'span', 'badge', `${enabledModels}/${provider.models.length} 模型`);
-    badges.append(modelsBadge);
+    const profileBadge = el(doc, 'span', 'badge', profileTag);
+    const modelJump = el(doc, 'select', 'settings-model-jump');
+    modelJump.setAttribute('aria-label','定位模型');
+    modelJump.title = '定位模型';
+    modelJump.onchange = () => {
+      const target = modelViews.get(provider.key + '\u0000' + modelJump.value);
+      modelJump.value = '';
+      if (!target) return;
+      setCollapsed(false);
+      target.setCollapsed(false);
+      target.toggle.focus({preventScroll:true});
+      target.card.scrollIntoView?.({block:'start'});
+    };
+    badges.append(profileBadge, modelJump);
     const probeInfo = probeStates.get(provider.key);
     if (probeInfo?.text) badges.append(el(doc, 'span', 'badge ' + (probeInfo.kind || ''), probeInfo.text));
     identity.append(badges);
     const actions = el(doc, 'div', 'settings-provider-actions');
-    const toggle = el(doc, 'button', 'settings-provider-toggle', collapsed ? '展开' : '收起');
     toggle.type = 'button';
     toggle.id = fieldId(provider, 'toggle');
     toggle.setAttribute('aria-expanded', String(!collapsed));
     toggle.setAttribute('aria-controls', 'settings-provider-body-' + provider.key);
+    function updateTitle() {
+      const name = provider.name || provider.id || '未命名服务商';
+      nameLabel.textContent = name;
+      toggle.title = name;
+      toggle.setAttribute('aria-label', (collapsedProviders.has(provider.key) ? '展开服务商 ' : '收起服务商 ') + name);
+      profileBadge.hidden = !profileTag || profileTag === name;
+      disabledBadge.hidden = provider.enabled !== false;
+    }
+    updateTitle();
     function setCollapsed(next) {
       if (next) collapsedProviders.add(provider.key);
       else collapsedProviders.delete(provider.key);
-      title.textContent = '服务商 ' + (provider.name || provider.id || '（新）');
-      toggle.textContent = next ? '展开' : '收起';
+      updateTitle();
       toggle.setAttribute('aria-expanded', String(!next));
       body.hidden = next;
     }
@@ -2190,9 +2213,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       const next = !body.hidden;
       setCollapsed(next);
       if (!next) selectRailProvider(provider.key);
-      renderProviderRail();
     };
-    actions.append(toggle);
     const discover = el(doc, 'button', 'settings-discovery-open', '发现模型');
     discover.type = 'button';
     discover.id = fieldId(provider, 'discover');
@@ -2385,7 +2406,10 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     const modelsHost = el(doc, 'div', 'settings-models');
     function updateCount() {
       const enabledCount = provider.models.filter(m => m.enabled !== false).length;
-      modelsBadge.textContent = `${enabledCount}/${provider.models.length} 模型`;
+      modelJump.disabled = !provider.models.length;
+      modelJump.replaceChildren(option('', `${enabledCount}/${provider.models.length} 模型`),
+        ...provider.models.map(model => option(model.key, model.label || model.id || '未命名模型')));
+      modelJump.value = '';
     }
     function refreshModels() {
       updateCount();
@@ -2402,7 +2426,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     collapse.type = 'button';
     collapse.id = fieldId(provider, 'collapse-bottom');
     collapse.setAttribute('aria-controls', body.id);
-    collapse.onclick = () => { setCollapsed(true); toggle.focus(); renderProviderRail(); };
+    collapse.onclick = () => { setCollapsed(true); toggle.focus(); };
     footer.append(collapse);
     modelsColumn.append(modelsHost);
     body.append(setup, modelsColumn, footer);
@@ -2411,7 +2435,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       modelsHost.append(modelNode(provider,model));
       updateCount();
     }
-    providerViews.set(provider.key, {card, body, toggle, setCollapsed, refreshModels, appendModel, updateCount});
+    providerViews.set(provider.key, {card, body, toggle, setCollapsed, refreshModels, appendModel, updateCount, updateTitle});
     card.append(body);
     return card;
   }
@@ -2445,8 +2469,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     toggle.onclick = () => {
       const next = !body.hidden;
       setCollapsed(next);
-      if (!next) selectRailProvider(provider.key, model.key);
-      renderProviderRail();
+      if (!next) selectRailProvider(provider.key);
     };
     const remove = el(doc, 'button', 'danger settings-delete', '删除模型');
     remove.type = 'button';
@@ -2546,7 +2569,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       button.hidden = true;
       button.onclick = () => {
         setCollapsed(false); selectPane(pane);
-        selectRailProvider(provider.key,model.key); renderProviderRail();
+        selectRailProvider(provider.key);
         tabButtons[pane].focus();
       };
       notices.append(button);
@@ -2692,85 +2715,40 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     renderProviders();
     status('settings-status', '保存时将清除该服务商已保存的密钥；不会删除外部文件。', 'is-ok', {autoClearMs: 0});
   }
-  function selectRailProvider(key, modelKey = null) {
-    railProviderKey = key; railModelKey = modelKey;
+  function selectRailProvider(key) {
+    railProviderKey = key;
     for (const [providerKey, view] of providerViews) {
       view.card.className = 'settings-provider' + (providerKey === key ? ' is-active' : '');
     }
-  }
-  function revealProviderCard(node) {
-    if (!node || typeof node.scrollIntoView !== 'function') return;
-    node.scrollIntoView({block:'start', behavior:'smooth'});
+    for (const button of $('settings-provider-rail')?.children ?? []) {
+      button.setAttribute('aria-pressed', String(button.dataset.providerKey === key));
+    }
   }
   function syncProviderRail() {
-    const rail = $('settings-provider-rail'), sidebar = $('settings-sidebar'), nav = $('settings-tabs');
-    const show = activeTab === 'provider' && availableTabs().includes('provider') && !!draft;
-    if (rail) rail.hidden = !show;
-    if (sidebar) sidebar.hidden = (nav ? nav.hidden : true) && !show;
-    if (show) renderProviderRail();
-  }
-  function renderProviderRail() {
-    const rail = $('settings-provider-rail'), list = $('settings-provider-rail-list');
-    if (!rail || !list) return;
-    const count = $('settings-provider-rail-count');
+    const rail = $('settings-provider-rail');
+    if (!rail) return;
     const providers = draft?.providers ?? [];
-    if (count) count.textContent = providers.length ? String(providers.length) : '';
-    if (!providers.length) {
-      list.replaceChildren(el(doc, 'p', 'hint settings-provider-rail-empty', draft ? '暂无服务商' : '加载中…'));
-      return;
-    }
-    if (!providers.some(provider => provider.key === railProviderKey)) {
-      const preferred = providers.find(provider => provider.id === draft?.default?.provider_id) ?? providers[0];
-      selectRailProvider(preferred?.key ?? null);
-    }
-    const rows = [];
-    for (const provider of providers) {
-      const active = provider.key === railProviderKey;
-      const expanded = !collapsedProviders.has(provider.key);
-      const item = el(doc, 'button', 'settings-provider-rail-item' + (active ? ' is-active' : '')
-        + (provider.enabled === false ? ' is-disabled' : ''));
+    rail.hidden = providers.length < 2;
+    if (rail.hidden) { rail.replaceChildren(); return; }
+    const names = providers.map(provider => provider.name || provider.id || '未命名服务商');
+    const buttons = providers.map((provider, index) => {
+      const name = names[index];
+      const duplicate = names.indexOf(name) !== names.lastIndexOf(name);
+      const label = duplicate && provider.id ? name + ' · ' + provider.id : name;
+      const item = el(doc, 'button', 'settings-provider-rail-item' + (provider.enabled === false ? ' is-disabled' : ''), label);
       item.type = 'button';
       item.dataset.providerKey = provider.key;
-      item.setAttribute('aria-current', active ? 'true' : 'false');
-      item.title = (provider.name || provider.id || '未命名服务商')
-        + (provider.id ? ' · ' + provider.id : '');
-      item.append(el(doc, 'span', 'settings-provider-rail-name', provider.name || provider.id || '未命名服务商'),
-        el(doc, 'span', 'settings-provider-rail-meta', provider.models.length + ' 模型'));
+      item.setAttribute('aria-pressed', String(provider.key === railProviderKey));
+      item.title = label + ' · ' + provider.models.length + ' 个模型';
       item.onclick = () => {
         selectRailProvider(provider.key);
-        const view = providerViews.get(provider.key);
-        view?.setCollapsed(false);
-        renderProviderRail();
-        revealProviderCard(view?.card);
-        view?.toggle?.focus?.();
+        providerViews.get(provider.key)?.setCollapsed(false);
       };
-      rows.push(item);
-      if (!expanded || !provider.models.length) continue;
-      const sub = el(doc, 'div', 'settings-provider-rail-models');
-      for (const model of provider.models) {
-        const activeModel = active && railModelKey === model.key;
-        const modelButton = el(doc, 'button', 'settings-provider-rail-model' + (activeModel ? ' is-active' : ''));
-        modelButton.type = 'button';
-        modelButton.dataset.providerKey = provider.key;
-        modelButton.dataset.modelKey = model.key;
-        const modelLabel = model.label || model.id || '未命名模型';
-        modelButton.append(el(doc, 'span', 'settings-provider-rail-model-name', modelLabel));
-        modelButton.title = '定位到模型 ' + modelLabel;
-        modelButton.onclick = () => {
-          const providerView = providerViews.get(provider.key);
-          const modelView = modelViews.get(provider.key + '\u0000' + model.key);
-          selectRailProvider(provider.key, model.key);
-          providerView?.setCollapsed(false);
-          modelView?.setCollapsed(false);
-          renderProviderRail();
-          revealProviderCard(modelView?.card ?? providerView?.card);
-          modelView?.toggle?.focus?.();
-        };
-        sub.append(modelButton);
-      }
-      rows.push(sub);
-    }
-    list.replaceChildren(...rows);
+      return item;
+    });
+    rail.replaceChildren(...buttons);
+    const active = buttons.find(button => button.dataset.providerKey === railProviderKey);
+    if (active && rail.scrollHeight > rail.clientHeight) rail.scrollTop = active.offsetTop - 4;
   }
   function renderProviders() {
     clearPasteTimers();
@@ -2786,7 +2764,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     for (const key of [...modelPanes.keys()]) if (!modelKeys.has(key)) modelPanes.delete(key);
     if (!draft.providers.some(provider => provider.key === railProviderKey)) {
       const preferred = draft.providers.find(provider => provider.id === draft.default?.provider_id) ?? draft.providers[0];
-      railProviderKey = preferred?.key ?? null; railModelKey = null;
+      railProviderKey = preferred?.key ?? null;
     }
     const cardCapabilities = {canEditCredentials: credentialsAvailable(), canDiscoverModels: modelDiscoverySupported(state)};
     host.replaceChildren(...draft.providers.map(provider => providerNode(provider, cardCapabilities)));
@@ -2832,7 +2810,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     if (entry.pendingKey) pendingKeys.set(entry.provider.key, entry.pendingKey);
     if (entry.clearCred) clearCredentialKeys.add(entry.provider.key);
     if (!draft.default && entry.defaultWas) draft.default = {...entry.defaultWas};
-    railProviderKey = entry.provider.key; railModelKey = null;
+    railProviderKey = entry.provider.key;
     recomputeDirty(); renderProviders(); renderDefaults(); renderUndoBanner();
     status('settings-status', `已恢复「${entry.provider.name || entry.provider.id}」到草稿。`, 'is-ok');
   }
@@ -2877,7 +2855,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     provider.base_url = preset.base_url;
     newProviderKeys.set(provider.key, {defaultBefore: draft.default ? {...draft.default} : null});
     collapsedProviders.delete(provider.key);
-    railProviderKey = provider.key; railModelKey = null;
+    railProviderKey = provider.key;
     draft.providers.push(provider);
     recomputeDirty(); renderProviders(); renderDefaults();
     const focusTarget = preset.local
@@ -2900,7 +2878,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     const provider = emptyProviderDraft(providerDefaults.provider, providerId, nextKey('p'));
     newProviderKeys.set(provider.key, {defaultBefore: draft.default ? {...draft.default} : null, unconfirmedBaseUrl: true});
     collapsedProviders.delete(provider.key);
-    railProviderKey = provider.key; railModelKey = null;
+    railProviderKey = provider.key;
     draft.providers.push(provider);
     recomputeDirty(); renderProviders(); renderDefaults();
     const input = $('settings-provider-' + provider.key + '-id');
@@ -2921,10 +2899,10 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     provider.models.push(model);
     collapsedModels.delete(model.key);
     const view = providerViews.get(provider.key);
-    selectRailProvider(provider.key,model.key);
+    selectRailProvider(provider.key);
     view.setCollapsed(false);
     view.appendModel(model);
-    recomputeDirty(); renderProviderRail(); renderDefaults();
+    recomputeDirty(); syncProviderRail(); renderDefaults();
     const input = $(fieldId(model,'wire_model'));
     input?.focus?.(); input?.select?.();
   }
@@ -3025,7 +3003,6 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     // travel by the stable provider/model ids instead of the draft key.
     const collapsedModelsBefore = preserveExpansion ? collapsedModelIdentities() : null;
     const activeProviderBefore = preserveExpansion ? draft?.providers?.find(provider => provider.key === railProviderKey) : null;
-    const activeModelBefore = activeProviderBefore?.models?.find(model => model.key === railModelKey) ?? null;
     const panesBefore = new Map();
     if (preserveExpansion) {
       for (const provider of draft?.providers ?? []) {
@@ -3074,10 +3051,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       }
       if (activeProviderBefore) {
         const provider = draft.providers.find(item => item.id === activeProviderBefore.id);
-        if (provider) {
-          railProviderKey = provider.key;
-          railModelKey = provider.models.find(model => model.id === activeModelBefore?.id)?.key ?? null;
-        }
+        if (provider) railProviderKey = provider.key;
       }
     }
     savedProviderTargets = new Map();
@@ -3425,7 +3399,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     if (hostGroup) hostGroup.hidden = !tabs.includes('global');
     const locked = tabs.includes('global') && needsWorkspace();
     const nav = $('settings-tabs'); if (nav) nav.hidden = !locked && tabs.length <= 1;
-    syncProviderRail();
+    const sidebar = $('settings-sidebar'); if (sidebar) sidebar.hidden = !nav || nav.hidden;
+    if (!draft) syncProviderRail();
     const workspaceNote = $('settings-no-workspace');
     if (workspaceNote) {
       const otherTabs = Object.keys(TAB_IDS).filter(tab => tab !== 'global' && tab !== 'archive' && tab !== 'mcp' && tab !== 'about');
@@ -3550,7 +3525,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     cancelAutoDiscovery();
     source = null; sourceFile = null; activeTab = 'provider'; hasOpened = false; baseline = null; credentialsSupported = false; providerRefreshRequired = false;
     pendingKeys.clear(); clearCredentialKeys.clear(); deletedProviders.length = 0; probeStates.clear(); renderUndoBanner(); newProviderKeys.clear(); collapsedProviders.clear(); collapsedModels.clear();
-    providerViews.clear(); modelViews.clear(); modelPanes.clear(); railProviderKey = null; railModelKey = null;
+    providerViews.clear(); modelViews.clear(); modelPanes.clear(); railProviderKey = null;
     providerDefaults = null; providerLimits = null; adapterCapabilities = null;
     savedProviderTargets = new Map(); savedSearchReview = null; searchPolicySupported = false; lastDiscoveryCapability = null; lastMcpRefreshCapability = null; lastConnectionEpoch = null; lastSystemSignature = null;
     if (discovery) closeDiscovery({silent: true});
@@ -3606,7 +3581,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       draft = null; loaded = false; dirty = false; source = null; sourceFile = null;
       providerRevision = null; credentialStates = {}; providerWarnings = []; credentialsSupported = false; baseline = null; providerRefreshRequired = false;
       pendingKeys.clear(); clearCredentialKeys.clear(); deletedProviders.length = 0; probeStates.clear(); renderUndoBanner(); newProviderKeys.clear(); collapsedProviders.clear();
-      providerViews.clear(); modelViews.clear(); modelPanes.clear(); railProviderKey = null; railModelKey = null;
+      providerViews.clear(); modelViews.clear(); modelPanes.clear(); railProviderKey = null;
       providerDefaults = null; providerLimits = null; adapterCapabilities = null; savedProviderTargets = new Map();
       if (discovery) closeDiscovery({silent: true});
       activeTab = 'provider';

@@ -44,6 +44,97 @@ async fn entered(gate: &ModelAdmissionGate) {
         .unwrap();
 }
 
+async fn paused_at_context_limit(replies: Vec<(u16, Value)>) -> Fixture {
+    let f = with_history(replies).await;
+    let settings = f.runtime.live_settings();
+    let mut restricted = settings.clone();
+    restricted.context_budget_tokens = Some(32);
+    restricted.compaction.enabled = false;
+    f.runtime.install_runtime_settings(restricted);
+    f.runtime
+        .submit(f.session, Uuid::new_v4(), "blocked input".into())
+        .await
+        .unwrap();
+    done(&f).await;
+    assert!(controls(&f).await.budget_exhausted);
+    assert!(f.mock.requests.lock().unwrap().is_empty());
+    f.runtime.install_runtime_settings(settings);
+    f
+}
+
+#[tokio::test]
+async fn context_paused_compaction_wakes_a_concurrent_submit_once() {
+    let f = paused_at_context_limit(vec![l2_reply("retained summary"), text("done")]).await;
+    let gate = hold_first(&f);
+    f.runtime.request_compact(f.session).await.unwrap();
+    entered(&gate).await;
+    let duplicate = f.runtime.request_compact(f.session).await.unwrap();
+    assert_eq!(duplicate["already_queued"], true);
+    assert_eq!(duplicate["running"], true);
+    let input = f
+        .runtime
+        .submit(f.session, Uuid::new_v4(), "new input during summary".into())
+        .await
+        .unwrap();
+    assert!(controls(&f).await.budget_exhausted);
+    gate.release.notify_one();
+    done(&f).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    let history = events(&f).await;
+    let resumes: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "control.resume")
+        .collect();
+    assert_eq!(resumes.len(), 1);
+    assert_eq!(
+        resumes[0].payload["context_retry_input_id"],
+        input["input"]["id"]
+    );
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].to_string().contains("retained summary"));
+    assert!(requests[1].to_string().contains("new input during summary"));
+}
+
+#[tokio::test]
+async fn context_paused_compaction_reports_its_own_failure() {
+    let f = paused_at_context_limit(vec![l2_reply("cancel me")]).await;
+    let gate = hold_first(&f);
+    f.runtime.request_compact(f.session).await.unwrap();
+    entered(&gate).await;
+    f.runtime
+        .submit(f.session, Uuid::new_v4(), "stay queued on stop".into())
+        .await
+        .unwrap();
+    f.runtime
+        .stop(f.session, StopMode::Immediate)
+        .await
+        .unwrap();
+    gate.release.notify_one();
+    done(&f).await;
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(
+        state["usage"]["compaction"]["history"][0]["reason"],
+        "cancelled"
+    );
+    assert_eq!(state["controls"]["user_stopped"], true);
+    assert_eq!(state["controls"]["budget_exhausted"], true);
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+
+    f.runtime.install_catalog(
+        Arc::new(ProviderRegistry::from_legacy(None, None)),
+        CatalogSource::Config,
+    );
+    f.runtime.request_compact(f.session).await.unwrap();
+    done(&f).await;
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(
+        state["usage"]["compaction"]["history"][0]["reason"],
+        "manual_compact_error"
+    );
+    assert_eq!(state["controls"]["budget_exhausted"], true);
+}
+
 #[tokio::test]
 async fn stopped_compaction_preserves_input_and_survives_restart_and_two_turns() {
     let mut f = with_history(vec![

@@ -127,6 +127,9 @@ pub(super) enum ManualCompact {
     // An explicit maintenance request owns the session but never runs a turn.
     Standalone {
         wake: bool,
+        // A context-paused session needs the submitted user input's identity
+        // to authorize a retry after this maintenance owner releases the session.
+        retry_input: Option<Uuid>,
     },
 }
 

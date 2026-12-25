@@ -2024,7 +2024,9 @@ impl RuntimeService {
                 return Err(problem("session is not active"));
             }
             if state.controls.needs_review
-                || (state.controls.budget_exhausted && retry != Some(state.revision))
+                || (state.controls.budget_exhausted
+                    && !state.manual_compact.standalone()
+                    && retry != Some(state.revision))
             {
                 return Err(problem("请先处理待核验操作或已耗尽的预算，再压缩上下文"));
             }

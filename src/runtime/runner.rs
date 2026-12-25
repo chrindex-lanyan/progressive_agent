@@ -48,7 +48,7 @@ impl RuntimeService {
             if compact_only && s.manual_compact != ManualCompact::Queued {
                 return false;
             }
-            if let ManualCompact::Standalone { wake } = &mut s.manual_compact {
+            if let ManualCompact::Standalone { wake, .. } = &mut s.manual_compact {
                 // A submit racing the summary must still get its own turn.
                 if !s.controls.user_stopped {
                     *wake = true;
@@ -75,7 +75,10 @@ impl RuntimeService {
                 return false;
             }
             if compact_only {
-                s.manual_compact = ManualCompact::Standalone { wake: false };
+                s.manual_compact = ManualCompact::Standalone {
+                    wake: false,
+                    retry_input: None,
+                };
             } else {
                 s.repeat_tool = None;
                 s.pending_repeat_reminders.clear();

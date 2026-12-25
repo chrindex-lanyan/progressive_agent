@@ -1179,17 +1179,21 @@ impl RuntimeService {
         Ok(())
     }
 
+    fn summary_budget_refused(error: &RpcError) -> bool {
+        error
+            .data
+            .as_ref()
+            .is_some_and(|data| data["kind"] == "budget")
+    }
+
     pub(super) async fn run_manual_compaction(self: &Arc<Self>, session: Uuid, run: Uuid) {
         if let Ok(state) = self.state_window(session).await {
             self.emit("session.state", state);
         }
-        if let Err(error) = self.compact_history(session, run).await {
-            let reason = if self
-                .lock()
-                .sessions
-                .get(&session)
-                .is_some_and(|s| s.controls.budget_exhausted)
-            {
+        let result = self.compact_history(session, run).await;
+        let budget_refused = result.as_ref().is_err_and(Self::summary_budget_refused);
+        if let Err(error) = result {
+            let reason = if budget_refused {
                 "budget_exhausted"
             } else if self.token(session, run).is_ok_and(|t| t.is_cancelled()) {
                 "cancelled"
@@ -1200,23 +1204,28 @@ impl RuntimeService {
                 .manual_compact_failed(session, reason, json!({"code":error.code}))
                 .await;
         }
-        let wake = {
+        let pending = {
             let mut coordinator = self.lock();
             let s = coordinator
                 .sessions
                 .get_mut(&session)
                 .expect("owned session");
             s.owner = None;
-            matches!(
-                std::mem::take(&mut s.manual_compact),
-                ManualCompact::Standalone { wake: true }
-            )
+            std::mem::take(&mut s.manual_compact)
         };
         self.changed.notify_waiters();
         if let Ok(state) = self.state_window(session).await {
             self.emit("session.state", state);
         }
-        if wake {
+        if let ManualCompact::Standalone {
+            wake: true,
+            retry_input,
+        } = pending
+            && !budget_refused
+        {
+            if let Some(id) = retry_input {
+                let _ = self.wake_context_blocked_by_input(session, id).await;
+            }
             self.kick(session);
         }
     }
@@ -2147,6 +2156,9 @@ impl RuntimeService {
             .await
         {
             Ok(completion) => completion,
+            // A cumulative refusal cancels the owner. Keep the actual reason
+            // before wait_control sees the resulting cancellation.
+            Err(error) if Self::summary_budget_refused(&error) => return Err(error),
             Err(error) => {
                 self.wait_control(session, run, step.id).await?;
                 if error.code == STORAGE_ERROR || self.is_poisoned() {

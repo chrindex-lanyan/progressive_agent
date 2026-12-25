@@ -408,6 +408,15 @@ class ArchiveAcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(acceptance.AcceptanceError, "secret-like"):
             acceptance.verify_archive(archive, self._output(), HEAD, VERSION)
 
+    def test_openssh_format_constant_is_distinct_from_a_key_header(self) -> None:
+        marker = b"-----BEGIN OPENSSH PRIVATE KEY-----"
+        acceptance._scan_bytes("parser", marker + b"-----BEGIN PUBLIC KEY-----")
+        for separator in (b"\n", b"\r\n", b"\\n", b"\\r\\n", b""):
+            with self.subTest(separator=separator), self.assertRaisesRegex(
+                acceptance.AcceptanceError, "secret-like",
+            ):
+                acceptance._scan_bytes("fixture", marker + separator + b"b3BlbnNzaC1rZXktdjE")
+
     def test_large_secret_is_scanned(self) -> None:
         body = b"x" * (17 * 1024 * 1024) + bytes([10]) + b"PA_PROVIDER_API_KEY=sk-" + b"b" * 40 + bytes([10])
         archive = make_archive(self.root / "large-secret.tar.gz",

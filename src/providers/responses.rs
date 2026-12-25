@@ -25,10 +25,10 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::chat::{
-    ChatClient, Completion, Profile, ProviderConfig, ProviderError, classify_provider_error,
-    classify_untyped_gateway_error, fail, function_name, inference_http_error, nonempty_string,
-    object, project_tools, provider_error_code, sse_error, tool_call_protocol_error,
-    transport_error,
+    ChatClient, Completion, CompletionMode, Profile, ProviderConfig, ProviderError,
+    classify_provider_error, classify_untyped_gateway_error, fail, function_name,
+    inference_http_error, nonempty_string, object, project_tools, provider_error_code, sse_error,
+    tool_call_protocol_error, transport_error,
 };
 use super::sse::{Decoder, SseEvent};
 
@@ -489,16 +489,10 @@ fn only_function_keys(function: &Map<String, Value>) -> Result<(), ProviderError
     Ok(())
 }
 
-fn supported_output_kind(
-    item: &Map<String, Value>,
-    reasoning: bool,
-) -> Result<&str, ProviderError> {
+fn supported_output_kind(item: &Map<String, Value>) -> Result<&str, ProviderError> {
     match item.get("type").and_then(Value::as_str) {
-        Some(kind @ ("message" | "function_call")) => Ok(kind),
-        Some("reasoning") if reasoning => Ok("reasoning"),
-        Some("reasoning" | "compaction") => {
-            Err(fail("unsupported", "response_continuation_not_supported"))
-        }
+        Some(kind @ ("message" | "function_call" | "reasoning")) => Ok(kind),
+        Some("compaction") => Err(fail("unsupported", "response_continuation_not_supported")),
         Some(_) => Err(fail("unsupported", "output_item_type")),
         None => Err(fail("protocol", "missing_output_item_type")),
     }
@@ -940,6 +934,8 @@ impl Call {
 type TextDoneKey = (Option<String>, Option<u64>, Option<u64>);
 
 struct Collector {
+    mode: CompletionMode,
+    completed_reasoning: bool,
     text_delta: String,
     text_done: String,
     text_item: String,
@@ -962,6 +958,8 @@ struct Collector {
 impl Collector {
     fn new() -> Self {
         Self {
+            mode: CompletionMode::Conversation,
+            completed_reasoning: false,
             text_delta: String::new(),
             text_done: String::new(),
             text_item: String::new(),
@@ -1118,7 +1116,7 @@ impl Collector {
                     root.get("item")
                         .ok_or_else(|| fail("protocol", "missing_output_item"))?,
                 )?;
-                let kind = supported_output_kind(item, self.continuation.is_some())?;
+                let kind = supported_output_kind(item)?;
                 if let Some(stream) = &mut self.continuation {
                     stream.item(root, false)?;
                 }
@@ -1203,7 +1201,8 @@ impl Collector {
                     root.get("item")
                         .ok_or_else(|| fail("protocol", "missing_output_item"))?,
                 )?;
-                let item_kind = supported_output_kind(item, self.continuation.is_some())?;
+                let item_kind = supported_output_kind(item)?;
+                self.completed_reasoning |= item_kind == "reasoning";
                 if let Some(stream) = &mut self.continuation {
                     stream.item(root, true)?;
                 }
@@ -1253,10 +1252,9 @@ impl Collector {
             "response.incomplete" => self.incomplete(root),
             "response.failed" => self.failed(root),
             "error" => Err(error_event(root)),
-            kind if kind.starts_with("response.reasoning") => match &mut self.continuation {
-                Some(stream) => stream.reasoning_event(kind),
-                None => Err(fail("unsupported", "response_continuation_not_supported")),
-            },
+            kind if kind.starts_with("response.reasoning") => {
+                continuation::Stream::reasoning_event(kind)
+            }
             // Unknown response.* events and vendor extensions are ignored
             // inside the global byte bound; a missing terminal still fails.
             _ => Ok(()),
@@ -1457,6 +1455,15 @@ impl Collector {
         item: &Map<String, Value>,
         final_item: bool,
     ) -> Result<(), ProviderError> {
+        // A completed envelope does not make an explicitly unfinished call executable.
+        if final_item
+            && matches!(
+                item.get("status").and_then(Value::as_str),
+                Some("incomplete" | "failed")
+            )
+        {
+            return Err(tool_call_protocol_error("incomplete_tool_call"));
+        }
         let item_id = optional_string(item, "id")?.filter(|s| !s.is_empty());
         let call_id = optional_string(item, "call_id")?.filter(|s| !s.is_empty());
         if let Some(id) = item_id {
@@ -1533,41 +1540,35 @@ impl Collector {
         if response.get("error").is_some_and(|value| !value.is_null()) {
             return Err(failed_reason(Some(response), root));
         }
-        if self.continuation.is_some() {
-            let streamed_args: HashMap<String, String> = self
-                .calls
-                .iter()
-                .filter_map(|call| {
-                    let cid = call.call_id.as_ref()?;
-                    let args = call.partial_arguments()?;
-                    Some((cid.clone(), args))
-                })
-                .collect();
-            if let Some(stream) = &mut self.continuation {
-                let text_only = self.calls.is_empty() && !self.refused;
-                if let Err(error) = stream.completed(response, &streamed_args, text_only) {
-                    let mut counts = stream.output_counts(response);
-                    counts["streamed_calls"] = self.calls.len().into();
-                    let saw_text = [&self.text_delta, &self.text_done, &self.text_item]
-                        .iter()
-                        .any(|text| !text.trim().is_empty());
-                    counts["streamed_text"] = saw_text.into();
-                    self.metadata["responses_output"] = counts;
-                    if error.code() == "continuation_missing_visible_output" {
-                        if self.refused {
-                            return Err(fail("incomplete", "restricted_output"));
-                        }
-                        if !saw_text && self.calls.is_empty() {
-                            // No assistant message can be persisted or replayed.
-                            // Retry the frozen request within the empty reply budget.
-                            return Err(fail("incomplete", "responses_empty_output"));
-                        }
+        if let Some(stream) = &mut self.continuation {
+            let text_only = self.calls.is_empty() && !self.refused;
+            if let Err(error) = stream.completed(response, &self.calls, text_only) {
+                let mut counts = stream.output_counts(response);
+                counts["streamed_calls"] = self.calls.len().into();
+                let saw_text = [&self.text_delta, &self.text_done, &self.text_item]
+                    .iter()
+                    .any(|text| !text.trim().is_empty());
+                counts["streamed_text"] = saw_text.into();
+                self.metadata["responses_output"] = counts;
+                if error.code() == "continuation_missing_visible_output" {
+                    if self.refused {
+                        return Err(fail("incomplete", "restricted_output"));
                     }
-                    return Err(error);
+                    if !saw_text && self.calls.is_empty() {
+                        // No assistant message can be persisted or replayed.
+                        // Retry the frozen request within the empty reply budget.
+                        return Err(fail("incomplete", "responses_empty_output"));
+                    }
+                    // A finished text part cannot reconstruct the assistant item
+                    // (including its phase). Retry the same request at most once.
+                    if self.calls.is_empty() && !self.text_done.trim().is_empty() {
+                        return Err(error.retry_once());
+                    }
                 }
-                if let Some(items) = stream.output().map(|slice| slice.to_vec()) {
-                    self.absorb_output_slice(&items)?;
-                }
+                return Err(error);
+            }
+            if let Some(items) = stream.output().map(|slice| slice.to_vec()) {
+                self.absorb_output_slice(&items)?;
             }
         } else {
             self.absorb_output(response.get("output"))?;
@@ -1616,7 +1617,8 @@ impl Collector {
         for (output_index, item) in items.iter().enumerate() {
             let item = object(item)?;
             let item_id = optional_string(item, "id")?.filter(|s| !s.is_empty());
-            match supported_output_kind(item, continuation_enabled)? {
+            match supported_output_kind(item)? {
+                "reasoning" => self.completed_reasoning = true,
                 "message" => {
                     // In continuation mode `items` is already the canonicalized
                     // `stream.output()` and must project 1:1 with `project_output`.
@@ -1722,6 +1724,27 @@ impl Collector {
         } else {
             self.final_text()
         };
+        // Some routes emit reasoning even with effort=none. Text turns need
+        // only the visible answer. A tool result, however, might require the
+        // completed reasoning item on replay. Previews alone have no such state.
+        if self.mode == CompletionMode::Conversation
+            && self.continuation.is_none()
+            && self.completed_reasoning
+        {
+            if !self.calls.is_empty() {
+                return Err(self.attach(fail("unsupported", "response_continuation_not_supported")));
+            }
+            if text.trim().is_empty() {
+                return Err(self.attach(fail("incomplete", "responses_empty_output")));
+            }
+            // A reasoning-only completion doesn't confirm a partial text delta.
+            if self.text_completed.is_empty()
+                && self.text_item.is_empty()
+                && self.text_done.is_empty()
+            {
+                return Err(self.attach(fail("protocol", "continuation_missing_visible_output")));
+            }
+        }
         let mut ids = HashSet::new();
         let mut calls = Vec::new();
         let mut by_order: Vec<_> = self.calls.iter().enumerate().collect();
@@ -1928,6 +1951,7 @@ fn error_event(root: &Map<String, Value>) -> ProviderError {
 /// output of build_request; dropping this future drops the response stream.
 pub(super) async fn complete(
     client: &ChatClient,
+    mode: CompletionMode,
     body: Value,
     cancel: CancellationToken,
     deltas: Option<Sender<Value>>,
@@ -1971,6 +1995,7 @@ pub(super) async fn complete(
         });
     let mut stream = response.bytes_stream();
     let mut collector = Collector::for_request(config, &body)?;
+    collector.mode = mode;
     if is_json_response {
         let mut raw = Vec::new();
         loop {

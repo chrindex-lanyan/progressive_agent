@@ -85,6 +85,39 @@ test('a blocked context explains the local cause once in the transcript',t=>{
   assert.match(f.notices()[0],/主请求未发送.*近期保护窗口/);
 });
 
+test('a summary block keeps one diagnostic across history and terminal event pages',t=>{
+  const f=noticeFixture(t);
+  const reason='l2_summary_request_failed';
+  const row={seq:'3',run_id:'r',mode:'automatic',outcome:'blocked',reason,
+    summary_failure:{wire_model:'flash',error:{http_status:503,kind:'server',code:'unavailable'}}};
+  const expected=['主请求未发送 · 摘要模型请求失败 · flash · HTTP 503 · server · unavailable'];
+  f.state.data.usage={compaction:{history:[row]}};
+  assert.deepEqual(f.notices(),expected);
+  f.emit(4,'run.finished',{status:'failed',context_block_reason:reason});
+  assert.deepEqual(f.notices(),expected);
+  f.state.timeline.liveBefore='4';
+  assert.deepEqual(f.notices(),expected);
+  f.state.data.usage.compaction.history=[];
+  assert.deepEqual(f.notices(),['主请求未发送 · 摘要模型请求失败']);
+});
+
+test('a manual block preserves a separate failed attempt and another run with the same reason',t=>{
+  const f=noticeFixture(t),reason='l2_summary_request_failed';
+  const row={run_id:'r',mode:'manual',outcome:'blocked',reason};
+  f.state.data.usage={compaction:{history:[
+    {...row,seq:'6',summary_failure:{wire_model:'flash'}},
+    {...row,seq:'5',outcome:'failed',summary_failure:{wire_model:'first'}},
+    {...row,seq:'2',run_id:'other',summary_failure:{wire_model:'prior'}},
+  ]}};
+  f.emit(3,'run.finished',{run_id:'other',status:'failed',context_block_reason:reason});
+  f.emit(7,'run.finished',{status:'failed',context_block_reason:'request_wire_limit'});
+  assert.deepEqual(f.notices(),[
+    '主请求未发送 · 摘要模型请求失败 · prior',
+    '压缩失败 · 摘要模型请求失败 · first',
+    '主请求未发送 · 主请求大小超过本地字节上限 · 摘要模型请求失败 · flash',
+  ]);
+});
+
 test('manual compaction on a stopped session and automatic summaries settle in the chat',t=>{
   const f=noticeFixture(t),c={manual_running:true,history:[]};
   f.state.data.controls.user_stopped=true;
@@ -102,6 +135,38 @@ test('manual compaction on a stopped session and automatic summaries settle in t
   assert.equal(f.notices().length,2);
   assert.match(f.notices().at(-1),/上下文已压缩.*800.*200/);
   assert.equal(f.state.messages.size,1);
+});
+
+test('a failed extension keeps the successful first summary visible',t=>{
+  const f=noticeFixture(t);
+  f.state.data.usage={compaction:{history:[
+    {seq:'5',mode:'automatic',projection_version:4,outcome:'applied'},
+    {seq:'4',mode:'automatic',outcome:'failed',reason:'l2_summary_invalid_output',summary_failure:{extension:true}},
+  ]}};
+  assert.deepEqual(f.notices(),['追加摘要失败 · 摘要模型返回内容无效','上下文已压缩']);
+});
+
+test('automatic summary failure stays visible when the main request continues',t=>{
+  const f=noticeFixture(t);
+  f.emit(2,'request.snapshot',{purpose:'context_summary'});
+  f.state.data.usage={compaction:{history:[{seq:'3',mode:'automatic',outcome:'failed',
+    reason:'l2_summary_request_failed',summary_failure:{selection:{model_id:'default'},wire_model:'flash',
+      error:{kind:'server',http_status:503,code:'unavailable',message:'private'}}}]}};
+  const expected=['压缩失败 · 摘要模型请求失败 · flash · HTTP 503 · server · unavailable'];
+  assert.deepEqual(f.notices(),expected);
+  f.emit(4,'request.snapshot',{purpose:'main'});
+  assert.deepEqual(f.notices(),expected);
+  assert.equal(f.state.messages.size,1);
+});
+
+test('automatic local planning and request failures have specific notices without provider errors',t=>{
+  const f=noticeFixture(t);
+  const row={mode:'automatic',outcome:'failed'};
+  f.state.data.usage={compaction:{history:[
+    {...row,seq:'3',reason:'l2_summary_request_invalid'},
+    {...row,seq:'2',reason:'l2_planning_failed'},
+  ]}};
+  assert.deepEqual(f.notices(),['压缩失败 · 无法确定可摘要的历史范围','压缩失败 · 无法构造有效的摘要请求']);
 });
 
 test('stopping a retry clears it even before the session state catches up',t=>{

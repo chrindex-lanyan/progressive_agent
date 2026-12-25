@@ -3389,6 +3389,8 @@ fn command_and_job_definitions_explain_linux_bash_boundaries() {
         "read-only uses a filtered project view",
         "Workspace-write provides a writable project mount",
         "clean explicit child cwd may be mounted alone",
+        "Use cwd=. for Git branches and commits",
+        "without the root .git",
         "fails without host fallback",
         "mounted at /workspace",
         "cwd to a workspace-relative directory",

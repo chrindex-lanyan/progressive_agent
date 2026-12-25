@@ -329,7 +329,7 @@ async fn first_request_budget_uses_the_resolved_output_override() {
     let state = runtime.state(session).await.unwrap();
     assert_eq!(state["configuration"]["output_reserve_tokens"], 8_192);
     assert_eq!(state["usage"]["budget"]["max_output_tokens"], 32_768);
-    assert_eq!(state["usage"]["budget"]["input_limit_tokens"], 80_000);
+    assert_eq!(state["usage"]["budget"]["input_limit_tokens"], 91_552);
 }
 
 #[tokio::test]

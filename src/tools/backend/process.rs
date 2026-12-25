@@ -503,9 +503,16 @@ impl Inner {
                 complete,
                 &mut artifacts,
             );
-            results.push(json!({"ordinal":ordinal,"exit_code":p.exit_code,"business_success":p.business_success && complete,
+            let mut row = json!({"ordinal":ordinal,"exit_code":p.exit_code,"business_success":p.business_success && complete,
                     "execution_boundary":script.execution_boundary(),
-                    "stdout":stdout,"stderr":stderr,"reaped":p.reaped,"code":code}));
+                    "stdout":stdout,"stderr":stderr,"reaped":p.reaped,"code":code});
+            if let Some(reason) = script.root_rejection {
+                row["workspace_root_rejection"] = json!(reason);
+                if complete && !p.business_success {
+                    row["hint"] = json!(workspace_sandbox::CWD_ONLY_HINT);
+                }
+            }
+            results.push(row);
             if let Some(code) = code {
                 return ToolOutcome {
                     status: if code == "cancelled" && p.reaped {

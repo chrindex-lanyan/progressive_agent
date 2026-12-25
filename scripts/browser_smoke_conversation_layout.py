@@ -103,8 +103,8 @@ def _exercise_layout(ui, name, capture):
         && rects.every(r=>r.width>0&&r.height>=12&&r.left>=pr.left-1&&r.right<=pr.right+1&&r.top>=pr.top-1&&r.bottom<=pr.bottom+1)
         && rows.size<=4
         && values.every(Boolean) && Number(values[0].replaceAll(',',''))===runs && /^[0-9]+$/.test(values[1].replaceAll(',',''))
-        && /TPS|输出速率/.test(pulse.querySelector('#pulse-tps-metric')?.title)
-        && pulse.querySelector('#pulse-context-metric')?.title.includes('上下文');
+        && pulse.querySelector('#pulse-tps-metric dt')?.textContent==='tok/s'
+        && pulse.querySelector('#pulse-context-label')?.textContent==='上下文';
     })()""")
     ui.report.setdefault('session_pulse', {})[name] = ui.js("""return (() => {
       const pulse=document.querySelector('#session-pulse'),r=pulse.getBoundingClientRect();

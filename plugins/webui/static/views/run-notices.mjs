@@ -1,18 +1,20 @@
 import {decimal} from '../state.mjs';
-import {compactionReason,compactionSize} from './usage.mjs';
+import {compactionReason,compactionSize,modelFailureTags} from './usage.mjs';
 
-const tag=value=>typeof value==='string'&&/^[a-z][a-z0-9_]{0,79}$/.test(value)?value:'';
-export function modelFailureTags(failure) {
-  if (!failure) return '';
-  const {http_status,kind,code}=failure;
-  return [Number.isInteger(http_status)&&http_status>=400&&http_status<=599?'HTTP '+http_status:'',tag(kind),tag(code)].filter(Boolean).join(' · ');
-}
+export {modelFailureTags};
 
 // Only the display layer merges these rows. Their sequence numbers come from
 // the journal, but they never participate in transcript paging or model input.
 export function runNotices(state) {
   const notices=[],retries=new Map(),failures=new Map();
   const active=state.data?.active_run_id, compaction=state.data?.usage?.compaction;
+  const history=Array.isArray(compaction?.history)?compaction.history:[];
+  // A terminal block and its audit row can arrive in separate pages. Only
+  // match the terminal block of this run, never a recoverable attempt.
+  const blocks=new Map();
+  for(const row of history){
+    if(row?.outcome==='blocked'&&row.run_id)blocks.set(row.run_id,row);
+  }
   const floor=decimal(state.timeline.liveBefore??'0');
   const add=(id,seq,text,tone='',run_id=null)=>{
     if(typeof seq!=='string'||!/^(0|[1-9]\d*)$/.test(seq)||decimal(seq)<floor)return;
@@ -45,13 +47,17 @@ export function runNotices(state) {
       if(p.status!=='failed')continue;
       const blocked=compactionReason({reason:p.context_block_reason});
       if(blocked){
-        add(event.event_id,event.seq,'主请求未发送 · '+blocked,'error',p.run_id);
+        const row=blocks.get(p.run_id);
+        const detail=row&&compactionReason(row);
+        const cause=row?.reason===p.context_block_reason?detail:[blocked,detail].filter(Boolean).join(' · ');
+        add(event.event_id,event.seq,'主请求未发送 · '+cause,'error',p.run_id);
+        blocks.delete(p.run_id);
         continue;
       }
       const linked=failures.get(p.model_failure_attempt_id);
       const failure=linked?.run_id===p.run_id?linked:{kind:p.provider_kind,code:p.provider_code};
       const count=Number.isSafeInteger(failure.attempt)&&failure.attempt>0?'已重试 '+failure.attempt+' 次':'';
-      const detail=modelFailureTags(failure)||tag(p.reason);
+      const detail=modelFailureTags(failure)||modelFailureTags({code:p.reason});
       add(event.event_id,event.seq,['本轮运行失败',count,detail].filter(Boolean).join(' · '),'error',p.run_id);
     }
   }
@@ -63,12 +69,21 @@ export function runNotices(state) {
     const detail=modelFailureTags(p);
     add(id,seq,'正在重试'+count+'…'+(detail?' · '+detail:''),'pending',active);
   }
-  for(const row of Array.isArray(compaction?.history)?compaction.history:[]){
+  for(const row of history){
     // Passive reuse and per-step tool previews would repeat on every request.
-    if(!row||(row.mode!=='manual'&&(row.projection_version!==4||row.outcome!=='applied')))continue;
+    if(!row)continue;
+    if(summary&&decimal(row.seq)>=decimal(summary.seq))summary=null;
+    if(row.outcome==='blocked'){
+      if(row.run_id?blocks.has(row.run_id):row.summary_failure){
+        add('compact:'+row.seq,row.seq,['主请求未发送',compactionReason(row)].filter(Boolean).join(' · '),'error',row.run_id);
+      }
+      continue;
+    }
+    if(row.mode!=='manual'&&row.outcome!=='failed'&&(row.projection_version!==4||row.outcome!=='applied'))continue;
     const applied=row.outcome==='applied'||row.outcome==='reused';
     const failed=!applied&&row.outcome!=='skipped'&&row.reason!=='cancelled';
-    const label=applied?'上下文已压缩':failed?'压缩失败':row.reason==='cancelled'?'压缩已取消':'已跳过压缩';
+    const failureLabel=row.summary_failure?.extension?'追加摘要失败':'压缩失败';
+    const label=applied?'上下文已压缩':failed?failureLabel:row.reason==='cancelled'?'压缩已取消':'已跳过压缩';
     const detail=applied?compactionSize(row):compactionReason(row);
     add('compact:'+row.seq,row.seq,label+(detail?' · '+detail:''),failed?'error':'');
   }

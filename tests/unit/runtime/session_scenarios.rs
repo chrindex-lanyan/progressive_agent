@@ -83,7 +83,9 @@ async fn current_input_after_compaction_follows_the_latest_snapshot() {
         let body = reqs.last().unwrap().to_string();
         assert!(body.contains("short memo") && !body.contains("long report long report"));
         assert!(checkpoint["usage"]["budget"]["compacted_input_tokens"].is_number());
+        assert!(checkpoint["usage"]["budget"]["reported_input_tokens"].is_null());
         if reports {
+            assert_eq!(u["budget"]["reported_input_tokens"], 4_000);
             assert_eq!(u["budget"]["remaining_context_tokens"], 96000);
             assert_eq!(u["budget"]["current_input_estimated"], false);
         } else {
@@ -92,6 +94,7 @@ async fn current_input_after_compaction_follows_the_latest_snapshot() {
                 .as_u64()
                 .unwrap();
             assert_eq!(u["budget"]["last_prompt_tokens"], 20_200);
+            assert!(u["budget"]["reported_input_tokens"].is_null());
             assert_eq!(u["budget"]["current_input_tokens"], current);
             assert_eq!(u["budget"]["current_input_estimated"], true);
             assert_eq!(u["budget"]["remaining_context_tokens"], 100_000 - current);

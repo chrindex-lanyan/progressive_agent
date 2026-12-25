@@ -945,14 +945,11 @@ pub(crate) struct ContextBudget {
     pub soft_trigger_pct: Option<u8>,
 }
 
-/// Hard-gate input ceiling ratio (80% of `effective_window`).
-/// Reserves at least 20% headroom below the effective window (in addition to
-/// deducting `output_reserve + 256` whenever output exceeds 20%) so requests
-/// trigger hard compaction well before the provider's real context cliff.
+/// Trigger mandatory compaction at 80% of the declared model window.
 pub(crate) const HARD_LIMIT_WINDOW_RATIO_NUM: u64 = 4;
 pub(crate) const HARD_LIMIT_WINDOW_RATIO_DEN: u64 = 5;
 
-/// Proactive soft-pressure ratio relative to `main_strict_limit` (85% of hard
+/// Proactive soft-pressure ratio relative to `hard_trigger_limit` (85% of hard
 /// ceiling, i.e. 68% of `effective_window` when hard ceiling is at its 80%
 /// ratio cap), leaving a smooth 15% buffer between soft and hard compaction
 /// across all window sizes.
@@ -994,10 +991,19 @@ impl ContextBudget {
             .saturating_sub(u64::from(self.output_reserve))
     }
 
-    /// Strict hard-gate input limit:
+    /// Trigger mandatory compaction, without refusing a request that still fits.
     /// `min(effective_window - output_reserve - 256, 80% * model_window)`.
-    pub(crate) fn main_strict_limit(self) -> u64 {
+    pub(crate) fn hard_trigger_limit(self) -> u64 {
         input_limit_bytes(
+            self.effective_window(),
+            u64::from(self.model_window),
+            u64::from(self.output_reserve),
+        )
+    }
+
+    /// Both main and tool-free summary requests reserve output and framing.
+    pub(crate) fn send_limit(self) -> u64 {
+        send_limit_tokens(
             self.effective_window(),
             u64::from(self.model_window),
             u64::from(self.output_reserve),
@@ -1015,11 +1021,12 @@ impl ContextBudget {
         })
     }
 
-    /// Bounded 1% provider-arbitration ceiling above `main_strict_limit` after
+    /// Historical v3 replay fixture: bounded 1% ceiling above `hard_trigger_limit` after
     /// a validated L2 reduction on a declared model window. Returns `None` when
     /// no strict room exists or the cap/wire ceiling leaves no extra margin.
+    #[cfg(test)]
     pub(crate) fn window_fallback_limit(self) -> Option<u64> {
-        let strict = self.main_strict_limit();
+        let strict = self.hard_trigger_limit();
         if strict == 0 {
             return None;
         }
@@ -1034,14 +1041,14 @@ impl ContextBudget {
     /// Proactive token pressure threshold.
     ///
     /// When `soft_trigger_pct` (`25..=72`) is set, targets that percentage of
-    /// `effective_window`, clamped to at most 95% of `main_strict_limit` so a
+    /// `effective_window`, clamped to at most 95% of `hard_trigger_limit` so a
     /// clean gap always remains before the hard gate.
     ///
-    /// Otherwise defaults to 85% of `main_strict_limit` (68% of `effective_window`
+    /// Otherwise defaults to 85% of `hard_trigger_limit` (68% of `effective_window`
     /// when the 80% hard cap governs), capped at `DEFAULT_SOFT_PRESSURE_CEILING_TOKENS`
     /// (500K) when no explicit `operator_cap` (`context_budget_tokens`) is configured.
     pub(crate) fn soft_pressure_token_limit(self) -> u64 {
-        let strict = self.main_strict_limit();
+        let strict = self.hard_trigger_limit();
         if strict == 0 {
             return 0;
         }
@@ -1068,7 +1075,7 @@ impl ContextBudget {
 
     /// Usable input budget fed to adaptive recent-message retention.
     pub(crate) fn recent_keep_budget(self) -> usize {
-        usize::try_from(self.main_strict_limit()).unwrap_or(usize::MAX)
+        usize::try_from(self.hard_trigger_limit()).unwrap_or(usize::MAX)
     }
 
     /// Canonical L2 summary-input byte ceiling constrained by `effective_window`
@@ -1087,10 +1094,8 @@ impl ContextBudget {
     /// plus the hard wire-size ceiling.
     pub(crate) fn summary_wire_fits(self, body_bytes: usize, body_input_tokens: u64) -> bool {
         (body_bytes as u64) <= MAX_MAIN_REQUEST_WIRE_BYTES
-            && body_input_tokens
-                .saturating_add(u64::from(self.output_reserve))
-                .saturating_add(FIXED_WIRE_MARGIN_BYTES)
-                <= self.effective_window()
+            && body_input_tokens <= self.send_limit()
+            && self.send_limit() > 0
     }
 }
 
@@ -1271,13 +1276,39 @@ fn render_summary(output: &L2SummaryOutput) -> Result<String, PlanError> {
 /// Strictly parses one bounded JSON object and returns the deterministic
 /// summary text that may be persisted as an immutable asset.
 pub fn parse_l2_summary(bytes: &[u8]) -> Result<(L2SummaryOutput, String), PlanError> {
-    if bytes.is_empty() || bytes.len() > L2_SUMMARY_OUTPUT_MAX_BYTES {
-        return Err(PlanError::InvalidPlan);
+    decode_l2_summary(bytes).map_err(|_| PlanError::InvalidPlan)
+}
+
+// Accept one fenced JSON document only on the live path. Persist just the JSON
+// so older readers can still validate the immutable candidate verbatim.
+pub(crate) fn parse_l2_reply(raw: &str) -> Result<(&str, String), &'static str> {
+    if raw.len() > L2_SUMMARY_OUTPUT_MAX_BYTES {
+        return Err("summary_too_large");
     }
-    let output: L2SummaryOutput =
-        serde_json::from_slice(bytes).map_err(|_| PlanError::InvalidPlan)?;
-    validate_summary(&output)?;
-    let rendered = render_summary(&output)?;
+    let mut document = raw.trim();
+    if let Some((opening, body)) = document.split_once('\n')
+        && (opening.trim_end() == "```" || opening.trim_end().eq_ignore_ascii_case("```json"))
+        && let Some(body) = body.strip_suffix("\n```")
+    {
+        document = body.trim();
+    }
+    let (_, rendered) = decode_l2_summary(document.as_bytes())?;
+    Ok((document, rendered))
+}
+
+fn decode_l2_summary(bytes: &[u8]) -> Result<(L2SummaryOutput, String), &'static str> {
+    if bytes.len() > L2_SUMMARY_OUTPUT_MAX_BYTES {
+        return Err("summary_too_large");
+    }
+    let output: L2SummaryOutput = serde_json::from_slice(bytes).map_err(|error| {
+        if error.is_data() {
+            "invalid_summary_fields"
+        } else {
+            "invalid_json"
+        }
+    })?;
+    validate_summary(&output).map_err(|_| "invalid_summary_fields")?;
+    let rendered = render_summary(&output).map_err(|_| "summary_too_large")?;
     Ok((output, rendered))
 }
 
@@ -2240,7 +2271,7 @@ pub fn validate_plan(plan: &Plan) -> Result<(), PlanError> {
         gate.window_tokens,
         gate.output_reserve_tokens,
     );
-    let legacy_strict_limit = legacy_input_limit_bytes(
+    let send_limit = send_limit_tokens(
         gate.budget_tokens,
         gate.window_tokens,
         gate.output_reserve_tokens,
@@ -2289,13 +2320,13 @@ pub fn validate_plan(plan: &Plan) -> Result<(), PlanError> {
             && current_fallback > strict_limit
             && measured_after > strict_limit
             && gate.input_limit_bytes == current_fallback;
-        let matches_legacy = legacy_strict_limit > 0
-            && legacy_fallback > legacy_strict_limit
-            && measured_after > legacy_strict_limit
+        let matches_legacy = send_limit > 0
+            && legacy_fallback > send_limit
+            && measured_after > send_limit
             && gate.input_limit_bytes == legacy_fallback;
         matches_current || matches_legacy
     } else {
-        gate.input_limit_bytes == strict_limit || gate.input_limit_bytes == legacy_strict_limit
+        gate.input_limit_bytes == strict_limit || gate.input_limit_bytes == send_limit
     };
     if gate.estimator != ESTIMATOR
         || gate.budget_tokens == 0
@@ -2484,24 +2515,15 @@ pub fn decode_plan(bytes: &[u8]) -> Result<Plan, PlanError> {
     Ok(plan)
 }
 
-/// Legacy (pre-80%-cap) input limit formula retained so persisted journal
-/// plans recorded by earlier versions continue to pass replay validation.
-pub(crate) fn legacy_input_limit_bytes(
-    budget_tokens: u64,
-    window_tokens: u64,
-    output_reserve_tokens: u64,
-) -> u64 {
+/// Input ceiling for sending and for replaying plans without the 80% cap.
+fn send_limit_tokens(budget_tokens: u64, window_tokens: u64, output_reserve_tokens: u64) -> u64 {
     budget_tokens
         .saturating_sub(output_reserve_tokens.saturating_add(FIXED_WIRE_MARGIN_BYTES))
         .min(window_tokens.saturating_sub(FIXED_WIRE_MARGIN_BYTES))
 }
 
-/// Strict input token limit under the two-gate policy:
-/// `min(budget - output - 256, window - 256, 80% * window)`.
-/// The 80% ceiling caps the model's declared window so requests leave at least
-/// 20% headroom below the provider cliff, while an explicit smaller operator
-/// cap (`budget_tokens < window_tokens`) is honored directly minus
-/// `output_reserve + 256` without double-shrinking.
+/// Mandatory compaction threshold. Preserve the old name and formula for
+/// replaying plans written when this also limited sends.
 pub fn input_limit_bytes(
     budget_tokens: u64,
     window_tokens: u64,
@@ -2509,8 +2531,7 @@ pub fn input_limit_bytes(
 ) -> u64 {
     let window_ratio_cap =
         window_tokens.saturating_mul(HARD_LIMIT_WINDOW_RATIO_NUM) / HARD_LIMIT_WINDOW_RATIO_DEN;
-    legacy_input_limit_bytes(budget_tokens, window_tokens, output_reserve_tokens)
-        .min(window_ratio_cap)
+    send_limit_tokens(budget_tokens, window_tokens, output_reserve_tokens).min(window_ratio_cap)
 }
 
 fn legacy_l2_window_fallback_limit(window: u64, output: u64, explicit_cap: Option<u64>) -> u64 {

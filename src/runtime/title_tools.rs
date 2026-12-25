@@ -127,11 +127,19 @@ async fn infer_out_of_context(
     ];
     let body = crate::providers::chat::build_request(&config, &messages, &[]).ok()?;
     let cancel = runtime.shutdown_token.child_token();
-    let completion =
-        tokio::time::timeout(TITLE_INFER_TIMEOUT, aux_client.complete(body, cancel, None))
-            .await
-            .ok()?
-            .ok()?;
+    let completion = tokio::time::timeout(
+        TITLE_INFER_TIMEOUT,
+        aux_client.complete_for(
+            chat::CompletionMode::StandaloneText,
+            body,
+            cancel,
+            None,
+            None,
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let content = completion.message["content"].as_str()?;
     clean_inferred_title(content)
 }

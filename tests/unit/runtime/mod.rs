@@ -418,6 +418,9 @@ async fn fixture_profile_seeded_with_output<T: Send + 'static>(
     let address = listener.local_addr().unwrap();
     let app = Router::new()
         .route("/chat/completions", post(mock_chat))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            crate::compaction::MAX_MAIN_REQUEST_WIRE_BYTES as usize,
+        ))
         .with_state(mock.clone());
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -3708,11 +3711,18 @@ async fn proactive_l2_attempts_before_hard_gate_and_falls_back_if_summary_is_inv
     assert_eq!(main.payload["projection_version"], 2);
     let hard_input = main.payload["context_estimate_tokens"].as_u64().unwrap() as usize - 128;
 
-    for (summary, expect_compacted) in [(l2_reply("proactive"), true), (text("not JSON"), false)] {
+    for (mut replies, retries, expect_compacted) in [
+        (vec![l2_reply("proactive")], 1, true),
+        (vec![text("not JSON")], 0, false),
+        (vec![text("{}"), l2_reply("recovered")], 1, true),
+    ] {
         let cap = hard_input * 100 / 74;
+        replies.push(text("done"));
+        let expected_calls = replies.len();
         let f = fixture(
-            vec![summary, text("done")],
+            replies,
             RuntimeSettings {
+                model_retry_limit: retries,
                 context_budget_tokens: Some(cap),
                 compaction: crate::compaction::CompactionSettings {
                     l1_keep_recent_messages: 2,
@@ -3724,11 +3734,13 @@ async fn proactive_l2_attempts_before_hard_gate_and_falls_back_if_summary_is_inv
         .await;
         run(&f).await;
         assert!(!controls(&f).await.budget_exhausted);
-        assert_eq!(
-            f.mock.requests.lock().unwrap().len(),
-            2,
-            "summary then main"
-        );
+        {
+            let requests = f.mock.requests.lock().unwrap();
+            assert_eq!(requests.len(), expected_calls, "summary then main");
+            if expected_calls == 3 {
+                assert_eq!(requests[0], requests[1]);
+            }
+        }
         let history = events(&f).await;
         assert_eq!(
             history.iter().any(|e| e.kind == "context.summary"),
@@ -3836,7 +3848,7 @@ async fn l2_frozen_l1_keep_eight_never_covers_the_recent_window() {
 #[tokio::test]
 async fn l2_invalid_output_blocks_without_a_plan_or_main_snapshot() {
     let f = fixture(
-        vec![text("not a JSON object"), text("must not run")],
+        vec![text("not a JSON object"), text("still not JSON")],
         RuntimeSettings {
             context_budget_tokens: Some(24000),
             compaction: crate::compaction::CompactionSettings {
@@ -3867,15 +3879,20 @@ async fn l2_invalid_output_blocks_without_a_plan_or_main_snapshot() {
         .unwrap();
     done(&f).await;
     assert!(controls(&f).await.budget_exhausted);
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+    }
     let history = events(&f).await;
     assert_eq!(
         history
             .iter()
-            .filter(|event| event.kind == "request.snapshot")
+            .filter(|event| event.kind == "request.snapshot"
+                && event.payload["purpose"] == "context_summary")
             .count(),
-        1,
-        "only the summary attempt snapshot may exist"
+        2,
+        "only summary attempts may exist"
     );
     assert!(history.iter().all(|event| event.kind != "context.summary"
         && !(event.kind == "request.snapshot" && event.payload["projection_version"] == 4)));
@@ -4460,6 +4477,7 @@ async fn manual_compact_failure_falls_back_uncompressed_without_budget_exhaustio
     let f = fixture(
         vec![text("not valid summary json"), text("fallback done")],
         RuntimeSettings {
+            model_retry_limit: 0,
             context_budget_tokens: Some(60000),
             compaction: crate::compaction::CompactionSettings {
                 enabled: true,
@@ -4509,10 +4527,11 @@ async fn manual_compact_failure_falls_back_uncompressed_without_budget_exhaustio
 }
 
 #[tokio::test]
-async fn manual_compact_over_budget_failure_keeps_automatic_blocked_semantics() {
+async fn queued_manual_compact_failure_retains_its_mode_when_blocked() {
     let f = fixture(
         vec![text("not valid summary json"), text("unused")],
         RuntimeSettings {
+            model_retry_limit: 0,
             context_budget_tokens: Some(24000),
             compaction: crate::compaction::CompactionSettings {
                 enabled: true,
@@ -4555,6 +4574,17 @@ async fn manual_compact_over_budget_failure_keeps_automatic_blocked_semantics() 
         .find(|event| event.kind == "audit.note" && event.payload["action"] == "context_blocked")
         .unwrap();
     assert_eq!(blocked.payload["reason"], "l2_summary_invalid_output");
+    let finished = history
+        .iter()
+        .find(|event| event.kind == "run.finished")
+        .unwrap();
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    let rows = state["usage"]["compaction"]["history"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["mode"], "manual");
+    assert_eq!(rows[0]["trigger"], "manual");
+    assert_eq!(rows[0]["outcome"], "blocked");
+    assert_eq!(rows[0]["run_id"], finished.payload["run_id"]);
 }
 
 #[tokio::test]
@@ -4785,11 +4815,11 @@ async fn manual_compact_over_budget_with_l2_disabled_blocks_without_a_summary_ca
         .find(|event| event.kind == "audit.note" && event.payload["action"] == "context_blocked")
         .unwrap();
     assert_eq!(blocked.payload["reason"], "l2_disabled");
-    assert!(history.iter().any(|event| {
-        event.kind == "audit.note"
-            && event.payload["action"] == "manual_compact_failed"
-            && event.payload["reason"] == "l2_disabled"
-    }));
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    let rows = state["usage"]["compaction"]["history"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["mode"], "manual");
+    assert_eq!(rows[0]["outcome"], "blocked");
 }
 
 #[path = "plan_tools.rs"]

@@ -757,9 +757,16 @@ fn reasoning_only_terminal_distinguishes_empty_replies_from_incomplete_streams()
         assert_eq!(counts["streamed_text"], false);
         assert!(!counts.to_string().contains("OPAQUE"));
     }
+    let finished_text = json!({"type":"response.output_text.done","item_id":"m",
+        "output_index":1,"content_index":0,"text":"finished"});
+    let blank = json!({"type":"response.output_text.done","text":" "});
+    let empty = failed(collect(&body, vec![blank, end.clone()]));
+    assert_eq!(empty.code(), "responses_empty_output");
+    let error = failed(collect(&body, vec![finished_text.clone(), end.clone()]));
+    assert_eq!(error.code(), "continuation_missing_visible_output");
+    assert!(error.is_retryable());
     for preview in [
         json!({"type":"response.output_text.delta","delta":"preview"}),
-        json!({"type":"response.output_text.done","text":"preview"}),
         json!({"type":"response.output_item.added","output_index":1,"item":call()}),
     ] {
         let error = failed(collect(&body, vec![preview, end.clone()]));
@@ -769,6 +776,16 @@ fn reasoning_only_terminal_distinguishes_empty_replies_from_incomplete_streams()
         assert!(counts["streamed_text"] == true || counts["streamed_calls"] == 1);
         assert!(!counts.to_string().contains("preview"));
     }
+    let error = failed(collect(
+        &body,
+        vec![
+            finished_text,
+            json!({"type":"response.output_item.added","output_index":2,"item":call()}),
+            end.clone(),
+        ],
+    ));
+    assert_eq!(error.code(), "continuation_missing_visible_output");
+    assert!(!error.is_retryable());
     let done = json!({"type":"response.output_item.done","output_index":1,"item":text("m","one")});
     let conflict =
         json!({"type":"response.output_item.done","output_index":1,"item":text("m","two")});
@@ -889,6 +906,90 @@ fn continuation_uses_completed_encryption_and_never_previews_opaque_data() {
     assert_eq!(result.message["content"], "visible");
     for preview in ["EARLY_NOT_AUTHORITY", "PRIVATE_PREVIEW_ONLY"] {
         assert!(!result.message.to_string().contains(preview));
+    }
+}
+
+#[test]
+fn continuation_recovers_only_missing_ciphertext_for_a_unique_completed_id() {
+    let done = json!({"type":"response.output_item.done","output_index":0,"item":reasoning("rs")});
+    for compat in [false, true] {
+        let cfg = ProviderConfig {
+            responses_unencrypted_reasoning_replay: compat,
+            ..config()
+        };
+        let body = build_request(&cfg, &history(), &tools()).unwrap();
+        for mut item in [
+            json!({"type":"reasoning","id":"rs"}),
+            json!({"type":"reasoning","id":"rs","encrypted_content":null}),
+        ] {
+            item["summary"] = json!([{"type":"summary_text","text":"final summary"}]);
+            let reply = collect_with_config(
+                &cfg,
+                &body,
+                vec![done.clone(), terminal(vec![item.clone(), call()])],
+            )
+            .unwrap();
+            item["encrypted_content"] = reasoning("rs")["encrypted_content"].clone();
+            assert_eq!(reply.message[FIELD]["output"][0], item);
+            assert!(reply.metadata.get(COMPAT_WARNING_FIELD).is_none());
+            let mut messages = history();
+            messages.push(reply.message);
+            messages.push(json!({"role":"tool","tool_call_id":"call_1","content":"result"}));
+            let next = build_request(&cfg, &messages, &tools()).unwrap();
+            validate_body(&cfg, &next).unwrap();
+            assert_eq!(next["input"][1], item);
+        }
+        for mut items in [
+            vec![json!({"type":"reasoning"})],
+            vec![json!({"type":"reasoning","id":"rs","encrypted_content":""})],
+            vec![json!({"type":"reasoning","id":"rs"}), reasoning("rs")],
+        ] {
+            items.push(text("msg", "answer"));
+            let error = failed(collect_with_config(
+                &cfg,
+                &body,
+                vec![done.clone(), terminal(items)],
+            ));
+            assert_eq!(error.code(), "continuation_output_mismatch");
+        }
+    }
+}
+
+#[test]
+fn continuation_empty_done_ciphertext_is_only_a_placeholder() {
+    for compat in [false, true] {
+        let cfg = ProviderConfig {
+            responses_unencrypted_reasoning_replay: compat,
+            ..config()
+        };
+        let body = build_request(&cfg, &history(), &tools()).unwrap();
+        let mut placeholder = reasoning("rs");
+        placeholder["encrypted_content"] = json!("");
+        let replay = |item, end| {
+            collect_with_config(
+                &cfg,
+                &body,
+                vec![
+                    json!({"type":"response.output_item.done","output_index":0,"item":item}),
+                    json!({"type":"response.output_item.done","output_index":1,"item":call()}),
+                    terminal(end),
+                ],
+            )
+        };
+        let complete = vec![reasoning("rs"), call()];
+        let reply = replay(placeholder.clone(), complete.clone()).unwrap();
+        assert_eq!(reply.message[FIELD]["output"], json!(complete));
+        for end in [vec![], vec![placeholder.clone(), call()]] {
+            assert_eq!(
+                failed(replay(placeholder.clone(), end)).code(),
+                "continuation_encrypted_content_missing"
+            );
+        }
+        placeholder["encrypted_content"] = json!(true);
+        assert_eq!(
+            failed(replay(placeholder, complete)).code(),
+            "continuation_encrypted_content_missing"
+        );
     }
 }
 
@@ -1282,6 +1383,66 @@ fn continuation_function_item_ids_can_be_omitted_independently_without_changing_
             replay["input"][2],
             json!({"type":"function_call_output","call_id":"call_1","output":"result"})
         );
+    }
+}
+
+#[test]
+fn continuation_restores_only_completed_arguments_omitted_by_the_terminal_and_replays() {
+    let cfg = config();
+    let body = build_request(&cfg, &history(), &tools()).unwrap();
+    let mut full = call();
+    full["arguments"] = json!("{\"q\":1}");
+    let mut omitted = full.clone();
+    omitted.as_object_mut().unwrap().remove("arguments");
+    let mut null = full.clone();
+    null["arguments"] = Value::Null;
+    let done = json!({"type":"response.output_item.done","output_index":0,"item":full});
+    let args = json!({"type":"response.function_call_arguments.done","output_index":0,
+        "item_id":"fc_1","arguments":full["arguments"]});
+    for (event, terminal_call) in [(done.clone(), omitted.clone()), (args, null)] {
+        let reply = collect(
+            &body,
+            vec![event, terminal(vec![reasoning("rs"), terminal_call])],
+        )
+        .unwrap();
+        assert_eq!(reply.message[FIELD]["output"][1], full);
+        assert_eq!(
+            reply.message["tool_calls"][0]["function"]["arguments"],
+            full["arguments"]
+        );
+        let mut messages = history();
+        messages.push(reply.message);
+        messages.push(json!({"role":"tool","tool_call_id":"call_1","content":"result"}));
+        let next = build_request(&cfg, &messages, &tools()).unwrap();
+        validate_body(&cfg, &next).unwrap();
+        assert_eq!(next["input"][2], full);
+    }
+    // An explicit empty object conflicts with the nonempty completed arguments.
+    let conflict = failed(collect(&body, vec![done, terminal(vec![call()])]));
+    assert_eq!(conflict.code(), "conflicting_function_arguments");
+    let delta = json!({"type":"response.function_call_arguments.delta","output_index":0,
+        "item_id":"fc_1","call_id":"call_1","delta":"{\"q\":"});
+    let partial = failed(collect(&body, vec![delta, terminal(vec![omitted])]));
+    assert_eq!(partial.code(), "conflicting_function_arguments");
+}
+
+#[test]
+fn continuation_never_copies_one_set_of_arguments_to_parallel_calls_sharing_an_item_id() {
+    let body = build_request(&config(), &history(), &tools()).unwrap();
+    let mut a = call();
+    a.as_object_mut().unwrap().remove("arguments");
+    let mut b = a.clone();
+    b["call_id"] = json!("call_2");
+    for args in ["{}", r#"{"q":1}"#] {
+        let done = json!({"type":"response.function_call_arguments.done","output_index":0,
+            "item_id":"fc_1","arguments":args});
+        for first in [a.clone(), call()] {
+            let error = failed(collect(
+                &body,
+                vec![done.clone(), terminal(vec![first, b.clone()])],
+            ));
+            assert_eq!(error.code(), "ambiguous_function_call");
+        }
     }
 }
 
@@ -2508,7 +2669,7 @@ fn continuation_review_regressions_cross_turn_ids_omitted_args_and_preview_text(
     .unwrap();
     assert_eq!(colliding_msg.message["content"], "ok");
 
-    // 5. Multiple anonymous reasoning items match 1-to-1; dropped ciphertext or
+    // 5. Multiple anonymous reasoning items match 1-to-1; unmatched ciphertext or
     //    dropped function_call or malformed non-array output all fail closed.
     let two_anon = collect(
         &body,
@@ -2539,7 +2700,7 @@ fn continuation_review_regressions_cross_turn_ids_omitted_args_and_preview_text(
             json!({"type":"response.output_item.done","output_index":0,
                 "item":{"type":"reasoning","id":"rs_drop","summary":[],"encrypted_content":"enc_keep"}}),
             terminal(vec![
-                json!({"type":"reasoning","id":"rs_drop","summary":[]}),
+                json!({"type":"reasoning","id":"rs_other","summary":[]}),
                 text("msg_drop", "hi"),
             ]),
         ],

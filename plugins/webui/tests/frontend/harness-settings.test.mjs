@@ -1090,7 +1090,7 @@ test('compactionThresholdPreview mirrors Core soft/hard thresholds across window
   assert.equal(auto1M.effectivePct, 50);
   assert.equal(auto1M.zone.id, 'balanced');
   assert.equal(auto1M.badgeText, '自动 · 50%（平衡区）');
-  assert.match(auto1M.summary, /当前模型（窗口 1M，预留输出 128K）：软阈值 500K tok · 硬上限 800K tok/);
+  assert.match(auto1M.summary, /当前模型（窗口 1M，预留输出 128K）：软阈值 500K tok · 强制压缩阈值 800K tok · 发送上限 871,744 tok/);
 
   const focus1M = compactionThresholdPreview({
     softPct: '38', contextBudget: '', modelWindow: 1_000_000, maxOutputTokens: 128_000, source: 'session',
@@ -1115,7 +1115,7 @@ test('compactionThresholdPreview mirrors Core soft/hard thresholds across window
   assert.equal(clampedHighOut.hardLimitTokens, 191_744);
   assert.equal(clampedHighOut.softTokens, 182_156);
   assert.equal(clampedHighOut.clampedByOutput, true);
-  assert.match(clampedHighOut.summary, /收紧至硬上限 95%/);
+  assert.match(clampedHighOut.summary, /收紧至强制压缩阈值 95%/);
 
   const capped = compactionThresholdPreview({
     softPct: 40, contextBudget: '256000', modelWindow: 1_000_000, maxOutputTokens: 64_000, source: 'session',
@@ -1212,7 +1212,7 @@ test('soft compaction slider respects runtime lock, compaction toggle, live mode
   assert.equal(autoBtn.disabled, true);
   assert.equal(range.value, '50');
   assert.equal(badge.textContent, '自动 · 50%（平衡区）');
-  assert.match(summary.textContent, /软阈值 500K tok · 硬上限 800K tok/);
+  assert.match(summary.textContent, /软阈值 500K tok · 强制压缩阈值 800K tok/);
   range.value = '38';
   range.oninput();
   assert.equal(f.view.draft().runtime.compaction.soft_trigger_pct, '');
@@ -1225,7 +1225,7 @@ test('soft compaction slider respects runtime lock, compaction toggle, live mode
   range.oninput();
   assert.equal(f.view.draft().runtime.compaction.soft_trigger_pct, '38');
   assert.equal(badge.textContent, '38% · 高专注区');
-  assert.match(summary.textContent, /软阈值 380K tok · 硬上限 800K tok/);
+  assert.match(summary.textContent, /软阈值 380K tok · 强制压缩阈值 800K tok/);
   assert.equal(autoBtn.disabled, false);
 
   // Typing an explicit context budget immediately updates token conversion.
@@ -1315,7 +1315,7 @@ test('soft compaction slider reads sanitized catalog capabilities and Core-equiv
   assert.equal(range.max, '72');
   assert.match(range.title, /恢复自动/);
   assert.doesNotMatch(range.title, /可留空/);
-  assert.match(summary.textContent, /默认模型（窗口 128K，预留输出 32K）：软阈值 81\.4K tok · 硬上限 95\.7K tok/);
+  assert.match(summary.textContent, /默认模型（窗口 128K，预留输出 32K）：软阈值 81\.4K tok · 强制压缩阈值 95\.7K tok/);
 
   // 2) Active session with explicit output_tokens (16K < 64K ceiling):
   //    uses 16.4K output reserve and reflects renderCompactionThreshold() live refresh.
@@ -1324,5 +1324,5 @@ test('soft compaction slider reads sanitized catalog capabilities and Core-equiv
     configuration: {capabilities: {context_window: 200_000, max_output_tokens: 64_000, max_output_source: 'declared'}},
   };
   f.view.renderCompactionThreshold();
-  assert.match(summary.textContent, /当前模型（窗口 200K，预留输出 16\.4K）：软阈值 136K tok · 硬上限 160K tok/);
+  assert.match(summary.textContent, /当前模型（窗口 200K，预留输出 16\.4K）：软阈值 136K tok · 强制压缩阈值 160K tok/);
 });

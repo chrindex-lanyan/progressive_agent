@@ -103,6 +103,21 @@ fn copy_context_block(source: &Value, destination: &mut Value) {
     }
 }
 
+fn compaction_skipped(reason: &str) -> bool {
+    matches!(
+        reason,
+        "l2_disabled"
+            | "compaction_disabled"
+            | "root_image_context_protected"
+            | "provider_continuation_protected"
+            | "l2_no_legal_coverage"
+            | "l2_protected_tool"
+            | "l2_input_limit"
+            | "l2_recent_window"
+            | "l2_no_new_history"
+    )
+}
+
 fn default_max_team_members() -> u32 {
     crate::team::DEFAULT_MAX_TEAM_MEMBERS as u32
 }
@@ -1907,8 +1922,8 @@ impl RuntimeService {
                         "tool_call_count",
                     ],
                 ),
-                "audit.note" if p["action"] == "manual_compact_failed" || p["action"] == "context_blocked" => {
-                    fields(p, &["action", "reason"])
+                "audit.note" if matches!(p["action"].as_str(), Some("manual_compact_failed" | "automatic_compact_failed" | "context_blocked")) => {
+                    fields(p, &["action", "reason", "summary_failure", "run_id", "mode"])
                 }
                 "audit.note" if p["action"] == "project_instructions_unavailable" => {
                     last_instruction_error = Some((

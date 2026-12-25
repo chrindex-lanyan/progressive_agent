@@ -102,6 +102,8 @@ async fn bash_writable_preflight_names_the_rejected_script_without_approving_or_
             hint.contains("No approval is pending")
                 && hint.contains("read-only")
                 && hint.contains("cwd")
+                && hint.contains("escalate=\"host\"")
+                && hint.contains("justification")
         );
         assert!(history.iter().all(|event| !matches!(
             event.kind.as_str(),

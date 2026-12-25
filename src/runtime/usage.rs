@@ -274,8 +274,16 @@ pub(super) fn project_with_checkpoint(
                     .filter(|value| !value.is_null()),
             )
         });
+    // A new selection can be visible before it has made its first request.
+    // Its window cannot be paired with the previous selection's input.
+    let switched = !configuration["selection"].is_null()
+        && last_main_snapshot.is_some_and(|snapshot| {
+            !snapshot["selection"].is_null() && snapshot["selection"] != configuration["selection"]
+        });
     let current_input = if let Some(tokens) = compacted_input_tokens {
         (Some(tokens), Some("checkpoint_estimate"))
+    } else if switched {
+        (None, None)
     } else {
         resolve_current_input_tokens(
             last_prompt_tokens,
@@ -295,11 +303,41 @@ pub(super) fn project_with_checkpoint(
     let current_is_estimate = compacted_input_tokens.is_some()
         || (last_main_snapshot_id.is_some()
             && last_main_snapshot_id != last_main_response_snapshot_id);
-    let current_tokens = if current_is_estimate {
+    let current_tokens = if current_is_estimate || switched {
         current_input.0
     } else {
         last_prompt_tokens
     };
+    // Keep the last measurement visible while the next request is in flight.
+    // A change of model or compression plan invalidates that measurement, but
+    // not the historical meter. Admission still uses the current projection.
+    let reported_input = last_prompt_tokens.filter(|&tokens| {
+        if checkpoint.is_some() || switched {
+            return false;
+        }
+        let Some(current) = last_main_snapshot else {
+            return true;
+        };
+        // A zero placeholder has no protocol anchor. Do not associate it
+        // with the previous positive measurement's snapshot.
+        if tokens == 0 {
+            return false;
+        }
+        if last_main_response_snapshot_id == last_main_snapshot_id {
+            return true;
+        }
+        let Some(previous) = last_main_response_snapshot_id.and_then(|id| main_snapshots.get(&id))
+        else {
+            return false;
+        };
+        calibration_model(previous) == calibration_model(current)
+            && previous["projection_version"] == current["projection_version"]
+            && previous[crate::projection::CHECKPOINT_FIELD]
+                == current[crate::projection::CHECKPOINT_FIELD]
+            && previous["context_plan_summary"]["l2"]["summary_asset"]
+                == current["context_plan_summary"]["l2"]["summary_asset"]
+            && previous["context_plan_summary"]["l1"] == current["context_plan_summary"]["l1"]
+    });
     let remaining_context_tokens = effective_budget
         .zip(current_tokens)
         .map(|(budget, input)| budget.saturating_sub(input));
@@ -309,14 +347,13 @@ pub(super) fn project_with_checkpoint(
         configured_budget,
         checkpoint
             .and_then(|e| e.payload["request_body_asset"]["bytes"].as_u64())
-            .or(last_main_request_bytes),
+            .or(last_main_request_bytes.filter(|_| !switched)),
         current_input,
         settings.compaction.enabled,
         settings.compaction.soft_trigger_pct,
     );
-    // The local main-input limit also reserves output and enforces the hard
-    // ratio cap. Both balances use the same current prompt as the usage panel.
-    let input_limit = predicted.as_ref().map(|(limit, _)| *limit);
+    // The hard trigger starts compaction. It is not a ceiling on sending.
+    let input_limit = predicted.as_ref().map(|(budget, _)| budget.send_limit());
     let remaining_input_tokens = input_limit
         .zip(current_tokens)
         .map(|(limit, input)| limit.saturating_sub(input));
@@ -333,6 +370,7 @@ pub(super) fn project_with_checkpoint(
             "max_output_tokens": max_output_tokens,
             "max_output_source": max_output_source,
             "last_prompt_tokens": last_prompt_tokens,
+            "reported_input_tokens": reported_input,
             "current_input_tokens": current_tokens,
             "current_input_estimated": current_is_estimate && current_tokens.is_some(),
             "compacted_input_tokens": compacted_input_tokens,
@@ -445,14 +483,14 @@ fn predicted_compaction_trigger(
     current_input: (Option<u64>, Option<&'static str>),
     enabled: bool,
     soft_trigger_pct: Option<u8>,
-) -> Option<(u64, Value)> {
+) -> Option<(crate::compaction::ContextBudget, Value)> {
     let window = model_window?;
     let reserve = max_output_tokens
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(0);
     let budget = crate::compaction::ContextBudget::new(window, reserve, operator_cap)
         .with_soft_trigger_pct(soft_trigger_pct);
-    let strict_limit_tokens = budget.main_strict_limit();
+    let strict_limit_tokens = budget.hard_trigger_limit();
     let soft_pressure_tokens = budget.soft_pressure_token_limit();
     let pressure_threshold_tokens = (soft_pressure_tokens > 0).then_some(soft_pressure_tokens);
     let (current_input_tokens, current_source) = current_input;
@@ -467,11 +505,12 @@ fn predicted_compaction_trigger(
         _ => None,
     };
     Some((
-        strict_limit_tokens,
+        budget,
         json!({
             "enabled": enabled,
             "unit": "tokens",
             "strict_limit_tokens": strict_limit_tokens,
+            "input_limit_tokens": budget.send_limit(),
             "soft_pressure_tokens": soft_pressure_tokens,
             "current_input_tokens": current_input_tokens,
             "current_source": current_source,
@@ -537,9 +576,12 @@ enum CompactionRunSig {
     },
 }
 
-fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value)>) -> Value {
+fn compaction_projection(
+    history: &[JournalEvent],
+    predicted: Option<(crate::compaction::ContextBudget, Value)>,
+) -> Value {
     let (strict_limit_bytes, predicted_trigger) = match predicted {
-        Some((strict, value)) => (Some(strict), value),
+        Some((budget, value)) => (Some(budget.hard_trigger_limit()), value),
         None => (None, Value::Null),
     };
     let mut summary_requests = 0u64;
@@ -571,35 +613,37 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
     let mut mode = None;
     for event in history {
         if event.kind == "audit.note" && event.payload["action"] == "context_blocked" {
+            let manual = event.payload["mode"] == "manual";
             history_rows.push(json!({
                 "seq": event.seq, "created_at": event.created_at,
-                "mode": "automatic", "trigger": "hard_gate",
+                "run_id": event.payload["run_id"],
+                "mode": if manual { "manual" } else { "automatic" },
+                "trigger": if manual { "manual" } else { "hard_gate" },
                 "outcome": "blocked", "reason": event.payload["reason"],
+                "summary_failure":event.payload["summary_failure"],
             }));
             last_compaction_sig = None;
             continue;
         }
-        if event.kind == "audit.note" && event.payload["action"] == "manual_compact_failed" {
+        if event.kind == "audit.note"
+            && matches!(
+                event.payload["action"].as_str(),
+                Some("manual_compact_failed" | "automatic_compact_failed")
+            )
+        {
+            let mode = if event.payload["action"] == "manual_compact_failed" {
+                "manual"
+            } else {
+                "automatic"
+            };
             let reason = event.payload["reason"].as_str();
-            let skipped = matches!(
-                reason,
-                Some(
-                    "l2_disabled"
-                        | "compaction_disabled"
-                        | "root_image_context_protected"
-                        | "provider_continuation_protected"
-                        | "l2_no_legal_coverage"
-                        | "l2_protected_tool"
-                        | "l2_input_limit"
-                        | "l2_recent_window"
-                        | "l2_no_new_history"
-                )
-            );
+            let skipped = reason.is_some_and(super::compaction_skipped);
             history_rows.push(json!({
                 "seq": event.seq, "created_at": event.created_at,
-                "mode": "manual", "trigger": "manual",
+                "mode": mode, "trigger": mode,
                 "outcome": if skipped { "skipped" } else { "failed" },
                 "reason": reason,
+                "summary_failure":event.payload["summary_failure"],
             }));
             last_compaction_sig = None;
             continue;

@@ -875,6 +875,8 @@ impl ToolHost {
                         timeout_ms: item_timeout,
                         env,
                         risk_reasons,
+                        root_rejection: sandbox_scope
+                            .and_then(|scope| preflight.root_rejection(scope)),
                         sandbox_scope,
                         allow_network,
                     });

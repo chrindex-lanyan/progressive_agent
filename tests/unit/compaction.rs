@@ -1177,6 +1177,19 @@ fn l2_summary_output_is_strict_bounded_and_deterministic() {
     let bytes = serde_json::to_vec(&valid).unwrap();
     let (parsed, rendered) = parse_l2_summary(&bytes).unwrap();
     assert_eq!(parsed.goal, "ship the bounded fix");
+    let fenced = format!("```json\r\n{valid}\r\n```");
+    let (stored, text) = parse_l2_reply(&fenced).unwrap();
+    assert_eq!(stored, valid.to_string());
+    assert_eq!(text, rendered);
+    assert!(parse_l2_summary(fenced.as_bytes()).is_err());
+    assert!(parse_l2_reply(&format!("prefix {fenced}")).is_err());
+    assert!(parse_l2_reply(&format!("{fenced}\n{fenced}")).is_err());
+    assert_eq!(parse_l2_reply("{").unwrap_err(), "invalid_json");
+    assert_eq!(parse_l2_reply("{}").unwrap_err(), "invalid_summary_fields");
+    assert_eq!(
+        parse_l2_reply(&" ".repeat(L2_SUMMARY_OUTPUT_MAX_BYTES + 1)).unwrap_err(),
+        "summary_too_large"
+    );
     assert_eq!(rendered, parse_l2_summary(&bytes).unwrap().1);
     assert!(rendered.contains("result_ref: event:abc"));
     assert!(rendered.contains("outcome: unknown"));
@@ -1506,22 +1519,22 @@ fn l2_summary_budget_and_wire_limits_are_exact() {
 fn context_budget_scheme_a_derives_consistent_monotone_limits() {
     // 64K/8K and 128K/8K: 80% hard cap and 85% soft ratio stay strictly monotone.
     let b64 = ContextBudget::new(64_000, 8_192, None);
-    assert_eq!(b64.main_strict_limit(), 51_200);
+    assert_eq!(b64.hard_trigger_limit(), 51_200);
     assert_eq!(b64.soft_pressure_byte_limit(), 43_520);
 
     let b128 = ContextBudget::new(128_000, 8_192, None);
-    assert_eq!(b128.main_strict_limit(), 102_400);
+    assert_eq!(b128.hard_trigger_limit(), 102_400);
     assert_eq!(b128.soft_pressure_byte_limit(), 87_040);
     assert!(b128.soft_pressure_byte_limit() > b64.soft_pressure_byte_limit());
 
     // 256K/64K: output reserve (25%) exceeds 20%, so output deduction governs.
     let b256 = ContextBudget::new(256_000, 64_000, None);
-    assert_eq!(b256.main_strict_limit(), 191_744);
+    assert_eq!(b256.hard_trigger_limit(), 191_744);
     assert_eq!(b256.soft_pressure_byte_limit(), 162_982);
-    assert!(b256.soft_pressure_byte_limit() < b256.main_strict_limit() as usize);
+    assert!(b256.soft_pressure_byte_limit() < b256.hard_trigger_limit() as usize);
     assert_eq!(b256.window_fallback_limit(), Some(194_304));
     assert_eq!(
-        ContextBudget::new(256_000, 64_000, Some(256_000)).main_strict_limit(),
+        ContextBudget::new(256_000, 64_000, Some(256_000)).hard_trigger_limit(),
         191_744
     );
     assert_eq!(
@@ -1532,32 +1545,35 @@ fn context_budget_scheme_a_derives_consistent_monotone_limits() {
     // Under Scheme A, cap = 150K caps total window (150K - 64K - 256 = 85,744 < 80% * 150K).
     let capped = ContextBudget::new(256_000, 64_000, Some(150_000));
     assert_eq!(capped.effective_window(), 150_000);
-    assert_eq!(capped.main_strict_limit(), 85_744);
+    assert_eq!(capped.hard_trigger_limit(), 85_744);
     assert_eq!(capped.summary_input_budget(), 83_952 * 24 / 5);
     assert_eq!(capped.window_fallback_limit(), None);
 
     // 500K/64K: 80% hard cap = 400K, 85% soft = 340K.
     let b500 = ContextBudget::new(500_000, 64_000, None);
-    assert_eq!(b500.main_strict_limit(), 400_000);
+    assert_eq!(b500.hard_trigger_limit(), 400_000);
     assert_eq!(b500.soft_pressure_byte_limit(), 340_000);
     assert_eq!(b500.window_fallback_limit(), Some(405_000));
 
     // 1M/128K: 80% hard cap = 800K, default soft sweet spot capped at 500K.
     let b1m = ContextBudget::new(1_000_000, 128_000, None);
-    assert_eq!(b1m.main_strict_limit(), 800_000);
+    assert_eq!(b1m.hard_trigger_limit(), 800_000);
+    assert_eq!(b1m.send_limit(), 871_744);
+    assert!(b1m.summary_wire_fits(3_000_000, 871_744));
+    assert!(!b1m.summary_wire_fits(3_000_000, 871_745));
     assert_eq!(b1m.soft_pressure_byte_limit(), 500_000);
     assert_eq!(b1m.window_fallback_limit(), Some(810_000));
 
     // Explicit user cap overrides the default 500K soft-pressure sweet-spot ceiling.
     let b1m_explicit = ContextBudget::new(1_000_000, 128_000, Some(1_000_000));
-    assert_eq!(b1m_explicit.main_strict_limit(), 800_000);
+    assert_eq!(b1m_explicit.hard_trigger_limit(), 800_000);
     assert_eq!(b1m_explicit.soft_pressure_byte_limit(), 680_000);
     assert_eq!(b1m_explicit.window_fallback_limit(), None);
 
     // A cap above window does not raise effective_window, and still caps fallback when binding.
     let over = ContextBudget::new(256_000, 64_000, Some(257_000));
     assert_eq!(over.effective_window(), 256_000);
-    assert_eq!(over.main_strict_limit(), 191_744);
+    assert_eq!(over.hard_trigger_limit(), 191_744);
     assert_eq!(over.window_fallback_limit(), Some(192_744));
     assert!(!over.exceeds_operator_cap(192_744));
     assert!(over.exceeds_operator_cap(192_745));
@@ -1565,22 +1581,22 @@ fn context_budget_scheme_a_derives_consistent_monotone_limits() {
     // Explicit cap below 80% * model_window is honored directly (minus output + 256)
     // without double-shrinking.
     let explicit_small = ContextBudget::new(1_000_000, 128_000, Some(600_000));
-    assert_eq!(explicit_small.main_strict_limit(), 471_744);
+    assert_eq!(explicit_small.hard_trigger_limit(), 471_744);
     assert_eq!(explicit_small.soft_pressure_token_limit(), 400_982);
 
     // Optional soft_trigger_pct overrides soft threshold proportionally while keeping
-    // the 80% hard gate untouched and staying strictly below main_strict_limit.
+    // the 80% hard gate untouched and staying strictly below hard_trigger_limit.
     let b1m_focus = ContextBudget::new(1_000_000, 128_000, None).with_soft_trigger_pct(Some(38));
-    assert_eq!(b1m_focus.main_strict_limit(), 800_000);
+    assert_eq!(b1m_focus.hard_trigger_limit(), 800_000);
     assert_eq!(b1m_focus.soft_pressure_token_limit(), 380_000);
 
     let b1m_bulk = ContextBudget::new(1_000_000, 128_000, None).with_soft_trigger_pct(Some(65));
-    assert_eq!(b1m_bulk.main_strict_limit(), 800_000);
+    assert_eq!(b1m_bulk.hard_trigger_limit(), 800_000);
     assert_eq!(b1m_bulk.soft_pressure_token_limit(), 650_000);
 
-    // When output_reserve > 20%, soft_trigger_pct still clamps at 95% of main_strict_limit.
+    // When output_reserve > 20%, soft_trigger_pct still clamps at 95% of hard_trigger_limit.
     let b256_high_out = ContextBudget::new(256_000, 64_000, None).with_soft_trigger_pct(Some(72));
-    assert_eq!(b256_high_out.main_strict_limit(), 191_744);
+    assert_eq!(b256_high_out.hard_trigger_limit(), 191_744);
     assert_eq!(b256_high_out.soft_pressure_token_limit(), 191_744 * 19 / 20);
 
     // CompactionSettings validates soft_trigger_pct bounds (25..=72).
@@ -1597,7 +1613,7 @@ fn context_budget_scheme_a_derives_consistent_monotone_limits() {
 
     // Exhausted windows yield zero strict room and no window fallback.
     let tiny = ContextBudget::new(1_024, 2_048, None);
-    assert_eq!(tiny.main_strict_limit(), 0);
+    assert_eq!(tiny.hard_trigger_limit(), 0);
     assert_eq!(tiny.soft_pressure_token_limit(), 0);
     assert_eq!(tiny.window_fallback_limit(), None);
 }

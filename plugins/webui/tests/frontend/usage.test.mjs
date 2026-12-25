@@ -132,7 +132,10 @@ test('null usage totals and unavailable budget use 不可得 rather than 0', t =
   assert.equal(f.node('usage-estimated-input').textContent, '不可得');
   assert.equal(f.node('usage-remaining').textContent, '不可得');
   assert.equal(f.node('usage-window').textContent, '不可得');
-  for (const id of ['usage-prompt-total', 'usage-completion-total', 'usage-total',
+  for (const id of ['usage-prompt-total', 'usage-completion-total']) {
+    assert.equal(f.node(id).textContent, '—');
+  }
+  for (const id of ['usage-total',
     'usage-cached', 'usage-cache-hit', 'usage-reasoning']) {
     assert.equal(f.node(id).textContent, '不可得', id);
   }
@@ -141,6 +144,35 @@ test('null usage totals and unavailable budget use 不可得 rather than 0', t =
   assert.equal(f.node('usage-warning').hidden, true);
   assert.equal(f.node('usage-summary-badge').textContent, '2 次');
 });
+test('the composer and summary prefer compatible main usage over the next estimate', t => {
+  const usage = clone(fullUsage);
+  Object.assign(usage.budget, {context_window:1_000_000, context_budget_tokens:1_000_000,
+    reported_input_tokens:799_118, current_input_tokens:812_000, current_input_estimated:true,
+    input_limit_tokens:871_744, remaining_input_tokens:59_744});
+  const f = fixture(t, {usage});
+  assert.equal(f.node('pulse-context').textContent, '79.9%');
+  assert.equal(f.node('usage-context-percent').textContent, '79.9%');
+  assert.equal(f.node('usage-context-source').textContent, '最近主请求回传');
+  assert.equal(f.node('usage-context-amount').textContent, '799,118 / 1,000,000 tok');
+  assert.equal(f.node('usage-input-remaining').textContent, '59,744');
+  assert.equal(f.node('usage-cache-rate').textContent, '30.0%');
+  usage.budget.reported_input_tokens = null;
+  f.view.render();
+  assert.equal(f.node('pulse-context').textContent, '估算 81.2%');
+  usage.budget.current_input_estimated = false;
+  f.view.render();
+  assert.equal(f.node('pulse-context').textContent, '—');
+});
+
+test('default usage view keeps history and diagnostics collapsed below the four key metrics', () => {
+  const html = readFileSync(new URL('../../static/index.html', import.meta.url),'utf8');
+  const overview = html.slice(html.indexOf('class="usage-overview"'),html.indexOf('<details id="usage-details"'));
+  assert.equal(overview.match(/class="usage-key"/g)?.length, 4);
+  assert.match(overview, /<details id="usage-compaction-history"[^>]*hidden>/);
+  assert.doesNotMatch(overview, /摘要引用|L2 计划|估算费用/);
+  assert.match(html, /<details id="usage-details"><summary>用量明细/);
+});
+
 test('missing usage after compaction never brings the old input back into current metrics', t => {
   const usage = clone(fullUsage);
   Object.assign(usage.budget, {context_window:1000, current_input_tokens:200,
@@ -178,7 +210,7 @@ test('compacted context is an estimate until the next main request reports usage
   Object.assign(usage.budget, {compacted_input_tokens: null, last_prompt_tokens: 270, remaining_context_tokens: 530});
   delete usage.compaction;
   f.view.render();
-  assert.equal(f.node('pulse-context').textContent, '~33.8%');
+  assert.equal(f.node('pulse-context').textContent, '33.8%');
   assert.equal(f.node('usage-last-input').textContent, '270');
   assert.equal(f.node('usage-estimated-input-label').textContent, '最近主请求估算');
   assert.equal(f.node('usage-estimated-input').textContent, '321');
@@ -211,9 +243,9 @@ test('local input headroom, window balance and recent main estimates stay distin
   assert.equal(f.node('usage-budget-card').hidden,true);
   assert.match(f.node('usage-warning').textContent,/本地发送余量不足/);
   assert.doesNotMatch(f.node('usage-warning').textContent,/compact/);
-  assert.match(f.node('usage-compaction-history-list').children[0].textContent,/发送受阻.*硬上限.*近期保护窗口/);
-  assert.equal(f.node('pulse-context-label').textContent,'发送占用');
-  assert.equal(f.node('pulse-context').textContent,'~99.9%');
+  assert.match(f.node('usage-compaction-history-list').children[0].textContent,/发送受阻.*强制压缩阈值.*近期保护窗口/);
+  assert.equal(f.node('pulse-context-label').textContent,'上下文');
+  assert.equal(f.node('pulse-context').textContent,'79.9%');
   Object.assign(usage.budget,{current_input_tokens:800_100,current_input_estimated:true,remaining_input_tokens:0});
   f.view.render();
   assert.match(f.node('usage-warning').textContent,/本地发送余量已耗尽/);
@@ -221,12 +253,12 @@ test('local input headroom, window balance and recent main estimates stay distin
   Object.assign(usage.budget,{current_input_tokens:null,remaining_input_tokens:null});
   f.view.render();
   assert.equal(f.node('usage-warning').hidden,true);
-  assert.equal(f.node('usage-input-remaining').textContent,'不可得');
+  assert.equal(f.node('usage-input-remaining').textContent,'—');
   f.state.data.usage = clone(fullUsage);
   f.view.render();
   assert.equal(f.node('usage-input-remaining-card').hidden,true);
   assert.equal(f.node('pulse-context-label').textContent,'上下文');
-  assert.equal(f.node('pulse-context').textContent,'~87.5%');
+  assert.equal(f.node('pulse-context').textContent,'87.5%');
 });
 test('zero remaining context is an exhausted, non-blocking warning', t => {
   const usage = clone(fullUsage);
@@ -395,7 +427,7 @@ test('session pulse combines durable runs and latest main request metrics', t =>
   assert.equal(f.node('pulse-tps').textContent, '20.0');
   assert.equal(f.node('pulse-total-tokens').textContent, '140');
   assert.equal(f.node('pulse-cache-rate').textContent, '30.0%');
-  assert.equal(f.node('pulse-context').textContent, '~87.5%');
+  assert.equal(f.node('pulse-context').textContent, '87.5%');
   for (const id of ['pulse-rounds-metric', 'pulse-steps-metric', 'pulse-tps-metric', 'pulse-total-metric', 'pulse-cache-metric', 'pulse-context-metric']) {
     assert.equal(f.node(id).getAttribute('title'), null, `${id} must not render hover tooltip`);
   }
@@ -429,7 +461,7 @@ test('session pulse keeps explicit zero and unavailable values distinct', t => {
   assert.equal(f.node('pulse-tps').textContent, '0.0');
   assert.equal(f.node('pulse-total-tokens').textContent, '0');
   assert.equal(f.node('pulse-cache-rate').textContent, '0.0%');
-  assert.equal(f.node('pulse-context').textContent, '~0.0%');
+  assert.equal(f.node('pulse-context').textContent, '0.0%');
   for (const malformed of [
     {totals: {prompt_tokens: 0, cached_tokens: 0}},
     {totals: {prompt_tokens: 100, cached_tokens: null}},
@@ -441,7 +473,7 @@ test('session pulse keeps explicit zero and unavailable values distinct', t => {
     {context_budget_tokens: null, context_window: 800, last_prompt_tokens: 100},
     {context_budget_tokens: 1000, context_window: 800, last_prompt_tokens: 100},
   ]) {
-    const expected = budget.context_budget_tokens === 1000 && budget.context_window === 800 ? '~12.5%' : '—';
+    const expected = budget.context_budget_tokens === 1000 && budget.context_window === 800 ? '12.5%' : '—';
     assert.equal(sessionPulseView({usage: {budget}}).context, expected);
   }
 });
@@ -556,7 +588,7 @@ test('large usage amounts show compact Chinese units with exact text-only annota
   usage.compaction = {mode:'automatic',covered_count:142,before:{tokens:1632684},after:{bytes:914147},l1:64,l2:142,keep:8,summary_requests:10000,summary_asset_ref:'<img src=123456789>'};
   const f = fixture(t, {usage});
   assert.equal(f.node('usage-total').textContent, '3973.6万（39,736,008）');
-  assert.equal(f.node('usage-prompt-total').textContent, '1亿（100,000,000）');
+  assert.equal(f.node('usage-prompt-total').textContent, '100,000,000');
   assert.equal(f.node('usage-estimated-input').textContent, '19.57万（195,704.123456）');
   assert.equal(f.node('usage-compaction-before').textContent, '163.27万（1,632,684） 词元');
   assert.equal(f.node('usage-compaction-after').textContent, '91.41万（914,147） 字节');
@@ -725,7 +757,7 @@ test('manual compaction shows the pending request and protected history reason',
     compaction: {manual_pending:true,history:[{seq:'8',mode:'manual',outcome:'skipped',reason:'provider_continuation_protected'}]},
   }});
   f.view.render();
-  assert.match(f.node('usage-compaction-trigger').textContent,/当前步骤结束后处理/);
+  assert.match(f.node('usage-compact-state').textContent,/当前步骤结束后处理/);
   assert.match(f.node('usage-compaction-history-list').children[0].textContent,/必须保留的模型续接信息/);
 });
 
@@ -753,7 +785,7 @@ test('compaction predicted trigger renders token units with protocol provenance 
   }});
   const trigger = f.node('usage-compaction-trigger').textContent;
   assert.match(trigger, /软阈值 782K tok/);
-  assert.match(trigger, /硬上限 869K tok/);
+  assert.match(trigger, /强制压缩阈值 869K tok/);
   assert.match(trigger, /当前 31\.7K tok（协议回传，软阈值的 4\.0%）/);
   const rowText = f.node('usage-compaction-history-list').children[0].textContent;
   assert.match(rowText, /820K → 180K tok \(-78%\)/);

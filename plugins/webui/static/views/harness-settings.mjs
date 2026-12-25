@@ -167,15 +167,16 @@ export function compactionThresholdPreview({
 
   let effectiveWindow = null;
   let hardLimitTokens = null;
+  let sendLimit = null;
   let softTokens = null;
   let effectivePct = clampedCustom ?? 50;
   let clampedByOutput = false;
 
   if (windowTokens !== null) {
     effectiveWindow = operatorCap !== null ? Math.min(windowTokens, operatorCap) : windowTokens;
-    const outputSafe = Math.max(0, effectiveWindow - outputReserve - COMPACTION_FIXED_WIRE_MARGIN);
+    sendLimit = Math.max(0, effectiveWindow - outputReserve - COMPACTION_FIXED_WIRE_MARGIN);
     const ratioCap = Math.floor((windowTokens * COMPACTION_HARD_RATIO_NUM) / COMPACTION_HARD_RATIO_DEN);
-    hardLimitTokens = Math.min(outputSafe, ratioCap);
+    hardLimitTokens = Math.min(sendLimit, ratioCap);
     if (hardLimitTokens === 0) {
       softTokens = 0;
       if (isAuto) effectivePct = 0;
@@ -207,15 +208,15 @@ export function compactionThresholdPreview({
     summary = '上下文压缩已关闭；重新启用后按当前阈值生效。';
   } else if (windowTokens === null) {
     summary = isAuto
-      ? '自动策略：大窗口软阈值默认封顶 500K，常规窗口取硬上限 85%；硬上限固定不超过模型窗口 80%（配置模型后显示实时换算）。'
-      : `自定义软阈值：有效窗口的 ${clampedCustom}%；硬上限固定不超过模型窗口 80%（配置模型后显示实时换算）。`;
+      ? '自动策略：大窗口软阈值默认封顶 500K，常规窗口取强制压缩阈值 85%；强制压缩阈值固定不超过模型窗口 80%（配置模型后显示实时换算）。'
+      : `自定义软阈值：有效窗口的 ${clampedCustom}%；强制压缩阈值固定不超过模型窗口 80%（配置模型后显示实时换算）。`;
   } else {
     const scopeLabel = source === 'session' ? '当前模型' : '默认模型';
     const windowParts = [`窗口 ${compactTokens(effectiveWindow)}`];
     if (operatorCap !== null && operatorCap < windowTokens) windowParts.push('受输入预算约束');
     if (outputReserve > 0) windowParts.push(`预留输出 ${compactTokens(outputReserve)}`);
-    const clampNote = clampedByOutput ? '（已按预留输出收紧至硬上限 95%）' : '';
-    summary = `${scopeLabel}（${windowParts.join('，')}）：软阈值 ${compactTokens(softTokens)} tok${clampNote} · 硬上限 ${compactTokens(hardLimitTokens)} tok`;
+    const clampNote = clampedByOutput ? '（已按预留输出收紧至强制压缩阈值 95%）' : '';
+    summary = `${scopeLabel}（${windowParts.join('，')}）：软阈值 ${compactTokens(softTokens)} tok${clampNote} · 强制压缩阈值 ${compactTokens(hardLimitTokens)} tok · 发送上限 ${sendLimit.toLocaleString('en-US')} tok`;
   }
 
   return {

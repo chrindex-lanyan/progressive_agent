@@ -487,12 +487,12 @@ function contextBlockMessage(run, events) {
   const input = blocked.context_input_tokens, limit = blocked.context_input_limit_tokens;
   const detail = reason !== 'request_wire_limit' && Number.isSafeInteger(input) && input >= 0 && Number.isSafeInteger(limit) && limit >= 0
     ? `主请求初始估算 ${input.toLocaleString('en-US')} tok，本地发送上限 ${limit.toLocaleString('en-US')} tok。` : '';
-  let next = '请缩短输入或改用更大的上下文窗口后恢复。';
+  let next = '请缩短输入或换用更大窗口的模型后恢复。也可在同一工作区新建会话，查询原会话继续。';
   if (reason === 'compaction_disabled') next = '可开启上下文压缩后点「恢复运行」。';
   else if (reason === 'l2_disabled') next = '可开启 L2 摘要压缩后点「恢复运行」。';
   else if (reason === 'l2_protected_tool') next = '请核对工具执行结果，避免重复操作。';
   else if (reason === 'request_wire_limit') next = '请减少输入或附件大小。';
-  else if (reason === 'l2_summary_request_failed' || reason === 'l2_summary_invalid_output') next = '请核对摘要模型和服务状态后恢复。';
+  else if (reason === 'l2_summary_request_failed' || reason === 'l2_summary_invalid_output') next = '请查看压缩记录，核对模型和服务状态后恢复。也可在同一工作区新建会话，查询原会话继续。';
   return `Core 未发送本次主请求。${explanation}。${detail}${next}`;
 }
 export function explainRunFailure(run, events) {

@@ -18,6 +18,7 @@ async fn tool_history(standalone: bool, summary: (u16, Value)) -> Fixture {
             text("last followup"),
         ],
         RuntimeSettings {
+            model_retry_limit: 0,
             context_budget_tokens: Some(256_000),
             compaction: crate::compaction::CompactionSettings {
                 enabled: true,

@@ -3,6 +3,129 @@ use super::*;
 const WINDOW: u32 = 256_000;
 const QUOTES: usize = 245_800;
 
+#[tokio::test]
+async fn million_window_failed_automatic_summary_reports_error_and_sends_fitting_main() {
+    for (per_message, fits) in [(137_000, true), (150_000, false)] {
+        let mut f = summary_window_fixture(vec![(503, Value::Null), text("main still fits")]).await;
+        install_declared_window(&mut f, 1_000_000, 128_000).await;
+        for _ in 0..6 {
+            f.runtime
+                .append(
+                    f.session,
+                    "user.message",
+                    old_user_payload("中".repeat(cjk_chars_for_tokens(per_message))),
+                )
+                .await
+                .unwrap();
+        }
+        f.runtime.activate();
+        context_turn(&f, "continue", false).await;
+        let state = f.runtime.state_window(f.session).await.unwrap();
+        let row = &state["usage"]["compaction"]["history"][0];
+        assert_eq!(
+            row["outcome"],
+            if fits { "failed" } else { "blocked" },
+            "{row}"
+        );
+        assert_eq!(row["mode"], "automatic");
+        assert_eq!(row["summary_failure"]["error"]["http_status"], 503);
+        assert_eq!(controls(&f).await.budget_exhausted, !fits);
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), if fits { 2 } else { 1 });
+        if fits {
+            assert!((800_001..=871_744).contains(&req_tokens(&requests[1])));
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_summary_can_fall_back_to_fitting_tool_previews_when_raw_is_too_large() {
+    assert_tool_preview_fallback(24_000, false, true).await;
+}
+
+#[tokio::test]
+async fn queued_compaction_preserves_tool_previews_above_trigger_when_raw_fits() {
+    for l2_enabled in [true, false] {
+        assert_tool_preview_fallback(4_096, true, l2_enabled).await;
+    }
+}
+
+async fn assert_tool_preview_fallback(output: u32, manual: bool, l2_enabled: bool) {
+    let mut replies = vec![
+        calls(&[("big_list", "file.list", json!({"path":"big","limit":256}))]),
+        text("listed"),
+    ];
+    if l2_enabled {
+        replies.push((503, Value::Null));
+    }
+    replies.push(text("accepted previews"));
+    let mut f = fixture(
+        replies,
+        RuntimeSettings {
+            compaction: crate::compaction::CompactionSettings {
+                l2_enabled,
+                l1_min_result_bytes: 2048,
+                l1_preview_bytes: 2048,
+                l1_min_savings_bytes: 1024,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = f.workspace.join("big");
+    std::fs::create_dir(&dir).unwrap();
+    for idx in 0..200usize {
+        std::fs::write(dir.join(format!("{idx:04}-{}", "f".repeat(150))), b"").unwrap();
+    }
+    install_declared_window_with_tools(&mut f, WINDOW, output).await;
+    f.runtime.activate();
+    context_turn(&f, "list big", false).await;
+    for _ in 0..3 {
+        f.runtime
+            .append(
+                f.session,
+                "user.message",
+                old_user_payload("中".repeat(cjk_chars_for_tokens(74_000))),
+            )
+            .await
+            .unwrap();
+    }
+    context_turn(&f, "continue", manual).await;
+    let history = events(&f).await;
+    let main = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .unwrap();
+    assert_eq!(main.payload["projection_version"], 3);
+    let before = main.payload["context_plan_summary"]["before_estimate_tokens"]
+        .as_u64()
+        .unwrap();
+    let raw_input = before - u64::from(output) - 256;
+    assert!(raw_input > 204_800);
+    assert_eq!(before <= u64::from(WINDOW), manual);
+    let action = if manual {
+        "manual_compact_failed"
+    } else {
+        "automatic_compact_failed"
+    };
+    let mut failures = history.iter().filter(|e| e.payload["action"] == action);
+    let reason = if l2_enabled {
+        "l2_summary_request_failed"
+    } else {
+        "l2_disabled"
+    };
+    assert_eq!(failures.next().unwrap().payload["reason"], reason);
+    assert!(failures.next().is_none());
+    assert!(!controls(&f).await.budget_exhausted);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
 fn req_tokens(request: &Value) -> usize {
     crate::compaction::estimate_tokens(&encode(request).unwrap()) as usize
 }
@@ -144,6 +267,37 @@ async fn assert_no_summary_admission(f: &Fixture, attempts: usize) -> Vec<Journa
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].requests as usize, attempts);
     history
+}
+
+#[tokio::test]
+async fn automatic_local_summary_failure_is_visible_once_even_when_raw_fits() {
+    let f = locally_oversized_summary("x".repeat(300_000), false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    assert_no_summary_admission(&f, 1).await;
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    let rows = state["usage"]["compaction"]["history"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["mode"], "automatic");
+    assert_eq!(rows[0]["outcome"], "failed");
+    assert_eq!(rows[0]["reason"], "l2_summary_request_invalid");
+}
+
+#[tokio::test]
+async fn automatic_pressure_with_only_recent_history_is_not_a_failure() {
+    let f = summary_window_fixture(vec![text("no older history")]).await;
+    f.runtime
+        .append(
+            f.session,
+            "user.message",
+            old_user_payload("x".repeat(700_000)),
+        )
+        .await
+        .unwrap();
+    f.runtime.activate();
+    context_turn(&f, "continue", false).await;
+    assert_no_summary_admission(&f, 1).await;
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(state["usage"]["compaction"]["history"], json!([]));
 }
 
 #[tokio::test]
@@ -508,6 +662,10 @@ async fn ctx04_extension_failure_keeps_the_first_candidate_without_a_third_call(
     .await;
     context_turn(&f, "extension output is invalid", false).await;
     assert!(!controls(&f).await.budget_exhausted);
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    let rows = &state["usage"]["compaction"]["history"];
+    assert_eq!(rows[0]["outcome"], "applied");
+    assert_eq!(rows[1]["summary_failure"]["extension"], true);
 
     let history = events(&f).await;
     let candidates: Vec<_> =
@@ -729,7 +887,7 @@ fn context_events<'a>(
 fn check_frozen_export(_f: &Fixture) {}
 
 #[tokio::test]
-async fn ctx01_recall_accepts_plan_v4_window_fallback_snapshot() {
+async fn ctx01_recall_accepts_plan_v4_above_the_hard_trigger() {
     let f = deepseek_fixture(
         vec![
             l2_reply("window fallback summary"),
@@ -748,7 +906,7 @@ async fn ctx01_recall_accepts_plan_v4_window_fallback_snapshot() {
     assert_eq!(main.payload["projection_version"], 4);
     assert_eq!(
         main.payload["context_plan_format_version"],
-        crate::compaction::PLAN_FORMAT_VERSION_V3
+        crate::compaction::PLAN_FORMAT_VERSION_V2
     );
 
     let run: Uuid = serde_json::from_value(main.payload["run_id"].clone()).unwrap();
@@ -768,7 +926,7 @@ async fn ctx01_recall_accepts_plan_v4_window_fallback_snapshot() {
         &[],
         &|| Ok(()),
     )
-    .expect("recall must accept projection_version=4 with L2 fallback plan format");
+    .expect("recall must accept projection_version=4 above the hard trigger");
     let matches = search["matches"].as_array().unwrap();
     assert!(!matches.is_empty());
     assert_eq!(matches[0]["representation"], "summary_only");
@@ -791,7 +949,7 @@ async fn ctx01_recall_accepts_plan_v4_window_fallback_snapshot() {
         }],
         &|| Ok(()),
     )
-    .expect("context.event.get must read L2-covered event from plan v3 view");
+    .expect("context.event.get must read the L2-covered event above the trigger");
     assert!(read["text"].as_str().unwrap().contains("aaaa"));
 }
 

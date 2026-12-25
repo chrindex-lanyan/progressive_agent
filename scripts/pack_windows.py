@@ -44,6 +44,7 @@ HELPER_LINUX_TARGETS = (
 AMBIENT_STAGE_ENV_VARS = (
     "PA_SSH_PLUGIN",
     "PA_DEEPSEEK_PLUGIN",
+    "PA_BROWSER_PLUGIN",
     "PA_HELPER_X86_64",
     "PA_HELPER_AARCH64",
 )
@@ -567,12 +568,14 @@ def _stage_webui_package(
     core_bin = bin_dir / "progressive-agent.exe"
     webui_bin = bin_dir / "webui.exe"
     deepseek_bin = bin_dir / "pa-provider-deepseek.exe"
+    browser_bin = bin_dir / "pa-browser.exe"
     ssh_bin = bin_dir / "pa-workspace-ssh.exe"
     ssh_manifest_src = root / "plugins" / "ssh" / "plugin.json"
     for label, path in (
         ("progressive-agent.exe", core_bin),
         ("webui.exe", webui_bin),
         ("pa-provider-deepseek.exe", deepseek_bin),
+        ("pa-browser.exe", browser_bin),
     ):
         if not path.is_file():
             raise PackError(f"missing built binary {label}: {path}")
@@ -616,19 +619,17 @@ def _stage_webui_package(
             dst.write_text(rendered, encoding="utf-8")
             staged_files[rel] = dst
 
-        copy_in(deepseek_bin, "plugins/deepseek/pa-provider-deepseek.exe")
-        ds_manifest_src = root / "plugins" / "deepseek" / "plugin.json"
-        if not ds_manifest_src.is_file():
-            raise PackError(f"missing DeepSeek plugin manifest: {ds_manifest_src}")
-        ds_manifest = json.loads(ds_manifest_src.read_text(encoding="utf-8"))
-        ds_manifest["version"] = normalized_version
-        dst_ds_manifest = stage / "plugins" / "deepseek" / "plugin.json"
-        dst_ds_manifest.parent.mkdir(parents=True, exist_ok=True)
-        dst_ds_manifest.write_text(
-            json.dumps(ds_manifest, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        staged_files["plugins/deepseek/plugin.json"] = dst_ds_manifest
+        for plugin, binary in (("deepseek", deepseek_bin), ("browser", browser_bin)):
+            copy_in(binary, f"plugins/{plugin}/{binary.name}")
+            rel = f"plugins/{plugin}/plugin.json"
+            source = root / rel
+            if not source.is_file():
+                raise PackError(f"missing {plugin} plugin manifest: {source}")
+            manifest = json.loads(source.read_text(encoding="utf-8"))
+            manifest["version"] = normalized_version
+            dst = stage / rel
+            dst.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            staged_files[rel] = dst
 
         copy_in(core_bin, "progressive-agent.exe")
         copy_in(webui_bin, "plugins/webui/webui.exe")
@@ -652,6 +653,7 @@ def _stage_webui_package(
             f"# Progressive Agent {release_version} (Windows x64)\n\n"
             f"- Target: `{target}`\n"
             f"- Profile: `{'debug' if debug else 'release'}`\n"
+            "- The optional browser plugin uses an installed Chrome, Edge or Chromium browser.\n"
             "- Bundled SSH plugin (`plugins/ssh/`): includes Linux `x86_64` and `aarch64` static musl `pa-helper` binaries.\n\n"
             "## Quick Start\n\n"
             "```powershell\n"
@@ -752,6 +754,7 @@ def _stage_desktop_portable(
 
         stage_kwargs: dict[str, Path | None] = {
             "deepseek_plugin": bin_dir / "pa-provider-deepseek.exe",
+            "browser_plugin": bin_dir / "pa-browser.exe",
             "helper_x86_64": helper_x86_64,
             "helper_aarch64": helper_aarch64,
         }
@@ -818,6 +821,8 @@ def _build_desktop_nsis(
         str(bin_dir / "webui.exe"),
         "--deepseek-plugin",
         str(bin_dir / "pa-provider-deepseek.exe"),
+        "--browser-plugin",
+        str(bin_dir / "pa-browser.exe"),
         "--dest",
         str(root / "desktop" / "runtime"),
         "--version",

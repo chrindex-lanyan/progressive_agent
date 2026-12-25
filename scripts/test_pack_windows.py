@@ -50,6 +50,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
         webui.write_bytes(b"fake-webui-exe")
         ssh.write_bytes(b"fake-ssh-exe")
         deepseek.write_bytes(b"fake-deepseek-exe")
+        (bin_dir / "pa-browser.exe").write_bytes(b"fake-browser-exe")
         return core, webui, ssh, deepseek
 
     def _fixture_helpers(self, root: Path) -> tuple[Path, Path]:
@@ -91,6 +92,13 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             self.assertIn("plugins/ssh/helpers/aarch64/pa-helper", paths)
             self.assertIn("plugins/deepseek/pa-provider-deepseek.exe", paths)
             self.assertIn("plugins/deepseek/plugin.json", paths)
+            self.assertEqual(
+                paths["plugins/browser/pa-browser.exe"],
+                hashlib.sha256(b"fake-browser-exe").hexdigest(),
+            )
+            browser = json.loads((dest / "plugins/browser/plugin.json").read_text(encoding="utf-8"))
+            self.assertEqual(browser["version"], "0.2.5")
+            self.assertIn("browser.control", browser["capabilities"])
             self.assertEqual(
                 paths["progressive-agent.exe"],
                 hashlib.sha256(b"fake-core-exe").hexdigest(),
@@ -150,6 +158,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             (bin_dir / "progressive-agent.exe").write_bytes(b"core-bin")
             (bin_dir / "webui.exe").write_bytes(b"webui-bin")
             (bin_dir / "pa-provider-deepseek.exe").write_bytes(b"deepseek-bin")
+            (bin_dir / "pa-browser.exe").write_bytes(b"browser-bin")
             (bin_dir / "pa-workspace-ssh.exe").write_bytes(b"ssh-bin")
             helper_x86, helper_aarch64 = self._fixture_helpers(tmp_path)
             desktop_exe = tmp_path / "progressive-agent-desktop.exe"
@@ -197,6 +206,8 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             )
             self.assertIn("release-v0.2.5-progressive_agent/plugins/deepseek/pa-provider-deepseek.exe", names)
             self.assertIn("release-v0.2.5-progressive_agent/plugins/deepseek/plugin.json", names)
+            self.assertIn("release-v0.2.5-progressive_agent/plugins/browser/pa-browser.exe", names)
+            self.assertIn("release-v0.2.5-progressive_agent/plugins/browser/plugin.json", names)
             self.assertIn("release-v0.2.5-progressive_agent/MANIFEST.json", names)
             self.assertNotIn('\nprogram = "/bin/sh"', default_toml)
             self.assertNotIn('\nprogram = "/usr/bin/python3"', default_toml)
@@ -232,6 +243,8 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             self.assertIn(f"{prefix}/runtime/plugins/webui/webui.exe", dnames)
             self.assertIn(f"{prefix}/runtime/plugins/deepseek/pa-provider-deepseek.exe", dnames)
             self.assertIn(f"{prefix}/runtime/plugins/deepseek/plugin.json", dnames)
+            self.assertIn(f"{prefix}/runtime/plugins/browser/pa-browser.exe", dnames)
+            self.assertIn(f"{prefix}/runtime/plugins/browser/plugin.json", dnames)
             self.assertIn(f"{prefix}/runtime/plugins/ssh/helpers/x86_64/pa-helper", dnames)
             self.assertIn(f"{prefix}/runtime/plugins/ssh/helpers/aarch64/pa-helper", dnames)
             self.assertIn(f"{prefix}/runtime/runtime-manifest.json", dnames)
@@ -246,6 +259,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
                 "progressive-agent.exe",
                 "webui.exe",
                 "pa-provider-deepseek.exe",
+                "pa-browser.exe",
                 "pa-workspace-ssh.exe",
             ):
                 (bin_dir / name).write_bytes(b"bin")
@@ -315,6 +329,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
                 "progressive-agent.exe",
                 "webui.exe",
                 "pa-provider-deepseek.exe",
+                "pa-browser.exe",
                 "pa-workspace-ssh.exe",
             ):
                 (bin_dir / name).write_bytes(b"bin")
@@ -404,6 +419,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
                 "progressive-agent.exe",
                 "webui.exe",
                 "pa-provider-deepseek.exe",
+                "pa-browser.exe",
                 "pa-workspace-ssh.exe",
             ):
                 (bin_dir / name).write_bytes(b"bin")
@@ -515,6 +531,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
                 "progressive-agent.exe",
                 "webui.exe",
                 "pa-provider-deepseek.exe",
+                "pa-browser.exe",
                 "pa-workspace-ssh.exe",
             ):
                 (bin_dir / name).write_bytes(b"bin")
@@ -551,6 +568,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             ambient = {
                 "PA_SSH_PLUGIN": str(root / "bogus-ssh"),
                 "PA_DEEPSEEK_PLUGIN": str(root / "bogus-deepseek"),
+                "PA_BROWSER_PLUGIN": str(root / "bogus-browser"),
                 "PA_HELPER_X86_64": str(root / "bogus-helper"),
                 "PA_HELPER_AARCH64": str(root / "bogus-helper-arm"),
             }
@@ -581,6 +599,8 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             self.assertIn(str(helper_aarch64), stage_cmd)
             self.assertIn("--deepseek-plugin", stage_cmd)
             self.assertIn(str(bin_dir / "pa-provider-deepseek.exe"), stage_cmd)
+            self.assertIn("--browser-plugin", stage_cmd)
+            self.assertIn(str(bin_dir / "pa-browser.exe"), stage_cmd)
 
     def test_rc_version_rejects_leading_v_and_stable(self) -> None:
         pack_mod = _load_module("pack_windows_rc_test", PACK_SCRIPT)

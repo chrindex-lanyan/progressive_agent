@@ -2,7 +2,7 @@
 //!
 //! AppImage/deb resources do not reliably preserve executable bits. The shell
 //! always verifies the staged runtime manifest, uses the bundled layout when
-//! both binaries are executable, and otherwise copies the manifest-listed
+//! the bundled programs are executable, and otherwise copies the manifest-listed
 //! files into a private per-version directory under
 //! `<data_dir>/desktop-runtime/<version>` (by default
 //! `~/.progressive-agent/desktop-runtime/<version>`).
@@ -33,6 +33,11 @@ pub const SSH_PLUGIN_REL: &str = "plugins/ssh/pa-workspace-ssh.exe";
 pub const DEEPSEEK_PLUGIN_REL: &str = "plugins/deepseek/pa-provider-deepseek";
 #[cfg(windows)]
 pub const DEEPSEEK_PLUGIN_REL: &str = "plugins/deepseek/pa-provider-deepseek.exe";
+#[cfg(not(windows))]
+const BROWSER_PLUGIN_REL: &str = "plugins/browser/pa-browser";
+#[cfg(windows)]
+const BROWSER_PLUGIN_REL: &str = "plugins/browser/pa-browser.exe";
+const PLUGIN_BINARIES: &[&str] = &[SSH_PLUGIN_REL, DEEPSEEK_PLUGIN_REL, BROWSER_PLUGIN_REL];
 const MANIFEST_SCHEMA: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
@@ -235,22 +240,13 @@ fn manifests_match(left: &RuntimeManifest, right: &RuntimeManifest) -> bool {
 }
 
 fn required_binaries_executable(root: &Path, manifest: &RuntimeManifest) -> bool {
-    let ssh_ok = !manifest
-        .files
-        .iter()
-        .any(|file| file.path == SSH_PLUGIN_REL)
-        || is_executable(&root.join(SSH_PLUGIN_REL));
-    let deepseek_ok = !manifest
-        .files
-        .iter()
-        .any(|file| file.path == DEEPSEEK_PLUGIN_REL)
-        || is_executable(&root.join(DEEPSEEK_PLUGIN_REL));
     manifest.files.iter().any(|file| file.path == CORE_REL)
         && manifest.files.iter().any(|file| file.path == WEBUI_REL)
         && is_executable(&root.join(CORE_REL))
         && is_executable(&root.join(WEBUI_REL))
-        && ssh_ok
-        && deepseek_ok
+        && manifest.files.iter().all(|file| {
+            !PLUGIN_BINARIES.contains(&file.path.as_str()) || is_executable(&root.join(&file.path))
+        })
 }
 
 /// Resolve where Core should run from.
@@ -349,10 +345,9 @@ pub fn prepare_runtime(source: &Path, data_dir: &Path) -> Result<PreparedRuntime
             crate::ensure_private_dir(parent)?;
         }
         fs::copy(source.join(&file.path), &destination)?;
-        let mode = if matches!(
-            file.path.as_str(),
-            CORE_REL | WEBUI_REL | SSH_PLUGIN_REL | DEEPSEEK_PLUGIN_REL
-        ) {
+        let mode = if matches!(file.path.as_str(), CORE_REL | WEBUI_REL)
+            || PLUGIN_BINARIES.contains(&file.path.as_str())
+        {
             0o755
         } else {
             0o644
@@ -630,7 +625,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn optional_ssh_plugin_binary_is_executable_and_helper_assets_are_non_executable() {
+    fn optional_plugin_binaries_are_executable_and_helper_assets_are_non_executable() {
         let source = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let mut manifest = write_runtime(source.path());
@@ -640,6 +635,14 @@ mod tests {
         let helper_x64 = source.path().join("plugins/ssh/helpers/x86_64/pa-helper");
         let deepseek_bin = source.path().join(DEEPSEEK_PLUGIN_REL);
         let deepseek_manifest = source.path().join("plugins/deepseek/plugin.json");
+        let browser = source.path().join(BROWSER_PLUGIN_REL);
+        fs::create_dir_all(browser.parent().unwrap()).unwrap();
+        fs::write(&browser, b"browser-plugin-bin").unwrap();
+        chmod(&browser, 0o644);
+        manifest.files.push(RuntimeFile {
+            path: BROWSER_PLUGIN_REL.into(),
+            sha256: sha256_file(&browser).unwrap(),
+        });
         fs::create_dir_all(helper_x64.parent().unwrap()).unwrap();
         fs::create_dir_all(deepseek_bin.parent().unwrap()).unwrap();
         fs::write(&ssh_bin, b"ssh-plugin-bin").unwrap();
@@ -710,6 +713,7 @@ mod tests {
                 & 0o777,
             0o755
         );
+        assert!(is_executable(&prepared.root.join(BROWSER_PLUGIN_REL)));
         assert_eq!(
             fs::metadata(prepared.root.join("plugins/deepseek/plugin.json"))
                 .unwrap()

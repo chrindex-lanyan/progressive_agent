@@ -65,6 +65,8 @@ REQUIRED_FILES = (
     "plugins/webui/webui",
     "plugins/deepseek/pa-provider-deepseek",
     "plugins/deepseek/plugin.json",
+    "plugins/browser/pa-browser",
+    "plugins/browser/plugin.json",
     "plugins/ssh/pa-workspace-ssh",
     "plugins/ssh/plugin.json",
     "plugins/ssh/helpers/x86_64/pa-helper",
@@ -74,6 +76,7 @@ EXECUTABLE_FILES = frozenset({
     "progressive-agent",
     "plugins/webui/webui",
     "plugins/deepseek/pa-provider-deepseek",
+    "plugins/browser/pa-browser",
     "plugins/ssh/pa-workspace-ssh",
 })
 BANNED_COMPONENTS = frozenset({

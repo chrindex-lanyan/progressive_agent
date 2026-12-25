@@ -50,6 +50,11 @@ impl Forward {
         }
     }
 
+    #[cfg(windows)]
+    pub fn ports(&self) -> [u16; 2] {
+        [self.remote, self.local]
+    }
+
     pub fn resolver_rule(&self) -> String {
         format!(
             "--host-resolver-rules=MAP *:{} 127.0.0.1:{}, MAP * ~NOTFOUND",

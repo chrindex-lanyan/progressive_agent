@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 //! The daemon accepts tool calls and a separate UI-only control channel.
-//! Only explicit navigation may start an isolated browser.
+//! Only explicit navigation or a user-requested blank page check may start a browser.
 
 mod cdp;
+mod check;
+mod executable;
 mod forward;
 mod launch;
 
@@ -259,6 +261,13 @@ async fn main() -> std::io::Result<()> {
     if bootstrap["type"] != "plugin.bootstrap" || bootstrap["id"] != "browser" {
         return Ok(());
     }
+    #[cfg(windows)]
+    if let Some(token) = bootstrap["desktop_browser"]
+        .as_str()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        let _ = cdp::DESKTOP.set(token.to_owned());
+    }
     let Some(dir) = bootstrap["data_dir"].as_str() else {
         return Ok(());
     };
@@ -285,6 +294,14 @@ async fn main() -> std::io::Result<()> {
         let id = request["id"].clone();
         if let Err(error) = pa_plugin_protocol::validate_request(&request) {
             write(&output, failure(id, error)).await?;
+            continue;
+        }
+        if request["method"] == "browser.check" {
+            let output = output.clone();
+            let dir = PathBuf::from(dir);
+            tasks.spawn(
+                async move { write(&output, success(id, check::dependency(&dir).await)).await },
+            );
             continue;
         }
         let Some(session) = request["params"]["session_id"]

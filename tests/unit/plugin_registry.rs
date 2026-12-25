@@ -1153,11 +1153,25 @@ fn bundled_browser_is_opt_in_and_remains_enabled_after_relocation() {
         reg.ensure_preset_plugins(Some(first.path())),
         vec!["preset_missing:ssh"]
     );
+    let dependency = || {
+        let list = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
+        let browser = list["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "browser")
+            .unwrap();
+        browser["browser_dependency"].clone()
+    };
     assert!(!reg.browser_enabled());
+    assert!(dependency().is_null());
     assert!(reg.enabled_adaptor_tools().is_empty());
     reg.dispatch_rpc("plugin.enable", json!({"id":"browser"}), &snap)
         .unwrap();
     assert!(reg.browser_enabled());
+    assert_eq!(dependency()["platform"], std::env::consts::OS);
+    assert!(dependency().get("browser").is_some());
+    assert!(dependency().get("verified").is_none());
     assert_eq!(
         reg.enabled_adaptor_tools()[0].wire_name,
         "plugin_browser__browser"

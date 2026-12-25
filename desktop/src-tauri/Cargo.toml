@@ -31,7 +31,14 @@ soup3 = "0.9"
 webkit2gtk = { version = "3.1", features = ["v2_6"] }
 
 [target.'cfg(windows)'.dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["io-util","net","sync","rt","time","macros"] }
 webview2-com = "0.39"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+] }
 windows-core = "0.62"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
@@ -40,6 +47,9 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_Controls_Dialogs",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_System_Com"] }
 
 [profile.release]
 codegen-units = 1

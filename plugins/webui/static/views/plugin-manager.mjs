@@ -1,3 +1,4 @@
+import {browserDependency} from '../browser-dependency.mjs';
 import {el} from '../renderers/safe.mjs';
 import {callGlobalOrScopedRpc, humanizeError} from '../rpc.mjs';
 import {cancelStatusAutoClear, scheduleStatusAutoClear, STATUS_AUTO_CLEAR_MS} from './dom.mjs';
@@ -226,6 +227,7 @@ export function createPluginManagerView(state, {
   let logsSequence = 0;
   let revision = 0;
   let plugins = [];
+  let checkingBrowser = null;
   let bundled = [];
   let warnings = [];
   let restartRequired = false;
@@ -752,6 +754,38 @@ export function createPluginManagerView(state, {
     }
   }
 
+  function renderBrowserDependency(plugin, body) {
+    const info = browserDependency(plugin);
+    if (!info) return;
+    const row = el(document, 'div', 'pm-browser-check');
+    const status = el(document, 'span', info.hint ? 'badge pm-badge-restart' : 'badge', info.label);
+    status.setAttribute('role', 'status');
+    row.append(status);
+    if (!info.native && pluginRegistryOperationSupported(state, 'check')) {
+      const check = el(document, 'button', '', checkingBrowser ? '正在检测…' : '检测连接');
+      check.type = 'button';
+      check.title = '用独立的空白页验证 PA 主机上的浏览器与 CDP 连接';
+      check.disabled = !!checkingBrowser || busy !== null;
+      check.onclick = async () => {
+        checkingBrowser = plugin;
+        check.disabled = true;
+        check.textContent = '正在检测…';
+        try {
+          const status = await callPlugin('check', {id:plugin.id});
+          plugin.browser_dependency = {...status, headless:plugin.browser_dependency.headless};
+        } catch (error) {
+          if (plugins.includes(plugin)) setStatus('pm-status', formatError(error), 'is-error');
+        } finally {
+          checkingBrowser = null;
+          renderList();
+        }
+      };
+      row.append(check);
+    }
+    body.append(row);
+    if (info.hint) body.append(el(document, 'p', 'hint pm-card-desc', info.hint));
+  }
+
   function renderList() {
     const list = $('pm-list');
     if (!list) return;
@@ -797,6 +831,8 @@ export function createPluginManagerView(state, {
       }
       body.append(head);
       if (plugin.description) body.append(el(document, 'p', 'hint pm-card-desc', plugin.description));
+
+      renderBrowserDependency(plugin, body);
 
       const controls = el(document, 'div', 'pm-card-actions');
       const toggle = document.createElement('input');

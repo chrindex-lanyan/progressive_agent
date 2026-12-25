@@ -791,6 +791,9 @@ impl PluginSupervisor {
         crate::platform::configure_no_window_tokio(&mut cmd);
         crate::platform::inherit_windows_baseline_env_tokio(&mut cmd);
         for key in &spec.manifest.env_allowlist {
+            if key.eq_ignore_ascii_case("PA_DESKTOP_BROWSER_TOKEN") {
+                continue;
+            }
             if let Some(val) = std::env::var_os(key) {
                 cmd.env(key, val);
             }
@@ -1005,6 +1008,21 @@ impl PluginSupervisor {
         mut snapshot: RuntimeSnapshot,
     ) -> Result<Value, RpcError> {
         match method {
+            "plugin.check" => {
+                let args: IdParams = parse_params(params)?;
+                if args.id != crate::plugin_registry::PRESET_BROWSER_ID
+                    || !self.registry.browser_enabled()
+                {
+                    return Err(RpcError::new(wire::NOT_READY, "browser is not enabled"));
+                }
+                self.call_tool_daemon_rpc(
+                    &args.id,
+                    "browser.check",
+                    json!({}),
+                    Duration::from_secs(15),
+                )
+                .await
+            }
             "plugin.start" => {
                 let args: IdParams = parse_params(params)?;
                 self.start_plugin(&args.id, snapshot).await
@@ -1516,6 +1534,9 @@ impl PluginSupervisor {
             crate::platform::configure_no_window_tokio(&mut cmd);
             crate::platform::inherit_windows_baseline_env_tokio(&mut cmd);
             for key in &spec.manifest.env_allowlist {
+                if key.eq_ignore_ascii_case("PA_DESKTOP_BROWSER_TOKEN") {
+                    continue;
+                }
                 if let Some(value) = std::env::var_os(key) {
                     cmd.env(key, value);
                 }
@@ -1572,6 +1593,17 @@ impl PluginSupervisor {
                     "data_dir": spec.data_dir.to_string_lossy(),
                     "config": spec.config_values,
                 });
+                #[cfg(windows)]
+                let bootstrap = {
+                    let mut envelope = bootstrap;
+                    if spec.id == crate::plugin_registry::PRESET_BROWSER_ID
+                        && self.registry.browser_enabled()
+                        && let Ok(token) = std::env::var("PA_DESKTOP_BROWSER_TOKEN")
+                    {
+                        envelope["desktop_browser"] = token.into();
+                    }
+                    envelope
+                };
                 if let Ok(mut line) = serde_json::to_vec(&bootstrap) {
                     line.push(b'\n');
                     let write_res = timeout(BOOTSTRAP_WRITE_TIMEOUT, async {

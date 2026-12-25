@@ -22,6 +22,9 @@ use sha2::{Digest, Sha256};
 
 use crate::settings_file;
 
+#[path = "../plugins/browser/src/executable.rs"]
+mod browser_executable;
+
 pub const PLUGINS_DIR: &str = "plugins";
 pub const REGISTRY_FILE: &str = "registry.json";
 pub const CONFIG_FILE: &str = "config.json";
@@ -220,6 +223,7 @@ pub const WORKBENCH_CAPABILITIES: &[&str] = &[
     "workbench.plugin.update",
     "workbench.plugin.config.get",
     "workbench.plugin.config.set",
+    "workbench.plugin.check",
     "workbench.plugin.start",
     "workbench.plugin.stop",
     "workbench.plugin.reload",
@@ -627,14 +631,34 @@ impl PluginRegistry {
             .plugins
             .iter()
             .find(|item| item.manifest.id == id)
-            .map(|record| {
-                installed_view_with_status(
-                    record,
-                    dirty.contains(id),
-                    snapshot.supervised,
-                    snapshot.managed.get(id),
-                )
-            }))
+            .map(|record| self.settings_view(record, dirty.contains(id), snapshot)))
+    }
+
+    fn settings_view(
+        &self,
+        record: &InstalledPlugin,
+        dirty: bool,
+        snapshot: &RuntimeSnapshot,
+    ) -> Value {
+        let id = &record.manifest.id;
+        let mut view = installed_view_with_status(
+            record,
+            dirty,
+            snapshot.supervised,
+            snapshot.managed.get(id),
+        );
+        if enabled_browser(record) && view["source_missing"] == false {
+            let mut status = browser_executable::dependency();
+            if cfg!(windows)
+                && record.config_revision > 0
+                && let Ok(config) = self.read_config_rpc(id)
+            {
+                status["headless"] =
+                    json!(config.values.get("headless") != Some(&Value::Bool(false)));
+            }
+            view["browser_dependency"] = status;
+        }
+        view
     }
 
     fn build_launch_spec(&self, record: &InstalledPlugin, config: ConfigDocument) -> LaunchSpec {
@@ -722,15 +746,8 @@ impl PluginRegistry {
         let Ok(_guard) = self.lock.lock() else {
             return false;
         };
-        self.read_registry_strict().is_ok_and(|doc| {
-            doc.plugins.iter().any(|record| {
-                record.enabled
-                    && record.origin == InstalledOrigin::Preset
-                    && record.manifest.id == PRESET_BROWSER_ID
-                    && record.manifest.kind == "tool"
-                    && record.manifest.lifecycle == PluginLifecycle::Daemon
-            })
-        })
+        self.read_registry_strict()
+            .is_ok_and(|doc| doc.plugins.iter().any(enabled_browser))
     }
 
     /// Returns all active (enabled, non-builtin-backed) adaptor tools exposed by
@@ -1124,12 +1141,7 @@ impl PluginRegistry {
         let mut any_restart_required = false;
         for record in &doc.plugins {
             installed_ids.insert(record.manifest.id.clone());
-            let view = installed_view_with_status(
-                record,
-                dirty.contains(&record.manifest.id),
-                snapshot.supervised,
-                snapshot.managed.get(&record.manifest.id),
-            );
+            let view = self.settings_view(record, dirty.contains(&record.manifest.id), snapshot);
             if view["restart_required"].as_bool() == Some(true) {
                 any_restart_required = true;
             }
@@ -1176,12 +1188,7 @@ impl PluginRegistry {
         let config = self.read_config_rpc(id)?;
         Ok(json!({
             "revision": doc.revision,
-            "plugin": installed_view_with_status(
-                record,
-                dirty.contains(id),
-                snapshot.supervised,
-                snapshot.managed.get(id),
-            ),
+            "plugin": self.settings_view(record, dirty.contains(id), snapshot),
             "config": render_config_view(id, record.manifest.config_schema.as_ref(), &config),
         }))
     }
@@ -1760,6 +1767,14 @@ fn provider_config_managed_by_model_settings(manifest: &PluginManifest) -> bool 
 
 fn installed_view(record: &InstalledPlugin, restart_required: bool) -> Value {
     installed_view_with_status(record, restart_required, false, None)
+}
+
+fn enabled_browser(record: &InstalledPlugin) -> bool {
+    record.enabled
+        && record.origin == InstalledOrigin::Preset
+        && record.manifest.id == PRESET_BROWSER_ID
+        && record.manifest.kind == "tool"
+        && record.manifest.lifecycle == PluginLifecycle::Daemon
 }
 
 fn installed_view_with_status(

@@ -1,3 +1,4 @@
+import {notifyBrowserDependency} from './browser-dependency.mjs';
 import {createPanelTabs} from './views/tabs.mjs';
 import {createState,context,current,operationId,selectSession,activeSession,eligibility,hasUnconfirmedUploadSubmit,hasScopedCapability,memberPageHash,memberPageFromHash,sessionHash,sessionFromHash,sessionIdFromHash,teamSupported,currentModelSelection,settleModelOptimistic,pendingApprovalId} from './state.mjs';
 import {createSessionList} from './session-list.mjs';
@@ -425,6 +426,7 @@ async function authenticated(info,record=null){
     void loadCatalog();
     return;
   }
+  void notifyBrowserDependency(state,rpc,settings);
   await settings.workspaceLifecycle.refresh({quiet:true});await loadSessions();await loadCatalog();
 }
 async function bootstrap(){
@@ -440,6 +442,7 @@ async function bootstrap(){
   ]);
   state.hostCapabilities=hostCapabilities??new Set();
   showAuthenticated();workbenchHydrating=true;
+  void notifyBrowserDependency(state,rpc,settings);
   try{
     const rawHash=location.hash,ctx=context(state);
     const wanted=()=>current(state,ctx)&&location.hash===rawHash&&!state.workspaceId;
@@ -491,6 +494,7 @@ async function bootstrap(){
 }
 function logoutLocal(){
   hostInfoRequest++;
+  document.querySelector('.browser-dependency-toast')?.remove();
   inspectorBySession.clear();
   terminalView.reset();
   window.__paAuthBoot?.clear();state.workspaceLifecycleLoading=false;

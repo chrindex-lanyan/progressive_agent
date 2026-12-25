@@ -1245,6 +1245,7 @@ impl Host {
             "workbench.plugin.config.set" => {
                 self.host_plugin_rpc("plugin.config.set", params).await
             }
+            "workbench.plugin.check" => self.host_plugin_rpc("plugin.check", params).await,
             "workbench.plugin.start" => self.host_plugin_rpc("plugin.start", params).await,
             "workbench.plugin.stop" => self.host_plugin_rpc("plugin.stop", params).await,
             "workbench.plugin.reload" => self.host_plugin_rpc("plugin.reload", params).await,

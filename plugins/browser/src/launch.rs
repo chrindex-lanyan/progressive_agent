@@ -1,6 +1,6 @@
 //! Launch one isolated, disposable browser for an approved origin. Never
 //! discover remote debugging endpoints on the host or reuse a user profile.
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -14,59 +14,9 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use uuid::Uuid;
 
 use crate::Result;
+use crate::executable::executable;
 
 pub(super) type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-
-fn executable() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    #[cfg(windows)]
-    {
-        let mut roots: Vec<_> = ["ProgramFiles", "LOCALAPPDATA"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .map(PathBuf::from)
-            .collect();
-        if let Some(programs) = std::env::var_os("ProgramFiles")
-            && let Some(parent) = Path::new(&programs).parent()
-        {
-            roots.push(parent.join("Program Files (x86)"));
-        }
-        // Prefer the browser across all installation roots, including x86 Edge.
-        for path in [
-            "Microsoft/Edge/Application/msedge.exe",
-            "Chromium/Application/chrome.exe",
-            "Google/Chrome/Application/chrome.exe",
-        ] {
-            candidates.extend(roots.iter().map(|root| root.join(path)));
-        }
-    }
-    #[cfg(target_os = "macos")]
-    for path in [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    ] {
-        candidates.push(PathBuf::from(path));
-    }
-    #[cfg(unix)]
-    {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let dirs: Vec<_> = std::env::split_paths(&path)
-            .filter(|dir| dir.is_absolute())
-            .collect();
-        for name in [
-            "chromium",
-            "chromium-browser",
-            "google-chrome",
-            "google-chrome-stable",
-            "microsoft-edge",
-            "microsoft-edge-stable",
-        ] {
-            candidates.extend(dirs.iter().map(|dir| dir.join(name)));
-        }
-    }
-    candidates.into_iter().find(|p| p.is_file())
-}
 
 pub(super) struct Instance {
     pub child: Child,

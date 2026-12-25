@@ -72,6 +72,11 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/browser-errors.mjs"),
     },
     StaticAsset {
+        path: "/static/browser-dependency.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/browser-dependency.mjs"),
+    },
+    StaticAsset {
         path: "/static/views/browser.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/views/browser.mjs"),

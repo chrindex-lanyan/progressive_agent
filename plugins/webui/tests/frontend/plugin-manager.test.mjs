@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {browserDependency, notifyBrowserDependency} from '../../static/browser-dependency.mjs';
 import assert from 'node:assert/strict';
 import {Node, descendants} from './fake-dom.mjs';
 import {createState, PLUGIN_REGISTRY_CAPABILITIES, pluginRegistrySupported} from '../../static/state.mjs';
@@ -499,4 +500,67 @@ test('standard-protocol provider plugins delegate credentials to Model Providers
   toggle.checked = false;
   await toggle.onchange();
   assert.deepEqual(changedEvents.at(-1), []);
+});
+
+const browserPlugin = {
+  id:'browser', name:'browser', title:'浏览器', version:'0.2.5', origin:'preset', kind:'tool',
+  installed:true, enabled:true, lifecycle:'daemon', autostart:false,
+  browser_dependency:{platform:'linux', distribution:'debian', browser:null},
+};
+
+test('browser hints distinguish disabled, desktop WebView2 and external engines', () => {
+  assert.equal(browserDependency({...browserPlugin, enabled:false}), null);
+  assert.equal(browserDependency({...browserPlugin, origin:'local'}), null);
+  assert.equal(browserDependency({...browserPlugin, browser_dependency:undefined}), null);
+  assert.equal(browserDependency(browserPlugin, true).native, true);
+  const external = browser_dependency => browserDependency({...browserPlugin, browser_dependency});
+  assert.equal(browserDependency({...browserPlugin, browser_dependency:{headless:false, browser:null}}, true).missing, true);
+  assert.match(external({browser:null, platform:'linux', distribution:'ubuntu'}).hint, /Snap/);
+  assert.match(external({browser:null, platform:'linux', distribution:'rpm'}).hint, /yum info chromium/);
+  assert.match(external({browser:'Chromium', platform:'linux', verified:false}).hint, /Snap/);
+  assert.equal(external({browser:'Edge', platform:'windows'}).hint, undefined);
+});
+
+test('startup checks only PA host metadata and shows a non-focusing five-second notice', async () => {
+  const {state, doc} = setup({workbench:true});
+  state.workspaceId = 'ssh-workspace';
+  const calls = [];
+  const app = new Node('main');
+  doc.nodes.set('app-view', app);
+  let plugin = browserPlugin;
+  const rpc = {host: async (method, params) => { calls.push([method, params]); return {plugin}; }};
+  const timers = [];
+  const notify = () => notifyBrowserDependency(state, rpc, {}, doc, {setTimeout:(fn, delay) => timers.push({fn, delay})});
+  await notify();
+  assert.deepEqual(calls, [['workbench.plugin.get', {id:'browser'}]]);
+  assert.equal(app.children.length, 1);
+  assert.equal(app.children[0].getAttribute('role'), 'status');
+  assert.equal(app.children[0].children[0].focused, undefined);
+  assert.equal(timers[0].delay, 5000);
+  timers[0].fn();
+  assert.equal(app.children[0].removed, true);
+  plugin = {...browserPlugin, enabled:false};
+  await notify();
+  plugin = {...browserPlugin, browser_dependency:{browser:'Chromium'}};
+  await notify();
+  assert.equal(timers.length, 1);
+  state.hostCapabilities.delete('workbench.plugin.check');
+  await notify();
+  assert.equal(calls.length, 3);
+});
+
+test('only explicit browser recheck requests a host CDP connection', async () => {
+  const {view, calls, doc} = setup({workbench:true, handler:async method => {
+    if (method === 'workbench.plugin.list') return {plugins:[{...browserPlugin}]};
+    if (method === 'workbench.plugin.check') return {browser:'Chromium', verified:true};
+    throw new Error(method);
+  }});
+  await view.load();
+  const list = doc.getElementById('pm-list');
+  assert.match(list.textContent, /apt-cache policy chromium/);
+  assert.equal(calls.length, 1);
+  await descendants(list).find(node => node.tagName === 'BUTTON' && node.textContent === '检测连接').onclick();
+  assert.deepEqual(calls[1], {method:'workbench.plugin.check', scope:'host', params:{id:'browser'}});
+  assert.match(list.textContent, /CDP 验证通过/);
+  assert.doesNotMatch(list.textContent, /apt-cache/);
 });

@@ -514,6 +514,8 @@ export function explainRunFailure(run, events) {
     else if (failure.code==='context_window_exceeded') message='模型服务商判定主请求超出上下文窗口。请缩短输入或换用更大的上下文窗口。';
     else if (status===413) message='模型服务商拒绝了主请求的大小。请缩短输入后重试。';
     else if (status===400||status===422) message='模型服务商不接受本次请求。请核对模型协议、输入和模型能力。';
+    else if (failure.code==='responses_empty_output') message='Responses 请求已结束，未收到正文或工具调用。请核对输出用量和思考挡位，或切换模型后恢复。';
+    else if (failure.code==='continuation_missing_visible_output') message='模型续接缺少完整的正文或工具调用。已保留原会话，请检查网关转发的输出项是否完整。';
     else if (failure.code==='duplicate_input_item_id') message='Responses 会话历史中仍有重复的输出项 ID，本次请求未发送。请保留原会话，可先在新会话中继续。不要重复执行已完成的工具。';
     else if (failure.code==='duplicate_output_item') message='Responses 输出项 ID 重复。冲突可能来自会话历史或本次响应。请保留原会话，确认 Core 已更新后再继续。';
     else if (failure.code==='response_continuation_not_supported') message='Responses 返回了当前模式无法续接的思考或压缩状态。若该模型支持思考，请在模型设置中声明思考能力、选定端点支持的默认思考挡位后开启新会话。接口必须返回可用于续接的加密思考状态。';

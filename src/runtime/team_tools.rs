@@ -1539,6 +1539,8 @@ impl Engine {
                             attempt,
                             attempts,
                             &mut protocol_retry_used,
+                            &mut empty_replies,
+                            self.settings.empty_reply_limit,
                         );
                         let retry_after = error.retry_after();
                         let error = provider_error(error);

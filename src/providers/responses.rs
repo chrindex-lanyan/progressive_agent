@@ -1528,7 +1528,27 @@ impl Collector {
                 })
                 .collect();
             if let Some(stream) = &mut self.continuation {
-                stream.completed(response, &streamed_args)?;
+                let text_only = self.calls.is_empty() && !self.refused;
+                if let Err(error) = stream.completed(response, &streamed_args, text_only) {
+                    let mut counts = stream.output_counts(response);
+                    counts["streamed_calls"] = self.calls.len().into();
+                    let saw_text = [&self.text_delta, &self.text_done, &self.text_item]
+                        .iter()
+                        .any(|text| !text.trim().is_empty());
+                    counts["streamed_text"] = saw_text.into();
+                    self.metadata["responses_output"] = counts;
+                    if error.code() == "continuation_missing_visible_output" {
+                        if self.refused {
+                            return Err(fail("incomplete", "restricted_output"));
+                        }
+                        if !saw_text && self.calls.is_empty() {
+                            // No assistant message can be persisted or replayed.
+                            // Retry the frozen request within the empty reply budget.
+                            return Err(fail("incomplete", "responses_empty_output"));
+                        }
+                    }
+                    return Err(error);
+                }
                 if let Some(items) = stream.output().map(|slice| slice.to_vec()) {
                     self.absorb_output_slice(&items)?;
                 }

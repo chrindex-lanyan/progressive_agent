@@ -3958,6 +3958,7 @@ impl RuntimeService {
         // so it may be replayed once per step. This is separate from the
         // transient retry budget but still bounded by `attempts`.
         let mut protocol_retry_used = false;
+        let mut empty_replies = 0;
         for attempt in 0..attempts {
             self.wait_control(session, run, step.id).await?;
             let attempt_id = Uuid::new_v4();
@@ -4082,15 +4083,24 @@ impl RuntimeService {
                         attempt,
                         attempts,
                         &mut protocol_retry_used,
+                        &mut empty_replies,
+                        step.settings.empty_reply_limit,
                     );
                     let partial = match error.partial() {
                         Some(value) => Some(self.asset(encode(value)?).await?),
                         None => None,
                     };
-                    self.append(session,"model.failed",json!({"run_id":run,"step_id":step.id,"purpose":purpose,"attempt_id":attempt_id,
+                    let mut failure = json!({"run_id":run,"step_id":step.id,"purpose":purpose,"attempt_id":attempt_id,
                         "snapshot_event_id":snapshot.0,"kind":error.kind(),"code":error.code(),"http_status":error.http_status(),
                         "usage":usage,"partial_audit_asset":partial,"retryable":retryable,
-                        "attempt":attempt,"max_attempts":attempts})).await?;
+                        "attempt":attempt,"max_attempts":attempts});
+                    if let Some(counts) = error
+                        .partial()
+                        .and_then(|p| p["metadata"].get("responses_output"))
+                    {
+                        failure["responses_output"] = counts.clone();
+                    }
+                    self.append(session, "model.failed", failure).await?;
                     if !retryable {
                         let mut data = json!({"model_failure_attempt_id": attempt_id});
                         if error.code() == "context_window_exceeded" {

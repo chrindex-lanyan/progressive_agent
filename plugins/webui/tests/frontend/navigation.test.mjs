@@ -217,6 +217,8 @@ test('provider protocol diagnostics distinguish incomplete streams and continuat
     ['invalid_function_name','protocol',/协议校验.*未提交.*工具调用.*重试/],
     ['incomplete_or_duplicate_tool_identity','protocol',/协议校验.*重试/],
     ['missing_terminal','incomplete',/结束事件.*SSE/],
+    ['responses_empty_output','incomplete',/未收到正文或工具调用.*思考挡位/],
+    ['continuation_missing_visible_output','protocol',/模型续接.*完整.*网关/],
     ['response_continuation_not_supported','unsupported',/思考挡位.*新会话/],
     ['continuation_encrypted_content_missing','protocol',/未返回.*加密推理状态.*reasoning\.encrypted_content.*允许 Responses 回放未加密推理.*新开会话.*不等同于加密续接.*不要重复执行已完成的工具/],
     ['continuation_thinking_signature','protocol',/Anthropic Messages.*签名不完整或格式不符.*不要重复执行已完成的工具/],

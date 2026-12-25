@@ -2200,6 +2200,94 @@ fn stream_error_event(code: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn responses_empty_reasoning_retries_without_committing_a_phantom_turn() {
+    let empty = sse(&[json!({"type":"response.completed","response":{
+        "status":"completed","usage":usage(),"output":[reasoning_output("empty","NOT_FOR_REPLAY")]
+    }})]);
+    let answer = sse(&[
+        json!({"type":"response.output_item.done","output_index":1,"item":{
+            "type":"message","id":"m","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":"recovered"}]
+        }}),
+        json!({"type":"response.completed","response":{
+            "status":"completed","usage":usage(),"output":[reasoning_output("ok","REPLAY_ME")]
+        }}),
+    ]);
+    let f = fixture_with_effort(
+        vec![empty, answer, continuation_reply("next", false, "NEXT")],
+        RuntimeSettings {
+            model_retry_limit: 1,
+            empty_reply_limit: 2,
+            ..Default::default()
+        },
+        Some("high"),
+    )
+    .await;
+    let wire = f.mock.retry_bodies.get_or_init(Default::default);
+    submit(&f, "begin").await;
+    done(&f).await;
+    {
+        let attempts = wire.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts[0] == attempts[1]);
+    }
+    let events = history(&f);
+    let failed = events.iter().find(|e| e.kind == "model.failed").unwrap();
+    assert_eq!(failed.payload["code"], "responses_empty_output");
+    assert_eq!(failed.payload["retryable"], true);
+    assert_eq!(failed.payload["usage"]["prompt_tokens"], 12);
+    assert_eq!(
+        failed.payload["responses_output"]["terminal"]["reasoning"],
+        1
+    );
+    assert!(!failed.payload.to_string().contains("NOT_FOR_REPLAY"));
+    assert_eq!(model_responses(&events).len(), 1);
+    submit(&f, "continue").await;
+    done(&f).await;
+    let requests = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3);
+    let input = requests[2]["input"].to_string();
+    assert!(input.contains("REPLAY_ME") && input.contains("recovered"));
+    assert!(!input.contains("NOT_FOR_REPLAY"));
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn responses_empty_reasoning_stops_at_either_configured_limit() {
+    let empty = sse(&[json!({"type":"response.completed","response":{
+        "status":"completed","output":[reasoning_output("empty","OPAQUE")]
+    }})]);
+    for (empty_reply_limit, model_retry_limit, expected) in [(2, 5, 2), (3, 0, 1), (1, 5, 1)] {
+        let f = fixture_with_effort(
+            vec![empty.clone(); 3],
+            RuntimeSettings {
+                empty_reply_limit,
+                model_retry_limit,
+                ..Default::default()
+            },
+            Some("high"),
+        )
+        .await;
+        submit(&f, "begin").await;
+        done(&f).await;
+        assert_eq!(f.mock.requests.lock().unwrap().len(), expected);
+        let events = history(&f);
+        let failed = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == "model.failed")
+            .unwrap();
+        assert_eq!(failed.payload["retryable"], false);
+        assert_eq!(failed.payload["code"], "responses_empty_output");
+        assert!(model_responses(&events).is_empty());
+        assert!(!events.iter().any(|event| event.kind == "tool.started"));
+    }
+}
+
+#[tokio::test]
 async fn responses_stream_error_events_retry_within_model_retry_limit() {
     for (code, kind, provider_code) in [
         ("overloaded", "server", "provider_server_error"),

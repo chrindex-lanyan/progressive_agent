@@ -426,6 +426,8 @@ pub(crate) enum RetryPolicy {
     /// Transient transport/rate-limit/server/timeout failures governed by
     /// `model_retry_limit`.
     Bounded,
+    /// No assistant turn was committed. Both attempt and empty reply limits apply.
+    Empty,
     /// A malformed tool-call response that never became a committed `Completion`.
     /// It may be replayed at most once per step, within the configured attempt budget.
     Once,
@@ -549,6 +551,7 @@ pub(super) fn fail(kind: &'static str, code: &'static str) -> ProviderError {
         status: None,
         retry: match (kind, code) {
             ("transport" | "rate_limit" | "server" | "timeout", _) => RetryPolicy::Bounded,
+            ("incomplete", "responses_empty_output") => RetryPolicy::Empty,
             // Mid-stream SSE drops/aborts leave no committed assistant turn or
             // tool dispatch, so replaying the same frozen request is safe.
             // Semantic incomplete outcomes (output_length, restricted_output,

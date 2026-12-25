@@ -881,6 +881,8 @@ impl RuntimeService {
                         attempt,
                         attempts,
                         &mut protocol_retry_used,
+                        &mut empty_replies,
+                        settings.empty_reply_limit,
                     );
                     if !retryable {
                         return Err(

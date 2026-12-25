@@ -712,6 +712,89 @@ fn continuation_null_reasoning_content_counts_towards_raw_output_limit() {
 }
 
 #[test]
+fn reasoning_only_terminal_recovers_complete_message_items_and_replays() {
+    let config = config();
+    let mut messages = history();
+    let body = build_request(&config, &messages, &tools()).unwrap();
+    let mut early = reasoning("rs");
+    early.as_object_mut().unwrap().remove("encrypted_content");
+    let answer = text("msg", "finished");
+    let reply = collect(
+        &body,
+        vec![
+            json!({"type":"response.output_item.done","output_index":0,"item":early}),
+            json!({"type":"response.output_item.done","output_index":1,"item":answer}),
+            json!({"type":"response.output_item.done","output_index":1,"item":answer}),
+            terminal(vec![reasoning("rs")]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(reply.message["content"], "finished");
+    assert_eq!(
+        reply.message[FIELD]["output"],
+        json!([reasoning("rs"), answer])
+    );
+    validate_message(&reply.message).unwrap();
+    messages.push(reply.message);
+    messages.push(json!({"role":"user","content":"next"}));
+    let next = build_request(&config, &messages, &tools()).unwrap();
+    validate_body(&config, &next).unwrap();
+    assert_eq!(next["input"][1], reasoning("rs"));
+    assert_eq!(next["input"][2], answer);
+}
+
+#[test]
+fn reasoning_only_terminal_distinguishes_empty_replies_from_incomplete_streams() {
+    let body = build_request(&config(), &history(), &tools()).unwrap();
+    let end = terminal(vec![reasoning("rs")]);
+    for event in [end.clone(), terminal(vec![reasoning("rs"), text("m", "")])] {
+        let error = failed(collect(&body, vec![event]));
+        assert_eq!(error.kind(), "incomplete");
+        assert_eq!(error.code(), "responses_empty_output");
+        assert!(error.is_retryable());
+        let counts = &error.partial().unwrap()["metadata"]["responses_output"];
+        assert_eq!(counts["terminal"]["reasoning"], 1);
+        assert_eq!(counts["streamed_text"], false);
+        assert!(!counts.to_string().contains("OPAQUE"));
+    }
+    for preview in [
+        json!({"type":"response.output_text.delta","delta":"preview"}),
+        json!({"type":"response.output_text.done","text":"preview"}),
+        json!({"type":"response.output_item.added","output_index":1,"item":call()}),
+    ] {
+        let error = failed(collect(&body, vec![preview, end.clone()]));
+        assert_eq!(error.code(), "continuation_missing_visible_output");
+        assert!(!error.is_retryable());
+        let counts = &error.partial().unwrap()["metadata"]["responses_output"];
+        assert!(counts["streamed_text"] == true || counts["streamed_calls"] == 1);
+        assert!(!counts.to_string().contains("preview"));
+    }
+    let done = json!({"type":"response.output_item.done","output_index":1,"item":text("m","one")});
+    let conflict =
+        json!({"type":"response.output_item.done","output_index":1,"item":text("m","two")});
+    let error = failed(collect(&body, vec![done.clone(), conflict, end.clone()]));
+    assert_eq!(error.code(), "continuation_output_mismatch");
+    let error = failed(collect(
+        &body,
+        vec![
+            done.clone(),
+            json!({"type":"response.output_item.added","output_index":2,"item":call()}),
+            end.clone(),
+        ],
+    ));
+    assert_eq!(error.code(), "continuation_missing_visible_output");
+    let error = failed(collect(
+        &body,
+        vec![
+            json!({"type":"response.refusal.done","refusal":"private"}),
+            done,
+            end,
+        ],
+    ));
+    assert_eq!(error.code(), "restricted_output");
+}
+
+#[test]
 fn continuation_preserves_complete_order_across_tool_results_and_new_user() {
     let config = config();
     let mut messages = history();

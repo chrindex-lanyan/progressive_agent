@@ -1,9 +1,10 @@
 import {el,markdown,boundedPre} from '../renderers/safe.mjs';
-import {messageCopyButton,messageNode,transcriptRows,toolCard} from '../renderers/messages.mjs';
+import {TURN_LIVE_TAIL,selectLiveTailRange,messageCopyButton,messageNode,transcriptRows,toolCard} from '../renderers/messages.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
 import {context,current} from '../state.mjs';
 import {humanizeError} from '../rpc.mjs';
 import {$} from './dom.mjs';
+import {modelFailureTags,renderActivitySignal,runNoticeNode} from './run-notices.mjs';
 
 export const TEAM_MEMBER_OBSERVE = 'team.member.observe';
 const TEAM_COMPLETION_REPORT = 'team.completion.report';
@@ -48,10 +49,16 @@ function textBytes(encoder, raw, limit = RUN_TEXT_MAX) {
   const size = encoder.encode(raw).length;
   return size <= limit ? size : -1;
 }
+function validFailure(failure) {
+  return failure == null || (typeof failure.record_id === 'string'
+    && (failure.kind == null || typeof failure.kind === 'string')
+    && (failure.code == null || typeof failure.code === 'string')
+    && (failure.http_status == null || Number.isSafeInteger(failure.http_status)));
+}
 function validMessageRun(run, encoder) {
   if (!run || typeof run !== 'object' || typeof run.run_id !== 'string' || !run.run_id
     || typeof run.status !== 'string' || !run.status || typeof run.truncated !== 'boolean'
-    || !Array.isArray(run.steps) || run.steps.length > 64) return false;
+    || !validFailure(run.failure) || !Array.isArray(run.steps) || run.steps.length > 64) return false;
   let bytes = 0;
   for (const step of run.steps) {
     if (!step || typeof step !== 'object' || !Number.isSafeInteger(step.index) || step.index <= 0
@@ -62,12 +69,7 @@ function validMessageRun(run, encoder) {
       || !(step.reasoning_content === null || typeof step.reasoning_content === 'string')
       || typeof step.content_truncated !== 'boolean' || typeof step.reasoning_truncated !== 'boolean'
       || typeof step.truncated !== 'boolean' || !Array.isArray(step.tools) || step.tools.length > 64) return false;
-    if (step.failure != null) {
-      if (typeof step.failure !== 'object' || typeof step.failure.record_id !== 'string'
-        || !(step.failure.kind == null || typeof step.failure.kind === 'string')
-        || !(step.failure.code == null || typeof step.failure.code === 'string')
-        || !(step.failure.http_status == null || Number.isSafeInteger(step.failure.http_status))) return false;
-    }
+    if (!validFailure(step.failure)) return false;
     for (const raw of [step.content, step.reasoning_content]) {
       if (raw === null) continue;
       const size = textBytes(encoder, raw);
@@ -97,7 +99,9 @@ function validMessageRun(run, encoder) {
 }
 // Render one durable member step timeline with the same transcript primitives
 // as the main conversation. Only display text/tool fields cross this boundary.
-function memberRunActivity(run, finalContent) {
+function memberRunActivity(run, finalContent, expanded) {
+  const work = el(document, 'section', 'turn-work');
+  const entries = [], errors = [];
   const group = el(document, 'div', 'team-observer-run-steps-timeline');
   group.dataset.runId = run.run_id;
   let truncated = run.truncated === true;
@@ -144,23 +148,58 @@ function memberRunActivity(run, finalContent) {
     }
     const options = {toolEffect: id => effects.get(id)};
     for (const row of transcriptRows(records)) {
-      const node = row.item ? messageNode(document, row.item, options) : toolCard(document, row, options);
-      if (node) group.append(node);
+      // A tool-only response owns calls but has no visible assistant row.
+      if (row.item && !content.trim() && !reasoning.trim()) continue;
+      entries.push({row,options});
     }
-    if (step.failure) {
-      const evidence = [
-        step.failure.kind && '类别 ' + value(step.failure.kind),
-        step.failure.code && '代码 ' + value(step.failure.code),
-        step.failure.http_status != null && 'HTTP ' + count(step.failure.http_status),
-      ].filter(Boolean);
-      group.append(el(document, 'p', 'hint team-observer-step-failure',
-        '步骤 ' + count(step.index) + ' 失败' + (evidence.length ? ' · ' + evidence.join(' · ') : '')));
-    } else if (step.status === 'prepared') {
-      group.append(el(document, 'p', 'hint', '步骤 ' + count(step.index) + ' 尚未收到回执。'));
+    if (step.failure && !(isFinalStep && failedRun(run.status))) {
+      errors.push(['步骤 ' + count(step.index) + ' 失败', modelFailureTags(step.failure)]);
     }
   }
-  if (truncated) group.append(el(document, 'p', 'hint', '部分步骤内容已截断。'));
-  return group.childNodes.length ? group : null;
+  const card = entry => {
+    const {row,options} = entry;
+    return entry.node ??= row.item ? messageNode(document,row.item,options) : toolCard(document,row,options);
+  };
+  if (entries.length > TURN_LIVE_TAIL) {
+    const {start,end} = selectLiveTailRange(entries);
+    const details = el(document,'details','turn-work-details');
+    const summary = el(document,'summary','turn-work-summary');
+    const label = el(document,'span','turn-work-label');
+    const body = el(document,'div','turn-work-body');
+    summary.append(label,el(document,'span','turn-work-chevron'));
+    details.append(summary,body);
+    work.append(details);
+    details.open = expanded.has(run.run_id);
+    const syncFold = () => {
+      const open = details.open;
+      if (open) expanded.add(run.run_id);
+      else expanded.delete(run.run_id);
+      label.textContent = open ? '收起过程（共 ' + entries.length + ' 步）'
+        : '已收起 ' + (entries.length - TURN_LIVE_TAIL) + ' 步（共 ' + entries.length + ' 步）';
+      if (open && !body.childNodes.length) {
+        group.replaceChildren();
+        body.append(...entries.map(card));
+      } else if (!open && !group.childNodes.length) {
+        body.replaceChildren();
+        group.append(...entries.slice(start,end).map(card));
+      }
+      group.hidden = open;
+    };
+    details.ontoggle = syncFold;
+    syncFold();
+  } else group.append(...entries.map(card));
+  if (entries.length) work.append(group);
+  if (truncated) work.append(el(document, 'p', 'hint', '部分步骤内容已截断。'));
+  if (run.status === 'stopped' || run.failure?.code === 'member_stopped') {
+    work.append(runNoticeNode(document,{text:'运行已停止'}));
+  } else if (run.status === 'failed' || run.status === 'orphaned') {
+    errors.push([run.status === 'failed' ? '本轮运行失败' : '本轮运行中断',
+      modelFailureTags(run.failure) || modelFailureTags(run.steps.at(-1)?.failure)]);
+  }
+  for (const parts of errors) {
+    work.append(runNoticeNode(document,{tone:'error',text:parts.filter(Boolean).join(' · ')}));
+  }
+  return work.childNodes.length ? work : null;
 }
 
 export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, onPage, onStateChange, completionReportReady, clock = globalThis}) {
@@ -170,6 +209,8 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
   const select = $('team-observer-member');
   const status = $('team-observer-status');
   const history = $('team-observer-history');
+  const signal = $('team-observer-activity');
+  const expanded = new Set();
   const runs = $('team-observer-runs');
   const tools = $('team-observer-tools');
   const stepPanel = $('team-observer-steps');
@@ -201,6 +242,11 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
 
   function controls() {
     const reading = busy();
+    if (signal) {
+      signal.hidden = !view?.hasPage || before !== null || waiting || stale
+        || !lastDto?.runs.some(run => run.status === 'running');
+      if (!signal.hidden) renderActivitySignal($('team-observer-activity-icon'),$('team-observer-activity-label'),'正在运行…',true);
+    }
     older.setAttribute('aria-disabled', String(reading || !next));
     newer.setAttribute('aria-disabled', String(reading || newerCursors.length === 0));
     latest.setAttribute('aria-disabled', String(reading || (before === null && desiredCursor === null)));
@@ -239,6 +285,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     if (stepPanel) { stepPanel.hidden = true; stepPanel.replaceChildren(); }
   }
   function clearRows() {
+    expanded.clear();
     closeSteps();
     for (const list of [history, runs, tools]) list.replaceChildren();
   }
@@ -533,7 +580,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
         }
       }
       if (message.truncated) item.append(el(document, 'p', 'hint', '正文已截断。'));
-      const activity = message.run ? memberRunActivity(message.run, isUser ? '' : message.content) : null;
+      const activity = message.run ? memberRunActivity(message.run, isUser ? '' : message.content, expanded) : null;
       if (isUser) {
         history.append(item);
         if (activity) history.append(activity);
@@ -607,6 +654,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       const dto = await rpc.call(TEAM_MEMBER_OBSERVE, params);
       if (!accepts()) return;
       if (!valid(dto, params)) { failed('子会话响应不符合读取合同。'); return; }
+      if (cursor !== before) expanded.clear();
       render(dto);
       if (cursor === null) newerCursors.length = 0;
       else if (cursor !== before && view.hasPage) {

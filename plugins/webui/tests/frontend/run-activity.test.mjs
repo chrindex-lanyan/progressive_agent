@@ -249,6 +249,7 @@ test('activity markup stays outside transcript scrolling and avoids per-second l
   assert.match(markup,/id="run-activity-label"[^>]*role="status"[^>]*aria-live="polite"/);
   assert.match(markup,/id="run-activity-elapsed"[^>]*aria-live="off"/);
   assert.match(css,/\.run-activity\{[^}]*flex:none/);
-  assert.match(css,/@media\(prefers-reduced-motion:no-preference\)\{\s*\.run-activity-sweep\{[^}]*animation:pa-run-sweep[^}]*\}\s*#run-activity-label > span\{[^}]*animation:pa-run-wave/);
+  assert.match(css,/@keyframes pa-run-wave[^]*?translateY\(-1px\)/);
+  assert.match(css,/@media\(prefers-reduced-motion:no-preference\)\{\s*\.run-activity-sweep\{[^}]*animation:pa-run-sweep[^}]*\}\s*\.run-activity-logo \+ span > span\{[^}]*animation:pa-run-wave/);
   assert.match(css,/@media\s*\(prefers-reduced-motion:\s*reduce\)[^]*\.operation-spinner\{animation:none\}/);
 });

@@ -589,7 +589,7 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
     background:var(--brand-sweep) 100% 100% / 240% 240% no-repeat;
     animation:pa-run-sweep var(--run-cycle) linear infinite;
   }
-  #run-activity-label > span{
+  .run-activity-logo + span > span{
     display:inline-block;
     animation:pa-run-wave var(--run-cycle) ease-in-out calc(var(--glyph-index) * 85ms) infinite;
   }
@@ -600,12 +600,12 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 }
 @keyframes pa-run-wave{
   0%,55%,69%,100%{transform:translateY(0)}
-  62%{transform:translateY(-3px)}
+  62%{transform:translateY(-1px)}
 }
 .run-activity:is([data-state="waiting-approval"],[data-state="waiting-answer"],[data-state="needs-review"]){color:var(--warn)}
 .run-activity[data-stale="true"],.run-activity-sync{color:var(--muted)}
 .run-activity-sync{font-size:12px;white-space:nowrap}
-#run-activity-label{min-width:0;font-weight:600;overflow-wrap:anywhere}
+#run-activity-label,#team-observer-activity-label{min-width:0;font-weight:600;overflow-wrap:anywhere}
 .run-activity-elapsed{color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
 .chat-run-status{display:inline-flex;align-items:center;gap:.4em;white-space:nowrap}
 .chat-status-icon{display:inline-block;width:.85em;height:.85em;flex:none}

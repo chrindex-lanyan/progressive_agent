@@ -416,6 +416,57 @@ async fn team_observation_core_keyset_and_utf8_budgets() {
 }
 
 #[tokio::test]
+async fn team_observation_keeps_latest_steps_and_failures_without_steps() {
+    let f = Fixture::new().await;
+    let (session, team, _, member, _) = f.seed_team();
+    let message = Uuid::new_v4();
+    f.message(team, member, message, "user", "check");
+    let run = Uuid::new_v4().to_string();
+    f.db.execute(
+        "INSERT INTO team_member_runs(id,team_id,member_id,status,input,user_message_id,created_at,
+            finished_at,error_kind,error_code,http_status)
+         VALUES(?1,?2,?3,'failed','private input',?4,?5,?5,'http','private detail',429)",
+        params![
+            run,
+            team.to_string(),
+            member.to_string(),
+            message.to_string(),
+            AT
+        ],
+    )
+    .unwrap();
+    let result = f.observe(session, member).await;
+    let linked = &result["result"]["history"]["messages"][0]["run"];
+    assert_eq!(linked["steps"], json!([]));
+    assert_eq!(linked["failure"]["http_status"], 429);
+    assert_eq!(linked["failure"]["kind"], "http");
+    assert!(!result.to_string().contains("private"));
+
+    for index in 1..=67 {
+        f.db.execute(
+            "INSERT INTO team_member_steps(id,team_id,member_id,run_id,step_index,request_json,
+              request_sha256,model_selection_json,tools_json,created_at)
+             VALUES(?1,?2,?3,?4,?5,'{}',?6,'{}','[]',?7)",
+            params![
+                Uuid::new_v4().to_string(),
+                team.to_string(),
+                member.to_string(),
+                run,
+                index,
+                "0".repeat(64),
+                AT
+            ],
+        )
+        .unwrap();
+    }
+    let result = f.observe(session, member).await;
+    let linked = &result["result"]["history"]["messages"][0]["run"];
+    assert_eq!(linked["truncated"], true);
+    assert_eq!(linked["steps"][0]["index"], 4);
+    assert_eq!(linked["steps"][63]["index"], 67);
+}
+
+#[tokio::test]
 async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
     const FINAL_STEP_USAGE: &str = r#"{"total_tokens":731,"prompt_tokens":700,"completion_tokens":31,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":52,"private":"REDACT-ME"}"#;
 

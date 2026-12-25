@@ -1,5 +1,5 @@
 import {el,boundedPre,clipped,patchChildren} from '../renderers/safe.mjs';
-import {messageNode,messageReasoningNode,renderPreview,followReasoningOnOpen,syncReasoningSummary,transcriptRows,toolCard} from '../renderers/messages.mjs';
+import {TURN_LIVE_TAIL,selectLiveTailRange,messageNode,messageReasoningNode,renderPreview,followReasoningOnOpen,syncReasoningSummary,transcriptRows,toolCard} from '../renderers/messages.mjs';
 import {decimal,mergeRecords,TRANSCRIPT_WINDOW,eligibility,workspaceWritable,context,current,operationId,activeSession,pendingApprovalId,permissionScope,outcomeAcknowledgementSupported,outcomeAcknowledgementEligible,sessionSettingBlock,LIVE_SESSION_SETTINGS,SESSION_PERMISSION_SET,currentModelSelection,settleModelOptimistic} from '../state.mjs';
 import {$,status,option,capabilityControls,STATUS_AUTO_CLEAR_MS} from './dom.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
@@ -8,36 +8,14 @@ import {imageInputAvailable,imageMetadataNodes} from '../images.mjs';
 import {artifactDeliveryAvailable} from '../artifacts.mjs';
 import {imageUploadSupported} from '../image-uploads.mjs';
 import {createTranscriptPreview} from './transcript-preview.mjs';
-import {modelFailureTags,runNotices} from './run-notices.mjs';
+import {modelFailureTags,runNotices,renderActivitySignal,runNoticeNode} from './run-notices.mjs';
 import {compactionReason} from './usage.mjs';
 export const TRANSCRIPT_ROW_LIMIT=800;
 export const TURN_FOLD_BATCH=48;
 export const TURN_FOLD_WINDOW=144;
-export const TURN_LIVE_TAIL=3;
+export {TURN_LIVE_TAIL,selectLiveTailRange};
 export const TURN_RULER_LIMIT=10;
 export const HISTORY_EDGE_THRESHOLD=192;
-function isPendingToolEntry(entry){
-  return !!entry?.row?.call&&!entry?.row?.result;
-}
-export function selectLiveTailRange(entries,limit=TURN_LIVE_TAIL){
-  const total=Array.isArray(entries)?entries.length:0;
-  if(limit<=0||total===0)return {start:total,end:total};
-  if(total<=limit)return {start:0,end:total};
-  // Track the active execution frontier: the latest non-pending entry (model
-  // response, notice, or completed tool result) plus at most one immediately
-  // following pending tool call so multi-tool batches show executing/completed
-  // steps rather than unstarted calls at the end of the batch.
-  let lastActive=-1;
-  for(let i=total-1;i>=0;i--){
-    if(!isPendingToolEntry(entries[i])){lastActive=i;break;}
-  }
-  let end;
-  if(lastActive<0)end=Math.min(total,limit);
-  else if(lastActive<total-1&&isPendingToolEntry(entries[lastActive+1]))end=Math.max(limit,lastActive+2);
-  else end=total;
-  end=Math.min(total,end);
-  return {start:Math.max(0,end-limit),end};
-}
 const THINKING_SET='session.thinking.set';
 const THINKING_LEVEL_LABELS={none:'关闭',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'很高',max:'最高',ultra:'极高'};
 const LIFECYCLE_LABELS={active:'活跃',archived:'已归档',deleted:'已删除'};
@@ -451,11 +429,6 @@ function latestModelFailure(events, runId) {
   for(const event of relevant)if((event.type==='model.failed'||event.type==='model.response')&&event.payload.snapshot_event_id===snapshot.event_id&&newer(event,latest))latest=event;
   return latest?.type==='model.failed' ? latest.payload : null;
 }
-function runNoticeNode(doc,item) {
-  const node=el(doc,'p','run-notice'+(item.tone?' is-'+item.tone:''),item.text);
-  if(item.tone==='pending')node.setAttribute('role','status');
-  return node;
-}
 function latestRunFinished(events, runId) {
   if (!runId || !events) return null;
   let finished = null;
@@ -787,7 +760,7 @@ export function createRunActivityView(state,{clock=globalThis.window,now=()=>Dat
     paused:'运行已暂停',stopped:'运行已停止',stopping:'正在停止，等待当前步骤结束…',
     'needs-review':'工具结果待确认，请先核对',failed:'运行失败，请查看错误提示',
     idle:'空闲',loading:'正在读取运行状态…',confirming:'正在确认运行状态…'};
-  let timer=null,scope='',observedAt=null,summaryRunId=null;
+  let timer=null,scope='',observedAt=null,summaryRunId=null,retry=null;
   const text=(node,value)=>{if(node.textContent!==value)node.textContent=value;};
   function stopTimer(){if(timer!==null){clock.clearInterval(timer);timer=null;}}
   function clear(){stopTimer();scope='';observedAt=null;if(root)root.hidden=true;if(sync)sync.hidden=true;if(label)text(label,'');if(elapsed){elapsed.hidden=true;text(elapsed,'');}}
@@ -807,24 +780,9 @@ export function createRunActivityView(state,{clock=globalThis.window,now=()=>Dat
     const kind=['running','compacting'].includes(mode)?'running':['stopped','failed'].includes(mode)?'stopped':'paused';
     root.hidden=false;root.dataset.state=mode;root.dataset.stale=String(stale);
     if(sync)sync.hidden=!stale;
-    const title=(stale&&d?'上次确认：':'')+labels[mode];
-    // Restart the sweep and wave together only when the activity changes.
-    if(label.textContent!==title){
-      if(running){
-        icon.className='run-activity-logo';
-        icon.replaceChildren(el(document,'span','run-activity-sweep'));
-        label.textContent='';
-        label.append(...Array.from(title,(char,index)=>{
-          const glyph=el(document,'span','',char);
-          glyph.setAttribute('style','--glyph-index:'+index);
-          return glyph;
-        }));
-      }else{
-        icon.className='chat-status-icon';
-        icon.replaceChildren();
-        label.textContent=title;
-      }
-    }
+    const retrying=running&&mode==='running'&&retry?.runId===d.active_run_id;
+    const title=retrying?'正在重试':(stale&&d?'上次确认：':'')+labels[mode];
+    renderActivitySignal(icon,label,title,running,retrying?retry.detail:'');
     icon.dataset.kind=kind;icon.hidden=['idle','loading','confirming'].includes(mode);
     elapsed.hidden=!running;
     if(running){
@@ -844,7 +802,12 @@ export function createRunActivityView(state,{clock=globalThis.window,now=()=>Dat
     if(runId&&typeof clock?.setInterval==='function'&&timer===null)timer=clock.setInterval(update,1000);
     else if(!runId)stopTimer();
   }
-  return {render(activeSummary=null){summaryRunId=activeSummary;update();},clear};
+  function render(activeSummary=null,activeRetry=null){
+    summaryRunId=activeSummary;
+    retry=activeRetry;
+    update();
+  }
+  return {render,clear};
 }
 
 const TITLE_SET='session.title.set';
@@ -1756,8 +1719,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const transcript=$('transcript-list');
     const timeline=state.timeline,archive=timeline.archive;
     const archiveRecords=archive?mergeRecords(archive.messages,[]):[];
-    const {notices,summaryRunId}=runNotices(state);
-    runActivity.render(summaryRunId);
+    const {notices,summaryRunId,retry}=runNotices(state);
+    runActivity.render(summaryRunId,retry);
     const liveRecords=mergeRecords(state.messages,[]);
     const gap=!!(archive&&archive.after!==null);
     const records=gap?[...archiveRecords,...liveRecords]:mergeRecords(new Map([...(archive?.messages??[]),...state.messages]),[]);

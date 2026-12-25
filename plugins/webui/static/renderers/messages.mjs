@@ -483,6 +483,30 @@ export function toolTitle(call,args=callArguments(call)) {
   const subject=key==='file_glob'?titlePart(args?.pattern):key.startsWith('file_')?titlePart(args?.path):'';
   return subject?label+'：'+subject:label;
 }
+export const TURN_LIVE_TAIL=3;
+function isPendingToolEntry(entry){
+  return !!entry?.row?.call&&!entry?.row?.result;
+}
+export function selectLiveTailRange(entries,limit=TURN_LIVE_TAIL){
+  const total=Array.isArray(entries)?entries.length:0;
+  if(limit<=0||total===0)return {start:total,end:total};
+  if(total<=limit)return {start:0,end:total};
+  // Track the active execution frontier: the latest non-pending entry (model
+  // response, notice, or completed tool result) plus at most one immediately
+  // following pending tool call so multi-tool batches show executing/completed
+  // steps rather than unstarted calls at the end of the batch.
+  let lastActive=-1;
+  for(let i=total-1;i>=0;i--){
+    if(!isPendingToolEntry(entries[i])){lastActive=i;break;}
+  }
+  let end;
+  if(lastActive<0)end=Math.min(total,limit);
+  else if(lastActive<total-1&&isPendingToolEntry(entries[lastActive+1]))end=Math.max(limit,lastActive+2);
+  else end=total;
+  end=Math.min(total,end);
+  return {start:Math.max(0,end-limit),end};
+}
+
 // Keep each result with its matching invocation. IDs only correlate within
 // the transcript and a result never supplies the heading for another call.
 export function transcriptRows(records) {

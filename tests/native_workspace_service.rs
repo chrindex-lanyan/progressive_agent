@@ -2252,6 +2252,63 @@ async fn run_one_turn(
 }
 
 #[tokio::test]
+async fn provider_plugin_changes_refresh_running_workers_without_editing_the_catalog() {
+    let fixture = Fixture::new("http://127.0.0.1:9/v1");
+    let config = fs::read_to_string(&fixture.config).unwrap().replace(
+        "profile = 'open_ai'",
+        "profile = 'deep_seek'\nplugin = 'deepseek'\nweb_search = true",
+    );
+    fs::write(&fixture.config, config).unwrap();
+    let native = fixture.start().await;
+    let mut client = Client::connect(&native).await;
+    let mut scopes = Vec::new();
+    for directory in [&fixture.a, &fixture.b] {
+        let scope = client
+            .success(None, "workbench.add", json!({"directory":directory}))
+            .await["workspace"]["id"]
+            .clone();
+        let initial = client
+            .success(Some(&scope), "provider.catalog", json!({}))
+            .await;
+        assert_eq!(initial["providers"]["local"]["enabled"], true);
+        scopes.push(scope);
+    }
+    let original = client
+        .success(None, "workbench.provider.settings.get", json!({}))
+        .await;
+    for (scope, method, enabled) in [
+        (None, "workbench.plugin.disable", false),
+        (Some(&scopes[0]), "plugin.enable", true),
+    ] {
+        client
+            .success(scope, method, json!({"id":"deepseek"}))
+            .await;
+        let view = client
+            .success(None, "workbench.provider.settings.get", json!({}))
+            .await;
+        assert_eq!(view["revision"], original["revision"]);
+        assert_eq!(view["catalog"], original["catalog"]);
+        assert_eq!(
+            view["adapter_capabilities"]["plugins"]
+                .as_array()
+                .unwrap()
+                .len(),
+            usize::from(enabled)
+        );
+        for workspace in &scopes {
+            let catalog = client
+                .success(Some(workspace), "provider.catalog", json!({}))
+                .await;
+            assert_eq!(catalog["providers"]["local"]["enabled"], enabled);
+            assert_eq!(catalog["providers"]["local"]["web_search"], enabled);
+            assert_eq!(catalog["default"].is_object(), enabled);
+        }
+    }
+    drop(client);
+    native.close().await;
+}
+
+#[tokio::test]
 async fn host_and_scoped_settings_saves_hot_reload_into_already_running_sibling_worker() {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await

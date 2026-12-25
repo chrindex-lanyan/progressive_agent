@@ -227,6 +227,34 @@ async fn search_approval_freezes_supplier_and_deduplicates_queries() {
 }
 
 #[tokio::test]
+async fn disabling_search_while_waiting_for_approval_stops_before_credentials() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let (run, step) = admission_owner(&f).await;
+    let lookups = configure(&f, "http://127.0.0.1:1".into());
+    let declaration = serde_json::from_value(json!({
+        "id":"deepseek","protocol":"deep_seek","supports_web_search":true
+    }))
+    .unwrap();
+    f.runtime.registry().set_provider_plugins(&[declaration]);
+    let slot = slot(json!({"queries":["pending"]}));
+    let runtime = f.runtime.clone();
+    let session = f.session;
+    let task = tokio::spawn(async move { runtime.call(session, run, &step, &slot).await });
+    let approval = waiting(&f, None).await;
+    f.runtime.registry().set_provider_plugins(&[]);
+    f.runtime
+        .approve(session, approval, true, "fixture approval".into())
+        .await
+        .unwrap();
+    task.await.unwrap().unwrap();
+    let history = events(&f).await;
+    assert_eq!(lookups.load(Ordering::SeqCst), 0);
+    assert!(!history.iter().any(|event| event.kind == "tool.started"));
+    assert!(history.iter().any(|event| event.kind == "tool.result"
+        && event.payload.to_string().contains("search_not_configured")));
+}
+
+#[tokio::test]
 async fn search_allow_force_manual_denial_never_dispatches() {
     let f = fixture(vec![], RuntimeSettings::default()).await;
     let (run, step) = admission_owner(&f).await;

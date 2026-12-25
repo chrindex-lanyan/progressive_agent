@@ -643,7 +643,7 @@ impl Host {
         let source = self.provider.source();
         let plugin_registry = Arc::clone(self.plugin_supervisor.registry());
         tokio::task::spawn_blocking(move || {
-            let enabled_plugins = plugin_registry.enabled_provider_plugin_ids();
+            let enabled_plugins = plugin_registry.enabled_provider_plugins();
             crate::runtime::RuntimeService::host_provider_settings_get(
                 &owner,
                 &registry,
@@ -696,6 +696,7 @@ impl Host {
             crate::runtime::RuntimeService::persist_provider_save(
                 &self.provider.owner,
                 &live_catalog,
+                Some(&self.plugin_supervisor.registry().enabled_provider_plugins()),
                 args,
                 None,
                 || self.provider.poisoned.store(true, Ordering::Release),
@@ -721,6 +722,7 @@ impl Host {
         let (registry, receipt, referenced) =
             crate::runtime::RuntimeService::persist_provider_reset(
                 &self.provider.owner,
+                Some(&self.plugin_supervisor.registry().enabled_provider_plugins()),
                 expected_revision,
                 None,
                 || self.provider.poisoned.store(true, Ordering::Release),
@@ -949,9 +951,24 @@ impl Host {
             supervised: false,
             managed: HashMap::new(),
         };
-        self.plugin_supervisor
+        let registry = self.plugin_supervisor.registry();
+        let previous = crate::plugin_registry::manifest_change(method)
+            .is_some()
+            .then(|| registry.enabled_provider_plugins());
+        let result = self
+            .plugin_supervisor
             .dispatch_rpc(method, params, snapshot)
-            .await
+            .await?;
+        if previous.is_some_and(|before| before != registry.enabled_provider_plugins()) {
+            self.provider_gen.fetch_add(1, Ordering::SeqCst);
+            if !self
+                .broadcast_settings_reload(true, false, false, None, None)
+                .await
+            {
+                log::warn!("provider plugin refresh did not reach all workers");
+            }
+        }
+        Ok(result)
     }
 
     async fn host_ingress_settings_get(&self) -> Result<Value, RpcError> {
@@ -1014,6 +1031,11 @@ impl Host {
         params: Value,
         workspace_dir: Option<&Path>,
     ) -> Result<Value, RpcError> {
+        // All workers share the host's installed providers. Route scoped
+        // changes through the same supervisor and reload as global changes.
+        if let Some(change) = crate::plugin_registry::manifest_change(method) {
+            return self.host_plugin_rpc(change, params).await;
+        }
         match method {
             "provider.settings.get" => {
                 parse::<Empty>(params)?;
@@ -1186,11 +1208,6 @@ impl Host {
             "workbench.plugin.list" => self.host_plugin_rpc("plugin.list", params).await,
             "workbench.plugin.get" => self.host_plugin_rpc("plugin.get", params).await,
             "workbench.plugin.inspect" => self.host_plugin_rpc("plugin.inspect", params).await,
-            "workbench.plugin.install" => self.host_plugin_rpc("plugin.install", params).await,
-            "workbench.plugin.uninstall" => self.host_plugin_rpc("plugin.uninstall", params).await,
-            "workbench.plugin.enable" => self.host_plugin_rpc("plugin.enable", params).await,
-            "workbench.plugin.disable" => self.host_plugin_rpc("plugin.disable", params).await,
-            "workbench.plugin.update" => self.host_plugin_rpc("plugin.update", params).await,
             "workbench.plugin.config.get" => {
                 self.host_plugin_rpc("plugin.config.get", params).await
             }
@@ -1783,21 +1800,22 @@ fn blocked(item: &Value) -> bool {
     })
 }
 fn is_shared_settings_method(method: &str) -> bool {
-    matches!(
-        method,
-        "provider.settings.get"
-            | "provider.settings.save"
-            | "provider.settings.reset"
-            | "provider.models.discover"
-            | "harness.settings.get"
-            | "harness.settings.save"
-            | "harness.settings.reset"
-            | "tool.executors.discover"
-            | "mcp.settings.get"
-            | "mcp.settings.save"
-            | "mcp.settings.reset"
-            | "mcp.server.refresh"
-    )
+    crate::plugin_registry::manifest_change(method).is_some()
+        || matches!(
+            method,
+            "provider.settings.get"
+                | "provider.settings.save"
+                | "provider.settings.reset"
+                | "provider.models.discover"
+                | "harness.settings.get"
+                | "harness.settings.save"
+                | "harness.settings.reset"
+                | "tool.executors.discover"
+                | "mcp.settings.get"
+                | "mcp.settings.save"
+                | "mcp.settings.reset"
+                | "mcp.server.refresh"
+        )
 }
 fn host_intercepted_scoped(item: &Value) -> bool {
     item.get("method")

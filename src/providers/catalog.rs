@@ -276,7 +276,7 @@ impl<'de> Deserialize<'de> for ModelDefinition {
     }
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThinkingLevelMapping {
     pub thinking: Option<bool>,
@@ -429,7 +429,21 @@ impl ProviderDefinition {
 }
 
 impl ModelDefinition {
-    fn capabilities(&self) -> ModelCapabilities {
+    pub(super) fn deepseek_level<'a>(
+        &'a self,
+        level: &'a str,
+    ) -> Result<(Option<bool>, Option<&'a str>), ProviderError> {
+        let mapping = self.thinking_level_map.get(level);
+        if mapping.is_some_and(|m| m.anthropic_thinking.is_some()) {
+            return Err(fail("unsupported", "deepseek_thinking_mapping"));
+        }
+        pa_deepseek_projection::resolve_level(
+            level,
+            mapping.map(|m| (m.thinking, m.reasoning_effort.as_deref())),
+        )
+        .map_err(|code| fail("unsupported", code))
+    }
+    pub(super) fn capabilities(&self) -> ModelCapabilities {
         ModelCapabilities {
             context_window: self.context_window,
             context_window_source: self.context_window_source,
@@ -754,15 +768,7 @@ impl ProviderCatalog {
                     config.reasoning_effort = Some(level.to_owned());
                 }
             } else {
-                let mapping = model.thinking_level_map.get(level);
-                if mapping.is_some_and(|m| m.anthropic_thinking.is_some()) {
-                    return Err(fail("unsupported", "deepseek_thinking_mapping"));
-                }
-                let (thinking, effort) = pa_deepseek_projection::resolve_level(
-                    level,
-                    mapping.map(|m| (m.thinking, m.reasoning_effort.as_deref())),
-                )
-                .map_err(|code| fail("unsupported", code))?;
+                let (thinking, effort) = model.deepseek_level(level)?;
                 config.thinking = thinking;
                 config.reasoning_effort = effort.map(str::to_owned);
             }

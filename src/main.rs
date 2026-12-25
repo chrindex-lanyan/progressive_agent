@@ -647,6 +647,9 @@ async fn run(arguments: Arguments) -> Result<()> {
         harness_effective.runtime.clone(),
     )
     .await?;
+    if worker.is_some() && worker_plugin_supervisor.is_none() {
+        core.configure_worker_provider_plugins(provider_data.to_path_buf())?;
+    }
     core.configure_exports(config.data_dir.clone(), config.exports.clone())
         .await?;
     let cancellation = CancellationToken::new();

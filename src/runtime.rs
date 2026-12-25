@@ -264,6 +264,7 @@ pub struct RuntimeService {
     history_access: OnceLock<Arc<crate::history_access::HistoryAccess>>,
     jobs: OnceLock<Arc<crate::jobs::JobService>>,
     plugin_supervisor: OnceLock<Arc<crate::plugin_supervisor::PluginSupervisor>>,
+    plugin_registry: OnceLock<Arc<crate::plugin_registry::PluginRegistry>>,
     mcp_manager: OnceLock<Arc<crate::mcp::McpManager>>,
     #[cfg(test)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -816,10 +817,34 @@ impl RuntimeService {
         &self.workspace_gate
     }
 
+    pub(crate) fn configure_plugin_registry(
+        &self,
+        registry: Arc<crate::plugin_registry::PluginRegistry>,
+    ) {
+        if self.plugin_registry.set(registry).is_ok() {
+            self.refresh_provider_plugins();
+        }
+    }
+
+    fn enabled_provider_plugins(
+        &self,
+    ) -> Option<Vec<crate::plugin_registry::PluginProviderDeclaration>> {
+        self.plugin_registry
+            .get()
+            .map(|registry| registry.enabled_provider_plugins())
+    }
+
+    pub(crate) fn refresh_provider_plugins(&self) {
+        if let Some(plugins) = self.enabled_provider_plugins() {
+            self.registry().set_provider_plugins(&plugins);
+        }
+    }
+
     pub fn configure_plugin_supervisor(
         &self,
         supervisor: Arc<crate::plugin_supervisor::PluginSupervisor>,
     ) {
+        self.configure_plugin_registry(Arc::clone(supervisor.registry()));
         let _ = self.plugin_supervisor.set(supervisor);
     }
     pub fn configure_mcp_manager(&self, manager: Arc<crate::mcp::McpManager>) {
@@ -858,6 +883,7 @@ impl RuntimeService {
             history_access: OnceLock::new(),
             jobs: OnceLock::new(),
             plugin_supervisor: OnceLock::new(),
+            plugin_registry: OnceLock::new(),
             mcp_manager: OnceLock::new(),
             team_member_runs: OnceLock::new(),
             team_coordinator: OnceLock::new(),
@@ -1109,6 +1135,7 @@ impl RuntimeService {
             .registry
             .write()
             .unwrap_or_else(|error| error.into_inner());
+        registry.inherit_plugins(&live);
         *live = registry;
         self.tools.publish_credential_protection(protection);
         *self

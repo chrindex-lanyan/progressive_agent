@@ -81,6 +81,23 @@ async fn resume_stopped_tool_step(plugin_on_resume: bool) {
     tokio::fs::write(&file, "edited after stop").await.unwrap();
     reopen_fixture(&mut f).await;
     install(&f, plugin_on_resume);
+    if plugin_on_resume {
+        let registry = f.runtime.registry();
+        let selected = registry.default_selection().unwrap();
+        registry.set_provider_plugins(&[]);
+        assert!(f.runtime.validate_selection(&selected).is_err());
+        assert_eq!(
+            f.runtime.replay(f.session).await.unwrap()["replayable"],
+            true
+        );
+        // v0.2.17 plugin manifests declared search but omitted effort and image fields.
+        let legacy = serde_json::from_value(json!({
+            "id":"deepseek","protocol":"deep_seek","supports_web_search":true
+        }))
+        .unwrap();
+        registry.set_provider_plugins(&[legacy]);
+        f.runtime.validate_selection(&selected).unwrap();
+    }
     f.runtime.activate();
     f.runtime.resume(f.session, false).await.unwrap();
     done(&f).await;

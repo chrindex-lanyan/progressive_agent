@@ -92,6 +92,7 @@ impl RuntimeService {
                 MAX_CONCURRENT_MEMBER_REQUESTS,
             )),
             plugin_supervisor: OnceLock::new(),
+            plugin_registry: OnceLock::new(),
             mcp_manager: OnceLock::new(),
             registry: RwLock::new(registry),
             catalog_source: RwLock::new(source),
@@ -145,8 +146,7 @@ impl RuntimeService {
         thinking_level: Option<&str>,
     ) -> Result<(), RpcError> {
         self.registry()
-            .catalog()
-            .resolve_with_thinking(selection, thinking_level)
+            .resolve_config(selection, thinking_level)
             .map(|_| ())
             .map_err(|error| {
                 problem("model selection is not supported").with_data(json!({
@@ -159,7 +159,7 @@ impl RuntimeService {
     /// (both tool-capable and text-only models, deterministically ordered).
     pub fn available_team_models(&self) -> Vec<Value> {
         let registry = self.registry();
-        let catalog = registry.catalog();
+        let catalog = registry.available_catalog();
         let mut models = Vec::new();
         for (provider_id, provider) in &catalog.providers {
             if !provider.enabled {
@@ -187,7 +187,7 @@ impl RuntimeService {
     /// creation and task model affinity.
     pub fn available_tool_models(&self) -> Vec<Value> {
         let registry = self.registry();
-        let catalog = registry.catalog();
+        let catalog = registry.available_catalog();
         let mut models = Vec::new();
         for (provider_id, provider) in &catalog.providers {
             if !provider.enabled {
@@ -299,11 +299,11 @@ impl RuntimeService {
         let requested = metadata.thinking_level.as_deref();
         let resolved = selection
             .as_ref()
-            .and_then(|s| catalog.resolve_with_thinking(s, requested).ok());
+            .and_then(|s| registry.resolve_config(s, requested).ok());
         let defaults = selection.as_ref().and_then(|s| catalog.resolve(s).ok());
         let thinking_levels = selection
             .as_ref()
-            .and_then(|selection| catalog.selectable_thinking_levels(selection).ok())
+            .and_then(|selection| registry.selectable_thinking_levels(selection).ok())
             .unwrap_or_default();
         let thinking = selection
             .as_ref()
@@ -432,8 +432,7 @@ impl RuntimeService {
                 // that could still produce a response. Publish before releasing Store.
                 // Catalog resolution here touches neither credentials nor the network.
                 let frozen = freeze_registry
-                    .catalog()
-                    .resolve_with_thinking(selection, metadata.thinking_level.as_deref())
+                    .resolve_config(selection, metadata.thinking_level.as_deref())
                     .ok();
                 let mut coord = runtime.lock();
                 let owner = coord
@@ -741,7 +740,7 @@ impl RuntimeService {
                         return Err(problem("unverified effects protect this history; verify effects before changing thinking"));
                     }
                     let selection = metadata.selection.as_ref().ok_or_else(|| problem("select a model before changing its thinking level"))?;
-                    let target = registry.catalog().resolve_with_thinking(selection, level.as_deref()).map_err(|error|
+                    let target = registry.resolve_config(selection, level.as_deref()).map_err(|error|
                         problem("session thinking level is not supported").with_data(json!({"code":error.code()})))?;
                     Some(target)
                 }
@@ -753,7 +752,7 @@ impl RuntimeService {
                     let level = if metadata.selection.as_ref() == Some(selection) {
                         metadata.thinking_level.as_deref()
                     } else { None };
-                    let target = registry.catalog().resolve_with_thinking(selection, level).map_err(|error| {
+                    let target = registry.resolve_config(selection, level).map_err(|error| {
                         problem("model selection is not supported").with_data(json!({"kind":error.kind(),"code":error.code()}))
                     })?;
                     Some(target)

@@ -1,14 +1,17 @@
 //! Immutable M1 catalog plus lazily constructed, per-selection clients.
 //! Saving configuration requires restart; selection and authorization belong to Core.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
 
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use super::capabilities::{PluginCapabilities, effective_plugin};
 use super::catalog::{ModelCapabilities, ProviderCatalog, ResolvedModel, valid_id};
+use super::chat::fail;
 use super::chat::{
     ChatClient, Profile, ProviderConfig, ProviderError, TransportConfig, endpoint_path,
 };
@@ -16,6 +19,7 @@ use super::credentials::{CredentialFingerprint, CredentialSource};
 use super::discovery::{self, DiscoverModelsParams, DiscoveryReport};
 use super::search::{DeepSeekSearch, SearchPolicyReview, SearchProvider};
 use crate::journal::ModelSelection;
+use crate::plugin_registry::PluginProviderDeclaration;
 use crate::wire::{CONFLICT, NOT_FOUND, NOT_READY, RpcError};
 
 #[derive(Clone)]
@@ -51,6 +55,9 @@ struct ClientCacheKey {
 
 pub struct ProviderRegistry {
     catalog: ProviderCatalog,
+    // Captured catalogs keep their credentials and endpoint, but a pending
+    // search must also observe a plugin disabled while awaiting approval.
+    plugins: OnceLock<Arc<RwLock<Vec<PluginCapabilities>>>>,
     clients: Mutex<BTreeMap<ClientCacheKey, Arc<ChatClient>>>,
     // One ENV resolver for credentials and transport; injection stays pure until resolution.
     key_lookup: KeyLookup,
@@ -71,9 +78,35 @@ impl fmt::Debug for ProviderRegistry {
 }
 
 impl ProviderRegistry {
+    pub(crate) fn set_provider_plugins(&self, declarations: &[PluginProviderDeclaration]) {
+        let capabilities = declarations.iter().filter_map(effective_plugin).collect();
+        let plugins = self.plugins.get_or_init(Default::default);
+        *plugins.write().unwrap_or_else(|error| error.into_inner()) = capabilities;
+    }
+
+    pub(crate) fn inherit_plugins(&self, previous: &Self) {
+        if let Some(plugins) = previous.plugins.get() {
+            let _ = self.plugins.set(Arc::clone(plugins));
+        }
+    }
+
+    // Standalone callers without a plugin registry keep legacy behavior.
+    fn plugins(&self) -> Option<RwLockReadGuard<'_, Vec<PluginCapabilities>>> {
+        self.plugins
+            .get()
+            .map(|plugins| plugins.read().unwrap_or_else(|error| error.into_inner()))
+    }
+
     pub(crate) fn search_provider(&self) -> Option<&str> {
+        let plugins = self.plugins();
         self.catalog.providers.iter().find_map(|(id, provider)| {
-            (provider.enabled && provider.web_search).then_some(id.as_str())
+            (provider.enabled
+                && provider.web_search
+                && plugins.as_ref().is_none_or(|rows| {
+                    rows.iter()
+                        .any(|row| row.profile == provider.profile && row.web_search)
+                }))
+            .then_some(id.as_str())
         })
     }
 
@@ -87,8 +120,12 @@ impl ProviderRegistry {
     }
 
     pub(crate) fn search_policy_review(&self) -> Option<SearchPolicyReview> {
-        let id = self.search_provider()?;
-        let provider = self.catalog.providers.get(id)?;
+        // Review describes the saved endpoint even when its plugin is disabled.
+        let (id, provider) = self
+            .catalog
+            .providers
+            .iter()
+            .find(|(_, p)| p.enabled && p.web_search)?;
         let config = provider.config(&super::catalog::ModelDefinition::default());
         SearchPolicyReview::new(id, &config, &provider.transport()).ok()
     }
@@ -102,7 +139,9 @@ impl ProviderRegistry {
             .catalog
             .providers
             .get(provider_id)
-            .filter(|p| p.enabled && p.web_search && p.profile == Profile::DeepSeek)
+            .filter(|p| {
+                p.profile == Profile::DeepSeek && self.search_provider() == Some(provider_id)
+            })
             .ok_or_else(|| RpcError::new(NOT_READY, "search provider unavailable"))?;
         self.cache_healthy()?;
         let credential = CredentialSource::select(
@@ -130,6 +169,7 @@ impl ProviderRegistry {
         catalog.validate().map_err(configuration_error)?;
         Ok(Self {
             catalog,
+            plugins: OnceLock::new(),
             clients: Mutex::new(BTreeMap::new()),
             key_lookup,
             legacy: false,
@@ -156,6 +196,7 @@ impl ProviderRegistry {
         }
         Self {
             catalog,
+            plugins: OnceLock::new(),
             clients: Mutex::new(clients),
             key_lookup: Arc::new(|_| None),
             legacy: true,
@@ -204,6 +245,97 @@ impl ProviderRegistry {
         self.catalog.default.clone()
     }
 
+    /// Recheck only newly enabled or edited capabilities. An unrelated edit
+    /// must still round-trip settings from a missing or downgraded plugin.
+    pub(crate) fn validate_plugin_changes(
+        &self,
+        previous: &ProviderCatalog,
+        declarations: &[PluginProviderDeclaration],
+    ) -> Result<(), RpcError> {
+        let plugins: Vec<_> = declarations.iter().filter_map(effective_plugin).collect();
+        let unavailable =
+            || configuration_error(fail("configuration", "provider_plugin_unavailable"));
+        for (id, provider) in &self.catalog.providers {
+            if !provider.enabled {
+                continue;
+            }
+            let old = previous
+                .providers
+                .get(id)
+                .filter(|old| old.enabled && old.profile == provider.profile);
+            if provider.web_search
+                && !old.is_some_and(|old| old.web_search)
+                && !plugins
+                    .iter()
+                    .any(|row| row.profile == provider.profile && row.web_search)
+            {
+                return Err(configuration_error(fail(
+                    "unsupported",
+                    "provider_plugin_web_search",
+                )));
+            }
+            let Some(plugin) = &provider.plugin else {
+                continue;
+            };
+            let old = old.filter(|old| old.plugin == provider.plugin);
+            let caps = plugins
+                .iter()
+                .find(|row| row.id == plugin && row.profile == provider.profile);
+            if caps.is_none() && old.is_none() {
+                return Err(unavailable());
+            }
+            for (key, model) in &provider.models {
+                if !model.enabled {
+                    continue;
+                }
+                let prior = old
+                    .and_then(|old| old.models.get(key))
+                    .filter(|old| old.enabled);
+                if prior.is_none() && caps.is_none() {
+                    return Err(unavailable());
+                }
+                if model.vision_enabled
+                    && !prior.is_some_and(|old| old.vision_enabled)
+                    && !caps.is_some_and(|row| row.image_input)
+                {
+                    return Err(configuration_error(fail(
+                        "unsupported",
+                        "chat_vision_configuration",
+                    )));
+                }
+                if model.thinking
+                    && model.thinking_levels.iter().any(|level| {
+                        let retained = prior.is_some_and(|old| {
+                            old.thinking
+                                && old.thinking_levels.contains(level)
+                                && old.thinking_level_map.get(level)
+                                    == model.thinking_level_map.get(level)
+                                && (model.default_thinking_level.as_ref() != Some(level)
+                                    || old.default_thinking_level == model.default_thinking_level)
+                        });
+                        !retained && !caps.is_some_and(|row| row.supports_level(model, level))
+                    })
+                {
+                    return Err(configuration_error(fail(
+                        "unsupported",
+                        "provider_plugin_thinking_level",
+                    )));
+                }
+            }
+        }
+        if self.catalog.default != previous.default
+            && let Some(selection) = &self.catalog.default
+        {
+            let mut resolved = self
+                .catalog
+                .resolve(selection)
+                .map_err(configuration_error)?;
+            self.apply_plugin_caps(&mut resolved, &plugins)
+                .map_err(configuration_error)?;
+        }
+        Ok(())
+    }
+
     /// Save-time guard: a persisted default must be immediately runnable.
     /// Loading a historical TOML catalog keeps the looser validation semantics,
     /// but an online save must never create a catalog whose default is disabled,
@@ -218,14 +350,67 @@ impl ProviderRegistry {
         Ok(())
     }
 
+    pub(crate) fn resolve_config(
+        &self,
+        selection: &ModelSelection,
+        level: Option<&str>,
+    ) -> Result<ResolvedModel, ProviderError> {
+        let mut resolved = self.catalog.resolve_with_thinking(selection, level)?;
+        if let Some(plugins) = self.plugins() {
+            self.apply_plugin_caps(&mut resolved, &plugins)?;
+        }
+        Ok(resolved)
+    }
+
+    fn apply_plugin_caps(
+        &self,
+        resolved: &mut ResolvedModel,
+        plugins: &[PluginCapabilities],
+    ) -> Result<(), ProviderError> {
+        if let Some(id) = &self.catalog.providers[&resolved.selection.provider_id].plugin {
+            let config = &resolved.config;
+            let caps = plugins
+                .iter()
+                .find(|row| row.id == id && row.profile == config.profile)
+                .ok_or_else(|| fail("configuration", "provider_plugin_unavailable"))?;
+            if config.vision_enabled && !caps.image_input {
+                return Err(fail("unsupported", "chat_vision_configuration"));
+            }
+            if !caps.supports_thinking(config.thinking, config.reasoning_effort.as_deref()) {
+                return Err(fail("unsupported", "provider_plugin_thinking_level"));
+            }
+            let model = &self.catalog.providers[&resolved.selection.provider_id].models
+                [&resolved.selection.model_id];
+            caps.project(model, &mut resolved.capabilities);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn selectable_thinking_levels(
+        &self,
+        selection: &ModelSelection,
+    ) -> Result<Vec<String>, ProviderError> {
+        let mut levels = self.catalog.selectable_thinking_levels(selection)?;
+        let provider = &self.catalog.providers[&selection.provider_id];
+        if let Some(id) = &provider.plugin
+            && let Some(plugins) = self.plugins()
+        {
+            let caps = plugins
+                .iter()
+                .find(|row| row.id == id && row.profile == provider.profile);
+            let model = &provider.models[&selection.model_id];
+            levels.retain(|level| caps.is_some_and(|caps| caps.supports_level(model, level)));
+        }
+        Ok(levels)
+    }
+
     pub(crate) fn resolve_with_thinking(
         &self,
         selection: &ModelSelection,
         level: Option<&str>,
     ) -> Result<ActiveModel, RpcError> {
         let resolved = self
-            .catalog
-            .resolve_with_thinking(selection, level)
+            .resolve_config(selection, level)
             .map_err(configuration_error)?;
         self.resolve_resolved(resolved)
     }
@@ -233,11 +418,7 @@ impl ProviderRegistry {
     pub fn resolve(&self, selection: &ModelSelection) -> Result<ActiveModel, RpcError> {
         // Validate existence, enabled state and activated capabilities before any
         // credential work. A cached client must never bypass the catalog policy.
-        let resolved = self
-            .catalog
-            .resolve(selection)
-            .map_err(configuration_error)?;
-        self.resolve_resolved(resolved)
+        self.resolve_with_thinking(selection, None)
     }
 
     fn resolve_resolved(&self, resolved: ResolvedModel) -> Result<ActiveModel, RpcError> {
@@ -324,8 +505,73 @@ impl ProviderRegistry {
     }
 
     /// Configuration metadata only; not a credential or connectivity check.
+    /// Only project enabled choices for live pickers. Settings and the
+    /// journal retain the original declarations, including unavailable ones.
+    pub(crate) fn available_catalog(&self) -> Cow<'_, ProviderCatalog> {
+        self.project_catalog(self.plugins().as_deref().map(Vec::as_slice))
+    }
+
+    pub(crate) fn describe_with_plugins(
+        &self,
+        declarations: Option<&[PluginProviderDeclaration]>,
+    ) -> Value {
+        let capabilities =
+            declarations.map(|list| list.iter().filter_map(effective_plugin).collect::<Vec<_>>());
+        self.project_catalog(capabilities.as_deref()).sanitized()
+    }
+
+    fn project_catalog(&self, plugins: Option<&[PluginCapabilities]>) -> Cow<'_, ProviderCatalog> {
+        let Some(plugins) = plugins else {
+            return Cow::Borrowed(&self.catalog);
+        };
+        if !self
+            .catalog
+            .providers
+            .values()
+            .any(|p| p.plugin.is_some() || p.web_search)
+        {
+            return Cow::Borrowed(&self.catalog);
+        }
+        let mut catalog = self.catalog.clone();
+        for provider in catalog.providers.values_mut() {
+            provider.web_search &= plugins
+                .iter()
+                .any(|p| p.profile == provider.profile && p.web_search);
+            let Some(plugin) = &provider.plugin else {
+                continue;
+            };
+            let Some(caps) = plugins
+                .iter()
+                .find(|p| p.id == plugin && p.profile == provider.profile)
+            else {
+                provider.enabled = false;
+                continue;
+            };
+            for model in provider.models.values_mut() {
+                let mut effective = model.capabilities();
+                caps.project(model, &mut effective);
+                // Creating a new session or a team member uses the default.
+                // An existing session can still switch to another valid level.
+                model.enabled &= effective.default_thinking_level == model.default_thinking_level
+                    && (!model.vision_enabled || effective.vision);
+                model.vision = effective.vision;
+                model.thinking = effective.thinking;
+                model.default_thinking_level = effective.default_thinking_level;
+                model.thinking_levels = effective.thinking_levels;
+                model
+                    .thinking_level_map
+                    .retain(|level, _| model.thinking_levels.contains(level));
+            }
+        }
+        catalog.default = catalog.default.filter(|s| {
+            let provider = &catalog.providers[&s.provider_id];
+            provider.enabled && provider.models[&s.model_id].enabled
+        });
+        Cow::Owned(catalog)
+    }
+
     pub fn describe(&self) -> Value {
-        self.catalog.sanitized()
+        self.available_catalog().sanitized()
     }
 
     /// Identity candidates for migration, not an authorization decision. Keys,

@@ -142,9 +142,12 @@ pub(super) async fn call(
     let provider = match registry.resolve_search(provider_id) {
         Ok(client) => client,
         Err(_) => {
-            return runtime
-                .tool_rejection(session, slot, "search_credentials_unavailable", false)
-                .await;
+            let reason = if registry.search_provider() == Some(provider_id) {
+                "search_credentials_unavailable"
+            } else {
+                "search_not_configured"
+            };
+            return runtime.tool_rejection(session, slot, reason, false).await;
         }
     };
     runtime.append(session,"tool.started",json!({"run_id":run,"step_id":step.id,"call_id":slot.call_id,

@@ -523,8 +523,12 @@ impl Core {
         registry: Arc<crate::plugin_registry::PluginRegistry>,
     ) -> Result<(), RpcError> {
         self.plugin_registry
-            .set(registry)
-            .map_err(|_| RpcError::new(wire::CONFLICT, "plugin registry is already configured"))
+            .set(Arc::clone(&registry))
+            .map_err(|_| RpcError::new(wire::CONFLICT, "plugin registry is already configured"))?;
+        if let Some(runtime) = self.runtime.get() {
+            runtime.configure_plugin_registry(registry);
+        }
+        Ok(())
     }
 
     pub fn configure_plugin_supervisor(
@@ -598,17 +602,23 @@ impl Core {
         params: Value,
     ) -> Result<Value, RpcError> {
         let snapshot = self.plugin_runtime_snapshot();
-        if let Some(supervisor) = self.plugin_supervisor.get() {
-            return supervisor.dispatch_rpc(method, params, snapshot).await;
+        let result = if let Some(supervisor) = self.plugin_supervisor.get() {
+            supervisor.dispatch_rpc(method, params, snapshot).await?
+        } else {
+            let registry =
+                self.plugin_registry.get().cloned().ok_or_else(|| {
+                    RpcError::new(wire::NOT_READY, "plugin registry is unavailable")
+                })?;
+            tokio::task::spawn_blocking(move || registry.dispatch_rpc(method, params, &snapshot))
+                .await
+                .map_err(|_| RpcError::new(wire::STORAGE_ERROR, "plugin registry task failed"))??
+        };
+        if crate::plugin_registry::manifest_change(method).is_some()
+            && let Some(runtime) = self.runtime.get()
+        {
+            runtime.refresh_provider_plugins();
         }
-        let registry = self
-            .plugin_registry
-            .get()
-            .cloned()
-            .ok_or_else(|| RpcError::new(wire::NOT_READY, "plugin registry is unavailable"))?;
-        tokio::task::spawn_blocking(move || registry.dispatch_rpc(method, params, &snapshot))
-            .await
-            .map_err(|_| RpcError::new(wire::STORAGE_ERROR, "plugin registry task failed"))?
+        Ok(result)
     }
 
     /// Called only after the owned Host validates a real plugin.ready handshake.
@@ -812,6 +822,9 @@ impl Core {
         self.install_jobs_into(&runtime, tools.clone());
         runtime.install_history_access(self.history_access.clone());
         runtime.install_team_member_runs(self.team_runs.clone());
+        if let Some(registry) = self.plugin_registry.get() {
+            runtime.configure_plugin_registry(Arc::clone(registry));
+        }
         runtime.recover().await?;
         if let Some(sup) = self.plugin_supervisor.get() {
             runtime.configure_plugin_supervisor(Arc::clone(sup));
@@ -918,6 +931,9 @@ impl Core {
         self.install_jobs_into(&runtime, tools.clone());
         runtime.install_history_access(self.history_access.clone());
         runtime.install_team_member_runs(self.team_runs.clone());
+        if let Some(registry) = self.plugin_registry.get() {
+            runtime.configure_plugin_registry(Arc::clone(registry));
+        }
         runtime.recover().await?;
         if let Some(sup) = self.plugin_supervisor.get() {
             runtime.configure_plugin_supervisor(Arc::clone(sup));
@@ -1141,6 +1157,17 @@ impl Core {
             runtime.prompt_settings(),
             false,
         ))
+    }
+
+    /// Local workers consume the host registry without exposing plugin management RPCs.
+    pub fn configure_worker_provider_plugins(
+        &self,
+        data_dir: std::path::PathBuf,
+    ) -> Result<(), RpcError> {
+        self.runtime()?.configure_plugin_registry(Arc::new(
+            crate::plugin_registry::PluginRegistry::new(data_dir),
+        ));
+        Ok(())
     }
 
     /// Hot-reload provider settings from the host-owned settings directory on a running worker.
@@ -2913,14 +2940,7 @@ impl Core {
             }
             "provider.settings.get" => {
                 object::<Empty>(params)?;
-                let enabled_plugins = self
-                    .plugin_registry
-                    .get()
-                    .map(|reg| reg.enabled_provider_plugin_ids())
-                    .unwrap_or_default();
-                self.runtime()?
-                    .provider_settings_get_with_plugins(&enabled_plugins)
-                    .await
+                self.runtime()?.provider_settings_get().await
             }
             "provider.settings.save" => {
                 let args: SaveProviderSettings = object(params)?;

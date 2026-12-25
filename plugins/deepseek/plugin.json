@@ -27,7 +27,10 @@
         "id": "deepseek",
         "protocol": "deep_seek",
         "default_base_url": "https://api.deepseek.com",
-        "supports_web_search": true
+        "thinking_levels": ["none", "low", "high", "max"],
+        "supports_image_input": false,
+        "supports_web_search": true,
+        "supports_web_extract": false
       }
     ]
   }

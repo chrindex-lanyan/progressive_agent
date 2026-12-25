@@ -109,6 +109,18 @@ async fn resume_stopped_tool_step(plugin_on_resume: bool) {
     );
     let requests = f.mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
+    // The provider must receive exactly the projection frozen for replay,
+    // including after reopening the session with a different transport.
+    let mut snapshots = history
+        .iter()
+        .filter(|event| event.kind == "request.snapshot" && event.payload["purpose"] == "main");
+    for request in requests.iter() {
+        assert_eq!(
+            snapshots.next().unwrap().payload["request_sha256"],
+            digest(&encode(request).unwrap())
+        );
+    }
+    assert!(snapshots.next().is_none());
     let next = &requests[1];
     assert_eq!(next["model"], "deepseek-flash");
     assert_eq!(next["thinking"]["type"], "enabled");

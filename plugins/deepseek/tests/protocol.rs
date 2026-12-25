@@ -523,6 +523,60 @@ async fn semantic_inference_projects_the_request_and_emits_ordered_events() {
 }
 
 #[tokio::test]
+async fn semantic_inference_keeps_reasoning_and_never_resets_history_implicitly() {
+    let server = start_mock_server(|_| {
+        (
+            StatusCode::OK,
+            vec![],
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_vec(),
+        )
+    })
+    .await;
+    let mut params = json!({
+        "endpoint":server.url, "api_key":SECRET,
+        "request":{
+            "model":"deepseek-test", "max_output_tokens":2048,
+            "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
+            "messages":[
+                {"role":"user","content":"first"},
+                {"role":"assistant","content":"answer"},
+                {"role":"user","content":"next"},
+                {"role":"assistant","content":null,"reasoning_content":" \noriginal\t ",
+                    "tool_calls":[{"id":"t1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"t1","content":"result"}
+            ]
+        }
+    });
+    let (code, frames, stdout, _) = infer(json!([1]), params.clone()).await;
+    assert_eq!(code, 1);
+    assert_eq!(
+        frames.last().unwrap()["error"]["data"]["code"],
+        "incompatible_history_missing_reasoning"
+    );
+    assert!(!stdout.contains("original"));
+    assert!(server.requests.lock().unwrap().is_empty());
+
+    params["request"]["thinking"] = json!(false);
+    assert_eq!(infer(json!([1]), params.clone()).await.0, 0);
+    params["request"]["thinking"] = Value::Null;
+    params["request"]["messages"][1]["reasoning_content"] = json!("");
+    assert_eq!(infer(json!([1]), params.clone()).await.0, 0);
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let disabled = &requests[0].1;
+    assert_eq!(disabled["thinking"]["type"], "disabled");
+    assert!(disabled["messages"][1].get("reasoning_content").is_none());
+    assert_eq!(
+        disabled["messages"][3]["reasoning_content"],
+        " \noriginal\t "
+    );
+    let reset = &requests[1].1;
+    assert!(reset.get("thinking").is_none());
+    assert_eq!(reset["messages"], params["request"]["messages"]);
+}
+
+#[tokio::test]
 async fn semantic_inference_rejects_truncation_and_redacts_stream_errors() {
     for (payload, expected) in [
         (

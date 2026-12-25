@@ -33,7 +33,16 @@ async fn fixture(sse: String, keep_open: bool) -> (ChatClient, Value, tokio::tas
             &[json!({"type":"function","function":{"name":"read","parameters":{"type":"object"}}})],
         )
         .unwrap();
-    let expected = request.clone();
+    let server = serve_expected(listener, request.clone(), sse, keep_open);
+    (client, request, server)
+}
+
+fn serve_expected(
+    listener: tokio::net::TcpListener,
+    expected: Value,
+    sse: String,
+    keep_open: bool,
+) -> tokio::task::JoinHandle<()> {
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move |Json(actual): Json<Value>| async move {
@@ -47,8 +56,76 @@ async fn fixture(sse: String, keep_open: bool) -> (ChatClient, Value, tokio::tas
             ([("content-type", "text/event-stream")], body)
         }),
     );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (client, request, server)
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() })
+}
+
+#[tokio::test]
+async fn mixed_history_only_fills_missing_reasoning_when_required() {
+    // A plain reply from a previous model precedes a DeepSeek tool call.
+    let history = [
+        json!({"role":"user","content":"Start"}),
+        json!({"role":"assistant","content":"Ready"}),
+        json!({"role":"user","content":"Read A"}),
+        json!({"role":"assistant","content":null,"reasoning_content":" \nkeep 原文\t ",
+            "tool_calls":[{"id":"a","type":"function","function":{"name":"read","arguments":"{}"}}]}),
+        json!({"role":"tool","tool_call_id":"a","content":"Note A"}),
+    ];
+    let tools =
+        [json!({"type":"function","function":{"name":"read","parameters":{"type":"object"}}})];
+    let reply = json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]});
+    for (thinking, effort, reset) in [
+        (None, None, true),
+        (Some(false), None, false),
+        (None, Some("none"), false),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = ProviderConfig {
+            profile: Profile::DeepSeek,
+            base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+            model: "deepseek-test".into(),
+            max_output_tokens: 4096,
+            thinking,
+            reasoning_effort: effort.map(str::to_owned),
+            ..Default::default()
+        };
+        let client = ChatClient::new(config.clone(), "fixture-key".into()).unwrap();
+        let preset = client.clone().use_deepseek_plugin(true).unwrap();
+        // Pin the HTTP shape independently of both projection paths.
+        let mut expected = json!({"model":"deepseek-test","messages":history,"max_tokens":4096,
+            "stream":true,"n":1,"stream_options":{"include_usage":true},"tools":tools,"tool_choice":"auto"});
+        if reset {
+            // Sending an uncorrected body cannot silently trigger a reset.
+            let error = preset
+                .complete_with_admission(
+                    expected.clone(),
+                    CancellationToken::new(),
+                    None,
+                    Some(&|| panic!("incompatible history reached admission")),
+                )
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.code(), "incompatible_history_missing_reasoning");
+            expected["messages"][1]["reasoning_content"] = json!("");
+        }
+        if thinking == Some(false) {
+            expected["thinking"] = json!({"type":"disabled"});
+        }
+        if let Some(effort) = effort {
+            expected["reasoning_effort"] = json!(effort);
+        }
+        let body = build_request_with_fallback(&config, &history, &tools, reset).unwrap();
+        assert_eq!(body, expected);
+        let sse = format!("data: {reply}\n\ndata: [DONE]\n\n");
+        let server = serve_expected(listener, expected, sse, false);
+        for route in [client, preset] {
+            route
+                .complete(body.clone(), CancellationToken::new(), None)
+                .await
+                .unwrap();
+        }
+        server.abort();
+    }
 }
 
 #[tokio::test]

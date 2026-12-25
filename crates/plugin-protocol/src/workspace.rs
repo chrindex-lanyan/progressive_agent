@@ -43,6 +43,37 @@ pub struct BrowserBridge {
     pub ticket: uuid::Uuid,
 }
 
+/// A nonzero status byte ends the handshake without forwarding any HTTP
+/// data. Older listeners close the stream instead of returning a reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BrowserBridgeFailure {
+    Denied = 1,
+    Unreachable = 2,
+    Disconnected = 3,
+    Unavailable = 4,
+}
+
+impl BrowserBridgeFailure {
+    pub fn from_status(status: u8) -> Self {
+        match status {
+            1 => Self::Denied,
+            2 => Self::Unreachable,
+            3 => Self::Disconnected,
+            _ => Self::Unavailable,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Denied => "browser_forward_denied",
+            Self::Unreachable => "browser_remote_unreachable",
+            Self::Disconnected => "browser_ssh_disconnected",
+            Self::Unavailable => "browser_forward_unavailable",
+        }
+    }
+}
+
 pub const HELPER_METHOD_HANDSHAKE: &str = "helper.handshake";
 pub const HELPER_METHOD_PING: &str = "helper.ping";
 

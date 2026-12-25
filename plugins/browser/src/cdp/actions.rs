@@ -146,19 +146,15 @@ impl Tab {
             forward.begin_navigation();
         }
         let result = self.call("Page.navigate", json!({"url":url})).await?;
-        if result.get("errorText").is_some()
-            && !self.redirected
-            && self
-                .instance
-                .forward
-                .as_ref()
-                .is_some_and(|f| f.refused_before_send())
-        {
-            return Err("browser_forward_unavailable");
-        }
         // A redirect may already have reached another handler.
-        if !self.redirected && result["errorText"] == "net::ERR_CONNECTION_REFUSED" {
-            return Err("browser_connection_refused");
+        if !self.redirected && result.get("errorText").is_some() {
+            if let Some(forward) = &self.instance.forward {
+                if let Some(reason) = forward.failure_before_send() {
+                    return Err(reason);
+                }
+            } else if result["errorText"] == "net::ERR_CONNECTION_REFUSED" {
+                return Err("browser_connection_refused");
+            }
         }
         if result.get("errorText").is_some() || result["isDownload"] == true {
             return Err("browser_navigation_failed");

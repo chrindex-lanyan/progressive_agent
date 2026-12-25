@@ -17,6 +17,16 @@ fn loopback_navigation(args: &Value) -> bool {
 }
 
 impl RuntimeService {
+    fn browser_connection_error(&self, args: &Value) -> Option<&'static str> {
+        if !loopback_navigation(args) {
+            return None;
+        }
+        self.backend.remote_unavailability().map(|code| match code {
+            "remote_disconnected" => "browser_ssh_disconnected",
+            other => other,
+        })
+    }
+
     // Resolve only after approval. The original origin remains the grant key,
     // and the private route never enters the model's arguments or journal.
     pub(crate) async fn browser_route(
@@ -26,11 +36,16 @@ impl RuntimeService {
         if self.backend.location().local_root().is_some() || !loopback_navigation(args) {
             return Ok(None);
         }
-        self.backend
-            .browser_bridge()
-            .await
-            .map(Some)
-            .map_err(|_| RpcError::new(crate::wire::NOT_READY, "browser_forward_unavailable"))
+        if let Some(code) = self.browser_connection_error(args) {
+            return Err(RpcError::new(crate::wire::NOT_READY, code));
+        }
+        self.backend.browser_bridge().await.map(Some).map_err(|_| {
+            // A failed bridge RPC may itself be the first sign of a lost session.
+            let code = self
+                .browser_connection_error(args)
+                .unwrap_or("browser_forward_unavailable");
+            RpcError::new(crate::wire::NOT_READY, code)
+        })
     }
 }
 
@@ -122,6 +137,12 @@ fn failure_effect(read_only: bool, browser: bool, message: &str) -> &'static str
                     | "browser_unavailable"
                     | "browser_launch_failed"
                     | "browser_forward_unavailable"
+                    | "browser_forward_denied"
+                    | "browser_remote_unreachable"
+                    | "browser_ssh_disconnected"
+                    | "remote_connecting"
+                    | "remote_helper_missing"
+                    | "remote_helper_version_mismatch"
                     | "browser_connection_refused"
             ))
     {
@@ -234,6 +255,9 @@ pub(super) async fn call(
                 .await;
         };
         plan["origin_grant"] = json!(origin);
+        if let Some(code) = runtime.browser_connection_error(&args) {
+            return runtime.tool_rejection(session, slot, code, false).await;
+        }
     }
     runtime
         .append(
@@ -352,26 +376,54 @@ pub(super) async fn call(
             result,
             artifacts,
         },
-        Err(error) => ToolOutcome {
-            status: "failed".into(),
-            effect: failure_effect(read_only, browser, &error.message).into(),
-            result: json!({
+        Err(error) => {
+            let mut result = json!({
                 "code": "plugin_tool_failed",
                 "rpc_code": error.code,
                 "message": error.message,
                 "plugin_id": meta.plugin_id,
                 "tool": meta.tool_name,
-            }),
-            artifacts: Vec::new(),
-        },
+            });
+            if browser && let Some(hint) = browser_recovery_hint(&error.message) {
+                result["hint"] = json!(hint);
+            }
+            ToolOutcome {
+                status: "failed".into(),
+                effect: failure_effect(read_only, browser, &error.message).into(),
+                result,
+                artifacts: Vec::new(),
+            }
+        }
     };
     let failed = outcome.status == "failed";
     runtime.settle(session, slot, outcome, failed, false).await
 }
 
+fn browser_recovery_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "browser_remote_unreachable" => Some(
+            "Check the service and port on the SSH host. A sandboxed server with private loopback cannot be previewed. For a new preview job use job_start with top-level escalate=\"network\" and justification for one-time approval. Check existing jobs first.",
+        ),
+        "browser_forward_denied" => Some(
+            "The SSH server denied forwarding. Ask the user to check SSH forwarding permissions. Do not restart the service or retry unchanged.",
+        ),
+        _ => crate::workspace_backend::remote_recovery_hint(code),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_recovery_separates_service_network_and_ssh_errors() {
+        let service = browser_recovery_hint("browser_remote_unreachable").unwrap();
+        assert!(service.contains("job_start") && service.contains("escalate=\"network\""));
+        let denied = browser_recovery_hint("browser_forward_denied").unwrap();
+        assert!(denied.contains("forwarding") && !denied.contains("escalate"));
+        let offline = browser_recovery_hint("browser_ssh_disconnected").unwrap();
+        assert!(offline.contains("reconnect") && !offline.contains("escalate"));
+    }
 
     #[test]
     fn only_explicit_browser_loopback_navigation_needs_an_ssh_route() {
@@ -411,6 +463,12 @@ mod tests {
             "browser_busy",
             "browser_connection_refused",
             "browser_forward_unavailable",
+            "browser_forward_denied",
+            "browser_remote_unreachable",
+            "browser_ssh_disconnected",
+            "remote_connecting",
+            "remote_helper_missing",
+            "remote_helper_version_mismatch",
         ] {
             assert_eq!(failure_effect(false, true, message), "none");
             assert_eq!(failure_effect(false, false, message), "unknown");

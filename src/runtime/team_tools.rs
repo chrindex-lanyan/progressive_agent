@@ -739,12 +739,15 @@ impl Engine {
         code: &str,
         format_error: bool,
     ) -> Result<Value, RpcError> {
-        let normalized = json!({
+        let mut normalized = json!({
             "status":"failed",
             "effect":"none",
             "result":{"code":code,"format_error":format_error,"not_executed":true},
             "artifacts":[],
         });
+        if let Some(hint) = crate::workspace_backend::remote_recovery_hint(code) {
+            normalized["result"]["hint"] = json!(hint);
+        }
         self.record_result(step_index, slot, &normalized, "none", format_error, true)
             .await?;
         Ok(normalized)

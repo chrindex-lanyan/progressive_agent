@@ -1337,12 +1337,13 @@ fn rpc_error_effect(err: &RpcError, default_effect: &str) -> String {
 fn outcome_from_rpc_error(err: RpcError, default_effect: &str) -> ToolOutcome {
     let code = rpc_error_code(&err);
     let effect = rpc_error_effect(&err, default_effect);
+    let message = super::remote_recovery_hint(&code).unwrap_or(&err.message);
     ToolOutcome {
         status: "failed".into(),
         effect,
         result: json!({
             "code": code,
-            "message": err.message,
+            "message": message,
             "format_error": false,
         }),
         artifacts: Vec::new(),

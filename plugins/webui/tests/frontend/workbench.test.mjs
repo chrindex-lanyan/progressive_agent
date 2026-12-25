@@ -934,11 +934,14 @@ test('workspace status dots reflect connected, connecting and disconnected state
   assert.equal(dotOf(branchB).dataset.conn, 'disconnected');
   const reconnectBtn = descendants(branchB).find(n => 'workspaceReconnect' in n.dataset);
   assert.ok(reconnectBtn && !reconnectBtn.hidden);
+  const notice = descendants(branchB).find(n => n.className === 'workbench-branch-note');
+  assert.match(notice.textContent, /重新连接/);
   reconnectBtn.onclick();
   await settle();
   assert.deepEqual(reconnectCalls, [B]);
   assert.equal(dotOf(branchB).dataset.conn, 'connected');
   assert.equal(reconnectBtn.hidden, true);
+  assert.doesNotMatch(notice.textContent, /重新连接/);
 });
 
 test('hanging remote workspace open never freezes sidebar controls or blocks switching to another workspace', async () => {

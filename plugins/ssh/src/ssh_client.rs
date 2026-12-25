@@ -19,7 +19,7 @@ use std::{
 
 use pa_plugin_protocol::{
     MAX_FRAME_BYTES, NOT_READY, RpcError, request as rpc_request,
-    workspace::{HELPER_METHOD_PING, HostKeyInfo, SshAuthRef, SshTarget},
+    workspace::{BrowserBridgeFailure, HELPER_METHOD_PING, HostKeyInfo, SshAuthRef, SshTarget},
 };
 use russh::{
     ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect,
@@ -554,6 +554,21 @@ impl Drop for BrowserListener {
     }
 }
 
+fn bridge_failure(error: russh::Error) -> BrowserBridgeFailure {
+    use russh::{ChannelOpenFailure, Error};
+    match error {
+        Error::ChannelOpenFailure(ChannelOpenFailure::AdministrativelyProhibited) => {
+            BrowserBridgeFailure::Denied
+        }
+        Error::ChannelOpenFailure(ChannelOpenFailure::ConnectFailed) => {
+            BrowserBridgeFailure::Unreachable
+        }
+        // russh lost the channel-confirmation sender or the session receiver.
+        Error::Disconnect | Error::SendError => BrowserBridgeFailure::Disconnected,
+        _ => BrowserBridgeFailure::Unavailable,
+    }
+}
+
 impl BrowserListener {
     async fn start(connection: Arc<SshConnection>) -> Result<Self, RpcError> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
@@ -583,19 +598,27 @@ impl BrowserListener {
                             _ => return None,
                         };
                         let port = socket.read_u16().await.ok()?;
-                        connection
-                            .handle
-                            .channel_open_direct_tcpip(
-                                host,
-                                u32::from(port),
-                                "127.0.0.1",
-                                u32::from(peer.port()),
-                            )
-                            .await
-                            .ok()
+                        Some(
+                            connection
+                                .handle
+                                .channel_open_direct_tcpip(
+                                    host,
+                                    u32::from(port),
+                                    "127.0.0.1",
+                                    u32::from(peer.port()),
+                                )
+                                .await,
+                        )
                     };
-                    let Ok(Some(channel)) = timeout(Duration::from_secs(6), connect).await else {
+                    let Ok(Some(result)) = timeout(Duration::from_secs(6), connect).await else {
                         return;
+                    };
+                    let channel = match result {
+                        Ok(channel) => channel,
+                        Err(error) => {
+                            let _ = socket.write_u8(bridge_failure(error) as u8).await;
+                            return;
+                        }
                     };
                     if socket.write_u8(0).await.is_ok() {
                         let _ = copy_bidirectional(&mut socket, &mut channel.into_stream()).await;
@@ -891,6 +914,35 @@ pub fn shell_quote(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_reports_only_confirmed_ssh_failure_reasons() {
+        use russh::{ChannelOpenFailure, Error};
+        for (error, expected) in [
+            (
+                Error::ChannelOpenFailure(ChannelOpenFailure::AdministrativelyProhibited),
+                "browser_forward_denied",
+            ),
+            (
+                Error::ChannelOpenFailure(ChannelOpenFailure::ConnectFailed),
+                "browser_remote_unreachable",
+            ),
+            (
+                Error::ChannelOpenFailure(ChannelOpenFailure::ResourceShortage),
+                "browser_forward_unavailable",
+            ),
+            (
+                Error::ChannelOpenFailure(ChannelOpenFailure::UnknownChannelType),
+                "browser_forward_unavailable",
+            ),
+            (Error::Disconnect, "browser_ssh_disconnected"),
+            (Error::SendError, "browser_ssh_disconnected"),
+        ] {
+            let status = bridge_failure(error) as u8;
+            assert_ne!(status, 0);
+            assert_eq!(BrowserBridgeFailure::from_status(status).code(), expected);
+        }
+    }
 
     #[test]
     fn shell_quote_escapes_single_quotes_and_metacharacters() {

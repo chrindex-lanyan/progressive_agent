@@ -1,4 +1,4 @@
-import {UNKNOWN_WORKSPACE} from './workspace-copy.mjs';
+import {UNKNOWN_WORKSPACE, remoteConnectionErrors} from './workspace-copy.mjs';
 import {hasHostCapabilities} from './state.mjs';
 
 export function callGlobalOrScopedRpc(state, rpc, method, params = {}, timeout, domainMethods = [method]) {
@@ -47,6 +47,7 @@ export function isTransientBannerText(text){
 // Stable Core/user-facing codes. The raw body is kept on RpcError.data for
 // diagnostics, but users only see a Chinese action (WDA-004/WEBUI-B-05).
 const CODE_MESSAGES=new Map([
+  ...remoteConnectionErrors,
   ['network_unreachable',NETWORK_UNREACHABLE],
   ['network_error',NETWORK_UNREACHABLE],
   ['timeout',TIMEOUT_TEXT],

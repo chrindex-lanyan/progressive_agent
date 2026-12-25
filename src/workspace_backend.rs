@@ -73,6 +73,21 @@ fn normalize_remote_root_key(root: &str) -> &str {
     if trimmed.is_empty() { "/" } else { trimmed }
 }
 
+pub(crate) fn remote_recovery_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "remote_connecting" => {
+            Some("SSH is connecting. Wait for the workspace to be ready before retrying.")
+        }
+        "remote_helper_missing" | "remote_helper_version_mismatch" => Some(
+            "Ask the user to install or update pa-helper from the workspace list, then reconnect. Do not retry until it is ready.",
+        ),
+        "remote_disconnected" | "remote_session_not_open" | "browser_ssh_disconnected" => Some(
+            "Ask the user to reconnect SSH from the workspace list before retrying. Check whether previously started services are still running.",
+        ),
+        _ => None,
+    }
+}
+
 fn is_remote_disconnect_error(err: &RpcError) -> bool {
     if err.code != crate::wire::NOT_READY {
         return false;
@@ -433,6 +448,22 @@ pub trait WorkspaceBackend: Send + Sync {
     fn remote_diagnostic(&self) -> Option<(RemoteWorkspaceState, Option<String>)> {
         None
     }
+    fn remote_unavailability(&self) -> Option<&'static str> {
+        if self.location().is_local() {
+            return None;
+        }
+        match self.connection_state() {
+            "connecting" => Some("remote_connecting"),
+            "disconnected" => Some(match self.remote_diagnostic().map(|(state, _)| state) {
+                Some(RemoteWorkspaceState::HelperMissing) => "remote_helper_missing",
+                Some(RemoteWorkspaceState::HelperVersionMismatch) => {
+                    "remote_helper_version_mismatch"
+                }
+                _ => "remote_disconnected",
+            }),
+            _ => None,
+        }
+    }
     fn refresh_connection_state<'a>(
         &'a self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = &'static str> + Send + 'a>> {
@@ -745,7 +776,7 @@ impl PluginWorkspaceBackend {
         }
     }
 
-    fn disconnect_if_epoch_matches(&self, expected_epoch: u64) -> bool {
+    fn disconnect_if_epoch_matches(&self, expected_epoch: u64, reason: &str) -> bool {
         let mut guard = self
             .connection_state
             .write()
@@ -761,6 +792,7 @@ impl PluginWorkspaceBackend {
             .capabilities
             .clear();
         *guard = RemoteConnectionState::Disconnected;
+        log::warn!("SSH workspace disconnected during {reason}");
         self.connection_epoch.fetch_add(1, Ordering::AcqRel);
         true
     }
@@ -894,7 +926,7 @@ impl PluginWorkspaceBackend {
         if let Err(err) = &result
             && is_remote_disconnect_error(err)
         {
-            self.disconnect_if_epoch_matches(epoch);
+            self.disconnect_if_epoch_matches(epoch, method);
         }
         result
     }
@@ -922,12 +954,22 @@ impl PluginWorkspaceBackend {
         }
     }
 
+    fn ensure_remote_ready(&self) -> Result<(), RpcError> {
+        if let Some(code) = self.remote_unavailability() {
+            return Err(
+                RpcError::new(crate::wire::NOT_READY, code).with_data(json!({ "code": code }))
+            );
+        }
+        Ok(())
+    }
+
     pub async fn workspace_file_op_async(
         &self,
         op: WorkspaceFileOp,
         workspace_writable: bool,
         params: Value,
     ) -> Result<Value, RpcError> {
+        self.ensure_remote_ready()?;
         if !self.handshake_snapshot().has_capability("fs") {
             return Err(RpcError::new(
                 crate::wire::NOT_READY,
@@ -1342,12 +1384,15 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
                                 })
                             });
                     if !active {
-                        self.disconnect_if_epoch_matches(epoch);
+                        self.disconnect_if_epoch_matches(
+                            epoch,
+                            "ssh.status (helper missing from session list)",
+                        );
                     }
                     self.current_connection_state().as_str()
                 }
                 Err(err) if is_remote_disconnect_error(&err) => {
-                    self.disconnect_if_epoch_matches(epoch);
+                    self.disconnect_if_epoch_matches(epoch, "ssh.status (transport disconnected)");
                     self.current_connection_state().as_str()
                 }
                 Err(_) => self.current_connection_state().as_str(),
@@ -1398,6 +1443,7 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
         op: WorkspaceTerminalOp,
         params: Value,
     ) -> Result<Value, RpcError> {
+        self.ensure_remote_ready()?;
         if !self.handshake_snapshot().has_capability("shell") {
             return Err(RpcError::new(
                 crate::wire::NOT_READY,
@@ -1413,6 +1459,7 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
     }
 
     fn workspace_job_cancel(&self, job_id: &str) -> Result<Value, RpcError> {
+        self.ensure_remote_ready()?;
         if !self.handshake_snapshot().has_capability("job") {
             return Err(RpcError::new(
                 crate::wire::NOT_READY,
@@ -1469,6 +1516,7 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
             {
                 self.set_remote_diagnostic(None);
                 self.apply_ssh_open_outcome(None);
+                log::info!("SSH workspace closed by explicit request");
             }
             Ok::<Value, RpcError>(val)
         })??;
@@ -1565,14 +1613,21 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
         mode: crate::permission::PermissionMode,
     ) -> Option<Result<RemoteToolPlan, ToolError>> {
         let hs = self.handshake_snapshot();
-        Some(remote_tools::prepare_remote_tool(
-            &hs,
-            &self.location,
-            call_id,
-            name,
-            arguments,
-            mode,
-        ))
+        Some(
+            remote_tools::prepare_remote_tool(&hs, &self.location, call_id, name, arguments, mode)
+                .map_err(|error| {
+                    // A disconnected helper clears its capabilities. Preserve actual
+                    // capability errors and tools that need no helper (e.g. system time).
+                    if matches!(
+                        error.code,
+                        "remote_helper_unavailable" | "remote_exec_unavailable"
+                    ) && let Some(code) = self.remote_unavailability()
+                    {
+                        return ToolError::new(code, false);
+                    }
+                    error
+                }),
+        )
     }
 
     fn execute_remote_tool<'a>(
@@ -2253,6 +2308,26 @@ for raw in sys.stdin:
             supervisor,
         );
         assert_eq!(backend.remote_diagnostic(), None);
+        let prepare = |name| {
+            backend
+                .prepare_remote_tool(
+                    uuid::Uuid::new_v4(),
+                    name,
+                    json!({}),
+                    crate::permission::PermissionMode::WorkspaceWrite,
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            prepare("file.list").err().unwrap().code,
+            "remote_disconnected"
+        );
+        assert!(prepare(crate::tools::SYSTEM_TIME_TOOL).is_ok());
+        backend.set_connection_state(RemoteConnectionState::Connecting);
+        assert_eq!(
+            prepare("file.list").err().unwrap().code,
+            "remote_connecting"
+        );
 
         backend.set_remote_diagnostic(Some((
             RemoteWorkspaceState::HelperVersionMismatch,
@@ -2260,6 +2335,10 @@ for raw in sys.stdin:
         )));
         backend.apply_ssh_open_outcome(None);
         assert_eq!(backend.connection_state(), "disconnected");
+        assert_eq!(
+            prepare("file.list").err().unwrap().code,
+            "remote_helper_version_mismatch"
+        );
         assert_eq!(
             backend.remote_diagnostic(),
             Some((
@@ -2270,6 +2349,8 @@ for raw in sys.stdin:
 
         backend.apply_ssh_open_outcome(Some(vec!["fs".into()]));
         assert_eq!(backend.connection_state(), "connected");
+        assert!(prepare("file.list").is_ok());
+        assert_eq!(backend.remote_unavailability(), None);
         assert_eq!(backend.remote_diagnostic(), None);
     }
 }

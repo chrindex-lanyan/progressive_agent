@@ -189,6 +189,7 @@ struct Script {
     env: BTreeMap<String, String>,
     risk_reasons: Vec<String>,
     sandbox_scope: Option<workspace_sandbox::Scope>,
+    root_rejection: Option<&'static str>,
     allow_network: bool,
 }
 
@@ -494,6 +495,7 @@ fn plan_binding(plan: &Plan) -> Value {
                         "allow_network":s.allow_network,
                         "execution_boundary":s.execution_boundary()});
                     if s.sandbox_scope.is_some_and(Scope::directory_only) { binding["working_directory_only"] = json!(true); }
+                    if let Some(code) = s.root_rejection { binding["workspace_root_rejection"] = json!(code); }
                     binding
                 }).collect::<Vec<_>>()}),
         Plan::GetSystemTime | Plan::Help { .. } => json!({}),

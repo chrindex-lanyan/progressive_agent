@@ -10,17 +10,23 @@ pub(super) use linux::{
 pub(super) const BASH_GIT_METADATA_UNSUPPORTED: &str =
     "workspace_sandbox_bash_git_metadata_unsupported";
 
+pub(super) const CWD_ONLY_HINT: &str = concat!(
+    "Only the requested cwd is mounted at /workspace. The project root and its .git are absent. ",
+    "For a requested repository operation that needs the root, use cwd=\".\" and request ",
+    "one-time human approval with escalate=\"host\" and justification. Check prior effects first."
+);
+
 pub(super) fn bash_writable_rejection_hint(code: &str) -> Option<&'static str> {
     match code {
-        "workspace_sandbox_protected_workspace_overlap" => Some(concat!(
-            "Bash cannot mount a writable directory that overlaps protected data. No approval is pending. ",
-            "Use native file tools or ask the operator to select read-only for inspection. ",
-            "For writes, use a clean explicit child cwd; a whole-project mount requires protected data outside the project."
-        )),
-        BASH_GIT_METADATA_UNSUPPORTED => Some(concat!(
-            "Bash workspace-write only supports .git at the project root in a whole-project mount. ",
-            "No approval is pending. Use a clean explicit child cwd for writes, or native file tools ",
-            "or read-only mode for inspection."
+        "workspace_sandbox_protected_workspace_overlap"
+        | "workspace_sandbox_sensitive_workspace_path"
+        | "workspace_sandbox_scope_unsupported"
+        | "workspace_sandbox_scan_timeout"
+        | BASH_GIT_METADATA_UNSUPPORTED => Some(concat!(
+            "Cannot verify this writable mount. No approval is pending. Use native file tools or ",
+            "read-only mode for inspection. A clean child cwd excludes the project root and its .git. ",
+            "If the requested operation needs the root, use cwd=\".\" and request one-time human ",
+            "approval with escalate=\"host\" and justification. Protected paths stay masked."
         )),
         _ => None,
     }
@@ -170,6 +176,15 @@ pub(super) struct BatchPreflight {
 }
 
 impl BatchPreflight {
+    pub(super) fn root_rejection(&self, scope: Scope) -> Option<&'static str> {
+        let root = match scope {
+            Scope::BashWorkingDirectory => &self.bash_workspace,
+            Scope::WorkingDirectory => &self.workspace,
+            _ => return None,
+        };
+        Some(root.as_ref()?.as_ref().err()?.code)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn verify(
         &mut self,

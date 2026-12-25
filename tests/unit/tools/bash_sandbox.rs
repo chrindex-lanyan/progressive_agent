@@ -618,6 +618,96 @@ fn bash_workspace_root_scan_budget_does_not_rule_out_a_verified_explicit_cwd() {
 }
 
 #[tokio::test]
+async fn git_branch_from_child_reports_root_rejection_and_requires_explicit_host_approval() {
+    if !available() {
+        eprintln!("Bubblewrap runtime unavailable: skipping live Git branch test");
+        return;
+    }
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    bash_view_git(root, &["init", "--quiet"]);
+    bash_view_git(
+        root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "--quiet",
+            "-m",
+            "fixture",
+        ],
+    );
+    std::fs::create_dir(root.join("src")).unwrap();
+    let host = bash_view_host(root, None);
+    let mode = PermissionMode::WorkspaceWrite;
+    let branch = |name: &str, cwd| {
+        bash_view_item(
+            "-c",
+            &format!("git -c core.hooksPath=/dev/null branch {name}"),
+            cwd,
+        )
+    };
+    let prepare = |item| permission_prepare(&host, "command.execute", mode, json!([item]));
+    let execute = |plan| host.execute(plan, CancellationToken::new(), Box::new(|| Ok(())));
+    let normal = execute(prepare(branch("normal", "src")).unwrap()).await;
+    assert_eq!(normal.result["business_success"], true, "{}", normal.result);
+    assert!(
+        normal.result["scripts"][0]
+            .get("workspace_root_rejection")
+            .is_none()
+    );
+    bash_view_git(root, &["rev-parse", "--verify", "refs/heads/normal"]);
+
+    std::fs::create_dir_all(root.join("vendor/.git")).unwrap();
+    let narrowed = execute(prepare(branch("requested", "src")).unwrap()).await;
+    let row = &narrowed.result["scripts"][0];
+    assert_eq!(row["execution_boundary"], BASH_CWD_BOUNDARY);
+    assert_eq!(row["business_success"], false);
+    assert_eq!(
+        row["workspace_root_rejection"],
+        BASH_GIT_METADATA_UNSUPPORTED
+    );
+    assert!(row["hint"].as_str().unwrap().contains("escalate=\"host\""));
+    let item = branch("requested", ".");
+    let denied = prepare(item.clone()).unwrap_err();
+    assert_eq!(denied.code, BASH_GIT_METADATA_UNSUPPORTED);
+    assert!(
+        denied.rejection_result()["preflight"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("escalate=\"host\"")
+    );
+    assert!(!root.join(".git/refs/heads/requested").exists());
+
+    let request = |permission| {
+        host.prepare_with_mode(
+            Uuid::new_v4(),
+            "command.execute",
+            json!({
+                "scripts":[item], "escalate":"host",
+                "justification":"Create the requested branch at the repository root"
+            }),
+            permission,
+            &CancellationToken::new(),
+            std::time::Instant::now() + Duration::from_secs(10),
+        )
+    };
+    assert_eq!(
+        request(PermissionMode::ReadOnly).unwrap_err().code,
+        "read_only_host_escalation_denied"
+    );
+    let approved = request(mode).unwrap();
+    assert_eq!(approved.risk, Risk::Manual);
+    assert_eq!(approved.workspace_command_rule_reason(), None);
+    let result = execute(approved).await;
+    assert_eq!(result.result["business_success"], true, "{}", result.result);
+    bash_view_git(root, &["rev-parse", "--verify", "refs/heads/requested"]);
+}
+
+#[tokio::test]
 async fn bash_writable_live_git_workspace_and_narrow_cwd() {
     if !available() {
         eprintln!("Bubblewrap runtime unavailable: skipping live workspace-write Bash");
@@ -719,6 +809,11 @@ printf 'cwd fixture' > child.txt
         result.result["scripts"][0]["execution_boundary"],
         BASH_CWD_BOUNDARY
     );
+    assert_eq!(
+        result.result["scripts"][0]["workspace_root_rejection"],
+        "workspace_sandbox_protected_workspace_overlap"
+    );
+    assert!(result.result["scripts"][0].get("hint").is_none());
     assert_eq!(
         std::fs::read_to_string(root.join("src/child.txt")).unwrap(),
         "cwd fixture"

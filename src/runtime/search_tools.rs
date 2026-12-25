@@ -11,7 +11,7 @@ use super::{
     RuntimeService,
     state::{CallSlot, Step},
 };
-use crate::providers::search::{APPROVAL_SUMMARY, SearchProvider, SearchRequest, TOOL_DESCRIPTION};
+use crate::providers::search::{SearchProvider, SearchRequest, tool_description};
 use crate::tools::ToolOutcome;
 use crate::wire::RpcError;
 
@@ -25,7 +25,7 @@ pub(super) fn names(runtime: &RuntimeService) -> &'static [&'static str] {
 
 pub(super) fn definitions(runtime: &RuntimeService) -> Vec<Value> {
     let mut tools = vec![json!({"type":"function","function":{"name":"web.search",
-        "description":TOOL_DESCRIPTION,
+        "description":tool_description(runtime.registry().search_service()),
         "parameters":{"type":"object","additionalProperties":false,"required":["queries"],"properties":{
             "queries":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string","minLength":1,"maxLength":128}},
             "count":{"type":"integer","minimum":1,"maximum":20,"default":5}}}}})];
@@ -86,7 +86,10 @@ pub(super) async fn call(
         (
             Request::Extract(request),
             arguments,
-            "Send URL to the configured DeepSeek service to fetch Markdown",
+            format!(
+                "Send URL to the configured {} service to fetch Markdown",
+                registry.search_service()
+            ),
             "external_extract_url",
             "web_extract",
         )
@@ -101,7 +104,10 @@ pub(super) async fn call(
         (
             Request::Search(request),
             arguments,
-            APPROVAL_SUMMARY,
+            format!(
+                "Search with the configured {} service",
+                registry.search_service()
+            ),
             "external_search_query",
             "web_search",
         )

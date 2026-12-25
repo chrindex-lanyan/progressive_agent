@@ -1030,7 +1030,8 @@ fn enabled_provider_plugin_ids_tracks_install_enable_disable_and_managed_by() {
 
     let enabled = reg.enabled_provider_plugin_ids();
     assert!(enabled.contains(&"deepseek".to_string()));
-    assert!(enabled.contains(&"custom-gw".to_string()));
+    // The custom plugin stays installed and configurable, without a callable model route.
+    assert!(!enabled.contains(&"custom-gw".to_string()));
 
     let listed = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
     let plugins = listed["plugins"].as_array().unwrap();
@@ -1052,7 +1053,7 @@ fn enabled_provider_plugin_ids_tracks_install_enable_disable_and_managed_by() {
         .unwrap();
     let after_disable = reg.enabled_provider_plugin_ids();
     assert!(!after_disable.contains(&"deepseek".to_string()));
-    assert!(after_disable.contains(&"custom-gw".to_string()));
+    assert!(after_disable.is_empty());
 
     reg.dispatch_rpc("plugin.enable", json!({"id": "deepseek"}), &snap)
         .unwrap();

@@ -1065,7 +1065,7 @@ pub struct ProbeReport {
 pub struct ChatClient {
     // Opaque identity for the materialized transport. Never derived from the secret.
     transport_instance_id: uuid::Uuid,
-    pub(super) preset_deepseek: bool,
+    pub(super) plugin: Option<super::plugin::Route>,
     pub(super) plugin_transport: Value,
     // Visible to the sibling protocol adapters only; never re-exported.
     pub(super) config: ProviderConfig,
@@ -1257,7 +1257,7 @@ impl ChatClient {
             .map_err(|_| fail("configuration", "http_client_initialization"))?;
         Ok(Self {
             transport_instance_id: uuid::Uuid::new_v4(),
-            preset_deepseek: false,
+            plugin: None,
             plugin_transport,
             config,
             endpoint,
@@ -1307,7 +1307,7 @@ impl ChatClient {
         }
         Ok(Self {
             transport_instance_id: self.transport_instance_id,
-            preset_deepseek: self.preset_deepseek,
+            plugin: self.plugin.clone(),
             plugin_transport: self.plugin_transport.clone(),
             config,
             endpoint: self.endpoint.clone(),
@@ -1317,14 +1317,23 @@ impl ChatClient {
         })
     }
 
-    pub(crate) fn use_deepseek_plugin(mut self, enabled: bool) -> Result<Self, ProviderError> {
+    #[cfg(test)]
+    pub(crate) fn use_deepseek_plugin(self, enabled: bool) -> Result<Self, ProviderError> {
+        self.use_plugin(enabled.then_some(super::plugin::Route::DeepSeek))
+    }
+
+    pub(super) fn use_plugin(
+        mut self,
+        route: Option<super::plugin::Route>,
+    ) -> Result<Self, ProviderError> {
+        let enabled = matches!(route, Some(super::plugin::Route::DeepSeek));
         if enabled && self.config.profile != Profile::DeepSeek {
             return Err(fail("configuration", "deepseek_plugin_profile"));
         }
-        if enabled {
+        if route.is_some() {
             self.validate_plugin_transport()?;
         }
-        self.preset_deepseek = enabled;
+        self.plugin = route;
         Ok(self)
     }
 
@@ -1548,9 +1557,9 @@ impl ChatClient {
             .checked_add(Duration::from_millis(self.config.total_timeout_ms))
             .ok_or_else(|| fail("configuration", "invalid_timeout"))?;
         self.validate_body(&body)?;
-        if self.preset_deepseek {
+        if let Some(route) = &self.plugin {
             return self
-                .complete_with_plugin(body, cancel, deltas, deadline, admission)
+                .complete_with_plugin(route, body, cancel, deltas, deadline, admission)
                 .await;
         }
         let request = self
@@ -1632,6 +1641,7 @@ impl ChatClient {
 
     async fn complete_with_plugin(
         &self,
+        route: &super::plugin::Route,
         body: Value,
         cancel: CancellationToken,
         deltas: Option<Sender<Value>>,
@@ -1644,10 +1654,13 @@ impl ChatClient {
         let mut decoder = Decoder::new(MAX_EVENT_BYTES);
         let mut total = 0usize;
         let result = super::plugin::call(
-            super::plugin::Operation::Inference {
-                config: &self.config,
-                body,
-            },
+            (
+                route,
+                super::plugin::Operation::Inference {
+                    config: &self.config,
+                    body,
+                },
+            ),
             params,
             Duration::from_millis(self.config.idle_timeout_ms),
             deadline,

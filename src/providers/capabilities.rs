@@ -17,10 +17,11 @@ fn supports_images(profile: Profile) -> bool {
     profile != Profile::DeepSeek
 }
 
-/// The manifest can narrow a working route, but cannot create a new adapter.
+/// Effective subset of the protocol supported by a registered plugin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PluginCapabilities {
-    pub id: &'static str,
+    pub id: String,
+    pub program: Option<crate::plugin_registry::ProviderProgram>,
     pub profile: Profile,
     pub efforts: Vec<&'static str>,
     pub image_input: bool,
@@ -29,6 +30,12 @@ pub(crate) struct PluginCapabilities {
 }
 
 impl PluginCapabilities {
+    pub(super) fn search_for(&self, provider: &super::catalog::ProviderDefinition) -> bool {
+        self.web_search
+            && self.profile == provider.profile
+            && (self.profile == Profile::DeepSeek || provider.plugin.as_ref() == Some(&self.id))
+    }
+
     pub(super) fn project(
         &self,
         model: &super::catalog::ModelDefinition,
@@ -49,6 +56,18 @@ impl PluginCapabilities {
         model: &super::catalog::ModelDefinition,
         level: &str,
     ) -> bool {
+        if self.profile == Profile::OpenAi {
+            let effort = match model.thinking_level_map.get(level) {
+                Some(mapping)
+                    if mapping.thinking.is_none() && mapping.anthropic_thinking.is_none() =>
+                {
+                    mapping.reasoning_effort.as_deref()
+                }
+                Some(_) => None,
+                None => Some(level),
+            };
+            return effort.is_some_and(|value| self.efforts.contains(&value));
+        }
         model
             .deepseek_level(level)
             .is_ok_and(|(thinking, effort)| self.supports_thinking(thinking, effort))
@@ -63,23 +82,25 @@ impl PluginCapabilities {
 }
 
 pub(crate) fn effective_plugin(plugin: &PluginProviderDeclaration) -> Option<PluginCapabilities> {
-    if plugin.id != PRESET_DEEPSEEK_ID || plugin.protocol != "deep_seek" {
-        return None;
-    }
-    let profile = Profile::DeepSeek;
-    let supported = pa_deepseek_projection::EFFORTS;
+    let (profile, supported) = match (plugin.id.as_str(), plugin.protocol.as_str()) {
+        (PRESET_DEEPSEEK_ID, "deep_seek") => (Profile::DeepSeek, pa_deepseek_projection::EFFORTS),
+        (_, "open_ai") if plugin.program.is_some() => (Profile::OpenAi, OPENAI_CHAT_EFFORTS),
+        _ => return None,
+    };
     let efforts = match &plugin.thinking_levels {
-        None => supported.to_vec(),
+        None if profile == Profile::DeepSeek => supported.to_vec(),
+        None => Vec::new(),
         Some(levels) => levels
             .iter()
             .filter_map(|level| supported.iter().copied().find(|id| *id == level.as_str()))
             .collect(),
     };
     Some(PluginCapabilities {
-        id: PRESET_DEEPSEEK_ID,
+        id: plugin.id.clone(),
+        program: plugin.program.clone(),
         profile,
         efforts,
-        image_input: supports_images(profile) && plugin.supports_image_input.unwrap_or(true),
+        image_input: supports_images(profile) && plugin.supports_image_input.unwrap_or(false),
         web_search: plugin.supports_web_search,
         web_extract: plugin.supports_web_search && plugin.supports_web_extract,
     })
@@ -120,6 +141,7 @@ pub(crate) fn describe_with_plugins(plugins: &[PluginProviderDeclaration]) -> Va
             let caps = effective_plugin(plugin)?;
             let mut row = describe_profile(caps.profile);
             row["id"] = caps.id.into();
+            row["default_base_url"] = json!(plugin.default_base_url);
             row["image_input"] = caps.image_input.into();
             row["web_search"] = caps.web_search.into();
             row["web_extract"] = caps.web_extract.into();
@@ -169,7 +191,7 @@ fn describe_profile(profile: Profile) -> Value {
             "append",
             "explicit_dynamic_tools",
             "explicit_user_boundary",
-            "blocked",
+            "checkpoint",
         ),
         // Signed thinking blocks bind the mode/model/endpoint, but the effort
         // travels as `output_config.effort` on each request: a level change that
@@ -180,7 +202,7 @@ fn describe_profile(profile: Profile) -> Value {
             "blocked",
             "blocked",
             "per_request",
-            "blocked",
+            "checkpoint",
         ),
     };
     let (modes, budget_min_tokens) = if profile == Profile::AnthropicMessages {

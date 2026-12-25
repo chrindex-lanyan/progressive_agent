@@ -10,14 +10,17 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::capabilities::{PluginCapabilities, effective_plugin};
-use super::catalog::{ModelCapabilities, ProviderCatalog, ResolvedModel, valid_id};
+use super::catalog::{
+    ModelCapabilities, ProviderCatalog, ProviderDefinition, ResolvedModel, valid_id,
+};
 use super::chat::fail;
 use super::chat::{
     ChatClient, Profile, ProviderConfig, ProviderError, TransportConfig, endpoint_path,
 };
 use super::credentials::{CredentialFingerprint, CredentialSource};
 use super::discovery::{self, DiscoverModelsParams, DiscoveryReport};
-use super::search::{DeepSeekSearch, SearchPolicyReview, SearchProvider};
+use super::plugin::Route;
+use super::search::{PluginSearch, SearchPolicyReview, SearchProvider};
 use crate::journal::ModelSelection;
 use crate::plugin_registry::PluginProviderDeclaration;
 use crate::wire::{CONFLICT, NOT_FOUND, NOT_READY, RpcError};
@@ -51,6 +54,7 @@ struct ClientCacheKey {
     provider_id: String,
     model_id: String,
     credential: CredentialFingerprint,
+    route: Option<Route>,
 }
 
 pub struct ProviderRegistry {
@@ -97,26 +101,57 @@ impl ProviderRegistry {
             .map(|plugins| plugins.read().unwrap_or_else(|error| error.into_inner()))
     }
 
+    fn plugin_route(&self, provider: &ProviderDefinition) -> Result<Option<Route>, RpcError> {
+        let Some(id) = &provider.plugin else {
+            return Ok(None);
+        };
+        let route = match self.plugins() {
+            Some(rows) => rows
+                .iter()
+                .find(|row| &row.id == id && row.profile == provider.profile)
+                .map(|row| {
+                    row.program
+                        .clone()
+                        .map_or(Route::DeepSeek, Route::Installed)
+                }),
+            None if provider.profile == Profile::DeepSeek => Some(Route::DeepSeek),
+            None => None,
+        };
+        route.map(Some).ok_or_else(|| {
+            configuration_error(fail("configuration", "provider_plugin_unavailable"))
+        })
+    }
+
     pub(crate) fn search_provider(&self) -> Option<&str> {
         let plugins = self.plugins();
         self.catalog.providers.iter().find_map(|(id, provider)| {
             (provider.enabled
                 && provider.web_search
-                && plugins.as_ref().is_none_or(|rows| {
-                    rows.iter()
-                        .any(|row| row.profile == provider.profile && row.web_search)
-                }))
+                && plugins
+                    .as_ref()
+                    .map_or(provider.profile == Profile::DeepSeek, |rows| {
+                        rows.iter().any(|row| row.search_for(provider))
+                    }))
             .then_some(id.as_str())
         })
     }
 
+    pub(crate) fn search_service(&self) -> &str {
+        self.search_provider()
+            .and_then(|id| self.catalog.providers[id].plugin.as_deref())
+            .filter(|id| *id != crate::plugin_registry::PRESET_DEEPSEEK_ID)
+            .unwrap_or("DeepSeek")
+    }
+
     pub(crate) fn extract_available(&self) -> bool {
-        self.search_provider().is_some()
-            && self.plugins().is_some_and(|plugins| {
-                plugins
-                    .iter()
-                    .any(|p| p.profile == Profile::DeepSeek && p.web_extract)
-            })
+        let Some(id) = self.search_provider() else {
+            return false;
+        };
+        let provider = &self.catalog.providers[id];
+        self.plugins().is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row.search_for(provider) && row.web_extract)
+        })
     }
 
     pub(crate) fn search_allow_binding(&self, provider_id: &str) -> Option<&str> {
@@ -135,6 +170,10 @@ impl ProviderRegistry {
             .providers
             .iter()
             .find(|(_, p)| p.enabled && p.web_search)?;
+        // Only the legacy route has a fixed, reviewable search endpoint.
+        if provider.profile != Profile::DeepSeek {
+            return None;
+        }
         let config = provider.config(&super::catalog::ModelDefinition::default());
         SearchPolicyReview::new(id, &config, &provider.transport()).ok()
     }
@@ -148,10 +187,9 @@ impl ProviderRegistry {
             .catalog
             .providers
             .get(provider_id)
-            .filter(|p| {
-                p.profile == Profile::DeepSeek && self.search_provider() == Some(provider_id)
-            })
+            .filter(|_| self.search_provider() == Some(provider_id))
             .ok_or_else(|| RpcError::new(NOT_READY, "search provider unavailable"))?;
+        let route = self.plugin_route(provider)?.unwrap_or(Route::DeepSeek);
         self.cache_healthy()?;
         let credential = CredentialSource::select(
             &provider.api_key_env,
@@ -165,7 +203,7 @@ impl ProviderRegistry {
             provider.transport(),
             &|name| (self.key_lookup)(name),
         )
-        .map(DeepSeekSearch::new)
+        .map(|client| PluginSearch::with_route(client, route))
         .map_err(configuration_error)
     }
 
@@ -273,10 +311,11 @@ impl ProviderRegistry {
                 .get(id)
                 .filter(|old| old.enabled && old.profile == provider.profile);
             if provider.web_search
-                && !old.is_some_and(|old| old.web_search)
-                && !plugins
-                    .iter()
-                    .any(|row| row.profile == provider.profile && row.web_search)
+                && !old.is_some_and(|old| {
+                    old.web_search
+                        && (provider.profile == Profile::DeepSeek || old.plugin == provider.plugin)
+                })
+                && !plugins.iter().any(|row| row.search_for(provider))
             {
                 return Err(configuration_error(fail(
                     "unsupported",
@@ -289,7 +328,7 @@ impl ProviderRegistry {
             let old = old.filter(|old| old.plugin == provider.plugin);
             let caps = plugins
                 .iter()
-                .find(|row| row.id == plugin && row.profile == provider.profile);
+                .find(|row| &row.id == plugin && row.profile == provider.profile);
             if caps.is_none() && old.is_none() {
                 return Err(unavailable());
             }
@@ -367,6 +406,12 @@ impl ProviderRegistry {
         let mut resolved = self.catalog.resolve_with_thinking(selection, level)?;
         if let Some(plugins) = self.plugins() {
             self.apply_plugin_caps(&mut resolved, &plugins)?;
+        } else if resolved.config.profile != Profile::DeepSeek
+            && self.catalog.providers[&selection.provider_id]
+                .plugin
+                .is_some()
+        {
+            return Err(fail("configuration", "provider_plugin_unavailable"));
         }
         Ok(resolved)
     }
@@ -380,7 +425,7 @@ impl ProviderRegistry {
             let config = &resolved.config;
             let caps = plugins
                 .iter()
-                .find(|row| row.id == id && row.profile == config.profile)
+                .find(|row| &row.id == id && row.profile == config.profile)
                 .ok_or_else(|| fail("configuration", "provider_plugin_unavailable"))?;
             if config.vision_enabled && !caps.image_input {
                 return Err(fail("unsupported", "chat_vision_configuration"));
@@ -406,7 +451,7 @@ impl ProviderRegistry {
         {
             let caps = plugins
                 .iter()
-                .find(|row| row.id == id && row.profile == provider.profile);
+                .find(|row| &row.id == id && row.profile == provider.profile);
             let model = &provider.models[&selection.model_id];
             levels.retain(|level| caps.is_some_and(|caps| caps.supports_level(model, level)));
         }
@@ -456,13 +501,16 @@ impl ProviderRegistry {
             &resolved.api_key_file,
             self.key_lookup.as_ref(),
         )?;
-        let key = cache_key(selection, source.fingerprint());
+        let route = self.plugin_route(&self.catalog.providers[&selection.provider_id])?;
+        let mut key = cache_key(selection, source.fingerprint());
+        key.route = route.clone();
         if let Some(client) = self.cached(&key)? {
             return Ok(active_model(resolved, client));
         }
         // A cache miss is the only path that reads the secret or builds a client.
         let credential = source.materialize()?;
-        let key = cache_key(selection, credential.fingerprint);
+        let mut key = cache_key(selection, credential.fingerprint);
+        key.route = route.clone();
         // The file may have changed between inspection and materialization.
         if let Some(client) = self.cached(&key)? {
             return Ok(active_model(resolved, client));
@@ -474,14 +522,7 @@ impl ProviderRegistry {
                 resolved.transport.clone(),
                 &|name| (self.key_lookup)(name),
             )
-            .and_then(|client| {
-                client.use_deepseek_plugin(
-                    self.catalog.providers[&selection.provider_id]
-                        .plugin
-                        .as_deref()
-                        == Some("deepseek"),
-                )
-            })
+            .and_then(|client| client.use_plugin(route))
             .map_err(configuration_error)?,
         );
         // Racing construction is harmless: no request is sent by new, and every
@@ -492,7 +533,7 @@ impl ProviderRegistry {
             clients.retain(|existing, _| {
                 existing.provider_id != key.provider_id
                     || existing.model_id != key.model_id
-                    || existing.credential == key.credential
+                    || (existing.credential == key.credential && existing.route == key.route)
             });
             clients
                 .entry(key)
@@ -543,15 +584,13 @@ impl ProviderRegistry {
         }
         let mut catalog = self.catalog.clone();
         for provider in catalog.providers.values_mut() {
-            provider.web_search &= plugins
-                .iter()
-                .any(|p| p.profile == provider.profile && p.web_search);
+            provider.web_search &= plugins.iter().any(|p| p.search_for(provider));
             let Some(plugin) = &provider.plugin else {
                 continue;
             };
             let Some(caps) = plugins
                 .iter()
-                .find(|p| p.id == plugin && p.profile == provider.profile)
+                .find(|p| &p.id == plugin && p.profile == provider.profile)
             else {
                 provider.enabled = false;
                 continue;
@@ -790,6 +829,7 @@ fn cache_key(selection: &ModelSelection, credential: CredentialFingerprint) -> C
         provider_id: selection.provider_id.clone(),
         model_id: selection.model_id.clone(),
         credential,
+        route: None,
     }
 }
 

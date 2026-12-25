@@ -582,19 +582,25 @@ impl ProviderCatalog {
                 }
             }
             provider.validate_credential_reference()?;
-            if provider
-                .plugin
-                .as_deref()
-                .is_some_and(|name| name != "deepseek")
-                || ((provider.plugin.is_some() || provider.web_search)
-                    && provider.profile != Profile::DeepSeek)
-            {
+            // Validate durable identity without requiring the plugin to be installed.
+            // Activation requires a matching live declaration in ProviderRegistry.
+            let valid_route = match provider.plugin.as_deref() {
+                None => !provider.web_search || provider.profile == Profile::DeepSeek,
+                Some(crate::plugin_registry::PRESET_DEEPSEEK_ID) => {
+                    provider.profile == Profile::DeepSeek
+                }
+                Some(id) => provider.profile == Profile::OpenAi && valid_id(id),
+            };
+            if !valid_route {
                 return Err(fail("configuration", "invalid_preset_plugin"));
             }
             let config = provider.config(&ModelDefinition::default());
             config.validate()?;
             if let Some(policy) = &provider.web_search_policy {
-                if !provider.enabled || !provider.web_search {
+                if !provider.enabled
+                    || !provider.web_search
+                    || provider.profile != Profile::DeepSeek
+                {
                     return Err(fail(
                         "configuration",
                         "search_policy_requires_enabled_search",

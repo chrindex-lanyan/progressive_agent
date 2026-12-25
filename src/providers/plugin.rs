@@ -1,4 +1,4 @@
-//! Managed stdio transport for the preset Rust DeepSeek plugin (`pa-provider-deepseek`).
+//! Managed stdio transport for semantic providers and the legacy DeepSeek preset.
 //! Core retains protocol validation, credentials, deadlines and all tool policy.
 
 use std::path::{Path, PathBuf};
@@ -47,6 +47,46 @@ fn locate(directory: &Path) -> Result<PathBuf, String> {
     ))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Route {
+    DeepSeek,
+    Installed(crate::plugin_registry::ProviderProgram),
+}
+
+impl Route {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::DeepSeek => crate::plugin_registry::PRESET_DEEPSEEK_ID,
+            Self::Installed(program) => &program.id,
+        }
+    }
+
+    fn command(&self) -> Result<Command, ProviderError> {
+        match self {
+            Self::Installed(program) => {
+                let path = crate::plugin_supervisor::resolve_plugin_program(
+                    &program.directory,
+                    &program.command,
+                );
+                let mut command = Command::new(path);
+                command.current_dir(&program.directory).args(&program.args);
+                Ok(command)
+            }
+            Self::DeepSeek => {
+                let executable = std::env::current_exe()
+                    .map_err(|_| fail("configuration", "plugin_location"))?;
+                let directory = executable
+                    .parent()
+                    .ok_or_else(|| fail("configuration", "plugin_location"))?;
+                locate(directory).map(Command::new).map_err(|detail| {
+                    log::warn!("{detail}");
+                    fail("configuration", "preset_plugin_missing")
+                })
+            }
+        }
+    }
+}
+
 pub(super) enum Operation<'a> {
     Inference {
         config: &'a ProviderConfig,
@@ -73,14 +113,19 @@ impl Operation<'_> {
 
     // Resolve the wire format once before admission. Never replay a failed
     // inference with a different method: the first request may be billable.
-    fn prepare(self, hello: &Value, params: &mut Value) -> Result<&'static str, ProviderError> {
+    fn prepare(
+        self,
+        route: &Route,
+        hello: &Value,
+        params: &mut Value,
+    ) -> Result<&'static str, ProviderError> {
         let result = &hello["result"];
         let invalid = || fail("protocol", "plugin_handshake");
         if hello["jsonrpc"] != "2.0"
             || hello["id"] != 1
             || hello.get("error").is_some()
             || result["protocol_version"] != 1
-            || result["name"] != "deepseek"
+            || result["name"] != route.id()
         {
             return Err(invalid());
         }
@@ -95,7 +140,7 @@ impl Operation<'_> {
             return has(method).then_some(method).ok_or_else(invalid);
         };
         match result.get("provider_version") {
-            None if has("provider.complete") => {
+            None if *route == Route::DeepSeek && has("provider.complete") => {
                 params["body"] = body;
                 Ok("provider.complete")
             }
@@ -126,7 +171,7 @@ impl Operation<'_> {
 }
 
 pub(super) async fn call<F>(
-    operation: Operation<'_>,
+    (route, operation): (&Route, Operation<'_>),
     mut params: Value,
     idle: Duration,
     deadline: Instant,
@@ -140,16 +185,7 @@ where
     if cancel.is_cancelled() {
         return Err(fail("cancelled", "cancelled"));
     }
-    let executable =
-        std::env::current_exe().map_err(|_| fail("configuration", "plugin_location"))?;
-    let directory = executable
-        .parent()
-        .ok_or_else(|| fail("configuration", "plugin_location"))?;
-    let program = locate(directory).map_err(|detail| {
-        log::warn!("{detail}");
-        fail("configuration", "preset_plugin_missing")
-    })?;
-    let mut command = Command::new(&program);
+    let mut command = route.command()?;
     // Clean environment: only minimal Windows runtime vars (SystemRoot/WINDIR/TEMP/TMP)
     // reach the plugin. No API keys, proxy variables, or workspace environment leak in.
     command
@@ -181,7 +217,7 @@ where
             .await
             .map_err(|_| fail("transport", "plugin_write"))?;
         let hello = next_frame(&mut lines, idle).await?;
-        let method = operation.prepare(&hello, &mut params)?;
+        let method = operation.prepare(route, &hello, &mut params)?;
         let request =
             serde_json::to_vec(&json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}))
                 .map_err(|_| fail("configuration", "plugin_request_encoding"))?;
@@ -359,17 +395,39 @@ mod tests {
         );
         let mut params = json!({});
         assert_eq!(
-            infer().prepare(&hello, &mut params).unwrap(),
+            infer()
+                .prepare(&Route::DeepSeek, &hello, &mut params)
+                .unwrap(),
             "provider.complete"
         );
         assert_eq!(params, json!({"body":body}));
+        let other = Route::Installed(crate::plugin_registry::ProviderProgram {
+            id: "second".into(),
+            directory: PathBuf::new(),
+            command: "fixture".into(),
+            args: vec![],
+        });
+        let mut other_hello = hello.clone();
+        other_hello["result"]["name"] = "second".into();
+        assert!(
+            infer()
+                .prepare(&other, &other_hello, &mut json!({}))
+                .is_err()
+        );
 
         hello["result"]["provider_version"] = json!(1);
-        assert!(infer().prepare(&hello, &mut json!({})).is_err());
+        assert!(
+            infer()
+                .prepare(&Route::DeepSeek, &hello, &mut json!({}))
+                .is_err()
+        );
         hello["result"]["capabilities"] = json!(["provider.complete", "provider.infer"]);
+        assert!(infer().prepare(&other, &hello, &mut json!({})).is_err());
         let mut params = json!({});
         assert_eq!(
-            infer().prepare(&hello, &mut params).unwrap(),
+            infer()
+                .prepare(&Route::DeepSeek, &hello, &mut params)
+                .unwrap(),
             "provider.infer"
         );
         assert!(params.get("body").is_none());
@@ -378,7 +436,10 @@ mod tests {
         assert!(params["request"].get("stream").is_none());
         hello["result"]["provider_version"] = json!(2);
         assert_eq!(
-            infer().prepare(&hello, &mut json!({})).unwrap_err().code(),
+            infer()
+                .prepare(&Route::DeepSeek, &hello, &mut json!({}))
+                .unwrap_err()
+                .code(),
             "plugin_handshake"
         );
     }

@@ -370,8 +370,19 @@ pub struct PluginToolDeclaration {
     pub builtin_backed: bool,
 }
 
+/// Populated only from an installed manifest. Catalog entries cannot supply a command.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ProviderProgram {
+    pub id: String,
+    pub directory: PathBuf,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PluginProviderDeclaration {
+    #[serde(skip)]
+    pub(crate) program: Option<ProviderProgram>,
     pub id: String,
     pub protocol: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -959,14 +970,17 @@ impl PluginRegistry {
             if !record.enabled || record.manifest.kind != "provider" {
                 continue;
             }
-            for provider in record.manifest.provides.providers {
-                // A separate adapter (e.g. the Python example) can expose
-                // DeepSeek too, but cannot enable the bundled Rust route.
-                if provider.id == PRESET_DEEPSEEK_ID
-                    && (record.manifest.id != PRESET_DEEPSEEK_ID
-                        || provider.protocol != "deep_seek")
-                {
+            for mut provider in record.manifest.provides.providers.iter().cloned() {
+                if !model_route(&record.manifest, &provider) {
                     continue;
+                }
+                if provider.id != PRESET_DEEPSEEK_ID {
+                    provider.program = Some(ProviderProgram {
+                        id: provider.id.clone(),
+                        directory: PathBuf::from(&record.source_path),
+                        command: record.manifest.command.clone(),
+                        args: record.manifest.args.clone(),
+                    });
                 }
                 if !out.iter().any(|existing| existing.id == provider.id) {
                     out.push(provider);
@@ -1715,15 +1729,33 @@ fn builtin_webui_config_view() -> Value {
     })
 }
 
-fn provider_config_managed_by_model_settings(manifest: &PluginManifest) -> bool {
-    manifest.kind == "provider"
-        && manifest.config_schema.is_none()
-        && !manifest.provides.providers.is_empty()
+// Semantic v1 uses the Chat message/tool vocabulary. Other protocols
+// carry native continuation state that this version cannot transport.
+fn model_route(manifest: &PluginManifest, provider: &PluginProviderDeclaration) -> bool {
+    if manifest.kind != "provider"
+        || manifest.lifecycle != PluginLifecycle::Oneshot
+        || manifest.id != provider.id
+        || manifest.config_schema.is_some()
+    {
+        return false;
+    }
+    if provider.id == PRESET_DEEPSEEK_ID {
+        return provider.protocol == "deep_seek";
+    }
+    provider.protocol == "open_ai"
+        && crate::providers::catalog::valid_id(&provider.id)
         && manifest
-            .provides
-            .providers
+            .capabilities
             .iter()
-            .all(|provider| provider.protocol != "custom")
+            .any(|cap| cap == "provider.infer")
+}
+
+fn provider_config_managed_by_model_settings(manifest: &PluginManifest) -> bool {
+    manifest
+        .provides
+        .providers
+        .iter()
+        .any(|provider| model_route(manifest, provider))
 }
 
 fn installed_view(record: &InstalledPlugin, restart_required: bool) -> Value {

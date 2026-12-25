@@ -322,7 +322,7 @@ cargo test --locked --offline -p progressive_agent --lib -- team_wake:: context_
 - **历史回放**　快照记录 `deep_seek`、`max` 思考档位、用户消息、带推理内容的工具调用和一条工具结果。样本保留冻结的提示词和工具定义。当前版本必须根据这些输入重建请求，并与旧版生成的 `request_sha256` 完全一致。样本里没有现成的请求体可供读取。
 - **停止后续跑**　从磁盘载入旧版配置，仅在内存中把服务地址改为回环模型。审批写入后在本步结束时停止，手动编辑文件，重开存储并恢复。检查模型和思考档位、推理内容、工具调用及唯一回执，核对人工编辑和磁盘上的模型配置保持原样。
 
-在 Linux 仓库根目录执行 `cargo test --locked --offline -p progressive_agent --lib -- deepseek_v017` 可复测以上两项。[测试代码](../../../tests/unit/runtime/deepseek_compat.rs)只使用回环服务。
+在 Linux 仓库根目录先执行 `cargo build --locked --offline -p pa-provider-deepseek`，再执行 `cargo test --locked --offline -p progressive_agent --lib -- deepseek_v017`。除以上两项外，[回归测试](../../../tests/unit/runtime/deepseek_compat.rs)还会在重启后仅在内存中切换到预置插件，核对历史续接、唯一回执与原配置。所有请求均发往本地回环服务。
 
 ### 跨版本复核
 
@@ -331,3 +331,9 @@ cargo test --locked --offline -p progressive_agent --lib -- team_wake:: context_
 复测两个版本时使用不同的 Cargo 构建目录，并分别确认写入和恢复阶段的日志。首次共用构建目录时，两次都运行了旧版测试程序，已排除该次结果。跨版本交接使用临时测试代码，常规回归保留固定样本和单版本重开测试。
 
 合入两项 Linux 回归后，移除临时交接代码，使用正常工作区重新构建。Debian 全部工作区测试通过 1,979 项，忽略 7 项，Clippy 通过。
+
+### 语义接口 v1 复核
+
+- **新 Core 调用旧插件**　在 Windows 临时目录使用 v0.2.17 发行包中的 `pa-provider-deepseek.exe`，先与包内清单核对 SHA-256，再运行新版 Core 的回环测试。7 项通过，覆盖准入复核、文本与用量、搜索、思考与工具续接、流错误、异常结束和预览后取消或超时。旧插件按原能力处理 HTTP 错误，新增的 S4 分类需使用配套新版插件。
+- **旧调用方使用新插件**　[stdio 契约测试](../../../plugins/deepseek/tests/protocol.rs)模拟不声明语义版本的调用方，验证原有握手和 SSE 字节转发。新版调用方另验版本选择、事件顺序、工具增量及结束条件。
+- **审核后修复**　[网关排队用例](../../../tests/unit/providers/preset.rs)先等待 1.1 秒才返回 429 响应头，再分块返回额度耗尽标识。修复前插件判为可重试，修复后两条路径均停止重试。[长输出用例](../../../src/providers/plugin.rs)按 8 万条短增量计算序列化体积，修正拆分通知后重复计算 JSON-RPC 外层字段导致的超限。

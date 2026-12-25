@@ -1114,6 +1114,7 @@ pub(crate) fn build_request_for_snapshot(
             messages,
             tools,
             allow_canonical_fallback,
+            responses_options.checkpoint_history,
         );
     }
     config.validate()?;

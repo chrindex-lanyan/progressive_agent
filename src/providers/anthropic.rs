@@ -83,7 +83,7 @@ pub(super) fn build_request(
     messages: &[Value],
     tools: &[Value],
 ) -> Result<Value, ProviderError> {
-    build_request_with_fallback(config, messages, tools, false)
+    build_request_with_fallback(config, messages, tools, false, 0)
 }
 
 pub(super) fn build_request_with_fallback(
@@ -91,10 +91,17 @@ pub(super) fn build_request_with_fallback(
     messages: &[Value],
     tools: &[Value],
     allow_canonical_fallback: bool,
+    checkpoint_history: usize,
 ) -> Result<Value, ProviderError> {
     config.validate()?;
     let tools = messages_tools(tools)?;
-    let (system, messages) = project_messages(messages, config, &tools, allow_canonical_fallback)?;
+    let (system, messages) = project_messages(
+        messages,
+        config,
+        &tools,
+        allow_canonical_fallback,
+        checkpoint_history,
+    )?;
     let body = request_body(config, &system, messages, &tools);
     if continuation::enabled(config) {
         validate_body(config, &body)?;
@@ -172,6 +179,7 @@ fn project_messages(
     config: &ProviderConfig,
     tools: &[Value],
     allow_canonical_fallback: bool,
+    checkpoint_history: usize,
 ) -> Result<(String, Vec<Value>), ProviderError> {
     let Some((first, rest)) = messages.split_first() else {
         return Err(fail("configuration", "empty_messages"));
@@ -195,7 +203,7 @@ fn project_messages(
     let mut seen_calls: HashSet<String> = HashSet::new();
     let mut image_budget = super::images::ImageBudget::default();
 
-    for message in rest {
+    for (index, message) in rest.iter().enumerate() {
         let message = object(message)?;
         let images = super::images::project(config, message, &mut image_budget)?;
         let role = nonempty_string(message.get("role"), "missing_message_role")?;
@@ -283,8 +291,20 @@ fn project_messages(
                             .map(|(role, content)| json!({"role":role,"content":content})),
                     );
                     let mut body = request_body(config, &system, prefix, tools);
-                    match continuation::project(&Value::Object(message.clone()), config, &mut body)
-                    {
+                    let original = Value::Object(message.clone());
+                    let projected = if index < checkpoint_history {
+                        // Signatures belong to the original content blocks. Only
+                        // the request prefix was replaced by the checkpoint.
+                        continuation::validate_config(&original, config).map(|()| {
+                            original[continuation::FIELD]["content"]
+                                .as_array()
+                                .unwrap()
+                                .clone()
+                        })
+                    } else {
+                        continuation::project(&original, config, &mut body)
+                    };
+                    match projected {
                         Ok(blocks) => {
                             turns = body["messages"]
                                 .as_array()

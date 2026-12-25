@@ -2927,8 +2927,15 @@ async fn context_limit_blocks_before_model_without_truncation() {
     assert!(f.mock.requests.lock().unwrap().is_empty());
     let history = events(&f).await;
     assert!(history.iter().any(|event| event.kind == "user.message"));
-    assert!(history.iter().any(|event| event.kind == "run.finished"
-        && event.payload["reason"] == "context_input_budget_exceeded"));
+    assert!(history.iter().any(|event| {
+        event.kind == "run.finished"
+            && event.payload["reason"] == "context_input_budget_exceeded"
+            && event.payload["context_block_reason"] == "compaction_disabled"
+            && event.payload["context_input_limit_tokens"] == 0
+            && event.payload["context_input_tokens"]
+                .as_u64()
+                .is_some_and(|n| n > 0)
+    }));
     // Disabled compaction keeps the legacy M1 path: no snapshot, no summary,
     // no context_blocked audit, and no truncation was invented.
     assert!(
@@ -3325,6 +3332,20 @@ async fn l1_enabled_still_blocks_without_a_legal_transform_and_audits() {
     // L2 was considered but no legal coverage exists, so the static block
     // reason is explicit rather than the old L1-only diagnostic.
     assert_eq!(blocked.payload["reason"], "l2_no_legal_coverage");
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    let run = &state["runs"][0];
+    assert_eq!(run["context_block_reason"], blocked.payload["reason"]);
+    assert_eq!(
+        run["context_input_tokens"],
+        blocked.payload["detail"]["pressure_input_tokens"]
+    );
+    assert!(run["context_input_tokens"].as_u64().is_some_and(|n| n > 0));
+    assert_eq!(run["context_input_limit_tokens"], 0);
+    assert_eq!(
+        state["usage"]["compaction"]["history"][0]["outcome"],
+        "blocked"
+    );
+    assert!(state["usage"]["budget"]["current_input_tokens"].is_null());
     assert!(
         blocked.payload["detail"]["before_body_bytes"]
             .as_u64()

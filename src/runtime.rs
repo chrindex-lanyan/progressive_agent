@@ -90,6 +90,19 @@ use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+/// Forward only the gate's static reason and counts, never the full audit.
+fn copy_context_block(source: &Value, destination: &mut Value) {
+    for field in [
+        "context_block_reason",
+        "context_input_tokens",
+        "context_input_limit_tokens",
+    ] {
+        if let Some(value) = source.get(field) {
+            destination[field] = value.clone();
+        }
+    }
+}
+
 fn default_max_team_members() -> u32 {
     crate::team::DEFAULT_MAX_TEAM_MEMBERS as u32
 }
@@ -1704,6 +1717,17 @@ impl RuntimeService {
             "effective_controls":live.map(|s|s.controls.clone()),"control_persistence_pending":live.is_some_and(|s|s.control_pending),
             "auto_continue":live.map(|s|s.auto_continue.clone()).unwrap_or_default(),
             "configuration":configuration,"approval_state":approval_state,"project_instructions":project_instructions,"skills":skills,"usage":usage});
+        // Reconnects can have a chat window newer than the failed turn.
+        if let Some(finished) = history.iter().rev().find(|e| e.kind == "run.finished")
+            && finished.payload["context_block_reason"].is_string()
+            && let Some(run) = result["runs"].as_array_mut().and_then(|runs| {
+                runs.iter_mut()
+                    .rev()
+                    .find(|r| r["id"] == finished.payload["run_id"])
+            })
+        {
+            copy_context_block(&finished.payload, run);
+        }
         if let Some(window) = window {
             result["window"] = window;
         }
@@ -1875,7 +1899,7 @@ impl RuntimeService {
                         "tool_call_count",
                     ],
                 ),
-                "audit.note" if p["action"] == "manual_compact_failed" => {
+                "audit.note" if p["action"] == "manual_compact_failed" || p["action"] == "context_blocked" => {
                     fields(p, &["action", "reason"])
                 }
                 "audit.note" if p["action"] == "project_instructions_unavailable" => {
@@ -1978,6 +2002,10 @@ impl RuntimeService {
             return Err(RpcError::new(NOT_READY, "runtime is not available"));
         }
         self.hydrate(session).await?;
+        // A local context stop is precisely what the summary can resolve.
+        // Keep it paused; neither a session spending cap nor a review stop
+        // authorizes this operation.
+        let retry = self.context_retry_revision(session, None).await?;
         let already_queued = {
             let mut c = self.lock();
             let state = c
@@ -1987,7 +2015,9 @@ impl RuntimeService {
             if !state.is_active() {
                 return Err(problem("session is not active"));
             }
-            if state.controls.needs_review || state.controls.budget_exhausted {
+            if state.controls.needs_review
+                || (state.controls.budget_exhausted && retry != Some(state.revision))
+            {
                 return Err(problem("请先处理待核验操作或已耗尽的预算，再压缩上下文"));
             }
             if state.management.is_some() || state.control_pending || state.stop_drains != 0 {

@@ -64,6 +64,9 @@ const REQUEST_KEYS: [&str; 11] = [
 pub(crate) struct ProjectionOptions {
     pub(crate) parallel_tool_calls: bool,
     pub(crate) preserve_duplicate_ids: bool,
+    /// History present when a verified summary replaced the previous prefix.
+    /// New replies after this boundary still bind to their exact request.
+    pub(crate) checkpoint_history: usize,
 }
 
 /// Pure, credential-free projection of internal Chat-shaped history into a
@@ -240,7 +243,7 @@ fn project_messages(
     let mut seen_calls: HashSet<String> = HashSet::new();
     let mut output_ids = HashSet::new();
     let mut image_budget = super::images::ImageBudget::default();
-    for message in rest {
+    for (index, message) in rest.iter().enumerate() {
         let message = object(message)?;
         let images = super::images::project(config, message, &mut image_budget)?;
         let role = nonempty_string(message.get("role"), "missing_message_role")?;
@@ -299,12 +302,25 @@ fn project_messages(
                         tools,
                         options.parallel_tool_calls,
                     );
-                    match continuation::project_with_parallel(
-                        &Value::Object(message.clone()),
-                        config,
-                        &mut prefix,
-                        options.parallel_tool_calls,
-                    ) {
+                    let original = Value::Object(message.clone());
+                    let projected = if index < options.checkpoint_history {
+                        // The old request digest and any injected positions refer
+                        // to the replaced prefix. Keep the verified output intact.
+                        continuation::validate_config(&original, config).map(|()| {
+                            original[continuation::FIELD]["output"]
+                                .as_array()
+                                .unwrap()
+                                .clone()
+                        })
+                    } else {
+                        continuation::project_with_parallel(
+                            &original,
+                            config,
+                            &mut prefix,
+                            options.parallel_tool_calls,
+                        )
+                    };
+                    match projected {
                         Ok(mut output) => {
                             input = prefix["input"].as_array().unwrap().clone();
                             // Pre-v0.2.15 carriers could reuse IDs across responses.

@@ -490,7 +490,7 @@ impl RuntimeService {
             && (!from_input || (!s.controls.user_stopped && s.stop_drains == 0))
     }
 
-    async fn context_retry_revision(
+    pub(super) async fn context_retry_revision(
         &self,
         session: Uuid,
         fresh_input: Option<Uuid>,

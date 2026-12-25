@@ -1362,11 +1362,14 @@ fn project_snapshot_inner(
     {
         crate::providers::continuation::strip_carriers(&mut messages, &config);
     }
-    if checkpoint.is_some() && crate::compaction::has_provider_continuation(&messages) {
-        return Err(problem(
-            "context checkpoint cannot replace opaque model history",
-        ));
+    if checkpoint.is_some()
+        && messages
+            .iter()
+            .any(|m| m.get(crate::images::MESSAGE_FIELD).is_some())
+    {
+        return Err(problem("context checkpoint cannot replace image history"));
     }
+    let mut checkpoint_history = checkpoint.map_or(0, |c| c.projected_len);
     if let Some(value) = p.get("auxiliary_messages_asset") {
         let reference: AssetRef = parse(value.clone())?;
         let auxiliary: Vec<Value> = serde_json::from_slice(&verified_asset(read, &reference)?)
@@ -1435,6 +1438,7 @@ fn project_snapshot_inner(
                 &config,
                 (source.as_deref(), checkpoint),
             )?;
+            checkpoint_history = ids.len() - l2.covered.messages.len() + 1;
         }
         Some(plan)
     } else {
@@ -1455,6 +1459,11 @@ fn project_snapshot_inner(
             crate::providers::responses::ProjectionOptions {
                 parallel_tool_calls,
                 preserve_duplicate_ids,
+                checkpoint_history: if crate::providers::continuation::enabled(&config) {
+                    checkpoint_history
+                } else {
+                    0
+                },
             },
         )
     };
@@ -1645,11 +1654,6 @@ fn apply_l2_context(
     config: &ProviderConfig,
     (source, checkpoint): (Option<&[L2SummarySource]>, Option<&ContextCheckpoint>),
 ) -> Result<(), RpcError> {
-    if crate::compaction::has_provider_continuation(messages) {
-        return Err(problem(
-            "frozen L2 cannot rewrite continuation or image input",
-        ));
-    }
     let covered = &l2.covered;
     let count = covered.messages.len();
     let start = l2.insertion_index as usize;
@@ -1657,6 +1661,16 @@ fn apply_l2_context(
         .checked_add(count)
         .filter(|end| *end <= ids.len())
         .ok_or_else(|| problem("L2 coverage is outside the frozen view"))?;
+    if !crate::compaction::l2_interval_allowed(messages, start, end)
+        || (crate::compaction::has_provider_continuation(messages)
+            && (source.is_none()
+                || frozen
+                    .get(end - 1)
+                    .is_none_or(|e| e.kind != "model.response")
+                || frozen.get(end).is_none_or(|e| e.kind != "user.message")))
+    {
+        return Err(problem("invalid checkpoint boundary for protected history"));
+    }
     // Use the larger frozen L1 window and the L2 claim. A v2 plan cannot shrink
     // the recent protection by declaring a smaller keep_recent_messages.
     end.checked_add(l2.keep_recent_messages.max(l2.l1_keep_recent_messages) as usize)

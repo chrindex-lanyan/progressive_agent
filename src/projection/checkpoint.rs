@@ -5,6 +5,7 @@ pub(crate) const CHECKPOINT_KIND: &str = "context.checkpoint";
 pub(crate) const CHECKPOINT_HINT_FIELD: &str = "context_checkpoint_blackboard_hint";
 pub(crate) struct ContextCheckpoint {
     pub(crate) snapshot_id: Uuid,
+    pub(crate) projected_len: usize,
     pub(crate) last_seq: String,
     // Frozen order through last_seq. A protected group may separate summaries.
     pub(crate) prefix: Vec<Uuid>,
@@ -90,6 +91,7 @@ pub(crate) fn live_checkpoint(
     // rollover threshold. Legacy v4 requests keep their original semantics.
     let anchor = if checkpoint_source(last)
         && (last.payload["manual_compact"] == true
+            || crate::providers::continuation::enabled(config)
             || last.payload["context_plan_summary"]["l2"]["covered"]["count"]
                 .as_u64()
                 .is_some_and(|count| {
@@ -329,6 +331,7 @@ pub(super) fn resolve(
         summaries.insert(row.event_id, (last_seq.clone(), text));
         checkpoint = Some(ContextCheckpoint {
             snapshot_id: row.event_id,
+            projected_len: p["context_event_ids"].as_array().unwrap().len() - count + 1,
             last_seq,
             prefix,
             summaries,

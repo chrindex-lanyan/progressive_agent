@@ -301,6 +301,23 @@ pub(super) fn project_with_checkpoint(
     let remaining_context_tokens = effective_budget
         .zip(current_tokens)
         .map(|(budget, input)| budget.saturating_sub(input));
+    let predicted = predicted_compaction_trigger(
+        model_window,
+        output_reserve,
+        configured_budget,
+        checkpoint
+            .and_then(|e| e.payload["request_body_asset"]["bytes"].as_u64())
+            .or(last_main_request_bytes),
+        current_input,
+        settings.compaction.enabled,
+        settings.compaction.soft_trigger_pct,
+    );
+    // The local main-input limit also reserves output and enforces the hard
+    // ratio cap. Both balances use the same current prompt as the usage panel.
+    let input_limit = predicted.as_ref().map(|(limit, _)| *limit);
+    let remaining_input_tokens = input_limit
+        .zip(current_tokens)
+        .map(|(limit, input)| limit.saturating_sub(input));
     json!({
         "requests": requests,
         "missing_usage": missing_usage,
@@ -318,25 +335,15 @@ pub(super) fn project_with_checkpoint(
             "current_input_estimated": current_is_estimate && current_tokens.is_some(),
             "compacted_input_tokens": compacted_input_tokens,
             "remaining_context_tokens": remaining_context_tokens,
+            "input_limit_tokens": input_limit,
+            "remaining_input_tokens": remaining_input_tokens,
             // Retain the original wire key while the explicit name above makes
             // the provenance unambiguous to new consumers.
             "source": context_window_source,
         },
         "last": last_usage.unwrap_or(Value::Null),
         "steps": steps,
-        "compaction": compaction_projection(
-            history,
-            predicted_compaction_trigger(
-                model_window,
-                output_reserve,
-                configured_budget,
-                checkpoint.and_then(|e| e.payload["request_body_asset"]["bytes"].as_u64())
-                    .or(last_main_request_bytes),
-                current_input,
-                settings.compaction.enabled,
-                settings.compaction.soft_trigger_pct,
-            ),
-        ),
+        "compaction": compaction_projection(history, predicted),
     })
 }
 
@@ -561,6 +568,15 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
     let mut last_compaction_sig: Option<CompactionRunSig> = None;
     let mut mode = None;
     for event in history {
+        if event.kind == "audit.note" && event.payload["action"] == "context_blocked" {
+            history_rows.push(json!({
+                "seq": event.seq, "created_at": event.created_at,
+                "mode": "automatic", "trigger": "hard_gate",
+                "outcome": "blocked", "reason": event.payload["reason"],
+            }));
+            last_compaction_sig = None;
+            continue;
+        }
         if event.kind == "audit.note" && event.payload["action"] == "manual_compact_failed" {
             let reason = event.payload["reason"].as_str();
             let skipped = matches!(

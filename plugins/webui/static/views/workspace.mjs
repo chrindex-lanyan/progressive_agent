@@ -9,6 +9,7 @@ import {artifactDeliveryAvailable} from '../artifacts.mjs';
 import {imageUploadSupported} from '../image-uploads.mjs';
 import {createTranscriptPreview} from './transcript-preview.mjs';
 import {modelFailureTags,runNotices} from './run-notices.mjs';
+import {compactionReason} from './usage.mjs';
 export const TRANSCRIPT_ROW_LIMIT=800;
 export const TURN_FOLD_BATCH=48;
 export const TURN_FOLD_WINDOW=144;
@@ -478,14 +479,34 @@ function runFinishedProviderTags(events, runId) {
   const payload = latestRunFinished(events, runId);
   return payload ? modelFailureTags({kind: payload.provider_kind, code: payload.provider_code}) : '';
 }
+function contextBlockMessage(run, events) {
+  const blocked = run.context_block_reason ? run : latestRunFinished(events, run.id);
+  const reason = blocked?.context_block_reason;
+  const explanation = compactionReason({reason});
+  if (!explanation) return '';
+  const input = blocked.context_input_tokens, limit = blocked.context_input_limit_tokens;
+  const detail = reason !== 'request_wire_limit' && Number.isSafeInteger(input) && input >= 0 && Number.isSafeInteger(limit) && limit >= 0
+    ? `主请求初始估算 ${input.toLocaleString('en-US')} tok，本地发送上限 ${limit.toLocaleString('en-US')} tok。` : '';
+  let next = '请缩短输入或改用更大的上下文窗口后恢复。';
+  if (reason === 'compaction_disabled') next = '可开启上下文压缩后点「恢复运行」。';
+  else if (reason === 'l2_disabled') next = '可开启 L2 摘要压缩后点「恢复运行」。';
+  else if (reason === 'l2_protected_tool') next = '请核对工具执行结果，避免重复操作。';
+  else if (reason === 'request_wire_limit') next = '请减少输入或附件大小。';
+  else if (reason === 'l2_summary_request_failed' || reason === 'l2_summary_invalid_output') next = '请核对摘要模型和服务状态后恢复。';
+  return `Core 未发送本次主请求。${explanation}。${detail}${next}`;
+}
 export function explainRunFailure(run, events) {
+  if (['context_window_exceeded', 'context_input_budget_exceeded', 'l2_summary_insufficient'].includes(run?.reason)) {
+    const message = contextBlockMessage(run, events);
+    if (message) return message;
+  }
   const reasons = {
     budget_exhausted: '运行已达到会话限制。请查看用量和运行设置，再决定是否恢复。',
     turn_tool_call_limit: '本轮已达到「最大工具调用数」。可在高级运行参数中调高上限，然后在活动面板勾选「重置预算」并恢复运行。',
     turn_step_limit: '本轮已达到「最大步数」。可在高级运行参数中调高上限，然后在活动面板勾选「重置预算」并恢复运行。',
     turn_request_limit: '本轮已达到「最大模型请求数」。可在高级运行参数中调高上限，然后在活动面板勾选「重置预算」并恢复运行。',
-    context_window_exceeded: 'Core 在发送前估算主请求超出模型窗口，服务商未收到主请求。历史未删除。开启压缩后，点「恢复运行」或发新消息可重新尝试；若仍超限，请改用更大的上下文窗口。',
-    context_input_budget_exceeded: '主请求超过 Core 配置的输入上限，未发送。开启压缩时，恢复运行或发新消息可重新尝试；若仍超限，请检查输入预算设置。',
+    context_window_exceeded: 'Core 在发送前估算主请求超出本地发送限制，服务商未收到主请求。请查看压缩记录，缩短输入或改用更大的上下文窗口后恢复。',
+    context_input_budget_exceeded: '主请求超过 Core 配置的输入上限，未发送。请查看压缩记录和输入预算设置后恢复。',
     l2_summary_insufficient: 'L2 摘要已生成，但压缩后的主请求仍超出本地放行上限，未发送。历史未删除。请改用更大的上下文窗口后再恢复。',
     active_time_budget: '本次运行超过可用运行时长。请核对运行时长限制后再恢复。',
     empty_reply_limit: '模型连续返回空回复，运行已暂停。请核对模型与协议配置后再恢复。',

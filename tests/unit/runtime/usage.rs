@@ -87,6 +87,8 @@ fn missing_usage_is_null_counted_and_never_zero() {
     assert!(budget["context_window"].is_null());
     assert!(budget["last_prompt_tokens"].is_null());
     assert!(budget["remaining_context_tokens"].is_null());
+    assert!(budget["remaining_input_tokens"].is_null());
+    assert!(budget["input_limit_tokens"].is_null());
     assert_eq!(budget["source"], "unavailable");
 }
 
@@ -308,6 +310,46 @@ fn malformed_usage_never_panics_and_never_fakes_numbers() {
     // The projection itself is always representable from a history read.
     serde_json::to_value(&projected).unwrap();
     assert!(!serde_json::to_string(&projected).unwrap().contains("oops"));
+}
+
+#[test]
+fn local_input_headroom_is_distinct_from_window_and_blocked_attempts() {
+    let old_request = snapshot(1, Some(2_000_000));
+    let history = [
+        old_request.clone(),
+        response(
+            2,
+            "a",
+            Some(&old_request),
+            Some(json!({"prompt_tokens":799_118})),
+        ),
+        event(
+            3,
+            "audit.note",
+            json!({
+                "action":"context_blocked", "reason":"provider_continuation_protected",
+                "detail":{"pressure_input_tokens":801_600}
+            }),
+        ),
+    ];
+    let config = configuration(Some(1_000_000), "declared");
+    let projected = project(&history, &config, &RuntimeSettings::default());
+    let budget = &projected["budget"];
+    assert_eq!(budget["remaining_context_tokens"], 200_882);
+    assert_eq!(budget["input_limit_tokens"], 800_000);
+    assert_eq!(budget["remaining_input_tokens"], 882);
+    assert_eq!(projected["requests"], 1);
+    let blocked = &projected["compaction"]["history"][0];
+    assert_eq!(blocked["trigger"], "hard_gate");
+    assert_eq!(blocked["outcome"], "blocked");
+    assert_eq!(blocked["reason"], "provider_continuation_protected");
+
+    let capped = project(&history, &config, &with_budget(900_000));
+    assert_eq!(
+        capped["budget"]["input_limit_tokens"],
+        900_000 - 128_000 - 256
+    );
+    assert_eq!(capped["budget"]["remaining_input_tokens"], 0);
 }
 
 #[test]
@@ -614,6 +656,7 @@ fn standalone_checkpoint_keeps_reported_usage_and_survives_skipped_commands() {
     assert_eq!(usage["budget"]["last_prompt_tokens"], 500_000);
     assert_eq!(usage["budget"]["compacted_input_tokens"], 70_000);
     assert_eq!(usage["budget"]["remaining_context_tokens"], 930_000);
+    assert_eq!(usage["budget"]["remaining_input_tokens"], 730_000);
     let comp = &usage["compaction"];
     assert_eq!(comp["predicted_trigger"]["current_input_tokens"], 70_000);
     // The new checkpoint reserves 128K, not the previous request's 256K.
@@ -919,6 +962,10 @@ fn predicted_trigger_prefers_protocol_prompt_tokens_and_calibrates() {
     );
     let trig2 = &projected2["compaction"]["predicted_trigger"];
     assert_eq!(trig2["current_input_tokens"], 41_686);
+    assert_eq!(
+        projected2["budget"]["remaining_input_tokens"],
+        800_000 - 41_686
+    );
     assert_eq!(trig2["current_source"], "protocol_calibrated");
 }
 

@@ -61,7 +61,7 @@ impl RuntimeService {
                 || s.management.is_some()
                 || !s.is_active()
                 || (s.controls.user_stopped && !compact_only)
-                || s.controls.budget_exhausted
+                || (s.controls.budget_exhausted && !compact_only)
                 || s.controls.needs_review
             {
                 return false;
@@ -142,7 +142,7 @@ impl RuntimeService {
             || s.control_pending
             || s.management.is_some()
             || !s.is_active()
-            || s.controls.budget_exhausted
+            || (s.controls.budget_exhausted && !s.manual_compact.standalone())
             || s.controls.needs_review
             || (s.controls.user_stopped
                 && !s.manual_compact.standalone()
@@ -321,6 +321,11 @@ impl RuntimeService {
                         object.insert(field.into(), value.clone());
                     }
                 }
+            }
+            if reason.is_some_and(super::controls::context_gate_reason)
+                && let Some(data) = result.as_ref().err().and_then(|error| error.data.as_ref())
+            {
+                copy_context_block(data, &mut finished);
             }
             let journal_ok = self.append(session, "run.finished", finished).await.is_ok();
             let run_ok = self.save_run(session, run, status, reason).await.is_ok();
@@ -560,7 +565,7 @@ impl RuntimeService {
                 || s.management.is_some()
                 || !s.is_active()
                 || s.controls.needs_review
-                || s.controls.budget_exhausted
+                || (s.controls.budget_exhausted && !s.manual_compact.standalone())
                 || o.cancel.is_cancelled()
             {
                 return Err(problem("cannot start another step"));

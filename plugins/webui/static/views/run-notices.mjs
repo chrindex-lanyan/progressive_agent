@@ -43,6 +43,11 @@ export function runNotices(state) {
     if(event.type==='run.finished'||event.type==='run.interrupted'){
       if(p.run_id===active)finished=true;
       if(p.status!=='failed')continue;
+      const blocked=compactionReason({reason:p.context_block_reason});
+      if(blocked){
+        add(event.event_id,event.seq,'主请求未发送 · '+blocked,'error',p.run_id);
+        continue;
+      }
       const linked=failures.get(p.model_failure_attempt_id);
       const failure=linked?.run_id===p.run_id?linked:{kind:p.provider_kind,code:p.provider_code};
       const count=Number.isSafeInteger(failure.attempt)&&failure.attempt>0?'已重试 '+failure.attempt+' 次':'';

@@ -186,11 +186,13 @@ export function compactionView(usage) {
     } else if (soft !== null || strict !== null) {
       const parts = [];
       if (soft !== null) parts.push(`软阈值 ${compactTokens(soft)} ${unit}`);
-      if (strict !== null) parts.push(`硬上限 ${compactTokens(strict)} ${unit}`);
+      if (strict !== null && (!tokenMode || strict !== usage.budget?.input_limit_tokens)) {
+        parts.push(`硬上限 ${compactTokens(strict)} ${unit}`);
+      }
       if (current !== null) {
         const meta = [];
         if (sourceLabel) meta.push(sourceLabel);
-        if (pct !== null) meta.push(`${pct.toFixed(1)}%`);
+        if (pct !== null) meta.push(`软阈值的 ${pct.toFixed(1)}%`);
         const suffix = meta.length ? (tokenMode ? `（${meta.join('，')}）` : ` (${meta.join(', ')})`) : '';
         parts.push(`当前 ${compactTokens(current)} ${unit}${suffix}`);
       }
@@ -211,6 +213,16 @@ export function compactionView(usage) {
 }
 export function usageWarning(usage) {
   const budget = usage?.budget;
+  if (integer(budget?.input_limit_tokens) !== null) {
+    const remaining = integer(budget.remaining_input_tokens);
+    if (remaining === null) return null;
+    if (remaining === 0) return {level: 'exhausted', message: '按当前输入计算，本地发送余量已耗尽。请查看压缩记录。'};
+    if (remaining < budget.input_limit_tokens / 10) {
+      return {level: 'near', message: '本地发送余量不足 10%。下一步还需计入新消息和工具结果。'};
+    }
+    return null;
+  }
+  // Older Core versions only report the total context budget.
   if (!budget || !Number.isSafeInteger(budget.remaining_context_tokens)) return null;
   const remaining = budget.remaining_context_tokens;
   const capacities = [];
@@ -218,8 +230,8 @@ export function usageWarning(usage) {
   if (Number.isSafeInteger(budget.context_window) && budget.context_window > 0) capacities.push(budget.context_window);
   if (!capacities.length) return null;
   const capacity = Math.min(...capacities);
-  if (remaining <= 0) return {level: 'exhausted', message: '上下文预算已耗尽（估算），可等待自动压缩或执行 /compact。'};
-  if (remaining / capacity < 0.1) return {level: 'near', message: '上下文剩余不足 10%（' + remaining + ' / ' + capacity + ' tok），可执行 /compact。'};
+  if (remaining <= 0) return {level: 'exhausted', message: '有效窗口余量已耗尽。请查看压缩记录。'};
+  if (remaining / capacity < 0.1) return {level: 'near', message: '有效窗口剩余不足 10%（' + remaining + ' / ' + capacity + ' tok）。'};
   return null;
 }
 
@@ -259,12 +271,15 @@ function runCounters(data) {
   }
   return {rounds: data.runs.length, steps};
 }
-function latestMainTps(usage) {
+function latestMainStep(usage) {
   const steps = Array.isArray(usage?.steps) ? usage.steps : [];
-  let step = null;
   for (let i = steps.length - 1; i >= 0; i--) {
-    if (steps[i]?.purpose === 'main') { step = steps[i]; break; }
+    if (steps[i]?.purpose === 'main') return steps[i];
   }
+  return null;
+}
+function latestMainTps(usage) {
+  const step = latestMainStep(usage);
   const duration = integer(step?.request_duration_ms);
   const completion = integer(step?.usage?.completion_tokens);
   if (!step || duration === null || duration <= 0 || completion === null) return {text: '—'};
@@ -295,9 +310,10 @@ function contextUse(usage) {
   const budget = objectValue(usage?.budget) ?? {};
   const configured = integer(budget.context_budget_tokens), window = integer(budget.context_window);
   const {tokens: prompt, estimated} = currentInput(budget);
-  if (configured === null || configured <= 0 || window === null || window <= 0 || prompt === null) return {text: '—'};
-  const capacity = Math.min(configured, window), percent = decimal(prompt * 100 / capacity);
-  if (percent === null) return {text: '—'};
+  const limit = integer(budget.input_limit_tokens);
+  const capacity = limit ?? Math.min(configured ?? 0, window ?? 0);
+  if (capacity <= 0 || prompt === null) return {text: '—'};
+  const percent = decimal(prompt * 100 / capacity);
   const ratio = Math.max(0, Math.min(100, prompt * 100 / capacity));
   return {text: (estimated ? '估算 ' : '~') + percent + '%', ratio};
 }
@@ -318,8 +334,8 @@ const COMPACTION_HISTORY_INITIAL = 5;
 const COMPACTION_HISTORY_STEP = 10;
 const TRIGGER_LABELS = {manual: '手动', hard_gate: '硬上限', soft_pressure: '软压力', overflow_recovery: '溢出恢复', automatic: '自动'};
 const SOURCE_LABELS = {protocol: '协议回传', protocol_calibrated: '协议校准', script_heuristic: '分语种估算', byte_heuristic: '字节估算', checkpoint_estimate: '压缩后估算'};
-const OUTCOME_LABELS = {applied: '已应用', reused: '复用摘要', skipped: '已跳过', failed: '失败', rejected: '已拒绝'};
-const OUTCOME_TONES = {applied: 'is-ok', reused: 'is-ok', skipped: 'is-warn', failed: 'is-error', rejected: 'is-error'};
+const OUTCOME_LABELS = {applied: '已应用', reused: '复用摘要', skipped: '已跳过', failed: '失败', rejected: '已拒绝', blocked: '发送受阻'};
+const OUTCOME_TONES = {applied: 'is-ok', reused: 'is-ok', skipped: 'is-warn', failed: 'is-error', rejected: 'is-error', blocked: 'is-error'};
 function compactionOutcomeLabel(row, outKey) {
   if (outKey === 'reused') {
     const isL2 = row.projection_version === 4 || (firstInteger(row.l2_covered_count) ?? 0) > 0;
@@ -341,6 +357,8 @@ const COMPACTION_REASONS = {
   compaction_disabled: '上下文压缩已关闭',
   root_image_context_protected: '当前图片上下文需要保留',
   provider_continuation_protected: '当前历史包含必须保留的模型续接信息',
+  request_wire_limit: '主请求大小超过本地字节上限',
+  no_legal_transform: '可用的压缩方式无法让主请求满足发送限制',
   l2_no_legal_coverage: '保留近期消息和完整工具调用后，暂无可压缩的历史',
   l2_protected_tool: '工具执行结果尚未确定，需保留完整的工具调用和结果',
   l2_input_limit: '待压缩的历史超出摘要模型的输入上限',
@@ -351,10 +369,11 @@ const COMPACTION_REASONS = {
   l2_summary_invalid_output: '摘要模型返回内容无效',
   l2_summary_insufficient: '压缩后仍超过上下文限制',
   l2_summary_request_invalid: '无法构造有效的摘要请求',
+  l2_summary_input_failed: '无法整理待摘要的历史',
 };
 export function compactionReason(row) {
   const reason = safeText(row.reason, 64);
-  return reason ? COMPACTION_REASONS[reason] ?? reason : '';
+  return reason && Object.hasOwn(COMPACTION_REASONS, reason) ? COMPACTION_REASONS[reason] : '';
 }
 export function compactionSize(row) {
   const before = firstInteger(row.before_bytes), after = firstInteger(row.after_bytes);
@@ -416,6 +435,8 @@ export function createUsageView(state) {
     if (sig === lastRenderSig) return;
     lastRenderSig = sig;
     const pulse = sessionPulseView(state.data);
+    const inputLimit = integer(usage?.budget?.input_limit_tokens);
+    set('pulse-context-label', inputLimit === null ? '上下文' : '发送占用');
     setHidden('session-pulse', !session);
     for (const [id, value] of Object.entries({
       'pulse-rounds': pulse.rounds, 'pulse-steps': pulse.steps, 'pulse-tps': pulse.tps,
@@ -460,12 +481,19 @@ export function createUsageView(state) {
       (usage.last?.purpose && usage.last.purpose !== 'main' ? null : integer(lastUsage.prompt_tokens));
     setMetric('usage-last-input', tokenText(lastPrompt));
     const {tokens, estimated} = currentInput(budget);
+    const lastMain = usage.last?.purpose && usage.last.purpose !== 'main' ? latestMainStep(usage) : usage.last;
     const estimate = estimated || (tokens === null && Object.hasOwn(budget, 'current_input_tokens'))
-      ? tokens : usage.last?.estimated_input_tokens;
-    set('usage-estimated-input-label', compacted === null ? '估算输入' : '压缩后估算输入');
+      ? tokens : lastMain?.estimated_input_tokens;
+    set('usage-estimated-input-label', compacted !== null ? '压缩后估算输入' : estimated ? '当前输入估算' : '最近主请求估算');
     setMetric('usage-estimated-input', estimatedInputText(estimate));
-    set('usage-remaining-label', estimated ? '估算剩余预算' : '剩余预算');
+    setHidden('usage-input-limit-card', inputLimit === null);
+    setMetric('usage-input-limit', tokenText(inputLimit));
+    setHidden('usage-input-remaining-card', inputLimit === null);
+    set('usage-input-remaining-label', estimated ? '本地发送余量（估算）' : '本地发送余量');
+    setMetric('usage-input-remaining', tokenText(budget.remaining_input_tokens));
+    set('usage-remaining-label', estimated ? '有效窗口余量（估算）' : '有效窗口余量');
     setMetric('usage-remaining', tokenText(budget.remaining_context_tokens));
+    setHidden('usage-budget-card', integer(budget.context_budget_tokens) !== null && budget.context_budget_tokens === budget.context_window);
     setMetric('usage-budget', tokenText(budget.context_budget_tokens));
     setMetric('usage-window', tokenText(budget.context_window));
     setMetric('usage-prompt-total', tokenText(totals.prompt_tokens));

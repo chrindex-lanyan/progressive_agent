@@ -77,6 +77,14 @@ test('run failure stays at its original turn with only the linked error tags',t=
   assert.deepEqual(f.notices(),[]);
 });
 
+test('a blocked context explains the local cause once in the transcript',t=>{
+  const f=noticeFixture(t);
+  f.state.data.usage={compaction:{history:[{seq:'2',mode:'automatic',outcome:'blocked',trigger:'hard_gate',reason:'l2_recent_window'}]}};
+  f.emit(3,'run.finished',{status:'failed',reason:'context_window_exceeded',context_block_reason:'l2_recent_window'});
+  assert.equal(f.notices().length,1);
+  assert.match(f.notices()[0],/主请求未发送.*近期保护窗口/);
+});
+
 test('manual compaction on a stopped session and automatic summaries settle in the chat',t=>{
   const f=noticeFixture(t),c={manual_running:true,history:[]};
   f.state.data.controls.user_stopped=true;

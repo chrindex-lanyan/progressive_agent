@@ -175,7 +175,12 @@ impl RuntimeService {
                 // Only a separate user-requested summary can run while stopped.
                 if (controls.user_stopped && admission.purpose != "main" && !explicit_summary)
                     || controls.needs_review
-                    || controls.budget_exhausted
+                    || (controls.budget_exhausted
+                        && !(explicit_summary
+                            && store
+                                .context_retry_run_reason(session, None)?
+                                .as_deref()
+                                .is_some_and(super::controls::context_gate_reason)))
                 {
                     return Err(problem("session controls refuse cumulative admission"));
                 }

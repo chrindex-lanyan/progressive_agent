@@ -328,6 +328,164 @@ async fn oneshot_plugin_is_ready_without_spawning_daemon_and_protects_webui() {
 }
 
 #[tokio::test]
+async fn daemon_tools_reuse_one_process_import_large_png_and_recover_after_exit() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("probe");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        source.join("run.py"),
+        r#"import json, os, sys, time
+bootstrap=json.loads(sys.stdin.readline())
+assert bootstrap["type"]=="plugin.bootstrap"
+print(json.dumps({"type":"plugin.ready"}),flush=True)
+for n,line in enumerate(sys.stdin,1):
+    req=json.loads(line)
+    p=req["params"]
+    assert req["method"]=="tool.invoke" and p["tool"]=="probe"
+    args=p["arguments"]
+    if args.get("crash"): os._exit(3)
+    if args.get("slow"):
+        open(os.path.join(bootstrap["data_dir"],"running"),"w").close()
+        time.sleep(12)
+    result={"n":n,"generation":bootstrap["generation"],"session":p.get("session_id"),
+            "workspace":p["workspace_dir"]}
+    if args.get("image"): result["pa_image_artifacts"]=[args["image"]]
+    print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":result}),flush=True)
+"#,
+    )
+    .unwrap();
+    write_json(
+        &source.join(MANIFEST_FILE),
+        json!({
+            "id":"probe","name":"probe","version":"1.0.0","kind":"tool","lifecycle":"daemon",
+            "autostart":false,"restart_policy":"never","shutdown_timeout_ms":200,
+            "command":"python3","args":["run.py"],"env_allowlist":["PATH"],
+            "provides":{"tools":[{"name":"probe","description":"Return process facts.",
+                "read_only":true,"parameters":{"type":"object","properties":{}},"timeout_ms":5000}]}
+        }),
+    );
+    let sup = PluginSupervisor::new(Arc::new(PluginRegistry::new(dir.path().to_path_buf())));
+    sup.dispatch_rpc(
+        "plugin.install",
+        json!({"path":source,"enabled":true}),
+        RuntimeSnapshot::default(),
+    )
+    .await
+    .unwrap();
+    let name = "plugin_probe__probe";
+    let first = sup
+        .invoke_tool(name, json!({}), Some(dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(first["result"]["n"], 1);
+    assert_eq!(
+        first["result"]["workspace"],
+        dir.path().to_string_lossy().as_ref()
+    );
+
+    let data = dir.path().join("plugins/probe");
+    let spool = data.join("artifacts");
+    fs::create_dir_all(&spool).unwrap();
+    let filename = format!("{}.png", uuid::Uuid::new_v4());
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 1024, 512);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_compression(png::Compression::NoCompression);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&vec![113; 1024 * 512 * 3]).unwrap();
+        writer.finish().unwrap();
+    }
+    assert!(png.len() > 1024 * 1024);
+    fs::write(spool.join(&filename), &png).unwrap();
+    let (second, artifacts) = sup
+        .invoke_tool_with_context(
+            name,
+            json!({"image":filename}),
+            None,
+            json!({"session_id":"remote"}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first["result"]["generation"],
+        second["result"]["generation"]
+    );
+    assert_eq!(second["result"]["n"], 2);
+    assert!(second["result"]["workspace"].is_null());
+    assert_eq!(second["result"]["session"], "remote");
+    assert_eq!(second["images"][0]["bytes"], png.len());
+    assert_eq!(second["images"][0]["width"], 1024);
+    assert_eq!(artifacts[0].bytes, png);
+    assert!(second.to_string().len() < 1024);
+    assert!(!spool.join(&filename).exists());
+
+    assert!(
+        sup.invoke_tool(name, json!({"crash":true}), None)
+            .await
+            .is_err()
+    );
+    let third = sup.invoke_tool(name, json!({}), None).await.unwrap();
+    assert_ne!(first["result"]["generation"], third["result"]["generation"]);
+    let cancel = CancellationToken::new();
+    let slow = {
+        let sup = sup.clone();
+        let token = cancel.clone();
+        tokio::spawn(async move {
+            sup.invoke_tool_with_context(name, json!({"slow":true}), None, json!({}), token)
+                .await
+        })
+    };
+    timeout(Duration::from_secs(3), async {
+        while !data.join("running").is_file() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    let error = timeout(Duration::from_secs(3), slow)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.message.contains("cancelled"));
+    let fourth = sup.invoke_tool(name, json!({}), None).await.unwrap();
+    assert_ne!(
+        third["result"]["generation"],
+        fourth["result"]["generation"]
+    );
+    assert_eq!(fourth["result"]["n"], 1);
+    assert!(sup.slots.lock().unwrap()["probe"].pending_rpc.is_empty());
+    sup.shutdown().await;
+}
+
+#[test]
+fn plugin_images_require_real_files_in_the_artifact_directory() {
+    let dir = tempdir().unwrap();
+    let spool = dir.path().join("artifacts");
+    fs::create_dir(&spool).unwrap();
+    let name = format!("{}.png", uuid::Uuid::new_v4());
+    let outside = dir.path().join(&name);
+    let alias = spool.join(&name);
+    fs::write(&outside, crate::images::tests::png_bytes(1, 1, false)).unwrap();
+    assert!(tool_images::import(dir.path(), json!([format!("../{name}")])).is_err());
+    fs::hard_link(&outside, &alias).unwrap();
+    assert!(tool_images::import(dir.path(), json!([name])).is_err());
+    fs::remove_file(&alias).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, &alias).unwrap();
+        assert!(tool_images::import(dir.path(), json!([name])).is_err());
+        fs::remove_file(&alias).unwrap();
+    }
+    fs::write(&alias, b"invalid").unwrap();
+    assert!(tool_images::import(dir.path(), json!([name])).is_err());
+    assert!(outside.is_file());
+}
+
+#[tokio::test]
 async fn invoke_tool_runs_oneshot_jsonrpc_with_env_isolation_and_timeout() {
     let dir = tempfile::tempdir().unwrap();
     let plugin_dir = dir.path().join("echo-tool");

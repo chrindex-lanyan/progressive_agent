@@ -648,7 +648,8 @@ async fn run(arguments: Arguments) -> Result<()> {
     )
     .await?;
     if worker.is_some() && worker_plugin_supervisor.is_none() {
-        core.configure_worker_provider_plugins(provider_data.to_path_buf())?;
+        worker_plugin_supervisor =
+            Some(core.configure_worker_plugins(provider_data.to_path_buf())?);
     }
     core.configure_exports(config.data_dir.clone(), config.exports.clone())
         .await?;
@@ -971,7 +972,9 @@ async fn run_workspaces(
         }
         loaded
     };
+    let webui_port = Arc::new(std::sync::atomic::AtomicU16::new(0));
     let ingress_startup = HostIngressStartup {
+        webui_port: webui_port.clone(),
         base: config.ingress.clone(),
         current: IngressInfo {
             name: ingress_effective.name.clone(),
@@ -1063,7 +1066,7 @@ async fn run_workspaces(
             let ingress = (!headless).then(|| {
                 let stop = stop.clone();
                 tokio::spawn(async move {
-                    host::run_workspace_ingress(&ingress_config, &socket, stop).await
+                    host::run_workspace_ingress(&ingress_config, &socket, stop, webui_port).await
                 })
             });
             let result = (&mut service)

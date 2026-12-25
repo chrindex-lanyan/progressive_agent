@@ -1,0 +1,355 @@
+//! A single socket owner pumps CDP events between user actions as well as
+//! while waiting for command replies. In particular Fetch and screencast
+//! acknowledgements must not wait for the next RPC.
+mod actions;
+
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::timeout,
+};
+use tokio_tungstenite::tungstenite::Message;
+use url::Origin;
+
+use crate::{CLOSED, DENIED, INVALID, Result, address, launch};
+
+const TIMEOUT: &str = "browser_timeout";
+const COMMAND: &str = "browser_command_failed";
+const WIDTH: u32 = 1280;
+const HEIGHT: u32 = 800;
+
+struct Job {
+    args: Value,
+    human: bool,
+    reply: oneshot::Sender<Result<Value>>,
+}
+
+pub(super) struct Page {
+    pub origin: Origin,
+    pub takeover: bool,
+    sender: mpsc::Sender<Job>,
+    task: JoinHandle<()>,
+}
+
+impl Page {
+    pub async fn open(dir: &Path, headless: bool, origin: Origin) -> Result<Self> {
+        let mut tab = timeout(
+            Duration::from_secs(12),
+            Tab::launch(dir, headless, origin.clone()),
+        )
+        .await
+        .map_err(|_| TIMEOUT)??;
+        let (sender, mut jobs) = mpsc::channel::<Job>(1);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    next = jobs.recv() => {
+                        let Some(mut job) = next else { break };
+                        let result = tokio::select! {
+                            _ = job.reply.closed() => break,
+                            res = timeout(Duration::from_secs(12), tab.action(job.args, job.human))
+                                => res.unwrap_or(Err(TIMEOUT)),
+                        };
+                        let stop = matches!(result, Err(CLOSED | TIMEOUT));
+                        let _ = job.reply.send(result);
+                        if stop { break }
+                    }
+                    data = tab.socket.next() => {
+                        if tab.message(data).await.is_err() { break }
+                    }
+                }
+            }
+            let _ = tab.send("Browser.close", json!({})).await;
+            if timeout(Duration::from_secs(2), tab.instance.child.wait())
+                .await
+                .is_err()
+            {
+                let _ = tab.instance.child.kill().await;
+            }
+        });
+        Ok(Self {
+            origin,
+            takeover: false,
+            sender,
+            task,
+        })
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.sender.is_closed() || self.task.is_finished()
+    }
+
+    pub async fn command(&self, args: Value, human: bool) -> Result<Value> {
+        let (reply, rx) = oneshot::channel();
+        self.sender
+            .send(Job { args, human, reply })
+            .await
+            .map_err(|_| CLOSED)?;
+        rx.await.map_err(|_| CLOSED)?
+    }
+
+    pub async fn close(self) {
+        drop(self.sender);
+        let _ = self.task.await;
+    }
+}
+
+struct Tab {
+    socket: launch::Socket,
+    instance: launch::Instance,
+    dir: PathBuf,
+    origin: Origin,
+    target: String,
+    session: String,
+    next_id: u64,
+    ready: bool,
+    loaded: bool,
+    takeover: bool,
+    console: VecDeque<Value>,
+    network: VecDeque<Value>,
+    frame: Option<String>,
+    last_preview: Option<Instant>,
+}
+
+impl Tab {
+    async fn launch(dir: &Path, headless: bool, origin: Origin) -> Result<Self> {
+        let (instance, socket) = launch::launch(dir, headless).await?;
+        let mut tab = Tab {
+            instance,
+            socket,
+            dir: dir.to_owned(),
+            origin,
+            target: String::new(),
+            session: String::new(),
+            next_id: 0,
+            ready: false,
+            loaded: false,
+            takeover: false,
+            console: VecDeque::new(),
+            network: VecDeque::new(),
+            frame: None,
+            last_preview: None,
+        };
+        let pages = tab.call("Target.getTargets", json!({})).await?;
+        let id = pages["targetInfos"]
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["type"] == "page" && row["url"] == "about:blank")
+            })
+            .and_then(|item| item["targetId"].as_str());
+        tab.target = match id {
+            Some(id) => id.to_owned(),
+            None => tab
+                .call("Target.createTarget", json!({"url":"about:blank"}))
+                .await?["targetId"]
+                .as_str()
+                .ok_or(COMMAND)?
+                .to_owned(),
+        };
+        tab.session = tab
+            .call(
+                "Target.attachToTarget",
+                json!({"targetId":tab.target,"flatten":true}),
+            )
+            .await?["sessionId"]
+            .as_str()
+            .ok_or(COMMAND)?
+            .to_owned();
+        tab.call("Target.setDiscoverTargets", json!({"discover":true}))
+            .await?;
+        tab.call("Browser.setDownloadBehavior", json!({"behavior":"deny"}))
+            .await?;
+        tab.call("Page.enable", json!({})).await?;
+        tab.call(
+            "Page.setInterceptFileChooserDialog",
+            json!({"enabled":true}),
+        )
+        .await?;
+        tab.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width":WIDTH,"height":HEIGHT,"deviceScaleFactor":1,"mobile":false}),
+        )
+        .await?;
+        tab.call("Network.enable", json!({})).await?;
+        tab.call("Network.setBypassServiceWorker", json!({"bypass":true}))
+            .await?;
+        tab.call("Fetch.enable", json!({"patterns":[{"urlPattern":"*"}]}))
+            .await?;
+        tab.call("Runtime.enable", json!({})).await?;
+        tab.call("Accessibility.enable", json!({})).await?;
+        Ok(tab)
+    }
+
+    async fn send(&mut self, method: &str, params: Value) -> Result<u64> {
+        self.next_id += 1;
+        let mut frame = json!({"id":self.next_id,"method":method,"params":params});
+        if !method.starts_with("Browser.") && !method.starts_with("Target.") {
+            frame["sessionId"] = json!(self.session);
+        }
+        self.socket
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .map_err(|_| CLOSED)?;
+        Ok(self.next_id)
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.send(method, params).await?;
+        loop {
+            let data = self.socket.next().await;
+            if let Some(mut frame) = self.message(data).await?
+                && frame["id"] == id
+            {
+                if frame.get("error").is_some() {
+                    return Err(COMMAND);
+                }
+                return Ok(frame["result"].take());
+            }
+        }
+    }
+
+    fn allowed(&self, url: &Value) -> bool {
+        url.as_str()
+            .and_then(|s| address(s, false, None).ok())
+            .is_some_and(|u| u.origin() == self.origin)
+    }
+
+    async fn message(
+        &mut self,
+        packet: Option<tokio_tungstenite::tungstenite::Result<Message>>,
+    ) -> Result<Option<Value>> {
+        let packet = packet.ok_or(CLOSED)?.map_err(|_| CLOSED)?;
+        let Message::Text(text) = packet else {
+            if packet.is_close() {
+                return Err(CLOSED);
+            }
+            return Ok(None);
+        };
+        let mut frame = serde_json::from_str::<Value>(&text).map_err(|_| CLOSED)?;
+        if frame.get("id").is_some() {
+            return Ok(Some(frame));
+        }
+        let p = &frame["params"];
+        match frame["method"].as_str().unwrap_or_default() {
+            "Target.targetCreated"
+                if p["targetInfo"]["type"] == "page"
+                    && p["targetInfo"]["targetId"] != self.target =>
+            {
+                self.send(
+                    "Target.closeTarget",
+                    json!({"targetId":p["targetInfo"]["targetId"]}),
+                )
+                .await?;
+            }
+            "Target.targetDestroyed" if p["targetId"] == self.target => return Err(CLOSED),
+            "Fetch.requestPaused" => {
+                let command = if self.allowed(&p["request"]["url"]) {
+                    ("Fetch.continueRequest", json!({"requestId":p["requestId"]}))
+                } else {
+                    (
+                        "Fetch.failRequest",
+                        json!({"requestId":p["requestId"],"errorReason":"BlockedByClient"}),
+                    )
+                };
+                self.send(command.0, command.1).await?;
+            }
+            "Page.frameNavigated" if p["frame"].get("parentId").is_none() => {
+                self.ready = self.allowed(&p["frame"]["url"]);
+                self.frame = None;
+            }
+            "Page.domContentEventFired" => self.loaded = true,
+            "Page.javascriptDialogOpening" => {
+                self.send("Page.handleJavaScriptDialog", json!({"accept":false}))
+                    .await?;
+            }
+            "Page.screencastFrame" => {
+                self.send(
+                    "Page.screencastFrameAck",
+                    json!({"sessionId":p["sessionId"]}),
+                )
+                .await?;
+                if self
+                    .last_preview
+                    .is_some_and(|at| at.elapsed() >= Duration::from_secs(3))
+                {
+                    self.last_preview = None;
+                    self.frame = None;
+                    self.send("Page.stopScreencast", json!({})).await?;
+                } else if self.ready
+                    && self.last_preview.is_some()
+                    && let Value::String(data) = frame["params"]["data"].take()
+                    && data.len() <= 800_000
+                {
+                    self.frame = Some(data);
+                }
+            }
+            "Runtime.consoleAPICalled" if self.ready && !self.takeover => {
+                if let Some(row) = console_entry(p) {
+                    push(&mut self.console, row);
+                }
+            }
+            "Network.responseReceived" if !self.takeover && self.allowed(&p["response"]["url"]) => {
+                if let Some(row) = network_entry(p) {
+                    push(&mut self.network, row);
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+}
+
+fn push(log: &mut VecDeque<Value>, entry: Value) {
+    if log.len() == 40 {
+        log.pop_front();
+    }
+    log.push_back(entry);
+}
+
+fn network_entry(params: &Value) -> Option<Value> {
+    let response = &params["response"];
+    let url = address(response["url"].as_str()?, false, None).ok()?;
+    Some(
+        json!({"path":url.path().chars().take(240).collect::<String>(),"status":response["status"],"type":params["type"]}),
+    )
+}
+
+fn console_entry(params: &Value) -> Option<Value> {
+    let mut parts = params["args"]
+        .as_array()?
+        .iter()
+        .filter_map(|a| a["value"].as_str());
+    let mut text = parts.next()?.chars().take(240).collect::<String>();
+    for part in parts.take(5) {
+        if text.len() >= 240 {
+            break;
+        }
+        text.push(' ');
+        text.extend(part.chars().take(240usize.saturating_sub(text.len())));
+    }
+    Some(json!({"level":params["type"],"text":text}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_history_omits_payloads_headers_and_query_strings() {
+        let event = json!({"type":"Document","response":{"url":"https://example.org/path?private=secret","status":200,"headers":{"X-Test":"hidden"}}});
+        let result = network_entry(&event).unwrap();
+        assert_eq!(
+            result,
+            json!({"type":"Document","status":200,"path":"/path"})
+        );
+    }
+}

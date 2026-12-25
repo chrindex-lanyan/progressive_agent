@@ -1,0 +1,46 @@
+{
+  "id": "browser",
+  "name": "browser",
+  "title": "浏览器",
+  "version": "0.2.4",
+  "kind": "tool",
+  "lifecycle": "daemon",
+  "autostart": false,
+  "restart_policy": "on_failure",
+  "description": "使用专属的 Chrome、Edge 或 Chromium 浏览器，支持单站点操作、截图与人工接管。不会连接已有浏览器。",
+  "platform": ["linux", "windows", "macos"],
+  "command": "pa-browser",
+  "args": [],
+  "env_allowlist": ["PATH", "HOME", "USERPROFILE", "LOCALAPPDATA", "ProgramFiles", "SystemDrive", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XAUTHORITY", "LANG", "TMP", "TEMP"],
+  "capabilities": ["tool.invoke", "browser.control"],
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "headless": { "type": "boolean", "description": "始终使用无头浏览器。启用后不支持弹出本机窗口。", "default": false }
+    }
+  },
+  "provides": {
+    "display_aware": false,
+    "media_types": [],
+    "providers": [],
+    "tools": [
+      {
+        "name": "browser",
+        "description": "Use an isolated browser for one authorized origin per session. Always supply the URL. Start with navigate. Read snapshot for visible accessibility labels and integer node_id, then click or type (text) by node_id. screenshot captures the viewport. console and network return recent summaries. Ask the user to take over for private inputs. Cross-origin navigation replaces the page. No uploads, downloads, scripts, or attachment to existing profiles.",
+        "read_only": false,
+        "timeout_ms": 30000,
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": { "type": "string", "enum": ["navigate", "snapshot", "click", "type", "screenshot", "console", "network", "close"] },
+            "url": { "type": "string", "description": "Absolute HTTP(S) URL on the approved origin. Only navigate opens a page." },
+            "node_id": { "type": "integer", "minimum": 1, "description": "Element from the latest snapshot for click or type." },
+            "text": { "type": "string", "description": "Non-sensitive text to insert." }
+          },
+          "required": ["action", "url"],
+          "additionalProperties": false
+        }
+      }
+    ]
+  }
+}

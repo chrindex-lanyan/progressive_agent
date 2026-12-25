@@ -83,7 +83,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast};
@@ -277,6 +277,8 @@ pub struct RuntimeService {
     history_access: OnceLock<Arc<crate::history_access::HistoryAccess>>,
     jobs: OnceLock<Arc<crate::jobs::JobService>>,
     plugin_supervisor: OnceLock<Arc<crate::plugin_supervisor::PluginSupervisor>>,
+    /// Actual ingress listener, set by the host after binding (including port 0).
+    pub(crate) webui_port: AtomicU16,
     plugin_registry: OnceLock<Arc<crate::plugin_registry::PluginRegistry>>,
     mcp_manager: OnceLock<Arc<crate::mcp::McpManager>>,
     #[cfg(test)]
@@ -860,6 +862,11 @@ impl RuntimeService {
         self.configure_plugin_registry(Arc::clone(supervisor.registry()));
         let _ = self.plugin_supervisor.set(supervisor);
     }
+    pub(crate) fn tool_supervisor(
+        &self,
+    ) -> Option<&Arc<crate::plugin_supervisor::PluginSupervisor>> {
+        self.plugin_supervisor.get()
+    }
     pub fn configure_mcp_manager(&self, manager: Arc<crate::mcp::McpManager>) {
         let _ = self.mcp_manager.set(manager);
     }
@@ -896,6 +903,7 @@ impl RuntimeService {
             history_access: OnceLock::new(),
             jobs: OnceLock::new(),
             plugin_supervisor: OnceLock::new(),
+            webui_port: AtomicU16::new(0),
             plugin_registry: OnceLock::new(),
             mcp_manager: OnceLock::new(),
             team_member_runs: OnceLock::new(),

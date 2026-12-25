@@ -36,6 +36,7 @@ pub(super) enum Tool {
     Inspect,
     Write,
     Mcp(String),
+    Plugin(String),
 }
 impl Tool {
     pub(super) fn name(&self) -> &str {
@@ -44,7 +45,7 @@ impl Tool {
             Self::Command => "command.execute",
             Self::Inspect => "document.inspect",
             Self::Write => "document.write",
-            Self::Mcp(name) => name.as_str(),
+            Self::Mcp(name) | Self::Plugin(name) => name.as_str(),
         }
     }
     fn from_name(name: Option<&str>, documents: bool) -> Option<Self> {
@@ -60,6 +61,14 @@ impl Tool {
                     && !other.chars().any(char::is_control) =>
             {
                 Some(Self::Mcp(other.to_owned()))
+            }
+            Some(other)
+                if other.starts_with("plugin_")
+                    && other.contains("__")
+                    && other.len() <= 256
+                    && !other.chars().any(char::is_control) =>
+            {
+                Some(Self::Plugin(other.to_owned()))
             }
             _ => None,
         }
@@ -436,7 +445,7 @@ mod mcp_artifact_origin_tests {
             }),
             checksum: None,
         };
-        let journal = vec![intent, started, result];
+        let mut journal = vec![intent, started, result];
         let window = vec![&journal[2]];
         let origins = transcript_artifact_origins(&journal, &window);
         let tool_name = origins
@@ -454,5 +463,14 @@ mod mcp_artifact_origin_tests {
                 &asset_sha[..12]
             )
         );
+        journal[0].payload["plan"]["name"] = json!("plugin_browser__screenshot");
+        let plugin_origins = transcript_artifact_origins(&journal, &[&journal[2]]);
+        assert_eq!(
+            plugin_origins[&result_event_id],
+            "plugin_browser__screenshot"
+        );
+        let display =
+            transcript_artifacts(&plugin_origins[&result_event_id], &journal[2], &message);
+        assert_eq!(display["items"][0]["media_type"], "image/png");
     }
 }

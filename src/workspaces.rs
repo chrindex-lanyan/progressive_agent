@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -79,6 +79,7 @@ pub struct DefaultWorkspace {
 
 /// Startup ingress state loaded before starting the workspace ingress plugin.
 pub struct HostIngressStartup {
+    pub webui_port: Arc<AtomicU16>,
     pub base: crate::config::IngressConfig,
     pub current: crate::core::IngressInfo,
     pub source: crate::ingress_settings::IngressSource,
@@ -262,6 +263,7 @@ struct HostHarnessState {
 }
 
 struct HostIngressState {
+    webui_port: Arc<AtomicU16>,
     owner: crate::ingress_settings::IngressSettings,
     current: crate::core::IngressInfo,
     source: crate::ingress_settings::IngressSource,
@@ -955,10 +957,39 @@ impl Host {
         let previous = crate::plugin_registry::manifest_change(method)
             .is_some()
             .then(|| registry.enabled_provider_plugins());
+        // Workspace workers may own an on-demand tool process. Reconcile a
+        // running instance when its host-owned specification changes.
+        let tool = matches!(
+            method,
+            "plugin.disable" | "plugin.uninstall" | "plugin.update" | "plugin.config.set"
+        )
+        .then(|| params["id"].as_str().map(str::to_owned))
+        .flatten();
         let result = self
             .plugin_supervisor
             .dispatch_rpc(method, params, snapshot)
             .await?;
+        if let Some(id) = &tool {
+            futures_util::future::join_all(self.live_workers().into_iter().map(
+                |(workspace, worker)| async move {
+                    if let Err(error) = worker
+                        .bridge
+                        .request_with_timeout(
+                            "workbench.worker.reconcile_tool",
+                            json!({"id":id}),
+                            REQUEST_TIMEOUT,
+                        )
+                        .await
+                    {
+                        log::warn!(
+                            "tool reload failed on workspace {workspace}: {}",
+                            error.code
+                        );
+                    }
+                },
+            ))
+            .await;
+        }
         if previous.is_some_and(|before| before != registry.enabled_provider_plugins()) {
             self.provider_gen.fetch_add(1, Ordering::SeqCst);
             if !self
@@ -1955,6 +1986,7 @@ pub async fn run(
     };
     let ingress = match options.ingress_startup {
         Some(startup) => HostIngressState {
+            webui_port: startup.webui_port,
             owner: crate::ingress_settings::IngressSettings::new(
                 host_settings_dir.clone(),
                 startup.base,
@@ -1977,6 +2009,7 @@ pub async fn run(
                 env_allowlist: effective.env_allowlist,
             };
             HostIngressState {
+                webui_port: Arc::default(),
                 owner,
                 current,
                 source,

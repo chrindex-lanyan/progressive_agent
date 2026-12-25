@@ -1140,6 +1140,37 @@ fn another_deepseek_adapter_does_not_activate_the_preset() {
 }
 
 #[test]
+fn bundled_browser_is_opt_in_and_remains_enabled_after_relocation() {
+    let data = tempdir().unwrap();
+    let reg = PluginRegistry::new(data.path().to_path_buf());
+    let snap = RuntimeSnapshot::default();
+    let manifest: Value =
+        serde_json::from_str(include_str!("../../plugins/browser/plugin.json")).unwrap();
+    let first = tempdir().unwrap();
+    write_manifest(&first.path().join("browser"), manifest.clone());
+    assert_eq!(
+        reg.ensure_preset_plugins(Some(first.path())),
+        vec!["preset_missing:ssh"]
+    );
+    assert!(!reg.browser_enabled());
+    assert!(reg.enabled_adaptor_tools().is_empty());
+    reg.dispatch_rpc("plugin.enable", json!({"id":"browser"}), &snap)
+        .unwrap();
+    assert!(reg.browser_enabled());
+    assert_eq!(
+        reg.enabled_adaptor_tools()[0].wire_name,
+        "plugin_browser__browser"
+    );
+    let relocated = tempdir().unwrap();
+    write_manifest(&relocated.path().join("browser"), manifest);
+    reg.ensure_preset_plugins(Some(relocated.path()));
+    assert!(reg.browser_enabled());
+    reg.dispatch_rpc("plugin.disable", json!({"id":"browser"}), &snap)
+        .unwrap();
+    assert!(!reg.browser_enabled());
+}
+
+#[test]
 fn preset_deepseek_auto_seeds_and_relocates_when_bundled() {
     let data = tempdir().unwrap();
     let bundled_v1 = tempdir().unwrap();

@@ -92,6 +92,7 @@ impl RuntimeService {
                 MAX_CONCURRENT_MEMBER_REQUESTS,
             )),
             plugin_supervisor: OnceLock::new(),
+            webui_port: AtomicU16::new(0),
             plugin_registry: OnceLock::new(),
             mcp_manager: OnceLock::new(),
             registry: RwLock::new(registry),

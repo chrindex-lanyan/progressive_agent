@@ -31,6 +31,7 @@ pub const CONFIG_VERSION: u32 = 1;
 pub const BUILTIN_WEBUI_ID: &str = "webui";
 pub const PRESET_SSH_ID: &str = "ssh";
 pub const PRESET_DEEPSEEK_ID: &str = "deepseek";
+pub const PRESET_BROWSER_ID: &str = "browser";
 
 pub(crate) fn manifest_change(method: &str) -> Option<&'static str> {
     [
@@ -47,7 +48,11 @@ pub(crate) fn manifest_change(method: &str) -> Option<&'static str> {
 /// Bundled first-party presets `(dir_name, warn_if_missing)`.
 /// `ssh` warns if missing from a release layout; `deepseek` is seeded
 /// automatically whenever bundled alongside Core without warning on minimal fixtures.
-const PRESET_PLUGIN_SPECS: &[(&str, bool)] = &[(PRESET_SSH_ID, true), (PRESET_DEEPSEEK_ID, false)];
+const PRESET_PLUGIN_SPECS: &[(&str, bool)] = &[
+    (PRESET_SSH_ID, true),
+    (PRESET_DEEPSEEK_ID, false),
+    (PRESET_BROWSER_ID, false),
+];
 
 pub const MAX_PLUGINS: usize = 64;
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
@@ -701,6 +706,22 @@ impl PluginRegistry {
         }
     }
 
+    /// Human control frames are reserved for the bundled browser.
+    pub(crate) fn browser_enabled(&self) -> bool {
+        let Ok(_guard) = self.lock.lock() else {
+            return false;
+        };
+        self.read_registry_strict().is_ok_and(|doc| {
+            doc.plugins.iter().any(|record| {
+                record.enabled
+                    && record.origin == InstalledOrigin::Preset
+                    && record.manifest.id == PRESET_BROWSER_ID
+                    && record.manifest.kind == "tool"
+                    && record.manifest.lifecycle == PluginLifecycle::Daemon
+            })
+        })
+    }
+
     /// Returns all active (enabled, non-builtin-backed) adaptor tools exposed by
     /// installed `kind == "tool"` plugins. Collision-free wire names are assigned
     /// as `plugin_<sanitized_id>__<tool>`.
@@ -869,7 +890,7 @@ impl PluginRegistry {
                 manifest: loaded.manifest,
                 manifest_digest: loaded.digest,
                 source_path: loaded.source_dir.to_string_lossy().into_owned(),
-                enabled: true,
+                enabled: preset_dir_name != PRESET_BROWSER_ID,
                 installed_at: now.clone(),
                 updated_at: now,
                 config_revision: 0,

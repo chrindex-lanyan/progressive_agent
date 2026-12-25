@@ -132,6 +132,17 @@ fn session_grant_key_for_plan(plan: &Value) -> Option<super::state::SessionGrant
     let source_kind = source["kind"].as_str()?;
     let source_id = source["id"].as_str()?;
     match tool_name {
+        "plugin_browser__browser" if source_kind == "plugin" && source_id == "browser" => {
+            let origin = super::plugin_tools::browser_origin(&plan["arguments"])?;
+            if plan["origin_grant"] != origin {
+                return None;
+            }
+            Some(super::state::SessionGrantKey {
+                source_kind: source_kind.to_owned(),
+                source_id: source_id.to_owned(),
+                tool_name: format!("{tool_name}@{origin}"),
+            })
+        }
         "web.read" if source_kind == "internal" && source_id == "web_read" => {
             Some(super::state::SessionGrantKey {
                 source_kind: source_kind.to_owned(),
@@ -479,6 +490,10 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
             });
             if kind == "plugin" {
                 display["execution_boundary"] = json!("host_plugin_no_os_sandbox");
+                if let Some(origin) = plan.get("origin_grant") {
+                    session_grant_key_for_plan(plan)?;
+                    display["origin_grant"] = origin.clone();
+                }
             }
             display["arguments"] = sanitized_args;
         }
@@ -1353,6 +1368,37 @@ impl RuntimeService {
 mod escalation_inspection_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn browser_grant_is_bound_to_the_exact_http_origin() {
+        let plan = |url: &str, origin: &str| {
+            json!({
+                "name":"plugin_browser__browser","arguments":{"url":url,"action":"navigate"},
+                "tool_source":tool_source_value("plugin","browser","external"),
+                "plugin":{"id":"browser","tool":"browser","read_only":false},"origin_grant":origin,
+            })
+        };
+        let a = plan("https://example.org:443/page", "https://example.org");
+        assert_eq!(
+            inspection(&a).unwrap()["origin_grant"],
+            "https://example.org"
+        );
+        let key = session_grant_key_for_plan(&a).unwrap();
+        let b = plan("https://example.org/other", "https://example.org");
+        assert!(session_grant_key_for_plan(&b).unwrap() == key);
+        let c = plan("https://example.org:444/", "https://example.org:444");
+        assert!(session_grant_key_for_plan(&c).unwrap() != key);
+        for url in [
+            "https://example.org:445/",
+            "https://example.org.evil/",
+            "http://example.org/",
+            "https://u:p@example.org/",
+            "file:///tmp/x",
+            "javascript:void(0)",
+        ] {
+            assert!(session_grant_key_for_plan(&plan(url, "https://example.org")).is_none());
+        }
+    }
 
     #[test]
     fn inspection_validates_masked_host_and_escalation_binding_and_rejects_tampering() {

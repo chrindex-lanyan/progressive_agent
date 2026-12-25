@@ -5,6 +5,24 @@ use crate::permission::PermissionMode;
 use crate::runtime::plan_tools::plan_hash;
 use crate::tools::ToolOutcome;
 
+pub(super) fn browser_origin(args: &Value) -> Option<String> {
+    let raw = args["url"].as_str()?;
+    let url = reqwest::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || raw
+            .split_once("://")?
+            .1
+            .split(['/', '?', '#'])
+            .next()?
+            .contains('@')
+    {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
 pub(super) fn plugin_approval_route(
     read_only: bool,
     mode: PermissionMode,
@@ -50,6 +68,36 @@ pub(super) fn definitions(runtime: &RuntimeService) -> Vec<(String, Value)> {
 
 pub(super) fn is_plugin_tool(name: &str) -> bool {
     name.starts_with("plugin_") && name.contains("__")
+}
+
+// One browser tool covers both observation and interaction. Keep approvals
+// site-scoped for both, but reserve manual recovery for uncertain writes.
+fn browser_observation(args: &Value) -> bool {
+    matches!(
+        args["action"].as_str(),
+        Some("snapshot" | "screenshot" | "console" | "network")
+    )
+}
+
+fn failure_effect(read_only: bool, browser: bool, message: &str) -> &'static str {
+    if read_only
+        || (browser
+            && matches!(
+                message,
+                "browser_invalid_input"
+                    | "browser_origin_denied"
+                    | "browser_human_control"
+                    | "browser_human_control_required"
+                    | "browser_not_active"
+                    | "browser_busy"
+                    | "browser_unavailable"
+                    | "browser_launch_failed"
+            ))
+    {
+        "none"
+    } else {
+        "unknown"
+    }
 }
 
 pub(super) async fn call(
@@ -105,7 +153,6 @@ pub(super) async fn call(
     runtime.wait_control(session, run, step_id).await?;
     let call_id = slot.call_id;
     let hash = plan_hash(&slot.name, &args);
-    let effect_label = if meta.read_only { "read" } else { "write" };
     let mode = runtime.session_permission_mode(session);
     let force_manual = runtime.session_force_manual(session);
     let (risk, risk_reasons) = if meta.read_only {
@@ -128,7 +175,7 @@ pub(super) async fn call(
             ],
         )
     };
-    let plan = json!({
+    let mut plan = json!({
         "call_id": call_id,
         "name": slot.name,
         "arguments": args,
@@ -145,6 +192,18 @@ pub(super) async fn call(
             "read_only": meta.read_only,
         },
     });
+    let browser = meta.plugin_id == crate::plugin_registry::PRESET_BROWSER_ID
+        && meta.tool_name == "browser"
+        && supervisor.registry().browser_enabled();
+    let read_only = meta.read_only || (browser && browser_observation(&args));
+    if browser {
+        let Some(origin) = browser_origin(&args) else {
+            return runtime
+                .tool_rejection(session, slot, "browser_origin_denied", true)
+                .await;
+        };
+        plan["origin_grant"] = json!(origin);
+    }
     runtime
         .append(
             session,
@@ -159,7 +218,11 @@ pub(super) async fn call(
         )
         .await?;
 
-    let route = plugin_approval_route(meta.read_only, mode, force_manual);
+    let route = if browser && !force_manual && mode != PermissionMode::ReadOnly {
+        ApprovalRoute::Human("human_approval_required")
+    } else {
+        plugin_approval_route(meta.read_only, mode, force_manual)
+    };
     let ApprovalOutcome {
         allowed,
         human,
@@ -217,6 +280,11 @@ pub(super) async fn call(
         .await?;
     runtime.wait_control(session, run, step_id).await?;
 
+    if browser && !supervisor.registry().browser_enabled() {
+        return runtime
+            .policy_rejection(session, slot, "plugin_tool_disabled")
+            .await;
+    }
     // Only pass a host workspace root for local workspaces; SSH workspaces do
     // not expose a matching local directory to host plugins.
     let workspace_dir = runtime
@@ -224,19 +292,29 @@ pub(super) async fn call(
         .location()
         .local_root()
         .map(std::path::Path::to_path_buf);
+    let mut tool_context = json!({"session_id":session});
+    if browser {
+        tool_context["webui_port"] = json!(runtime.webui_port.load(Ordering::Relaxed));
+    }
     let invoke_res = supervisor
-        .invoke_tool(&slot.name, args, workspace_dir.as_deref())
+        .invoke_tool_with_context(
+            &slot.name,
+            args,
+            workspace_dir.as_deref(),
+            tool_context,
+            runtime.token(session, run)?,
+        )
         .await;
     let outcome = match invoke_res {
-        Ok(result) => ToolOutcome {
+        Ok((result, artifacts)) => ToolOutcome {
             status: "completed".into(),
-            effect: effect_label.into(),
+            effect: if read_only { "read" } else { "write" }.into(),
             result,
-            artifacts: Vec::new(),
+            artifacts,
         },
         Err(error) => ToolOutcome {
             status: "failed".into(),
-            effect: if meta.read_only { "none" } else { "unknown" }.into(),
+            effect: failure_effect(read_only, browser, &error.message).into(),
             result: json!({
                 "code": "plugin_tool_failed",
                 "rpc_code": error.code,
@@ -249,4 +327,38 @@ pub(super) async fn call(
     };
     let failed = outcome.status == "failed";
     runtime.settle(session, slot, outcome, failed, false).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_refusals_and_observations_do_not_require_write_recovery() {
+        for action in ["snapshot", "screenshot", "console", "network"] {
+            let read = browser_observation(&json!({"action":action}));
+            assert!(read);
+            assert_eq!(failure_effect(read, true, "browser_disconnected"), "none");
+        }
+        assert!(!browser_observation(&json!({"action":"click"})));
+        for message in [
+            "browser_human_control",
+            "browser_human_control_required",
+            "browser_not_active",
+            "browser_origin_denied",
+            "browser_unavailable",
+            "browser_busy",
+        ] {
+            assert_eq!(failure_effect(false, true, message), "none");
+            assert_eq!(failure_effect(false, false, message), "unknown");
+        }
+        for message in [
+            "browser_timeout",
+            "browser_tool_cancelled",
+            "browser_navigation_failed",
+            "browser_disconnected",
+        ] {
+            assert_eq!(failure_effect(false, true, message), "unknown");
+        }
+    }
 }

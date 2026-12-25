@@ -31,6 +31,7 @@ pub(super) struct Worker {
     pub registration_slots: Arc<super::Semaphore>,
     registry: Arc<Registry>,
     route_id: Uuid,
+    webui_port: Arc<std::sync::atomic::AtomicU16>,
     pub(super) core_id: Uuid,
     connections: tokio::sync::Mutex<HashMap<Uuid, Arc<WorkerClient>>>,
     subscribed: Mutex<HashMap<Uuid, broadcast::Sender<Value>>>,
@@ -382,6 +383,7 @@ impl Worker {
             registration_slots: Arc::new(super::Semaphore::new(32)),
             registry,
             route_id: record.id,
+            webui_port: host.ingress.webui_port.clone(),
             core_id: ready.workspace_id,
             connections: tokio::sync::Mutex::new(HashMap::new()),
             subscribed: Mutex::new(HashMap::new()),
@@ -530,6 +532,7 @@ impl Worker {
             .request_with_timeout(
                 "workbench.forward",
                 json!(WorkspaceForward {
+                    webui_port: self.webui_port.load(std::sync::atomic::Ordering::Relaxed),
                     workspace_id: Some(self.route_id),
                     client_ref: client.reference,
                     request,

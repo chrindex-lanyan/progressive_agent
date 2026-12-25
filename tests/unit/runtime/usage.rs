@@ -353,6 +353,54 @@ fn local_input_headroom_is_distinct_from_window_and_blocked_attempts() {
 }
 
 #[test]
+fn local_input_limit_uses_current_reserve_without_repricing_old_requests() {
+    let settings = RuntimeSettings::default();
+    let mut config = json!({
+        "selection": {"provider_id":"gateway","model_id":"default"},
+        "capabilities": {
+            "context_window":100_000, "max_output_tokens":32_768, "max_output_source":"declared"
+        },
+        "output_reserve_tokens":8_192
+    });
+    let initial = project(&[], &config, &settings);
+    assert_eq!(initial["budget"]["input_limit_tokens"], 80_000);
+    assert_eq!(initial["budget"]["max_output_tokens"], 32_768);
+
+    let history = [event(
+        1,
+        "request.snapshot",
+        json!({
+            "selection":config["selection"],
+            "provider_config":{"max_output_tokens":8_192},
+            "context_estimator":crate::compaction::ESTIMATOR,
+            "context_estimate_tokens":50_000 + 8_192 + 256
+        }),
+    )];
+    config["output_reserve_tokens"] = json!(32_768);
+    let changed = project(&history, &config, &settings);
+    assert_eq!(changed["budget"]["current_input_tokens"], 50_000);
+    assert_eq!(changed["budget"]["input_limit_tokens"], 66_976);
+    assert_eq!(changed["budget"]["remaining_input_tokens"], 16_976);
+    assert_eq!(
+        changed["compaction"]["predicted_trigger"]["strict_limit_tokens"],
+        66_976
+    );
+
+    config
+        .as_object_mut()
+        .unwrap()
+        .remove("output_reserve_tokens");
+    assert_eq!(
+        project(&history, &config, &settings)["budget"]["input_limit_tokens"],
+        80_000
+    );
+    assert_eq!(
+        project(&[], &config, &settings)["budget"]["input_limit_tokens"],
+        66_976
+    );
+}
+
+#[test]
 fn budget_uses_current_window_source_and_latest_valid_prompt() {
     let history = [
         response(

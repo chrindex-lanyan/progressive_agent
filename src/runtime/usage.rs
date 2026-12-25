@@ -257,11 +257,13 @@ pub(super) fn project_with_checkpoint(
         (Some(cap), Some(window)) if cap <= window as usize => "operator_cap",
         _ => "model_window",
     };
-    // The model's output setting can change without changing its selection.
-    let output_reserve = checkpoint
-        .and_then(|e| e.payload["provider_config"]["max_output_tokens"].as_u64())
+    // The next request uses the resolved output setting even when the model ID
+    // is unchanged. Frozen reserves still govern each historical input estimate.
+    let output_reserve = configuration["output_reserve_tokens"]
+        .as_u64()
+        .or_else(|| checkpoint?.payload["provider_config"]["max_output_tokens"].as_u64())
         .or_else(|| {
-            effective_predicted_output_reserve(
+            legacy_output_reserve(
                 model_window,
                 max_output_tokens,
                 max_output_source,
@@ -483,7 +485,7 @@ fn predicted_compaction_trigger(
     ))
 }
 
-fn effective_predicted_output_reserve(
+fn legacy_output_reserve(
     model_window: Option<u32>,
     max_output_tokens: Option<u64>,
     max_output_source: &str,

@@ -330,6 +330,7 @@ impl RuntimeService {
             "ready":available && settings_valid && metadata.lifecycle == SessionLifecycle::Active && self.available(),
             "selection":selection,"selection_required":selection.is_none(),
             "capabilities":resolved.as_ref().map(|m| &m.capabilities),
+            "output_reserve_tokens":resolved.as_ref().map(|m| m.config.max_output_tokens),
             "thinking":thinking,"thinking_levels":thinking_levels,"effective_thinking_level":effective_thinking_level,
             "prompt_source":prompt.as_ref().ok().map(|p|p.source),
             "prompt_bytes":prompt.as_ref().ok().map(|p|p.content.len()),

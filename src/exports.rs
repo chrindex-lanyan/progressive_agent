@@ -606,7 +606,10 @@ fn build_export_until(
         )?;
     }
     let mut names = HashMap::new();
-    let mut budget = AssetBudget {remaining: MAX_EXPORT_BYTES, omitted:false};
+    let mut budget = AssetBudget {
+        remaining: MAX_EXPORT_BYTES,
+        omitted: false,
+    };
     journal.visit(|event| {
         check_time()?;
         match format {

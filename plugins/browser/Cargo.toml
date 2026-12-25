@@ -16,3 +16,6 @@ tokio-tungstenite = "0.29"
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 url = "2.5"
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

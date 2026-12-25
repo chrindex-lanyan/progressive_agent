@@ -135,6 +135,9 @@ struct Tab {
     console: VecDeque<Value>,
     network: VecDeque<Value>,
     frame: Option<Preview>,
+    // While a native menu is open, streamed frames omit the menu. Only
+    // accept composite snapshots until the next input or timed recheck.
+    popup_refresh: Option<Instant>,
     model_pointer: Option<Value>,
     last_preview: Option<Instant>,
 }
@@ -175,6 +178,7 @@ impl Tab {
             console: VecDeque::new(),
             network: VecDeque::new(),
             frame: None,
+            popup_refresh: None,
             model_pointer: None,
             last_preview: None,
         };
@@ -319,6 +323,7 @@ impl Tab {
                 }
                 self.model_pointer = None;
                 self.frame = None;
+                self.popup_refresh = None;
             }
             "Page.domContentEventFired" => self.loaded = true,
             "Page.javascriptDialogOpening" => {
@@ -340,6 +345,7 @@ impl Tab {
                     self.send("Page.stopScreencast", json!({})).await?;
                 } else if self.ready
                     && self.last_preview.is_some()
+                    && self.popup_refresh.is_none()
                     && let Value::String(data) = frame["params"]["data"].take()
                 {
                     // Never keep showing an older frame when a detailed image exceeds the RPC limit.

@@ -1,5 +1,7 @@
 //! Live acceptance test. Only a disposable headless profile and a loopback
 //! fixture are used. No saved sessions, real accounts or external pages.
+use base64::{Engine, engine::general_purpose::STANDARD};
+use image::GenericImageView;
 use serde_json::{Value, json};
 use std::{process::Stdio, time::Duration};
 use tokio::{
@@ -9,6 +11,22 @@ use tokio::{
     time::timeout,
 };
 use uuid::Uuid;
+
+// The native popup covers the lime strip directly below the select.
+// Checking the preview pixels avoids depending on platform menu colors,
+// font rendering, or the DOM's open state (which also works with a stale image).
+fn menu_visible(frame: &Value) -> bool {
+    let bytes = STANDARD
+        .decode(frame["image_base64"].as_str().unwrap())
+        .unwrap();
+    let image = image::load_from_memory(&bytes).unwrap();
+    let strip = image.view(470, 195, 180, 20);
+    let green = strip
+        .pixels()
+        .filter(|(_, _, p)| p[0] < 80 && p[1] > 190 && p[2] < 80)
+        .count();
+    green < 180 * 20 / 2
+}
 
 #[tokio::test]
 #[ignore = "requires Chrome, Chromium or Edge installed on the host"]
@@ -24,7 +42,17 @@ async fn isolated_loopback_browser() {
         <p id="result"></p><script>console.log('local fixture');</script>
         <img src="{other}/cross-origin.png">
         <button style="position:absolute;left:10px;top:80px;width:150px;height:40px"
-                onclick="location.href='{other}/blocked'">Cross origin</button>"#
+                onclick="location.href='{other}/blocked'">Cross origin</button>
+        <style>
+            select {{position:absolute;left:450px;top:150px;width:240px;height:40px;font-size:20px}}
+            select:focus + div {{animation:slide 4s infinite linear}}
+            @keyframes slide {{from {{width:10px}} to {{width:300px}}}}
+        </style>
+        <select onchange="document.getElementById('result').textContent='selected '+this.value">
+            <option>Apple</option><option>Banana</option><option>Cherry</option>
+        </select>
+        <div style="position:absolute;top:400px;height:10px;background:coral"></div>
+        <div style="position:absolute;left:450px;top:190px;width:240px;height:30px;background:lime"></div>"#
     );
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = fixture.accept().await {
@@ -179,6 +207,55 @@ async fn isolated_loopback_browser() {
             .unwrap()
             .starts_with("iVBORw0KGgo")
     );
+    // A live animation keeps screencast frames coming while the native popup
+    // is open. Check the same conditional frames used by the sidebar.
+    assert!(!menu_visible(&sharp));
+    conditional["params"]["lossless"] = json!(false);
+    macro_rules! check_menu {
+        ($visible:expr) => {{
+            // A frozen first screenshot would also show the menu. Require
+            // a new frame after the recheck interval while the bar animates.
+            let mut updates = 0;
+            for delay in [60, 100, 300] {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let preview = ok!(conditional);
+                if preview.get("image_base64").is_some() {
+                    assert_ne!(preview["frame_id"], conditional["params"]["if_frame_id"]);
+                    assert_eq!(menu_visible(&preview), $visible);
+                    updates += 1;
+                }
+                conditional["params"]["if_frame_id"] = preview["frame_id"].clone();
+            }
+            assert!(updates >= 2, "animation stalled after select interaction");
+        }};
+    }
+    ok!(ui("release"));
+    ok!(tool(
+        json!({"action":"click","url":origin,"node_id":node("combobox")})
+    ));
+    check_menu!(true);
+    ok!(ui("takeover"));
+    let mut key = ui("key");
+    key["params"]["key"] = json!("Escape");
+    ok!(key);
+    check_menu!(false);
+    let mut select = ui("click");
+    select["params"]["x"] = json!(500);
+    select["params"]["y"] = json!(170);
+    ok!(select);
+    check_menu!(true);
+    for code in ["ArrowDown", "Enter"] {
+        key["params"]["key"] = json!(code);
+        ok!(key);
+    }
+    check_menu!(false);
+    ok!(ui("release"));
+    let selected = ok!(tool(json!({"action":"snapshot","url":origin})));
+    assert!(
+        selected.to_string().contains("selected Banana"),
+        "{selected}"
+    );
+    ok!(ui("takeover"));
     let mut click = ui("click");
     click["params"]["origin"] = json!(other);
     click["params"]["x"] = json!(12);

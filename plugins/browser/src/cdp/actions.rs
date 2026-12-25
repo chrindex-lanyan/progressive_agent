@@ -160,6 +160,11 @@ impl Tab {
             }
             _ => return Err(INVALID),
         }
+        // Defer the composite capture to the next image request. A native
+        // WebView or an inactive sidebar needs no additional CDP traffic.
+        if matches!(op, "click" | "key") || self.popup_refresh.is_some() {
+            self.popup_refresh = Some(Instant::now());
+        }
         if !human && matches!(op, "click" | "type") && self.socket.native_id().is_some() {
             self.highlight_pointer().await?;
         }
@@ -214,6 +219,7 @@ impl Tab {
         self.ready = false;
         self.model_pointer = None;
         self.frame = None;
+        self.popup_refresh = None;
         self.console.clear();
         self.network.clear();
         if let Some(forward) = self.socket.forward() {
@@ -282,6 +288,34 @@ impl Tab {
         Ok((center(0)?, center(1)?))
     }
 
+    async fn select_open(&mut self) -> Result<bool> {
+        let doc = self.call("DOM.getDocument", json!({"depth":0})).await?;
+        let result = self
+            .call(
+                "DOM.querySelector",
+                json!({
+                    "nodeId":doc["root"]["nodeId"],"selector":"select:open"
+                }),
+            )
+            .await;
+        // getDocument implicitly enables DOM events. WebView2 already
+        // subscribes to them for the model pointer overlay.
+        if self.socket.native_id().is_none() {
+            self.send("DOM.disable", json!({})).await?;
+        }
+        Ok(result?["nodeId"].as_u64().is_some_and(|n| n != 0))
+    }
+
+    async fn capture_preview(&mut self) -> Result<String> {
+        let image = self
+            .capture(json!({"format":"jpeg","quality":PREVIEW_QUALITY}))
+            .await?;
+        if image.len() > PREVIEW_LIMIT {
+            return self.capture(json!({"format":"jpeg","quality":55})).await;
+        }
+        Ok(image)
+    }
+
     async fn preview(&mut self, args: &Value) -> Result<(String, Option<String>, &'static str)> {
         if self.last_preview.replace(Instant::now()).is_none() {
             self.call(
@@ -291,6 +325,22 @@ impl Tab {
             .await?;
         }
         let previous = args["if_frame_id"].as_str();
+        if self.popup_refresh.is_some_and(|due| Instant::now() >= due) {
+            let open = match self.select_open().await {
+                Ok(open) => open,
+                // Older engines may not support :open. Still capture the input once.
+                Err(COMMAND) if self.ready => false,
+                Err(error) => return Err(error),
+            };
+            let image = self.capture_preview().await?;
+            // A navigation while awaiting CDP clears the pending capture.
+            if self.popup_refresh.is_some() {
+                if self.frame.as_ref().is_none_or(|old| old.jpeg != image) {
+                    self.frame = Some(Preview::new(image));
+                }
+                self.popup_refresh = open.then(|| Instant::now() + Duration::from_millis(250));
+            }
+        }
         // A stationary viewport can be sharpened without encoding PNG during
         // scroll. Keep JPEG if a new frame arrives or PNG exceeds the RPC limit.
         let png = if args["lossless"] == true
@@ -312,12 +362,7 @@ impl Tab {
             None
         };
         if self.frame.is_none() {
-            let mut image = self
-                .capture(json!({"format":"jpeg","quality":PREVIEW_QUALITY}))
-                .await?;
-            if image.len() > PREVIEW_LIMIT {
-                image = self.capture(json!({"format":"jpeg","quality":55})).await?;
-            }
+            let image = self.capture_preview().await?;
             // A screencast update may have arrived while capturing.
             self.frame.get_or_insert_with(|| Preview::new(image));
         }

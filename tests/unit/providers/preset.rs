@@ -91,6 +91,38 @@ fn plugin(base: String) -> ChatClient {
 }
 
 #[tokio::test]
+async fn slow_headers_do_not_hide_a_chunked_quota_error() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let preset = plugin(format!("http://{}/v1", listener.local_addr().unwrap()));
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            // The gateway queues our request longer than the optional body probe.
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            let body = axum::body::Body::from_stream(futures_util::stream::once(async {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok::<_, std::io::Error>(r#"{"error":{"code":"insufficient_quota"}}"#)
+            }));
+            (axum::http::StatusCode::TOO_MANY_REQUESTS, body)
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for client in [preset.clone().use_deepseek_plugin(false).unwrap(), preset] {
+        let request = client
+            .build_request(&[json!({"role":"user","content":"hello"})], &[])
+            .unwrap();
+        let err = client
+            .complete(request, CancellationToken::new(), None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.http_status(), Some(429));
+        assert_eq!(err.retry_policy(), RetryPolicy::Never);
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn preset_model_uses_core_projection_stream_validation_and_usage() {
     let (base, _, task) = server().await;
     let client = plugin(base);

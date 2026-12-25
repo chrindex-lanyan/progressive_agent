@@ -1,4 +1,4 @@
-//! Compatibility checks for the v0.2.17 built-in DeepSeek route.
+//! Compatibility checks for v0.2.17 DeepSeek projection and route changes.
 use super::*;
 
 // The frozen projection was generated with 332d875 and synthetic messages.
@@ -27,6 +27,15 @@ fn deepseek_v017_snapshot_rebuilds_the_original_request() {
 
 #[tokio::test]
 async fn deepseek_v017_catalog_resumes_a_stopped_tool_step() {
+    resume_stopped_tool_step(false).await;
+}
+
+#[tokio::test]
+async fn deepseek_v017_tool_history_resumes_through_the_preset() {
+    resume_stopped_tool_step(true).await;
+}
+
+async fn resume_stopped_tool_step(plugin_on_resume: bool) {
     let mut call = calls(&[(
         "write-1",
         "file.write",
@@ -45,16 +54,19 @@ async fn deepseek_v017_catalog_resumes_a_stopped_tool_step() {
     let original = include_bytes!("fixtures/deepseek-v0.2.17/provider-catalog.json");
     crate::settings_file::write_private(&settings.path(), original).unwrap();
     let url = f.runtime.provider_config.as_ref().unwrap().base_url.clone();
-    let install = |f: &Fixture| {
+    let install = |f: &Fixture, plugin: bool| {
         let (mut catalog, source) = settings.startup();
         assert_eq!(source, CatalogSource::Settings);
-        // Redirect only the endpoint to this test's ephemeral loopback server.
-        catalog.providers.get_mut("legacy").unwrap().base_url = url.clone();
+        let provider = catalog.providers.get_mut("legacy").unwrap();
+        provider.base_url = url.clone();
+        if plugin {
+            provider.plugin = Some("deepseek".into());
+        }
         let registry =
             ProviderRegistry::with_test_lookup(catalog, Arc::new(|_| Some("fake".into()))).unwrap();
         f.runtime.install_catalog(Arc::new(registry), source);
     };
-    install(&f);
+    install(&f, false);
     set_fixture_read_only(&f).await;
     submit(&f).await;
     let approval = waiting(&f, None).await;
@@ -68,7 +80,7 @@ async fn deepseek_v017_catalog_resumes_a_stopped_tool_step() {
     assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), "saved");
     tokio::fs::write(&file, "edited after stop").await.unwrap();
     reopen_fixture(&mut f).await;
-    install(&f);
+    install(&f, plugin_on_resume);
     f.runtime.activate();
     f.runtime.resume(f.session, false).await.unwrap();
     done(&f).await;

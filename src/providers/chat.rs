@@ -15,6 +15,7 @@ use pa_plugin_protocol::inference_error::{
     InferenceCode, InferenceErrorBody, MAX_RETRY_AFTER, StreamError, error_body_timeout,
     retry_after, stream_error,
 };
+use pa_plugin_protocol::provider::{Event, MAX_EVENT_BYTES};
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -24,7 +25,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::sse::{Decoder, SseError, SseEvent};
 
-const MAX_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 256 * 1024;
 const MAX_TOOLS: usize = 1024;
@@ -1626,24 +1626,33 @@ impl ChatClient {
     ) -> Result<Completion, ProviderError> {
         let mut params = self.plugin_transport.clone();
         params["endpoint"] = self.endpoint.as_str().into();
-        params["body"] = body;
         let mut collector = Collector::new(self.config.profile);
         let mut decoder = Decoder::new(MAX_EVENT_BYTES);
         let mut total = 0usize;
         let result = super::plugin::call(
-            "provider.complete",
+            super::plugin::Operation::Inference {
+                config: &self.config,
+                body,
+            },
             params,
             Duration::from_millis(self.config.idle_timeout_ms),
             deadline,
             cancel.clone(),
             admission,
-            |bytes| {
-                total = total.saturating_add(bytes.len());
-                if total > MAX_RESPONSE_BYTES {
-                    return Err(fail("protocol", "response_too_large"));
+            |chunk| {
+                use super::plugin::Chunk;
+                match chunk {
+                    Chunk::Legacy(bytes) => {
+                        total = total.saturating_add(bytes.len());
+                        if total > MAX_RESPONSE_BYTES {
+                            return Err(fail("protocol", "response_too_large"));
+                        }
+                        let events = decoder.push(bytes).map_err(sse_error)?;
+                        consume_events(&mut collector, events, deltas.as_ref())?;
+                    }
+                    Chunk::Semantic(event) => collector.event(event, deltas.as_ref())?,
+                    Chunk::End => collector.done = true,
                 }
-                let events = decoder.push(bytes).map_err(sse_error)?;
-                consume_events(&mut collector, events, deltas.as_ref())?;
                 Ok(collector.done)
             },
         )
@@ -2116,14 +2125,63 @@ impl Collector {
     }
 
     fn data(&mut self, data: &str) -> Result<(), ProviderError> {
+        self.checked(|collector| collector.data_inner(data))
+    }
+
+    fn checked(
+        &mut self,
+        apply: impl FnOnce(&mut Self) -> Result<(), ProviderError>,
+    ) -> Result<(), ProviderError> {
         let previous_metadata = self.metadata.clone();
-        let result = self.data_inner(data);
+        let result = apply(self);
         if let Err(error) = self.check_metadata() {
             // Failed attempts must obey the metadata bound as well.
             self.metadata = previous_metadata;
             return Err(self.attach(error));
         }
         result.map_err(|error| self.attach(error))
+    }
+
+    fn event(&mut self, event: Event, deltas: Option<&Sender<Value>>) -> Result<(), ProviderError> {
+        match event {
+            Event::Delta {
+                delta,
+                choice_metadata,
+            } => {
+                self.checked(|collector| {
+                    collector.metadata_fields("choice", &choice_metadata, &[])?;
+                    collector.apply_delta(&delta)
+                })?;
+                self.preview(deltas);
+                Ok(())
+            }
+            Event::Metadata { response } => {
+                self.checked(|collector| collector.metadata_fields("response", &response, &[]))
+            }
+            Event::Usage { usage } => self.apply_usage(usage),
+            Event::Finish { reason } => self.apply_finish(&reason),
+            Event::Error { kind } => Err(classify_stream_error(kind, "provider_error_event")),
+            Event::Progress => Ok(()),
+        }
+    }
+
+    fn preview(&self, deltas: Option<&Sender<Value>>) {
+        // Bounded, lossy previews never become durable or executable messages.
+        if let Some(sender) = deltas
+            && sender.capacity() > 0
+            && !sender.is_closed()
+        {
+            let _ = sender.try_send(json!({ "type": "preview", "message": self.message() }));
+        }
+    }
+
+    fn apply_usage(&mut self, usage: Value) -> Result<(), ProviderError> {
+        if !usage.is_null() && !usage.is_object() {
+            return Err(fail("protocol", "invalid_usage"));
+        }
+        self.metadata["usage_state"] = if usage.is_null() { "null" } else { "value" }.into();
+        self.usage = Some(usage);
+        Ok(())
     }
 
     fn data_inner(&mut self, data: &str) -> Result<(), ProviderError> {
@@ -2152,11 +2210,7 @@ impl Collector {
         }
         self.metadata_fields("response", root, &["choices", "usage", "error"])?;
         if let Some(usage) = root.get("usage") {
-            if !usage.is_null() && !usage.is_object() {
-                return Err(fail("protocol", "invalid_usage"));
-            }
-            self.usage = Some(usage.clone());
-            self.metadata["usage_state"] = if usage.is_null() { "null" } else { "value" }.into();
+            self.apply_usage(usage.clone())?;
         }
         let choices = root
             .get("choices")
@@ -2180,6 +2234,18 @@ impl Collector {
                 .get("delta")
                 .ok_or_else(|| fail("protocol", "missing_delta"))?,
         )?;
+        self.apply_delta(delta)?;
+        if let Some(finish) = choice.get("finish_reason").filter(|v| !v.is_null()) {
+            self.apply_finish(
+                finish
+                    .as_str()
+                    .ok_or_else(|| fail("protocol", "invalid_finish_reason"))?,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn apply_delta(&mut self, delta: &Map<String, Value>) -> Result<(), ProviderError> {
         reject_content_extensions(delta)?;
         if self.finish.is_some() {
             // Only usage-only chunks are accepted after the finishing choice.
@@ -2277,24 +2343,23 @@ impl Collector {
                 }
             }
         }
-        if let Some(finish) = choice.get("finish_reason").filter(|v| !v.is_null()) {
-            let finish = finish
-                .as_str()
-                .ok_or_else(|| fail("protocol", "invalid_finish_reason"))?;
-            self.finish = Some(finish.into());
-            match finish {
-                "stop" | "tool_calls" => {}
-                "length" => return Err(fail("incomplete", "output_length")),
-                "content_filter" | "refusal" => {
-                    return Err(fail("incomplete", "restricted_output"));
-                }
-                "insufficient_system_resource" | "aborted" => {
-                    return Err(fail("incomplete", "provider_aborted"));
-                }
-                _ => return Err(fail("unsupported", "finish_reason")),
-            }
-        }
         Ok(())
+    }
+
+    fn apply_finish(&mut self, finish: &str) -> Result<(), ProviderError> {
+        if self.finish.is_some() {
+            return Err(fail("protocol", "choice_after_finish"));
+        }
+        self.finish = Some(finish.into());
+        match finish {
+            "stop" | "tool_calls" => Ok(()),
+            "length" => Err(fail("incomplete", "output_length")),
+            "content_filter" | "refusal" => Err(fail("incomplete", "restricted_output")),
+            "insufficient_system_resource" | "aborted" => {
+                Err(fail("incomplete", "provider_aborted"))
+            }
+            _ => Err(fail("unsupported", "finish_reason")),
+        }
     }
 
     fn complete(self) -> Result<Completion, ProviderError> {
@@ -2388,14 +2453,7 @@ fn consume_events(
             }
         }
         collector.data(&event.data)?;
-        if let Some(sender) = deltas {
-            // A bounded channel is deliberately lossy; no await, task, or unbounded queue.
-            // These are preview snapshots, not executable deltas or the durable truth.
-            if sender.capacity() > 0 && !sender.is_closed() {
-                let _ =
-                    sender.try_send(json!({ "type": "preview", "message": collector.message() }));
-            }
-        }
+        collector.preview(deltas);
     }
     Ok(())
 }
@@ -2411,3 +2469,7 @@ mod transport_probe_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/providers/preset.rs"]
 mod preset_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/providers/semantic.rs"]
+mod semantic_tests;

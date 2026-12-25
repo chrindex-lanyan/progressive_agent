@@ -234,7 +234,7 @@ impl SearchProvider for DeepSeekSearch {
         params["queries"] = json!(request.queries());
         params["count"] = request.count().into();
         let reply = super::plugin::call(
-            "web.search",
+            super::plugin::Operation::Search,
             params,
             // The plugin enforces HTTP idle time per request. Its single
             // response aggregates up to two waves of concurrent queries.

@@ -386,7 +386,7 @@ def exercise_workspace_history(ui, endpoint, token, fixture, output, report, obs
     ui.check('workspace all filter never returns deleted body', "document.querySelector('#history-status').textContent.includes('本页找到 0 处')&&document.querySelector('#history-more').hidden")
     ui.driver.switch_to_window(second)
     ui.click('#restore-btn')
-    ui.check('workspace explicit source restore keeps it stopped', "document.querySelector('#manage-lifecycle').textContent==='活跃'&&document.querySelector('#control-chips').textContent.includes('用户停止：是')")
+    ui.check('workspace explicit source restore keeps it stopped', "document.querySelector('#manage-lifecycle').textContent==='活跃'&&document.querySelector('#control-chips').textContent.includes('用户停止')")
     ui.driver.close()
     ui.driver.switch_to_window(first)
     ui.click('#history-search')

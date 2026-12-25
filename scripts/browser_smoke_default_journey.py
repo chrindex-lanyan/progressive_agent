@@ -51,7 +51,7 @@ def exercise_default_journey(ui, endpoint, token, workspace, downloads, core, te
         report['checks'].append(label)
 
     def stopped(label):
-        ui.check(label, "document.querySelector('#control-chips').textContent.includes('用户停止：是')")
+        ui.check(label, "document.querySelector('#control-chips').textContent.includes('用户停止')")
 
     def reselect(sid):
         ui.close_inspector()

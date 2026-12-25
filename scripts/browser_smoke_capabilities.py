@@ -117,8 +117,6 @@ def full_wiring_storage_contract(info):
 
 def full_wiring_capability_contract(info: dict[str, Any], env: dict[str, str] | None = None) -> None:
     """Check the observed operator response, including opt-in capability groups."""
-    from browser_smoke_input_document_previews import PREVIEW, preview_capability
-
     _, ssh_human_caps = full_wiring_storage_contract(info)
     caps = set(info['capabilities'])
     base.require(len(caps) == len(info['capabilities']), 'duplicate full wiring capabilities')
@@ -146,9 +144,13 @@ def full_wiring_capability_contract(info: dict[str, Any], env: dict[str, str] | 
         required.update(documents)
         required.add('session.input.documents.page')
 
-    input_preview_expected = settings.get('PA_SMOKE_EXPECT_INPUT_DOCUMENT_PREVIEWS') == '1' or PREVIEW in caps
+    input_preview_expected = settings.get('PA_SMOKE_EXPECT_INPUT_DOCUMENT_PREVIEWS') == '1' or 'session.input.documents.preview' in caps
     base.require(not input_preview_expected or pdf_expected, 'input document previews require the PDF renderer')
     missing = required - caps
     base.require(not missing, f'missing full wiring capabilities: {sorted(missing)}')
-    base.require(preview_capability(info, input_preview_expected, office_expected),
-                 'input document preview capability payload differs')
+    if input_preview_expected:
+        from browser_smoke_input_document_previews import preview_capability
+        base.require(preview_capability(info, True, office_expected),
+                     'input document preview capability payload differs')
+    else:
+        base.require('input_document_preview' not in info, 'unexpected input document preview payload')

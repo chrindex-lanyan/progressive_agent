@@ -48,7 +48,7 @@
 
 - **常驻工具**　`tool.invoke` 支持复用 daemon，保留 oneshot。截图文件经私有目录导入并验证，不占用工具响应帧。
 - **浏览器**　[pa-browser](../../plugins/browser/plugin.json) 默认关闭。启用后可使用本机 Chrome、Edge 或 Chromium 浏览已授权站点、查看无障碍树、点击、输入、截图及读取控制台和网络摘要。授权限定到协议、主机和端口。
-- **接管面板**　右栏可查看实时画面、接管、输入、交回和关闭页面。开发预览只接受回环地址。有头实例可切到本机窗口。无桌面环境使用无头模式。
+- **接管面板**　默认无头运行，Windows 优先 Edge，Linux 优先 Chromium。右栏支持适应宽度、原始尺寸、模型指针、接管、输入、交还和关闭。开发预览只接受回环地址。显式关闭无头模式后可切到本机窗口。详见[浏览器接口](../04-插件接口文档/插件接口参考.md#browser-control)。
 - **SSH 开发预览**　浏览器仍在 PA 本机运行。SSH 会话中，模型和右栏打开 `localhost`、`127.0.0.1` 或 `[::1]` 时，自动转发到工作区。已在 1 号虚拟机验证本机与远端同端口、远端未启动和 SSH 断开。转发失败不会访问本机同端口，确认请求未发送时不会阻断会话。
 - **SSH 作业超时（待处理）**　Core 校验了远端 `job.start` 的 `timeout_ms`，但发给 pa-helper 的启动参数未携带该值。核对远端执行时限与本地语义，补充超时终止和作业状态回读测试。
 - **范围外**　原可选 P3 的既有用户配置接入与 WebDriver 暂不开展。
@@ -60,3 +60,23 @@
 ## 4. Provider 插件适配参考
 
 1 号开发工作区的 `reference/dsh-chatgpt-subscription/src/host/providers/` 下可对照四种订阅实现。OpenAI OAuth 参考 `codex-chatgpt`，Kimi Plan 参考 `kimi-code`，GLM Plan 参考 `glm-coding-plan`，MiniMax M Plan 参考 `minimax-code`。
+
+### 订阅接入前的协议评估（暂缓实施）
+
+2026-12-25 对照 1 号工作区 `dsh-chatgpt-subscription` 的 `4b4f356e`。下表记录该版本适配器采用的实现方式。厂商支持范围和账号授权需在正式适配时另行确认。
+
+| 适配器 | 消息或传输方式 | 对 PA 的影响 |
+| --- | --- | --- |
+| `codex-chatgpt/responses-client.ts` | Responses，含 HTTP 和可选 WebSocket | 登录方式与请求格式分别处理。保留原始输出项和续接条件。 |
+| `kimi-code/client.ts`、`mapper.ts` | Chat Completions 与 Anthropic Messages | 同一订阅可有不同消息格式。按实际端点选择适配器。 |
+| `glm-coding-plan/mapper-openai.ts`、`mapper-anthropic.ts` | Chat Completions 与 Anthropic Messages | 协议选择和区域端点由插件管理。 |
+| `minimax-code/types.ts`、`adapter.ts` | Anthropic Messages 及厂商扩展 | 思考签名与流内错误需按该端点校验。 |
+| `opencode-go/protocol.ts` | 包含 Gemini GenerateContent | 消息块、函数调用和流事件要显式转换。 |
+| `aws-quick/protocol.ts`、`client.ts` | 双向 WebSocket 和二进制 EventStream | 插件管理连接和事件解码。工具请求仍需 PA 审批。 |
+| `antigravity-acp/adapter.ts`、`acp-client.ts` | ACP 会话创建、提示与异步更新 | 本地代理可能自行执行工具。先验证能否由 PA 全程控制执行。 |
+
+**建议**　保留[语义 v1](../../crates/plugin-protocol/src/provider.rs)及现有 API 直连。v1 已隔离供应商传输，但输入仍使用 Chat 消息数组，工具参数和流式增量也沿用 Chat 结构。它适合可以无损转换的端点。不要把签名、加密项或私有会话状态拼入文本。
+
+1. 首个订阅插件先把账户授权与推理分开。设置中记录账号引用，插件管理登录、刷新和注销，业务请求与历史记录不携带登录材料。已有 API 密钥配置不迁移。
+2. 以一个确实依赖私有续接的插件验证语义 v2。Core 传有序的文字、图片引用、工具请求和工具回执。插件交回可见输出、用量、结束原因，以及只供同一兼容路由回放的续接数据。保持旧版本协商，业务请求发出后不切换协议重发。
+3. 只有需要跨轮保持连接或接收反向工具请求时才引入常驻进程。验收要覆盖工具只执行一次、取消、连接丢失、重启恢复、换模型和压缩后的回放。无法保证由 PA 审批的代理操作先不接入。

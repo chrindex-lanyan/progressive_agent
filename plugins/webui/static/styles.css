@@ -577,7 +577,31 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 .approval-feedback{margin:.4rem 0;padding:.4rem .65rem;border-inline-start:2.5px solid var(--line-strong)}
 .operation-spinner{width:.85em;height:.85em;border:2px solid currentColor;border-inline-end-color:transparent;border-radius:50%;animation:operation-spin .75s linear infinite;flex:none}
 .run-activity{display:flex;align-items:center;flex-wrap:wrap;flex:none;gap:6px 8px;min-width:0;padding:7px var(--pad-x);border-block-start:1px solid var(--line-soft);color:var(--muted-strong);font-size:12.5px}
-.run-activity[data-state="running"]{color:var(--blue)}
+.run-activity:is([data-state="running"],[data-state="compacting"]){color:var(--blue);--run-cycle:2.7s}
+.run-activity-logo{
+  position:relative;isolation:isolate;flex:none;width:20px;height:20px;
+  background:url("./icon.svg") center/contain no-repeat;
+}
+@media(prefers-reduced-motion:no-preference){
+  .run-activity-sweep{
+    position:absolute;inset:0;mix-blend-mode:screen;
+    mask:url("./icon.svg") center/contain no-repeat;
+    background:var(--brand-sweep) 100% 100% / 240% 240% no-repeat;
+    animation:pa-run-sweep var(--run-cycle) linear infinite;
+  }
+  #run-activity-label > span{
+    display:inline-block;
+    animation:pa-run-wave var(--run-cycle) ease-in-out calc(var(--glyph-index) * 85ms) infinite;
+  }
+}
+@keyframes pa-run-sweep{
+  0%{background-position:100% 100%}
+  55%,100%{background-position:0 0}
+}
+@keyframes pa-run-wave{
+  0%,55%,69%,100%{transform:translateY(0)}
+  62%{transform:translateY(-3px)}
+}
 .run-activity:is([data-state="waiting-approval"],[data-state="waiting-answer"],[data-state="needs-review"]){color:var(--warn)}
 .run-activity[data-stale="true"],.run-activity-sync{color:var(--muted)}
 .run-activity-sync{font-size:12px;white-space:nowrap}
@@ -2804,11 +2828,8 @@ div.settings-toggle-row{cursor:default}
 :root[data-style="material-design"] .conversation-scroll .run-activity[data-state="idle"]{
   display:none;
 }
-:root[data-style="material-design"] .conversation-scroll .run-activity[data-state="running"]{
+:root[data-style="material-design"] .conversation-scroll .run-activity:is([data-state="running"],[data-state="compacting"]){
   color:var(--blue);
-}
-:root[data-style="material-design"] .conversation-scroll .run-activity[data-state="running"] #run-activity-label{
-  animation:pa-run-pulse 1.8s var(--ease) infinite;
 }
 :root[data-style="material-design"] .conversation-scroll .run-activity[data-state="stopped"]{
   color:var(--muted);
@@ -2832,11 +2853,6 @@ div.settings-toggle-row{cursor:default}
 @keyframes pa-run-pulse{
   0%,100%{opacity:1}
   50%{opacity:.58}
-}
-@media(prefers-reduced-motion:reduce){
-  :root[data-style="material-design"] .conversation-scroll .run-activity[data-state="running"] #run-activity-label{
-    animation:none;
-  }
 }
 :root[data-style="material-design"] #transcript-status{
   padding-inline:15px;
@@ -7823,7 +7839,7 @@ button.list-fold-toggle.list-fold-toggle-inline{
   background:var(--blue);
   animation:pa-dot-breathe 1.4s var(--ease) infinite;
 }
-:root[data-style="material-design"] .conversation-scroll .run-activity[data-state="running"]{
+:root[data-style="material-design"] .conversation-scroll .run-activity:is([data-state="running"],[data-state="compacting"]){
   background:var(--tint);
   border:1px solid var(--blue-line);
   border-radius:var(--radius-md);

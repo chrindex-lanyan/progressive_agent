@@ -87,9 +87,6 @@ export function runNotices(state) {
     const detail=applied?compactionSize(row):compactionReason(row);
     add('compact:'+row.seq,row.seq,label+(detail?' · '+detail:''),failed?'error':'');
   }
-  if(!finished&&(compaction?.manual_running||(summary&&!state.data.controls?.user_stopped))){
-    const tail=decimal(state.eventCursor)>decimal(state.transcriptCursor)?state.eventCursor:state.transcriptCursor;
-    add('compacting',summary?.seq??tail,'正在压缩上下文…','pending',active);
-  }
-  return notices;
+  // Pending summaries belong to the live activity row, not the history.
+  return {notices,summaryRunId:summary&&!finished?active:null};
 }

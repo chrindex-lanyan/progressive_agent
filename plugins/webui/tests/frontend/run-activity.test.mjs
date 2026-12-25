@@ -30,13 +30,17 @@ test('manual compaction keeps a stopped conversation distinct from a stopping ru
   view.render();
   assert.equal(node('run-activity').dataset.state,'compacting');
   assert.match(node('run-activity-label').textContent,/压缩上下文/);
+  assert.equal(node('run-activity-icon').className,'run-activity-logo');
+  assert.equal(node('run-activity-label').children.length,8);
   state.data.usage.compaction.manual_running=false;
   state.data.active_run_id=null;
   view.render();
   assert.equal(node('run-activity').dataset.state,'stopped');
+  assert.equal(node('run-activity-icon').className,'chat-status-icon');
+  assert.equal(node('run-activity-label').children.length,0);
 });
 
-test('run activity uses the matching durable run, ticks locally and retains one spinner/timer',t=>{
+test('run activity uses the matching durable run and preserves the sweep and wave across ticks',t=>{
   const f=fixture(t),{state,view,node}=f;
   state.data.runs.push({id:'old-run',status:'completed',created_at:new Date(NOW-86400000).toISOString()});
   node('preview-text').textContent='streamed answer';
@@ -44,15 +48,35 @@ test('run activity uses the matching durable run, ticks locally and retains one 
   assert.equal(node('run-activity').hidden,false);
   assert.equal(node('run-activity-label').textContent,'正在处理请求…');
   assert.equal(node('run-activity-elapsed').textContent,'· 用时 1 分 56 秒');
-  assert.match(icon.className,/operation-spinner/);
+  assert.equal(icon.className,'run-activity-logo');
+  const sweep=icon.children[0],glyphs=[...node('run-activity-label').children];
+  assert.equal(sweep.className,'run-activity-sweep');
+  assert.deepEqual(glyphs.map(n=>n.textContent),Array.from('正在处理请求…'));
   assert.match(node('run-activity-elapsed').title,/包含工具执行和等待/);
   view.render();view.render();f.tick();
   assert.equal(f.starts,1);assert.equal(f.callbacks.size,1);
   assert.equal(node('run-activity-icon'),icon);
+  assert.equal(icon.children[0],sweep);
+  glyphs.forEach((n,i)=>assert.equal(node('run-activity-label').children[i],n));
   assert.equal(node('run-activity-elapsed').textContent,'· 用时 1 分 57 秒');
   assert.equal(node('preview-text').textContent,'streamed answer');
   view.clear();assert.equal(f.callbacks.size,0);
   view.render();assert.equal(node('run-activity-elapsed').textContent,'· 用时 1 分 57 秒','reopening retains durable elapsed time');
+});
+
+test('automatic summaries share the live indicator and restart both animations together',t=>{
+  const f=fixture(t),{view,node}=f;
+  view.render();
+  const icon=node('run-activity-icon'),label=node('run-activity-label');
+  const sweep=icon.children[0],first=label.children[0];
+  view.render('run-a');
+  assert.notEqual(icon.children[0],sweep);
+  assert.notEqual(label.children[0],first);
+  f.tick();
+  assert.equal(label.textContent,'正在压缩上下文…');
+  assert.equal(f.starts,1);
+  view.render('old-run');
+  assert.equal(label.textContent,'正在处理请求…');
 });
 
 test('duration supports timezone offsets, fractional timestamps and hours',t=>{
@@ -128,6 +152,8 @@ test('status synchronization is separate from the last observed run and never pr
   assert.equal(node('run-activity').dataset.state,'running');
   assert.equal(node('run-activity').hidden,false);assert.equal(node('run-activity-sync').hidden,false);
   assert.match(node('run-activity-label').textContent,/上次确认.*正在处理/);
+  assert.equal(node('run-activity-label').children.length,0);
+  assert.equal(node('run-activity-icon').children.length,0);
   assert.doesNotMatch(node('run-activity-icon').className,/operation-spinner/);
   assert.equal(node('run-activity-elapsed').hidden,true);f.tick(5000);
   state.sshConnectionReady=false;state.sessionStateStale=false;view.render();
@@ -223,5 +249,6 @@ test('activity markup stays outside transcript scrolling and avoids per-second l
   assert.match(markup,/id="run-activity-label"[^>]*role="status"[^>]*aria-live="polite"/);
   assert.match(markup,/id="run-activity-elapsed"[^>]*aria-live="off"/);
   assert.match(css,/\.run-activity\{[^}]*flex:none/);
+  assert.match(css,/@media\(prefers-reduced-motion:no-preference\)\{\s*\.run-activity-sweep\{[^}]*animation:pa-run-sweep[^}]*\}\s*#run-activity-label > span\{[^}]*animation:pa-run-wave/);
   assert.match(css,/@media\s*\(prefers-reduced-motion:\s*reduce\)[^]*\.operation-spinner\{animation:none\}/);
 });

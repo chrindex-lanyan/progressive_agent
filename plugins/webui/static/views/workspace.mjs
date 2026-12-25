@@ -787,14 +787,15 @@ export function createRunActivityView(state,{clock=globalThis.window,now=()=>Dat
     paused:'运行已暂停',stopped:'运行已停止',stopping:'正在停止，等待当前步骤结束…',
     'needs-review':'工具结果待确认，请先核对',failed:'运行失败，请查看错误提示',
     idle:'空闲',loading:'正在读取运行状态…',confirming:'正在确认运行状态…'};
-  let timer=null,scope='',observedAt=null;
+  let timer=null,scope='',observedAt=null,summaryRunId=null;
   const text=(node,value)=>{if(node.textContent!==value)node.textContent=value;};
   function stopTimer(){if(timer!==null){clock.clearInterval(timer);timer=null;}}
   function clear(){stopTimer();scope='';observedAt=null;if(root)root.hidden=true;if(sync)sync.hidden=true;if(label)text(label,'');if(elapsed){elapsed.hidden=true;text(elapsed,'');}}
-  function render(){
+  function update(){
     if(!root||!icon||!label||!elapsed)return;
     const d=state.data,session=state.session,life=observedLife(state);
-    const mode=d?selectedActivity(state).state:'loading';
+    const activity=d?selectedActivity(state).state:'loading';
+    const mode=activity==='running'&&summaryRunId===d.active_run_id?'compacting':activity;
     if(!state.authenticated||!session||(state.workbench&&!state.workspaceId)||(life&&life!=='active')
       ||(d?.session?.id&&d.session.id!==session.id)||!Object.hasOwn(labels,mode)){clear();return;}
     const runId=d?.active_run_id,key=JSON.stringify([state.workspaceId,session.id,state.epoch,runId]);
@@ -806,9 +807,24 @@ export function createRunActivityView(state,{clock=globalThis.window,now=()=>Dat
     const kind=['running','compacting'].includes(mode)?'running':['stopped','failed'].includes(mode)?'stopped':'paused';
     root.hidden=false;root.dataset.state=mode;root.dataset.stale=String(stale);
     if(sync)sync.hidden=!stale;
-    text(label,(stale&&d?'上次确认：':'')+labels[mode]);
-    const className='chat-status-icon'+(running?' operation-spinner':'');
-    if(icon.className!==className)icon.className=className;
+    const title=(stale&&d?'上次确认：':'')+labels[mode];
+    // Restart the sweep and wave together only when the activity changes.
+    if(label.textContent!==title){
+      if(running){
+        icon.className='run-activity-logo';
+        icon.replaceChildren(el(document,'span','run-activity-sweep'));
+        label.textContent='';
+        label.append(...Array.from(title,(char,index)=>{
+          const glyph=el(document,'span','',char);
+          glyph.setAttribute('style','--glyph-index:'+index);
+          return glyph;
+        }));
+      }else{
+        icon.className='chat-status-icon';
+        icon.replaceChildren();
+        label.textContent=title;
+      }
+    }
     icon.dataset.kind=kind;icon.hidden=['idle','loading','confirming'].includes(mode);
     elapsed.hidden=!running;
     if(running){
@@ -824,11 +840,11 @@ export function createRunActivityView(state,{clock=globalThis.window,now=()=>Dat
         :'Core 未提供可用的本轮开始时间；仅从本页首次观察该运行起计时，不代表完整运行时长。';
     }else text(elapsed,'');
     // Keep checking connection/selection while an active run is observed, even
-    // when approval pauses its spinner. Only the elapsed span changes per second.
-    if(runId&&typeof clock?.setInterval==='function'&&timer===null)timer=clock.setInterval(render,1000);
+    // when approval pauses the animation. Only the elapsed span changes per second.
+    if(runId&&typeof clock?.setInterval==='function'&&timer===null)timer=clock.setInterval(update,1000);
     else if(!runId)stopTimer();
   }
-  return {render,clear};
+  return {render(activeSummary=null){summaryRunId=activeSummary;update();},clear};
 }
 
 const TITLE_SET='session.title.set';
@@ -1740,7 +1756,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const transcript=$('transcript-list');
     const timeline=state.timeline,archive=timeline.archive;
     const archiveRecords=archive?mergeRecords(archive.messages,[]):[];
-    const notices=runNotices(state);
+    const {notices,summaryRunId}=runNotices(state);
+    runActivity.render(summaryRunId);
     const liveRecords=mergeRecords(state.messages,[]);
     const gap=!!(archive&&archive.after!==null);
     const records=gap?[...archiveRecords,...liveRecords]:mergeRecords(new Map([...(archive?.messages??[]),...state.messages]),[]);
@@ -2522,7 +2539,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     }
     chips.hidden=chips.children.length===0;
     const activity=selectedActivity(state),activityNode=$('activity-state');
-    runActivity.render();
     const header=sessionHeader(state,activity),headerKey=JSON.stringify([session?.id,header.state]);
     const headerKind=labelFor(HEADER_STATUS_ICONS,header.state,null);
     // Sync health updates only the label/icon, not the mounted header status.

@@ -123,17 +123,20 @@ test('manual compaction on a stopped session and automatic summaries settle in t
   f.state.data.controls.user_stopped=true;
   f.state.data.usage={compaction:c};
   f.state.eventCursor='2';
-  assert.deepEqual(f.notices(),['正在压缩上下文…']);
+  assert.deepEqual(f.notices(),[]);
+  assert.equal(f.node('run-activity-label').textContent,'正在压缩上下文…');
   c.manual_running=false;
   c.history.push({mode:'manual',outcome:'skipped',reason:'l2_no_new_history',seq:'3'});
   assert.match(f.notices()[0],/已跳过压缩.*没有新增/);
   f.state.data.controls.user_stopped=false;
   f.emit(4,'request.snapshot',{purpose:'context_summary'});
-  assert.equal(f.notices().at(-1),'正在压缩上下文…');
+  assert.equal(f.notices().length,1,'no duplicate pending compression in history');
+  assert.equal(f.node('run-activity-label').textContent,'正在压缩上下文…');
   f.emit(5,'request.snapshot',{purpose:'main'});
   c.history.unshift({seq:'5',mode:'automatic',projection_version:4,outcome:'applied',unit:'tokens',before_bytes:800,after_bytes:200});
   assert.equal(f.notices().length,2);
   assert.match(f.notices().at(-1),/上下文已压缩.*800.*200/);
+  assert.equal(f.node('run-activity-label').textContent,'正在处理请求…');
   assert.equal(f.state.messages.size,1);
 });
 

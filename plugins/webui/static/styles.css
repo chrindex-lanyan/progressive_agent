@@ -420,7 +420,9 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 .turn-work-body>.msg-row,.turn-work-body>.msg-row.msg-assistant,.turn-work-body>.msg-row.msg-tool,.turn-work-body>.msg-row.tool-card,.turn-work-body>.msg-row.msg-system,.turn-work-body>.message-reasoning,.turn-work-body>#preview-box[data-reasoning-only="true"]{width:100%;max-width:100%;margin:0}
 .turn-work-body>.msg-row.msg-assistant{padding:2px 0}
 .turn-work-body>.msg-row.msg-assistant>:not(.message-reasoning){margin-inline:0}
-.turn-work-body>.msg-row.msg-assistant.has-reasoning{margin:0;padding:0}
+/* The timeline gap already separates the thinking card from adjacent tools. */
+.turn-work :is(.turn-work-body,.turn-work-tail)>.msg-row.msg-assistant.has-reasoning,
+.subagent-session-page .team-observer-run-steps-timeline>.msg-row.msg-assistant.has-reasoning{margin:0;padding:0}
 .turn-work-body>.msg-row.msg-tool,.turn-work-body>.msg-row.tool-card{padding:7px 14px}
 .turn-work-body>.message-reasoning{margin:0}
 .turn-work-body>.msg-row.msg-system{padding:9px 12px}
@@ -436,7 +438,6 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 .turn-work-tail>.msg-row,.turn-work-tail>.msg-row.msg-assistant,.turn-work-tail>.msg-row.msg-tool,.turn-work-tail>.msg-row.tool-card,.turn-work-tail>.msg-row.msg-system,.turn-work-tail>.message-reasoning,.turn-work-tail>#preview-box[data-reasoning-only="true"]{width:100%;max-width:100%;margin:0}
 .turn-work-tail>.msg-row.msg-assistant{padding:2px 0}
 .turn-work-tail>.msg-row.msg-assistant>:not(.message-reasoning){margin-inline:0}
-.turn-work-tail>.msg-row.msg-assistant.has-reasoning{margin:0;padding:0}
 .turn-work-tail>.msg-row.msg-tool,.turn-work-tail>.msg-row.tool-card{padding:7px 14px}
 .turn-work-tail>.message-reasoning{margin:0}
 .turn-work-tail>.msg-row.msg-system{padding:9px 12px}
@@ -2317,9 +2318,6 @@ div.settings-toggle-row{cursor:default}
 :root[data-style="material-design"] .message-reasoning[open]{
   margin:0 0 14px;
 }
-:root[data-style="material-design"] .message-reasoning:last-child{
-  margin-bottom:0;
-}
 :root[data-style="material-design"] #preview-box .message-reasoning{
   border-radius:var(--radius-sm);
 }
@@ -2368,18 +2366,6 @@ div.settings-toggle-row{cursor:default}
 :root[data-style="material-design"] #preview-box .reasoning-viewport{
   max-height:24rem;
   max-height:min(46dvh,24rem);
-}
-
-/* Turn-work rows use the flex gap for uniform spacing; neutralize card margins
-   that would double-space tool/notice rows differently from reasoning rows. */
-:root[data-style="material-design"] .turn-work .turn-work-body > :is(.msg-row,.message-reasoning){
-  margin:0;
-}
-:root[data-style="material-design"] .turn-work .turn-work-tail > :is(.msg-row,.message-reasoning){
-  margin:0;
-}
-:root[data-style="material-design"] .turn-work :is(.turn-work-body,.turn-work-tail) > #preview-box[data-reasoning-only="true"]{
-  margin:0;
 }
 
 /* Concentric card (14px), nested panel (10px), popover (14px) and modal (20px) elevation. */
@@ -7400,6 +7386,16 @@ button.list-fold-toggle.list-fold-toggle-inline{
 }
 :root[data-style="material-design"] .message-reasoning[open]{
   margin:0 0 10px;
+}
+:root[data-style="material-design"] .message-reasoning:last-child{
+  margin-bottom:0;
+}
+/* Keep timeline spacing after the theme's card and notice margins. */
+:root[data-style="material-design"] .turn-work :is(.turn-work-body,.turn-work-tail) > #preview-box[data-reasoning-only="true"],
+:root[data-style="material-design"] .subagent-session-page .team-observer-run-steps-timeline > :is(.msg-row,.message-reasoning),
+:root[data-style="material-design"] .turn-work .turn-work-tail > :is(.msg-row,.message-reasoning),
+:root[data-style="material-design"] .turn-work .turn-work-body > :is(.msg-row,.message-reasoning){
+  margin:0;
 }
 :root[data-style="material-design"] .system-notice-chevron,
 :root[data-style="material-design"] .tool-card-fold>summary.fold-icon,

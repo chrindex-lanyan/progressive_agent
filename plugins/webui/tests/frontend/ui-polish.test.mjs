@@ -517,6 +517,15 @@ test('session tool cards keep inner padding and turn-work rows share one flex ga
   assert.match(styles, /:root\[data-style="material-design"\] \.turn-work \.turn-work-body > :is\(\.msg-row,\.message-reasoning\)\{\s*margin:0;/);
 });
 
+test('thinking rows use only the timeline gap even when expanded', () => {
+  assert.match(styles, /\.turn-work :is\(\.turn-work-body,\.turn-work-tail\)>\.msg-row\.msg-assistant\.has-reasoning,\s*\.subagent-session-page \.team-observer-run-steps-timeline>\.msg-row\.msg-assistant\.has-reasoning\{margin:0;padding:0\}/);
+  const card = ':root[data-style="material-design"] .message-reasoning';
+  const open = styles.lastIndexOf(card + '[open]{');
+  const last = styles.lastIndexOf(card + ':last-child{');
+  assert.ok(open >= 0 && last > open, 'reset the trailing margin after the expanded card rule');
+  assert.match(styles.slice(last), /^[^{]+\{\s*margin-bottom:0;/);
+});
+
 test('session tool lists align card padding and keep embedded disclosures inline', () => {
   assert.doesNotMatch(styles, /#inspector-session-space \.queue-item,\s*:root\[data-style="material-design"\] #inspector-session-space \.run-item\{/);
   assert.match(styles, /#inspector-session-space \.queue-item\{\s*padding:8px 0;/);

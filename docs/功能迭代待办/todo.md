@@ -7,10 +7,10 @@
 | 待验收 | [S1、S2、S3、S5](v0.2.16-功能全景与独立审核.md#design-results) | 已实现黑板草稿保护、自动续跑状态、跨平台检索和桌面退出调整。[S3 集中命中翻页](场景审查试点/README.md#linux-validation)已通过配套版本验收。用户确认 Debian 13 GNOME X11 的托盘误判已解决 | 按[桌面验收项](../../desktop/README.md#实机验收关注项)复核 AppIndicator、无托盘和扩展重启 |
 | 暂缓 | [S6 长会话导出](v0.2.16-功能全景与独立审核.md#design) | 暂无实测卡顿证据，保留现有快照导出和大小上限 | 有实际长会话样本和性能需求时，先测导出耗时、峰值内存及并发写入延迟，再决定是否分段读取 |
 | 待实测 | Responses 旧会话续接 | 已修复跨轮输出项 ID 冲突和同文消息误删，已通过离线回归 | 在原聚合网关上使用含修复的构建，保留旧会话并验证能连续续跑两步，工具结果只回填一次。见[续接兼容说明](../03-详细设计/模型服务商协议适配说明.md#responses-continuation) |
-| 1 | Provider 协议分层与插件化重构 | 已建立[旧版配置与回放基线](场景审查试点/README.md#provider-compatibility)，已接入[语义接口 v1](../04-插件接口文档/插件接口参考.md#provider-inference)并完成 [S4 推理错误分类](v0.2.16-功能全景与独立审核.md#design) | 下一步迁移 DeepSeek 的思考续接与请求投影，保留历史回放兼容路径 |
+| 1 | Provider 协议分层与插件化重构 | 已完成[兼容基线](场景审查试点/README.md#provider-compatibility)、[语义接口 v1](../04-插件接口文档/插件接口参考.md#provider-inference)、[S4 推理错误分类](v0.2.16-功能全景与独立审核.md#design)及 DeepSeek 字段与思考续接迁移 | 下一步让 Core 和 WebUI 从插件清单读取模型能力，验证启停和旧配置回读 |
 | 2 | 内置浏览器与 Direct CDP 自动化插件（P1/P2） | P0 图片回传已完成，已有常驻进程管理 | 先让工具调用复用常驻进程并支持截图产物，再接入浏览器、按站点授权和接管面板 |
 | 3 | Windows x64 / Ubuntu 22.04 桌面端实机点验 | Windows 两种便携包及 Debian 12 上的 AppImage 已核对校验值 | 按[实机验收项](../../desktop/README.md#实机验收关注项)核对 Windows 顶栏拖动、托盘、原生对话框、长会话及可选 NSIS 安装包，另在 Ubuntu 22.04 复核 AppImage 的构建与运行 |
-| 4 | Provider 插件适配 | 待接入 OpenAI OAuth、Kimi Plan、GLM Plan、MiniMax M Plan | 基于第 1 项的语义接口，逐项核对授权方式、可用模型与思考档位，验证多轮对话和工具续接 |
+| 4 | Provider 插件适配 | 待接入 OpenAI OAuth、Kimi Plan、GLM Plan、MiniMax M Plan | 基于第 1 项的语义接口，参考 [dsh 订阅适配](#subscription-reference)，逐项核对授权、模型与思考档位，验证对话和工具续接 |
 | 5 | OpenHarmony ARM64 平台适配 | 待前置条件确认 | 确定设备、SDK/API 版本、部署形态、权限和验证环境后按[目标平台与验证矩阵](../02-系统规格需求/目标平台与验证矩阵.md)推进 |
 
 ---
@@ -28,12 +28,12 @@
 
 ### 实施顺序
 
-随包分发的 Rust 预置插件已能协商推理语义接口，独立搜索沿用原协议。Core 仍维护原始请求投影，用于直连、旧插件和历史回放。
+随包分发的 Rust 预置插件已能协商推理语义接口，独立搜索沿用原协议。Core 和插件共用不依赖网络的 DeepSeek 投影库，支持直连、旧插件和离线回放。
 
 1. **兼容基线已固定**　[DeepSeek 回归用例](../../tests/unit/runtime/deepseek_compat.rs)读取 v0.2.17 生成的配置和合成快照，校验离线重建的 `request_sha256`，并验证带思考内容和工具调用的会话重启后能继续运行。后续迁移保留旧样本和原始校验值。
 2. **语义接口 v1 已接入**　Core 在发出请求前协商版本，传入消息、工具、思考档位及连接配置。新版 DeepSeek 插件组装请求并解析事件流，旧版保持字节转发。已补充[跨进程契约](../../plugins/deepseek/tests/protocol.rs)及[取消、超时、异常结束、工具续接与用量对照](../../tests/unit/providers/semantic.rs)。
    - **S4 已实施**　内建与插件推理共享 HTTP 错误分类、等待提示与流内错误映射，由 Core 决定是否重试。[对照用例](../../tests/unit/providers/preset.rs)覆盖普通限流、带等待提示的限流、额度耗尽、慢网关分块响应和上下文超限。搜索审批与费用独立。
-3. **继续迁移 DeepSeek**　将新请求的厂商字段投影和思考续接逐步移到插件，保留旧版快照的投影与摘要校验。对照内建、旧插件和语义接口三条路径，验证历史工具结果只回填一次。
+3. **DeepSeek 字段与续接已迁移**　[插件投影库](../../plugins/deepseek/projection/src/lib.rs)负责请求字段、档位映射和思考内容处理。Core 负责通用工具配对、回退时机及快照校验。[重开回归](../../tests/unit/runtime/deepseek_compat.rs)核对两步请求摘要与唯一工具回执。
 4. **按清单配置能力**。让 Core 和 WebUI 从 `plugin.json` 读取思考档位、视觉输入、搜索与网页提取能力，逐步移除新请求路径中的 DeepSeek 特判。覆盖插件启停和旧配置回读。
 5. **补齐网页提取与验收**。确认服务端接口后实现可选 `web.extract`，复测 `web.search` 和通用 `web.read`，完成 Windows 与 Linux 回归。同步[模型服务商协议适配说明](../03-详细设计/模型服务商协议适配说明.md)、[插件接口参考](../04-插件接口文档/插件接口参考.md)与[架构决策记录](../03-详细设计/架构决策记录.md)。
 
@@ -54,3 +54,11 @@ P0 已在 Core 与 WebUI 打通 MCP / 工具图片回传与缩略图预览（可
    - 在 WebUI 右栏新增浏览器标签页，基于 CDP `Page.startScreencast` 在 `<canvas>` 上实时预览并支持“接管交互”（人工输入密码/验证码或完成登录后交回模型），辅以一键弹出本机有头窗口与严格仅限 `localhost` 的开发预览模式，确保浏览器版、Linux WebKitGTK、Windows WebView2 与远程 SSH 体验完全一致。
 3. **可选 P3**：
    - 按需扩展浏览器插件附着已有登录态，或以独立适配层兼容 W3C WebDriver（Firefox/Selenium）。
+
+---
+
+<a id="subscription-reference"></a>
+
+## 4. Provider 插件适配参考
+
+1 号开发工作区的 `reference/dsh-chatgpt-subscription/src/host/providers/` 下可对照四种订阅实现。OpenAI OAuth 参考 `codex-chatgpt`，Kimi Plan 参考 `kimi-code`，GLM Plan 参考 `glm-coding-plan`，MiniMax M Plan 参考 `minimax-code`。

@@ -1899,7 +1899,7 @@ fn visit_journal(
     repair_tail: bool,
     boundary: JournalBoundary<'_>,
     check: &dyn Fn() -> Result<()>,
-    mut visit: impl FnMut(u64, u64, JournalEvent) -> Result<()>,
+    visit: impl FnMut(u64, u64, JournalEvent) -> Result<()>,
 ) -> Result<(u64, Option<File>)> {
     #[cfg(test)]
     JOURNAL_SCAN_CALLS.with(|count| count.set(count.get() + 1));
@@ -1910,8 +1910,30 @@ fn visit_journal(
         Ok(_) => check_private_file(path)?,
     }
     let file = File::open(path)?;
+    scan_journal_file(
+        file.take(u64::MAX),
+        path,
+        session_id,
+        repair_tail,
+        boundary,
+        check,
+        visit,
+    )
+}
+
+fn scan_journal_file(
+    file: std::io::Take<File>,
+    path: &Path,
+    session_id: Uuid,
+    repair_tail: bool,
+    boundary: JournalBoundary<'_>,
+    check: &dyn Fn() -> Result<()>,
+    mut visit: impl FnMut(u64, u64, JournalEvent) -> Result<()>,
+) -> Result<(u64, Option<File>)> {
     let checked_frames = match boundary.checked_frames {
-        Some((frames, budget)) if budget != 0 && file.metadata()?.len() > budget as u64 => {
+        Some((frames, budget))
+            if budget != 0 && file.get_ref().metadata()?.len() > budget as u64 =>
+        {
             Some(frames)
         }
         _ => None,
@@ -2000,7 +2022,7 @@ fn visit_journal(
         expected_seq > boundary.protected_seq,
         "acknowledged journal suffix is missing"
     );
-    Ok((expected_seq - 1, Some(reader.into_inner())))
+    Ok((expected_seq - 1, Some(reader.into_inner().into_inner())))
 }
 
 fn quarantine_tail(path: &Path, offset: u64, bytes: &[u8]) -> Result<()> {

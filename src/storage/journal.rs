@@ -434,6 +434,76 @@ fn verify_receipt_at(path: &Path, offset: u64, expected: &JournalEvent) -> Resul
 
 pub(crate) struct TranscriptJournalVersion(PathBuf, Option<TranscriptFileVersion>);
 
+/// Capture the open descriptor and committed prefix under the store lock.
+/// Concurrent appends can then proceed without entering this export.
+pub(crate) struct ExportJournal {
+    file: std::io::Take<File>,
+    path: PathBuf,
+    creation: JournalEvent,
+    committed: CommittedBoundary,
+}
+
+impl Storage {
+    pub(crate) fn export_journal(&self, session: &SessionInfo) -> Result<ExportJournal> {
+        let creation = self.observed_creation(session)?.event;
+        let committed = self
+            .boundaries
+            .get(&session.id)
+            .context("unverified journal")?
+            .clone();
+        let head = self.journal_head(session.id)?;
+        ensure!(
+            head.is_none() || head == committed.head,
+            "journal receipt mismatch"
+        );
+        let path = self.journal_path(session.id);
+        let file = open_journal_for_read(&path)?;
+        let metadata = file.metadata()?;
+        check_private_file_metadata(&path, &metadata)?;
+        Ok(ExportJournal {
+            file: file.take(metadata.len()),
+            path,
+            creation,
+            committed,
+        })
+    }
+}
+
+impl ExportJournal {
+    pub(crate) fn visit(
+        self,
+        mut emit: impl FnMut(JournalEvent) -> std::result::Result<(), RpcError>,
+    ) -> std::result::Result<(), RpcError> {
+        let mut chain = CHAIN_SEED.to_owned();
+        let mut result = Ok(());
+        let scan = scan_journal_file(
+            self.file,
+            &self.path,
+            self.creation.session_id,
+            false,
+            JournalBoundary {
+                checked_frames: None,
+                expected: &self.creation,
+                protected_seq: self.committed.count,
+                protected_head: self.committed.head,
+            },
+            &|| Ok(()),
+            |_, _, event| {
+                chain = chain_step(&chain, &event)?;
+                result = emit(event);
+                ensure!(result.is_ok(), "export cancelled");
+                Ok(())
+            },
+        );
+        result?;
+        let (count, _) = scan.map_err(storage_error)?;
+        if count != self.committed.count || chain != self.committed.chain {
+            return Err(observation_changed());
+        }
+        Ok(())
+    }
+}
+
 impl TranscriptJournalVersion {
     pub(crate) fn verify(&self) -> std::result::Result<(), RpcError> {
         if self.1.is_some() && transcript_file_version(&self.0).map_err(storage_error)? != self.1 {

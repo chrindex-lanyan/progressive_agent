@@ -244,7 +244,7 @@ impl ExportService {
         if self.stopped.load(Ordering::Acquire) {
             return Err(RpcError::new(NOT_READY, "export service is shutting down"));
         }
-        let _permit = self
+        let permit = self
             .semaphore
             .clone()
             .try_acquire_owned()
@@ -252,9 +252,13 @@ impl ExportService {
 
         let storage = self.storage.clone();
         let build_timeout = Duration::from_secs(self.settings.max_build_seconds);
+        let deadline = Instant::now() + build_timeout;
         let bytes = tokio::time::timeout(
             build_timeout,
-            tokio::task::spawn_blocking(move || build_export(&storage, session_id, format)),
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                build_export_until(&storage, session_id, format, deadline)
+            }),
         )
         .await
         .map_err(|_| RpcError::new(STORAGE_ERROR, "session export timed out"))?
@@ -394,25 +398,31 @@ fn extract_content_text(value: &Value) -> Option<String> {
     None
 }
 
+struct AssetBudget {
+    remaining: usize,
+    omitted: bool,
+}
+
 fn read_asset_bounded(
-    store: &Storage,
+    store: &Arc<Mutex<Storage>>,
     reference: &Value,
-    budget_remaining: &mut usize,
+    budget: &mut AssetBudget,
 ) -> Option<Vec<u8>> {
     let parsed: AssetRef = serde_json::from_value(reference.clone()).ok()?;
     let need = usize::try_from(parsed.bytes).ok()?;
-    if need > *budget_remaining {
+    if need > budget.remaining {
+        budget.omitted = true;
         return None;
     }
-    let raw = store.read_asset(&parsed).ok()?;
-    *budget_remaining = budget_remaining.saturating_sub(raw.len());
+    let raw = store.lock().ok()?.read_asset(&parsed).ok()?;
+    budget.remaining = budget.remaining.saturating_sub(raw.len());
     Some(raw)
 }
 
 fn extract_message_text(
-    store: &Storage,
+    store: &Arc<Mutex<Storage>>,
     payload: &Value,
-    budget_remaining: &mut usize,
+    budget_remaining: &mut AssetBudget,
 ) -> Option<String> {
     if let Some(text) = payload
         .get("message")
@@ -432,9 +442,9 @@ fn extract_message_text(
 }
 
 fn extract_user_text(
-    store: &Storage,
+    store: &Arc<Mutex<Storage>>,
     payload: &Value,
-    budget_remaining: &mut usize,
+    budget_remaining: &mut AssetBudget,
 ) -> Option<String> {
     if let Some(text) = payload
         .get("original_content")
@@ -453,64 +463,64 @@ fn extract_user_text(
     extract_message_text(store, payload, budget_remaining)
 }
 
-fn collect_markdown_entries(store: &Storage, events: &[JournalEvent]) -> Vec<MarkdownEntry> {
-    let mut entries = Vec::new();
-    let mut tool_names = HashMap::new();
-    let mut budget = MAX_EXPORT_BYTES;
-    for event in events {
-        match event.kind.as_str() {
-            "user.message" => {
-                if let Some(text) = extract_user_text(store, &event.payload, &mut budget) {
-                    entries.push(MarkdownEntry::User {
-                        seq: event.seq.clone(),
-                        text,
-                    });
-                }
-            }
-            "goal.round" => {
-                if let Some(text) = extract_message_text(store, &event.payload, &mut budget) {
-                    entries.push(MarkdownEntry::AutoContinue {
-                        seq: event.seq.clone(),
-                        text,
-                    });
-                }
-            }
-            "model.response" if event.payload["purpose"] == "main" => {
-                if let Some(text) = extract_message_text(store, &event.payload, &mut budget) {
-                    entries.push(MarkdownEntry::Assistant {
-                        seq: event.seq.clone(),
-                        text,
-                    });
-                }
-            }
-            "tool.intent" => {
-                if let (Some(call), Some(name)) = (
-                    event.payload["call_id"].as_str(),
-                    event.payload["plan"]["name"].as_str(),
-                ) {
-                    tool_names.insert(call, name);
-                }
-            }
-            "tool.result" => {
-                let intent_name = event.payload["call_id"]
-                    .as_str()
-                    .and_then(|call| tool_names.remove(call));
-                let name = event.payload["tool"]
-                    .as_str()
-                    .or(intent_name)
-                    .unwrap_or("tool")
-                    .to_owned();
-                let content = extract_message_text(store, &event.payload, &mut budget);
-                entries.push(MarkdownEntry::Tool {
+fn markdown_entry(
+    store: &Arc<Mutex<Storage>>,
+    event: &JournalEvent,
+    tool_names: &mut HashMap<String, String>,
+    budget: &mut AssetBudget,
+) -> Option<MarkdownEntry> {
+    match event.kind.as_str() {
+        "user.message" => {
+            if let Some(text) = extract_user_text(store, &event.payload, budget) {
+                return Some(MarkdownEntry::User {
                     seq: event.seq.clone(),
-                    name,
-                    content,
+                    text,
                 });
             }
-            _ => {}
         }
+        "goal.round" => {
+            if let Some(text) = extract_message_text(store, &event.payload, budget) {
+                return Some(MarkdownEntry::AutoContinue {
+                    seq: event.seq.clone(),
+                    text,
+                });
+            }
+        }
+        "model.response" if event.payload["purpose"] == "main" => {
+            if let Some(text) = extract_message_text(store, &event.payload, budget) {
+                return Some(MarkdownEntry::Assistant {
+                    seq: event.seq.clone(),
+                    text,
+                });
+            }
+        }
+        "tool.intent" => {
+            if let (Some(call), Some(name)) = (
+                event.payload["call_id"].as_str(),
+                event.payload["plan"]["name"].as_str(),
+            ) {
+                tool_names.insert(call.to_owned(), name.to_owned());
+            }
+        }
+        "tool.result" => {
+            let intent_name = event.payload["call_id"]
+                .as_str()
+                .and_then(|call| tool_names.remove(call));
+            let name = event.payload["tool"]
+                .as_str()
+                .or(intent_name.as_deref())
+                .unwrap_or("tool")
+                .to_owned();
+            let content = extract_message_text(store, &event.payload, budget);
+            return Some(MarkdownEntry::Tool {
+                seq: event.seq.clone(),
+                name,
+                content,
+            });
+        }
+        _ => {}
     }
-    entries
+    None
 }
 
 fn fence_for(snippet: &str) -> String {
@@ -527,103 +537,112 @@ fn fence_for(snippet: &str) -> String {
     "`".repeat(max_run.max(2) + 1)
 }
 
+#[cfg(test)]
 fn build_export(
     storage: &Arc<Mutex<Storage>>,
     session_id: Uuid,
     format: ExportFormat,
 ) -> Result<Vec<u8>, RpcError> {
-    enum Snapshot {
-        Json(Value),
-        Markdown {
-            title: String,
-            session_id: Uuid,
-            blackboard: Option<String>,
-            entries: Vec<MarkdownEntry>,
-        },
-    }
+    build_export_until(
+        storage,
+        session_id,
+        format,
+        Instant::now() + Duration::from_secs(30),
+    )
+}
 
-    // Hold storage lock only while reading committed state and assets; release
-    // before formatting/serializing so live sessions are never stalled.
-    let snapshot = {
+fn build_export_until(
+    storage: &Arc<Mutex<Storage>>,
+    session_id: Uuid,
+    format: ExportFormat,
+    deadline: Instant,
+) -> Result<Vec<u8>, RpcError> {
+    let check_time = || {
+        if Instant::now() >= deadline {
+            return Err(RpcError::new(STORAGE_ERROR, "session export timed out"));
+        }
+        Ok(())
+    };
+    check_time()?;
+    let mut writer = BoundedWriter::new(MAX_EXPORT_BYTES);
+    let (session, board, header, journal) = {
         let store = storage
             .lock()
             .map_err(|_| RpcError::new(STORAGE_ERROR, "storage lock poisoned"))?;
+        check_time()?;
         let session = store.get_session(session_id)?;
         let metadata = store.session_metadata(session_id)?;
-        let events = store.verified_journal(session_id).map_err(|_| {
-            RpcError::new(STORAGE_ERROR, "failed to read session journal for export")
+        let board = store.blackboard(session_id)?;
+        let header = match format {
+            ExportFormat::Json => Some(json!({
+                "format":"pa-session-export/1",
+                "exported_at":Utc::now().to_rfc3339_opts(SecondsFormat::Millis,true),
+                "session":{"id":session.id,"workspace_id":session.workspace_id,"title":session.title,"created_at":session.created_at,"lifecycle":metadata.lifecycle},
+                "session_metadata":metadata,"plan":store.plan(session_id)?,"blackboard":board,
+            })),
+            ExportFormat::Markdown => None,
+        };
+        let journal = store.export_journal(&session).map_err(|_| {
+            RpcError::new(STORAGE_ERROR, "failed to open session journal for export")
         })?;
+        (session, board, header, journal)
+    };
+    // The pinned journal is checked as it streams. No output is published
+    // unless the complete captured chain and durable head both match.
+    if let Some(header) = header {
+        writer.push_str(
+            header
+                .to_string()
+                .strip_suffix('}')
+                .ok_or_else(|| RpcError::new(STORAGE_ERROR, "invalid export header"))?,
+        )?;
+        writer.push_str(",\"events\":[")?;
+    } else {
+        render_markdown_header(
+            &mut writer,
+            &session.title,
+            session_id,
+            (board.enabled && !board.content.trim().is_empty()).then_some(board.content.as_str()),
+        )?;
+    }
+    let mut names = HashMap::new();
+    let mut budget = AssetBudget {remaining: MAX_EXPORT_BYTES, omitted:false};
+    journal.visit(|event| {
+        check_time()?;
         match format {
             ExportFormat::Json => {
-                let plan = store.plan(session_id)?;
-                let blackboard = store.blackboard(session_id)?;
-                Snapshot::Json(json!({
-                    "format": "pa-session-export/1",
-                    "exported_at": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-                    "session": {
-                        "id": session.id,
-                        "workspace_id": session.workspace_id,
-                        "title": session.title,
-                        "created_at": session.created_at,
-                        "lifecycle": metadata.lifecycle,
-                    },
-                    "session_metadata": metadata,
-                    "plan": plan,
-                    "blackboard": blackboard,
-                    "events": events,
-                }))
+                if event.seq != "1" {
+                    writer.push_str(",")?;
+                }
+                serde_json::to_writer(&mut writer, &event).map_err(|_| {
+                    if writer.exceeded {
+                        RpcError::new(CONFLICT, "session export exceeds the 16 MiB limit")
+                    } else {
+                        RpcError::new(STORAGE_ERROR, "failed to serialize session export")
+                    }
+                })?;
             }
             ExportFormat::Markdown => {
-                let board = store.blackboard(session_id)?;
-                let blackboard =
-                    (board.enabled && !board.content.trim().is_empty()).then_some(board.content);
-                let entries = collect_markdown_entries(&store, &events);
-                Snapshot::Markdown {
-                    title: session.title,
-                    session_id: session.id,
-                    blackboard,
-                    entries,
+                if let Some(entry) = markdown_entry(storage, &event, &mut names, &mut budget) {
+                    render_markdown_entry(&mut writer, &entry)?;
                 }
             }
         }
-    };
-
-    let mut writer = BoundedWriter::new(MAX_EXPORT_BYTES);
-    match snapshot {
-        Snapshot::Json(payload) => {
-            serde_json::to_writer_pretty(&mut writer, &payload).map_err(|_| {
-                if writer.exceeded {
-                    RpcError::new(CONFLICT, "session export exceeds the 16 MiB limit")
-                } else {
-                    RpcError::new(STORAGE_ERROR, "failed to serialize session export")
-                }
-            })?;
-            Ok(writer.buf)
-        }
-        Snapshot::Markdown {
-            title,
-            session_id,
-            blackboard,
-            entries,
-        } => {
-            render_markdown_into(
-                &mut writer,
-                &title,
-                session_id,
-                blackboard.as_deref(),
-                &entries,
-            )?;
-            Ok(writer.buf)
-        }
+        Ok(())
+    })?;
+    if matches!(format, ExportFormat::Json) {
+        writer.push_str("]}")?;
+    } else if budget.omitted {
+        writer.push_str("\n> Some message content was omitted because the 16 MiB asset reading limit was reached.\n")?;
     }
+    Ok(writer.buf)
 }
 
-fn render_markdown_into(
+fn render_markdown_header(
     out: &mut BoundedWriter,
     title: &str,
     session_id: Uuid,
     blackboard: Option<&str>,
-    entries: &[MarkdownEntry],
 ) -> Result<(), RpcError> {
     out.push_str(&format!(
         "# {title}\n\n- Session ID: `{session_id}`\n\n---\n\n"
@@ -634,34 +653,36 @@ fn render_markdown_into(
             crate::blackboard::VIRTUAL_PATH
         ))?;
     }
-    for entry in entries {
-        match entry {
-            MarkdownEntry::User { seq, text } => {
-                out.push_str(&format!("## User (#{seq})\n\n{text}\n\n"))?;
-            }
-            MarkdownEntry::AutoContinue { seq, text } => {
-                out.push_str(&format!("## Auto-continue (#{seq})\n\n{text}\n\n"))?;
-            }
-            MarkdownEntry::Assistant { seq, text } => {
-                out.push_str(&format!("## Assistant (#{seq})\n\n{text}\n\n"))?;
-            }
-            MarkdownEntry::Tool { seq, name, content } => {
-                out.push_str(&format!("### Tool `{name}` (#{seq})\n\n"))?;
-                if let Some(text) = content {
-                    let mut chars = text.chars();
-                    let snippet: String = chars.by_ref().take(MAX_TOOL_SNIPPET_CHARS).collect();
-                    let truncated = chars.next().is_some();
-                    let fence = fence_for(&snippet);
-                    out.push_str(&fence)?;
-                    out.push_str("text\n")?;
-                    out.push_str(&snippet)?;
-                    if truncated {
-                        out.push_str("\n… (truncated)")?;
-                    }
-                    out.push_str("\n")?;
-                    out.push_str(&fence)?;
-                    out.push_str("\n\n")?;
+    Ok(())
+}
+
+fn render_markdown_entry(out: &mut BoundedWriter, entry: &MarkdownEntry) -> Result<(), RpcError> {
+    match entry {
+        MarkdownEntry::User { seq, text } => {
+            out.push_str(&format!("## User (#{seq})\n\n{text}\n\n"))?;
+        }
+        MarkdownEntry::AutoContinue { seq, text } => {
+            out.push_str(&format!("## Auto-continue (#{seq})\n\n{text}\n\n"))?;
+        }
+        MarkdownEntry::Assistant { seq, text } => {
+            out.push_str(&format!("## Assistant (#{seq})\n\n{text}\n\n"))?;
+        }
+        MarkdownEntry::Tool { seq, name, content } => {
+            out.push_str(&format!("### Tool `{name}` (#{seq})\n\n"))?;
+            if let Some(text) = content {
+                let mut chars = text.chars();
+                let snippet: String = chars.by_ref().take(MAX_TOOL_SNIPPET_CHARS).collect();
+                let truncated = chars.next().is_some();
+                let fence = fence_for(&snippet);
+                out.push_str(&fence)?;
+                out.push_str("text\n")?;
+                out.push_str(&snippet)?;
+                if truncated {
+                    out.push_str("\n… (truncated)")?;
                 }
+                out.push_str("\n")?;
+                out.push_str(&fence)?;
+                out.push_str("\n\n")?;
             }
         }
     }
@@ -673,6 +694,128 @@ mod tests {
     use super::*;
     use crate::journal::EventDraft;
     use crate::storage::AppendOutcome;
+
+    /// Run in its own test process to make peak RSS meaningful. Timing is
+    /// diagnostic only. The concurrency and size checks are deterministic.
+    #[test]
+    #[ignore = "long session export smoke; run with --ignored --nocapture"]
+    fn long_session_export_with_concurrent_append() {
+        const ENTRIES: usize = 240;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let mut store = Storage::open(&dir.path().join("data"), &workspace).unwrap();
+        let session = store
+            .create_session(Uuid::new_v4(), "long session")
+            .unwrap();
+        let append = |store: &mut Storage, text: &str| {
+            assert!(matches!(
+                store.append(EventDraft {
+                    event_id: Uuid::new_v4(),
+                    session_id: session.id,
+                    kind: "user.message".into(),
+                    created_at: Utc::now().to_rfc3339(),
+                    payload: json!({"content":text}),
+                }),
+                AppendOutcome::Committed(_)
+            ));
+        };
+        let block = "x".repeat(64 * 1024);
+        for _ in 0..ENTRIES {
+            append(&mut store, &block);
+        }
+        let storage = Arc::new(Mutex::new(store));
+        let start = Instant::now();
+        let journal = storage.lock().unwrap().export_journal(&session).unwrap();
+        let mut seen = 0;
+        let marker = "appended while scanning";
+        journal
+            .visit(|event| {
+                if seen == 0 {
+                    std::thread::scope(|scope| {
+                        scope
+                            .spawn(|| {
+                                let write = Instant::now();
+                                append(&mut storage.try_lock().unwrap(), marker);
+                                eprintln!("concurrent append {:?}", write.elapsed());
+                            })
+                            .join()
+                            .unwrap();
+                    });
+                }
+                assert_ne!(event.payload["content"], marker);
+                seen += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, ENTRIES + 1);
+        eprintln!("pinned scan {seen} events in {:?}", start.elapsed());
+        for format in [ExportFormat::Json, ExportFormat::Markdown] {
+            let start = Instant::now();
+            let bytes = build_export(&storage, session.id, format).unwrap();
+            eprintln!("{format:?} {} bytes in {:?}", bytes.len(), start.elapsed());
+            assert!((ENTRIES * block.len()..=MAX_EXPORT_BYTES).contains(&bytes.len()));
+            assert!(std::str::from_utf8(&bytes).unwrap().contains(marker));
+        }
+        for _ in 0..2 {
+            append(&mut storage.lock().unwrap(), &"y".repeat(600 * 1024));
+        }
+        for format in [ExportFormat::Json, ExportFormat::Markdown] {
+            let error = build_export(&storage, session.id, format).unwrap_err();
+            assert_eq!(error.code, CONFLICT);
+            assert!(error.message.contains("16 MiB"));
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+            && let Some(peak) = status.lines().find(|s| s.starts_with("VmHWM:"))
+        {
+            eprintln!("{peak}");
+        }
+    }
+
+    #[test]
+    fn export_is_pinned_to_the_committed_prefix_while_appends_continue() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let storage = Arc::new(Mutex::new(
+            Storage::open(&dir.path().join("data"), &workspace).unwrap(),
+        ));
+        let (session, journal) = {
+            let mut store = storage.lock().unwrap();
+            let session = store.create_session(Uuid::new_v4(), "snapshot").unwrap();
+            let journal = store.export_journal(&session).unwrap();
+            (session, journal)
+        };
+        let mut count = 0;
+        journal
+            .visit(|_| {
+                count += 1;
+                let mut store = storage.try_lock().unwrap();
+                assert!(matches!(
+                    store.append(EventDraft {
+                        event_id: Uuid::new_v4(),
+                        session_id: session.id,
+                        kind: "user.message".into(),
+                        created_at: Utc::now().to_rfc3339(),
+                        payload: json!({"content":"later"}),
+                    }),
+                    AppendOutcome::Committed(_)
+                ));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+        let data = build_export(&storage, session.id, ExportFormat::Json).unwrap();
+        let json: Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(json["format"], "pa-session-export/1");
+        assert_eq!(json["events"].as_array().unwrap().len(), 2);
+        assert_eq!(json["events"][1]["payload"]["content"], "later");
+        assert!(
+            build_export_until(&storage, session.id, ExportFormat::Markdown, Instant::now())
+                .is_err()
+        );
+    }
 
     #[test]
     fn markdown_export_resolves_message_asset_and_widens_code_fences() {

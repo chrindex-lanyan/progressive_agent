@@ -108,7 +108,7 @@ function appendApprovalOperation(document, body, a, state) {
     const scopeLabel=display.escalation.scope==='host'
       ?'单次宿主机提权（保留敏感目录与受保护路径屏蔽，无工作区路径隔离）'
       :(display.escalation.scope==='network'
-        ?'单次联网（保留工作区文件系统沙箱与敏感目录屏蔽）'
+        ?'本次执行可使用工作区主机网络，保留文件沙箱与敏感目录屏蔽'
         :String(display.escalation.scope??''));
     if(scopeLabel) body.append(el(document,'strong','approval-facts is-warn','提权范围：'+scopeLabel));
     if(typeof display.escalation.justification==='string' && display.escalation.justification) {

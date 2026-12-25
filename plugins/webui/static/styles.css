@@ -865,6 +865,23 @@ details[open]>summary{margin-bottom:8px}
 .usage-metric dt{font-size:var(--text-xs);color:var(--muted);font-weight:550;overflow-wrap:anywhere;word-break:break-word}
 .usage-metric dd{margin:3px 0 0;font-size:15px;font-weight:650;color:var(--text-strong);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .usage-warning{margin:8px 0;font-size:12px}
+.usage-overview{padding:2px 0 6px;font-variant-numeric:tabular-nums}
+.usage-context-head{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 8px;color:var(--text-strong);font-size:13px}
+#usage-context-percent{margin-inline-start:auto;font-size:16px}
+#usage-context-source,#usage-context-amount,.usage-key dt{color:var(--muted);font-size:var(--text-xs)}
+#usage-context-track{height:5px;margin-top:7px;border-radius:5px;background:var(--line);overflow:hidden}
+#usage-context-track::before{content:"";display:block;width:var(--ctx-pct);height:100%;background:var(--blue);border-radius:inherit}
+#usage-context-track[data-level="warn"]::before{background:var(--warn)}
+#usage-context-track[data-level="danger"]::before{background:var(--danger)}
+#usage-context-amount{margin:5px 0 12px}
+.usage-keys{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px;margin:0}
+.usage-key dd{margin:1px 0 0;font-size:14px;font-weight:600;color:var(--text-strong);overflow-wrap:anywhere}
+#usage-details{margin-top:8px;border-top:1px solid var(--line-soft);padding-top:8px}
+#usage-details>summary{cursor:pointer;color:var(--muted);font-size:var(--text-xs);font-weight:500}
+#usage-details .usage-grid{display:block;margin:6px 0}
+#usage-panel #usage-details .usage-metric{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:4px 0;background:none;border:0;box-shadow:none}
+#usage-panel #usage-details .usage-metric dd{margin:0;text-align:end;font-size:12px;font-weight:500}
+#usage-compaction-summary{overflow-wrap:anywhere}
 #usage-panel .empty{margin:8px 0}
 #usage-panel .usage-exact{display:inline-block;max-width:100%;margin-inline-start:.35em;color:var(--muted);font-size:.78em;font-weight:400;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 

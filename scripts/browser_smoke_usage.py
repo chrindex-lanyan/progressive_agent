@@ -23,8 +23,7 @@ def exercise_history_usage(ui: Browser, fixture: base.Fixture, report: dict[str,
       return read?.tagName==='PRE'
         && !document.querySelector('#reader-text,#reader-load-btn,#reader-clear-btn,[data-panel-target=reader-panel]');
     })()""")
-    # This remains valid when usage is unavailable. The local estimate help
-    # is the only allowed control; it is not a setting or submit action.
+    # Help and history pagination are local, read-only controls.
     ui.check('usage panel is present, read-only and non-blocking', """(() => {
       const panel=document.querySelector('#usage-panel');
       if(!panel || panel.tagName!=='DETAILS') return false;
@@ -35,7 +34,8 @@ def exercise_history_usage(ui: Browser, fixture: base.Fixture, report: dict[str,
       return visible && warning?.getAttribute('role')==='status'
         && trigger?.tagName==='BUTTON' && trigger.type==='button' && trigger.hasAttribute('data-field-help')
         && trigger.getAttribute('aria-controls')===help?.id && help?.getAttribute('role')==='note'
-        && [...panel.querySelectorAll('form,button,input,select,textarea')].every(control=>control===trigger);
+        && [...panel.querySelectorAll('form,button,input,select,textarea')].every(control=>
+          control.matches('button[type="button"][data-field-help],button#usage-compaction-history-more'));
     })()""")
     count(5, 'usage panel did not call model or probe', 1)
     ui.check('usage compaction projection is present and safely degrades', """(() => {
@@ -64,8 +64,8 @@ def exercise_history_usage(ui: Browser, fixture: base.Fixture, report: dict[str,
               value.toLocaleString('zh-CN',{notation:'compact',maximumFractionDigits:2})+'（'+value.toLocaleString('en-US')+'）';
             return body.querySelector(selector)?.textContent===label+formatted;
           };
-          return countMatches('#usage-requests','模型响应：',usage.requests)
-            && countMatches('#usage-missing','缺少可用用量数据 的响应：',usage.missing_usage)
+          return countMatches('#usage-requests','模型响应 ',usage.requests)
+            && countMatches('#usage-missing','缺用量响应 ',usage.missing_usage)
             && ['#usage-last-input','#usage-estimated-input','#usage-remaining','#usage-total']
               .every(s=>body.querySelector(s)?.textContent?.length>0);
         })()""")
@@ -80,7 +80,15 @@ def exercise_history_usage(ui: Browser, fixture: base.Fixture, report: dict[str,
           return left>=12 && right>=12 && borderLeft>=1
             && br.left>=pr.left+borderLeft+left-0.5 && br.right<=pr.right-borderRight-right+0.5;
         })()""")
-        ui.check('usage panel metrics readable', "['#usage-last-input','#usage-estimated-input','#usage-remaining','#usage-total'].every(s=>{const e=document.querySelector(s);if(!e)return false;const r=e.getBoundingClientRect();return r.width>=40&&r.height>=12&&getComputedStyle(e).fontSize!=='0px';})")
+        ui.check('usage panel metrics readable', """(() => {
+          const details=document.querySelector('#usage-details');
+          return details && !details.open && ['#usage-context-amount','#usage-prompt-total',
+            '#usage-completion-total','#usage-cache-rate'].every(s=>{
+              const r=document.querySelector(s)?.getBoundingClientRect();
+              return r && r.width>=40 && r.height>=12;
+            });
+        })()""")
+        ui.js("document.querySelector('#usage-details').open=true;")
         ui.check('session tool help triggers stay compact 18px circles', """(() => {
           const triggers=[...document.querySelectorAll('#inspector-session-space .field-help-trigger')]
             .filter(b=>b.getClientRects().length);
@@ -89,6 +97,7 @@ def exercise_history_usage(ui: Browser, fixture: base.Fixture, report: dict[str,
             return Math.abs(rect.width-18)<=0.5 && Math.abs(rect.height-18)<=0.5;
           });
         })()""")
+        ui.js("document.querySelector('#usage-details').open=false;")
         ui.close_inspector()
         # Default global KB probes before explicit grant return expected kb_grant_denied;
         # the UI exposes the grant entry, so this is not a page/RPC failure.
@@ -105,9 +114,10 @@ def exercise_history_usage(ui: Browser, fixture: base.Fixture, report: dict[str,
           const usage=""" + current_usage + """;
           const requests=usage?.cumulative?.requests;
           return !!c && !c.hidden && Number.isSafeInteger(requests)
-            && document.querySelector('#usage-cumulative-counts').textContent.includes('累计请求 '+requests+' / ')
-            && document.querySelector('#usage-cumulative-tokens').textContent.includes('预留/估算')
-            && document.querySelector('#usage-cumulative-cost').textContent.includes('费用未知');
+            && document.querySelector('#usage-cumulative-requests').textContent.split(' / ')[0]===String(requests)
+            && document.querySelector('#usage-cumulative-tokens-value').textContent.length>0
+            && (!usage.cumulative.estimated_tokens || document.querySelector('#usage-cumulative-tokens').textContent.includes('预留估算'))
+            && document.querySelector('#usage-cumulative-cost-value').textContent==='未计价';
         })()""")
 
 

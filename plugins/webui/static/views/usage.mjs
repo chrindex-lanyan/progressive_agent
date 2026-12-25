@@ -309,13 +309,19 @@ function currentInput(budget) {
 function contextUse(usage) {
   const budget = objectValue(usage?.budget) ?? {};
   const configured = integer(budget.context_budget_tokens), window = integer(budget.context_window);
-  const {tokens: prompt, estimated} = currentInput(budget);
-  const limit = integer(budget.input_limit_tokens);
-  const capacity = limit ?? Math.min(configured ?? 0, window ?? 0);
-  if (capacity <= 0 || prompt === null) return {text: '—'};
-  const percent = decimal(prompt * 100 / capacity);
-  const ratio = Math.max(0, Math.min(100, prompt * 100 / capacity));
-  return {text: (estimated ? '估算 ' : '~') + percent + '%', ratio};
+  const current = currentInput(budget);
+  // New cores scope the last measurement to the active model and compression
+  // plan. Older ones only know whether the current projection is an estimate.
+  const reported = Object.hasOwn(budget, 'reported_input_tokens')
+    ? integer(budget.reported_input_tokens) : current.estimated ? null : current.tokens;
+  const estimated = reported === null && current.estimated;
+  const prompt = reported ?? (estimated ? current.tokens : null);
+  const capacity = Math.min(configured ?? 0, window ?? 0);
+  if (capacity <= 0 || prompt === null) return {percent: '—', source: '暂无用量', amount: '—'};
+  const percent = prompt * 100 / capacity;
+  const source = estimated ? (integer(budget.compacted_input_tokens) === null ? '当前估算' : '压缩后估算') : '最近主请求回传';
+  return {percent: percent.toFixed(1) + '%', ratio: Math.min(100, percent), source, estimated,
+    amount: grouped(prompt) + ' / ' + grouped(capacity) + ' tok'};
 }
 export function sessionPulseView(data) {
   const usage = objectValue(data?.usage) ?? {}, counters = runCounters(data);
@@ -326,7 +332,9 @@ export function sessionPulseView(data) {
     tps: tps.text,
     totalTokens: compactTokens(totalCount),
     cacheRate: cache.text,
-    context: context.text, contextRatio: context.ratio ?? null,
+    context: (context.estimated ? '估算 ' : '') + context.percent, contextRatio: context.ratio ?? null,
+    contextPercent: context.percent,
+    contextSource: context.source, contextAmount: context.amount,
   };
 }
 const compactAmount = new Intl.NumberFormat('zh-CN', {notation: 'compact', maximumFractionDigits: 2});
@@ -451,15 +459,19 @@ export function createUsageView(state) {
     lastRenderSig = sig;
     const pulse = sessionPulseView(state.data);
     const inputLimit = integer(usage?.budget?.input_limit_tokens);
-    set('pulse-context-label', inputLimit === null ? '上下文' : '发送占用');
+    set('pulse-context-label', '上下文');
+    set('usage-context-percent', pulse.contextPercent);
+    set('usage-context-amount', pulse.contextAmount);
+    set('usage-context-source', pulse.contextSource);
+    set('usage-cache-rate', pulse.cacheRate);
     setHidden('session-pulse', !session);
     for (const [id, value] of Object.entries({
       'pulse-rounds': pulse.rounds, 'pulse-steps': pulse.steps, 'pulse-tps': pulse.tps,
       'pulse-total-tokens': pulse.totalTokens, 'pulse-cache-rate': pulse.cacheRate,
       'pulse-context': pulse.context,
     })) set(id, value);
-    const ring = $('pulse-context-ring');
-    if (ring?.style) {
+    for (const ring of [$('pulse-context-ring'), $('usage-context-track')]) {
+      if (!ring?.style) continue;
       const pct = pulse.contextRatio;
       ring.hidden = pct === null;
       if (pct !== null) {
@@ -505,14 +517,14 @@ export function createUsageView(state) {
     setMetric('usage-input-limit', tokenText(inputLimit));
     setHidden('usage-input-remaining-card', inputLimit === null);
     set('usage-input-remaining-label', estimated ? '本地发送余量（估算）' : '本地发送余量');
-    setMetric('usage-input-remaining', tokenText(budget.remaining_input_tokens));
+    set('usage-input-remaining', grouped(budget.remaining_input_tokens));
     set('usage-remaining-label', estimated ? '有效窗口余量（估算）' : '有效窗口余量');
     setMetric('usage-remaining', tokenText(budget.remaining_context_tokens));
     setHidden('usage-budget-card', integer(budget.context_budget_tokens) !== null && budget.context_budget_tokens === budget.context_window);
     setMetric('usage-budget', tokenText(budget.context_budget_tokens));
     setMetric('usage-window', tokenText(budget.context_window));
-    setMetric('usage-prompt-total', tokenText(totals.prompt_tokens));
-    setMetric('usage-completion-total', tokenText(totals.completion_tokens));
+    set('usage-prompt-total', grouped(totals.prompt_tokens));
+    set('usage-completion-total', grouped(totals.completion_tokens));
     setMetric('usage-total', tokenText(totals.total_tokens));
     setMetric('usage-cached', tokenText(totals.cached_tokens));
     setMetric('usage-cache-hit', tokenText(totals.cache_hit_tokens));
@@ -570,6 +582,9 @@ export function createUsageView(state) {
       setMetric('usage-inspection', '推理文本达到检查阈值：' + candidate.reasoning_bytes + ' / ' + candidate.threshold_bytes + ' B');
     }
     const compaction = compactionView(usage);
+    const active = usage.compaction?.manual_pending || usage.compaction?.manual_running;
+    setHidden('usage-compact-state', !active);
+    set('usage-compact-state', active ? compaction.predictedTrigger : '');
     setHidden('usage-compaction', !compaction.visible);
     set('usage-compaction-mode', compaction.mode);
     setMetric('usage-compaction-covered', compaction.covered);
@@ -582,7 +597,7 @@ export function createUsageView(state) {
     setMetric('usage-compaction-keep', compaction.keep);
     set('usage-compaction-summary', '摘要引用：' + compaction.summaryRef);
     setMetric('usage-compaction-requests', '摘要请求：' + compaction.requests);
-    const triggerText = compaction.predictedTrigger || '';
+    const triggerText = active ? '' : compaction.predictedTrigger || '';
     setHidden('usage-compaction-trigger', !compaction.visible || !triggerText);
     if (compaction.visible && triggerText) set('usage-compaction-trigger', triggerText);
     setHidden('usage-predicted-trigger', compaction.visible || !triggerText);

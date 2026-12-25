@@ -704,6 +704,7 @@ fn standalone_checkpoint_keeps_reported_usage_and_survives_skipped_commands() {
     assert_eq!(usage["requests"], 1);
     assert_eq!(usage["steps"].as_array().unwrap().len(), 1);
     assert_eq!(usage["budget"]["last_prompt_tokens"], 500_000);
+    assert!(usage["budget"]["reported_input_tokens"].is_null());
     assert_eq!(usage["budget"]["compacted_input_tokens"], 70_000);
     assert_eq!(usage["budget"]["remaining_context_tokens"], 930_000);
     assert_eq!(usage["budget"]["remaining_input_tokens"], 801_744);
@@ -1011,12 +1012,72 @@ fn predicted_trigger_prefers_protocol_prompt_tokens_and_calibrates() {
         &RuntimeSettings::default(),
     );
     let trig2 = &projected2["compaction"]["predicted_trigger"];
+    assert_eq!(projected2["budget"]["reported_input_tokens"], 31_686);
     assert_eq!(trig2["current_input_tokens"], 41_686);
     assert_eq!(
         projected2["budget"]["remaining_input_tokens"],
         1_000_000 - 131_072 - 256 - 41_686
     );
     assert_eq!(trig2["current_source"], "protocol_calibrated");
+}
+
+#[test]
+fn model_switch_does_not_apply_the_old_prompt_to_a_new_window() {
+    let mut config = configuration(Some(128_000), "declared");
+    config["output_reserve_tokens"] = json!(8_192);
+    config["selection"] = json!({"provider_id":"gateway","model_id":"small"});
+    let mut main = snapshot(1, Some(1_500_000));
+    main.payload["selection"] = json!({"provider_id":"gateway","model_id":"large"});
+    let reply = response(
+        2,
+        "old",
+        Some(&main),
+        Some(json!({"prompt_tokens":500_000})),
+    );
+    for history in [vec![main.clone()], vec![main, reply]] {
+        let usage = project(&history, &config, &RuntimeSettings::default());
+        let budget = &usage["budget"];
+        assert_eq!(budget["context_window"], 128_000);
+        assert_eq!(budget["input_limit_tokens"], 128_000 - 8_192 - 256);
+        for field in [
+            "current_input_tokens",
+            "reported_input_tokens",
+            "remaining_context_tokens",
+            "remaining_input_tokens",
+        ] {
+            assert!(budget[field].is_null(), "{field}: {budget}");
+        }
+        let trigger = &usage["compaction"]["predicted_trigger"];
+        assert!(trigger["current_input_tokens"].is_null());
+        assert!(trigger["current_request_bytes"].is_null());
+        if history.len() == 2 {
+            assert_eq!(budget["last_prompt_tokens"], 500_000);
+        }
+    }
+}
+
+#[test]
+fn empty_prompt_counter_is_not_reported_against_a_previous_snapshot() {
+    let mut first = snapshot(1, Some(100_000));
+    first.payload["selection"] = json!({"provider_id":"gateway","model_id":"one"});
+    let mut second = snapshot(3, Some(120_000));
+    second.payload["selection"] = first.payload["selection"].clone();
+    let reply = response(
+        2,
+        "first",
+        Some(&first),
+        Some(json!({"prompt_tokens":30_000})),
+    );
+    let empty = response(4, "second", Some(&second), Some(json!({"prompt_tokens":0})));
+    let usage = project(
+        &[first, reply, second, empty],
+        &configuration(Some(1_000_000), "declared"),
+        &RuntimeSettings::default(),
+    );
+    assert_eq!(usage["totals"]["prompt_tokens"], 30_000);
+    assert!(usage["budget"]["reported_input_tokens"].is_null());
+    assert_eq!(usage["budget"]["current_input_estimated"], true);
+    assert!(usage["budget"]["current_input_tokens"].as_u64().unwrap() > 0);
 }
 
 #[test]
@@ -1055,6 +1116,14 @@ fn calibration_follows_the_wire_model_and_protocol_behind_a_catalog_entry() {
             expected
         );
         assert_eq!(usage["budget"]["last_prompt_tokens"], 31_000);
+        assert_eq!(
+            usage["budget"]["reported_input_tokens"],
+            if expected == 41_000 {
+                json!(31_000)
+            } else {
+                Value::Null
+            }
+        );
     }
 }
 

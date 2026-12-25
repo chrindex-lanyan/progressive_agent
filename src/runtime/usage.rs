@@ -274,8 +274,16 @@ pub(super) fn project_with_checkpoint(
                     .filter(|value| !value.is_null()),
             )
         });
+    // A new selection can be visible before it has made its first request.
+    // Its window cannot be paired with the previous selection's input.
+    let switched = !configuration["selection"].is_null()
+        && last_main_snapshot.is_some_and(|snapshot| {
+            !snapshot["selection"].is_null() && snapshot["selection"] != configuration["selection"]
+        });
     let current_input = if let Some(tokens) = compacted_input_tokens {
         (Some(tokens), Some("checkpoint_estimate"))
+    } else if switched {
+        (None, None)
     } else {
         resolve_current_input_tokens(
             last_prompt_tokens,
@@ -295,11 +303,41 @@ pub(super) fn project_with_checkpoint(
     let current_is_estimate = compacted_input_tokens.is_some()
         || (last_main_snapshot_id.is_some()
             && last_main_snapshot_id != last_main_response_snapshot_id);
-    let current_tokens = if current_is_estimate {
+    let current_tokens = if current_is_estimate || switched {
         current_input.0
     } else {
         last_prompt_tokens
     };
+    // Keep the last measurement visible while the next request is in flight.
+    // A change of model or compression plan invalidates that measurement, but
+    // not the historical meter. Admission still uses the current projection.
+    let reported_input = last_prompt_tokens.filter(|&tokens| {
+        if checkpoint.is_some() || switched {
+            return false;
+        }
+        let Some(current) = last_main_snapshot else {
+            return true;
+        };
+        // A zero placeholder has no protocol anchor. Do not associate it
+        // with the previous positive measurement's snapshot.
+        if tokens == 0 {
+            return false;
+        }
+        if last_main_response_snapshot_id == last_main_snapshot_id {
+            return true;
+        }
+        let Some(previous) = last_main_response_snapshot_id.and_then(|id| main_snapshots.get(&id))
+        else {
+            return false;
+        };
+        calibration_model(previous) == calibration_model(current)
+            && previous["projection_version"] == current["projection_version"]
+            && previous[crate::projection::CHECKPOINT_FIELD]
+                == current[crate::projection::CHECKPOINT_FIELD]
+            && previous["context_plan_summary"]["l2"]["summary_asset"]
+                == current["context_plan_summary"]["l2"]["summary_asset"]
+            && previous["context_plan_summary"]["l1"] == current["context_plan_summary"]["l1"]
+    });
     let remaining_context_tokens = effective_budget
         .zip(current_tokens)
         .map(|(budget, input)| budget.saturating_sub(input));
@@ -309,7 +347,7 @@ pub(super) fn project_with_checkpoint(
         configured_budget,
         checkpoint
             .and_then(|e| e.payload["request_body_asset"]["bytes"].as_u64())
-            .or(last_main_request_bytes),
+            .or(last_main_request_bytes.filter(|_| !switched)),
         current_input,
         settings.compaction.enabled,
         settings.compaction.soft_trigger_pct,
@@ -332,6 +370,7 @@ pub(super) fn project_with_checkpoint(
             "max_output_tokens": max_output_tokens,
             "max_output_source": max_output_source,
             "last_prompt_tokens": last_prompt_tokens,
+            "reported_input_tokens": reported_input,
             "current_input_tokens": current_tokens,
             "current_input_estimated": current_is_estimate && current_tokens.is_some(),
             "compacted_input_tokens": compacted_input_tokens,

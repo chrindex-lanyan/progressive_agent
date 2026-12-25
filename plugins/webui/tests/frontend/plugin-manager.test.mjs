@@ -440,6 +440,7 @@ test('standard-protocol provider plugins delegate credentials to Model Providers
     capabilities: ['provider.chat'], has_config_schema: true,
     provides: {display_aware: false, tools: [], media_types: [], providers: [{id: 'custom-gw', protocol: 'custom'}]},
   };
+  const sample = {...deepseek,id:'python-deepseek',config_managed_by:undefined};
   let openedProviders = 0;
   const changedEvents = [];
   const doc = makeDoc();
@@ -450,11 +451,12 @@ test('standard-protocol provider plugins delegate credentials to Model Providers
   };
   const rpc = {
     async call(method, params) {
-      if (method === 'plugin.list') return {revision: 1, plugins: [WEBUI, deepseek, customProto], bundled: [], warnings: [], restart_required: false};
+      if (method === 'plugin.list') return {revision: 1, plugins: [WEBUI, deepseek, customProto, sample], bundled: [], warnings: [], restart_required: false};
       if (method === 'plugin.disable' && params.id === 'deepseek') {
         deepseek = {...deepseek, enabled: false, runtime_state: 'stopped'};
         return {revision: 2, plugin: deepseek, restart_required: true};
       }
+      if (method === 'plugin.config.get' && params.id === sample.id) return {id:sample.id,values:{},schema:null};
       if (method === 'plugin.config.get' && params.id === 'custom-proto') {
         return {
           id: 'custom-proto', revision: 0, values: {}, defaults: {}, configured_secrets: [],
@@ -471,7 +473,12 @@ test('standard-protocol provider plugins delegate credentials to Model Providers
   });
 
   await view.load();
-  assert.deepEqual(changedEvents.at(-1), ['deepseek', 'custom-gw']);
+  assert.deepEqual(changedEvents.at(-1), ['deepseek']);
+
+  await view.openDetail(sample.id);
+  const sampleForm = doc.getElementById('pm-config-form');
+  assert.match(descendants(sampleForm).map(n => n.textContent).join(' '), /未接入模型调用/);
+  assert.equal(descendants(sampleForm).some(n => n.textContent === '前往模型服务商'),false);
 
   // Standard-protocol provider plugin delegates endpoint & credentials to Provider Settings.
   await view.openDetail('deepseek');
@@ -491,5 +498,5 @@ test('standard-protocol provider plugins delegate credentials to Model Providers
   const toggle = descendants(doc.getElementById('pm-list')).find(n => n.tagName === 'INPUT' && n.type === 'checkbox' && !n.disabled);
   toggle.checked = false;
   await toggle.onchange();
-  assert.deepEqual(changedEvents.at(-1), ['custom-gw']);
+  assert.deepEqual(changedEvents.at(-1), []);
 });

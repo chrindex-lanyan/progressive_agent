@@ -6,7 +6,7 @@ import {$,status,option} from './dom.mjs';
 import {displayedHarnessCapabilities,harnessSupported,mcpSupported,mcpRefreshSupported,ingressSupported,ingressOperationSupported,pluginStatusSupported,pluginRegistrySupported,hasHostCapability,hasScopedCapability,hasHostCapabilities,hasGlobalOrScopedCapability,hasGlobalOrScopedCapabilities} from '../state.mjs';
 import {callGlobalOrScopedRpc,humanizeError,isRevisionConflict} from '../rpc.mjs';
 import {createWorkspaceLifecycle,workspaceLifecycleSupported,createWorkspaceArchive} from './workspace-lifecycle.mjs';
-import {adapterPlugins,adapterRoute,renderAdapterCapabilities} from './provider-capabilities.mjs';
+import {searchRoutes,adapterPlugins,adapterRoute,renderAdapterCapabilities} from './provider-capabilities.mjs';
 import {adapterThinkingPolicy,createModelThinkingEditor,usableThinkingLevel} from './model-thinking.mjs';
 import {bindDialogFocusTrap} from '../dialog-focus.mjs';
 
@@ -831,7 +831,7 @@ export function validateDraft(draft, limits = null, adapters = null, saved = nul
   const maxLevels = limitValue(limits, 'max_levels');
   if (!plain(draft) || !Array.isArray(draft.providers)) return ['设置数据尚未加载'];
   if (maxProviders !== null && draft.providers.length > maxProviders) errors.push('服务商 数量不能超过 Core 上限 ' + maxProviders);
-  if (draft.providers.filter(p => p.enabled && p.web_search).length > 1) errors.push('网页搜索只能启用一个 DeepSeek 服务商');
+  if (draft.providers.filter(p => p.enabled && p.web_search).length > 1) errors.push('网页搜索只能启用一个服务商');
   const providerIds = new Set();
   let totalModels = 0;
   for (const provider of draft.providers) {
@@ -852,7 +852,8 @@ export function validateDraft(draft, limits = null, adapters = null, saved = nul
       if (missingPlugin && provider.plugin !== previous?.plugin) {
         errors.push(label + ' 的预置插件未启用或不支持当前协议');
       }
-      if (provider.web_search && !previous?.web_search && !plugins.some(row => row.web_search === true)) {
+      if (provider.web_search && (!previous?.web_search || previous.plugin !== provider.plugin)
+          && !searchRoutes(plugins, provider.profile, provider.plugin).some(row => row.web_search === true)) {
         errors.push(label + ' 当前没有可用的网页搜索插件');
       }
     }
@@ -2049,7 +2050,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     const previous = provider[field];
     if (field === 'profile' && previous !== value
         && (provider.plugin || provider.web_search)
-        && !globalThis.confirm('切换协议将关闭当前的 DeepSeek 插件或网页搜索，并取消对应的搜索授权。继续切换？')) {
+        && !globalThis.confirm('切换协议将关闭当前的插件或网页搜索，并取消对应的搜索授权。继续切换？')) {
       $(fieldId(provider, 'profile')).value = previous;
       return;
     }
@@ -2063,6 +2064,10 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       renderDefaults();
     } else provider[field] = String(value ?? '');
     if (field === 'profile' && previous !== value) { provider.plugin = ''; provider.web_search = false; }
+    if (field === 'plugin' && previous !== value && provider.profile !== 'deep_seek') {
+      provider.web_search = false;
+      provider.web_search_policy = null;
+    }
     const nextTransport = transportField ? searchTransportIdentity(provider.headersText, provider.proxyText) : null;
     if ((['id', 'profile', 'base_url', 'enabled', 'web_search'].includes(field) && previous !== provider[field])
         || (transportField && (nextTransport === null || previousTransport !== nextTransport))) {
@@ -2341,7 +2346,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     const routes = plugins ?? (provider.profile === 'deep_seek' && providerDefaults?.preset_plugins?.includes('deepseek')
       ? [{id:'deepseek', web_search:true}] : []);
     if (routes.length || provider.plugin) {
-      const pluginLabel = id => (id === 'deepseek' ? 'DeepSeek' : id) + ' 预置插件';
+      const pluginLabel = id => id === 'deepseek' ? 'DeepSeek 预置插件' : id + ' 插件';
       const choices = [['', '内置 Chat 适配'], ...routes.map(row => [row.id, pluginLabel(row.id)])];
       if (provider.plugin && !routes.some(row => row.id === provider.plugin)) {
         choices.push([provider.plugin, pluginLabel(provider.plugin) + '（未安装或未启用）']);
@@ -2349,15 +2354,16 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       selectField(grid, fieldId(provider, 'plugin'), provider.profile === 'deep_seek' ? 'DeepSeek 调用方式' : '调用方式', provider.plugin || '', choices,
         value => updateProviderField(provider.key, 'plugin', value));
     }
-    const searchable = routes.some(row => row.web_search === true);
+    const searchPlugins = searchRoutes(routes, provider.profile, provider.plugin);
+    const searchable = searchPlugins.some(row => row.web_search === true);
     if (searchable || provider.web_search) {
-      const extract = routes.some(row => row.web_search === true && row.web_extract === true);
-      const help = extract ? '搜索和网页提取共用该服务商。提取时将完整网址交给该服务商，每次单独审批。搜索端点信任仅适用于搜索。'
+      const extract = searchPlugins.some(row => row.web_search === true && row.web_extract === true);
+      const help = extract ? '搜索和网页提取共用该服务商。提取时将完整网址交给该服务商，每次单独审批。搜索授权仅适用于搜索。'
         : '允许通过该服务商搜索网页。';
-      toggleField(behaviors, fieldId(provider, 'web_search'), extract ? '用作网页搜索与提取服务' : '用作网页搜索服务（DeepSeek Search）', provider.web_search,
+      toggleField(behaviors, fieldId(provider, 'web_search'), extract ? '用作网页搜索与提取服务' : '用作网页搜索服务', provider.web_search,
         checked => updateProviderField(provider.key, 'web_search', checked),
         plugins && !searchable ? {hint:'当前没有可用的搜索插件，已保留原设置。'} : {help});
-      if (searchPolicySupported && (searchPolicy(provider.web_search_policy) || provider.web_search)) {
+      if (provider.profile === 'deep_seek' && searchPolicySupported && (searchPolicy(provider.web_search_policy) || provider.web_search)) {
         const review = searchReviewFor(provider);
         const policy = searchPolicy(provider.web_search_policy);
         const choice = toggleField(behaviors, fieldId(provider, 'web_search_policy'), '信任已核对的搜索端点与传输配置',
@@ -2750,7 +2756,28 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     const active = buttons.find(button => button.dataset.providerKey === railProviderKey);
     if (active && rail.scrollHeight > rail.clientHeight) rail.scrollTop = active.offsetTop - 4;
   }
+  function pluginPresets() {
+    return (adapterPlugins(adapterCapabilities, 'open_ai') ?? []).map(row => ({
+      key:'plugin:' + row.id, id:row.id, name:row.id, profile:row.profile,
+      plugin:row.id, base_url:textOf(row.default_base_url),
+    }));
+  }
+  function renderPluginPresets() {
+    const host = $('settings-provider-presets');
+    if (!host) return;
+    for (const chip of host.querySelectorAll?.('[data-plugin-preset]') ?? []) chip.remove();
+    for (const preset of pluginPresets()) {
+      const chip = el(doc, 'button', 'settings-preset-chip', preset.name);
+      chip.type = 'button';
+      chip.dataset.pluginPreset = preset.id;
+      chip.dataset.providerPreset = preset.key;
+      chip.disabled = !!busy || !draft;
+      chip.onclick = () => addProviderPreset(preset.key);
+      host.append(chip);
+    }
+  }
   function renderProviders() {
+    renderPluginPresets();
     clearPasteTimers();
     const host = $('settings-providers');
     providerViews.clear(); modelViews.clear();
@@ -2842,7 +2869,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
   }
   function addProviderPreset(presetKey) {
     if (busy || !draft) return;
-    const preset = PROVIDER_PRESETS.find(item => item.key === presetKey);
+    const preset = [...PROVIDER_PRESETS, ...pluginPresets()].find(item => item.key === presetKey);
     if (!preset) return addProvider();
     if (!plain(providerDefaults?.provider) || !plain(providerDefaults?.model)) {
       status('settings-status', 'Core 未提供默认模板；禁止新建服务商，请升级 Core 或重新读取。', 'is-error');
@@ -2852,6 +2879,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     const provider = emptyProviderDraft(providerDefaults.provider, providerId, nextKey('p'));
     provider.name = preset.name;
     provider.profile = preset.profile;
+    provider.plugin = preset.plugin ?? '';
     provider.base_url = preset.base_url;
     newProviderKeys.set(provider.key, {defaultBefore: draft.default ? {...draft.default} : null});
     collapsedProviders.delete(provider.key);

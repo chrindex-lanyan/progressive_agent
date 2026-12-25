@@ -251,23 +251,11 @@ export function createPluginManagerView(state, {
     && plugin.kind === 'tool' && plugin.lifecycle === 'daemon' && plugin.autostart === false;
 
   function isProviderManaged(plugin, config = detailConfig) {
-    if (plugin?.config_managed_by === 'provider.settings' || config?.managed_by === 'provider.settings') return true;
-    if (plugin?.kind !== 'provider' || plugin?.has_config_schema) return false;
-    if (config?.schema) return false;
-    const list = Array.isArray(plugin?.provides?.providers) ? plugin.provides.providers : [];
-    return list.length > 0 && list.every(item => typeof item?.protocol === 'string' && item.protocol && item.protocol !== 'custom');
+    return plugin?.config_managed_by === 'provider.settings' || config?.managed_by === 'provider.settings';
   }
 
   function enabledProviderIds() {
-    const ids = [];
-    for (const plugin of plugins) {
-      if (!plugin?.enabled || plugin.kind !== 'provider') continue;
-      const list = Array.isArray(plugin.provides?.providers) ? plugin.provides.providers : [];
-      for (const item of list) {
-        if (typeof item?.id === 'string' && item.id && !ids.includes(item.id)) ids.push(item.id);
-      }
-    }
-    return ids;
+    return plugins.filter(plugin => plugin.enabled && isProviderManaged(plugin, null)).map(plugin => plugin.id);
   }
 
   function notifyPluginsChanged() {
@@ -456,7 +444,7 @@ export function createPluginManagerView(state, {
       : (isProviderManaged(plugin) ? 'provider' : 'schema');
     const hasContent = (container.childNodes?.length ?? container.children?.length ?? 0) > 0;
     if (renderedConfig && hasContent && renderedConfig.pluginId === plugin.id
-      && renderedConfig.managedBy === managedBy && renderedConfig.config === detailConfig) {
+      && renderedConfig.managedBy === managedBy && renderedConfig.enabled === plugin.enabled && renderedConfig.config === detailConfig) {
       if (managedBy === 'schema' && detailConfig) {
         const disabled = !canSave || busy !== null;
         for (const node of configControls.values()) node.disabled = disabled;
@@ -469,7 +457,7 @@ export function createPluginManagerView(state, {
     configControls = new Map();
     clearSecretBoxes = new Map();
     configActionButtons = [];
-    renderedConfig = {pluginId: plugin.id, managedBy, config: detailConfig};
+    renderedConfig = {enabled: plugin.enabled, pluginId: plugin.id, managedBy, config: detailConfig};
 
     if (managedBy === 'ingress') {
       container.append(el(document, 'p', 'hint', '内置 WebUI 启动配置位于下方高级面板。'));
@@ -486,6 +474,10 @@ export function createPluginManagerView(state, {
       return;
     }
 
+    if (managedBy === 'provider' && !plugin.enabled) {
+      container.append(el(document, 'p', 'hint', '启用插件后可在模型服务商中选择。'));
+      return;
+    }
     if (managedBy === 'provider') {
       container.append(el(document, 'p', 'hint', '该模型插件使用标准协议，接口地址、API 密钥与超时均在「模型服务商」界面统一配置，无需在此重复设置。'));
       if (onOpenProviderSettings) {
@@ -497,6 +489,10 @@ export function createPluginManagerView(state, {
       return;
     }
 
+    if (plugin.kind === 'provider' && !plugin.has_config_schema && !detailConfig?.schema) {
+      container.append(el(document, 'p', 'hint', '当前插件未接入模型调用。'));
+      return;
+    }
     if (!detailConfig) {
       container.append(el(document, 'p', 'hint', '正在加载配置…'));
       return;

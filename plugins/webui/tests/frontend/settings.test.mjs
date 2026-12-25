@@ -368,6 +368,29 @@ function manifestMatrix(levels = ['high', 'low']) {
   return {...thinkingMatrix, unsupported_behavior:'reject', profiles:[profile], plugins:[plugin]};
 }
 
+test('a second semantic provider gets its own preset, search and effort choices', async t => {
+  const matrix = clone(thinkingMatrix);
+  matrix.plugins = [
+    {id:'fixture',profile:'open_ai',default_base_url:'https://example.org/api',web_search:true,web_extract:true,
+      thinking:{mode:'chat_effort',efforts:['medium'],mapping:{implicit_efforts:['medium']}}},
+    {id:'plain',profile:'open_ai',web_search:false,web_extract:false,thinking:{mode:'unsupported',efforts:[]}},
+  ];
+  const {f,field} = thinkingFixture(t,editable,matrix);
+  await f.view.load();
+  f.view.addProviderPreset('plugin:fixture');
+  const current = () => f.view.draft().providers.at(-1);
+  assert.equal(current().base_url,'https://example.org/api');
+  assert.equal(current().profile,'open_ai');
+  assert.equal(current().plugin,'fixture');
+  assert.match(field('web_search-label').textContent,/搜索与提取/);
+  f.view.updateProviderField(current().key,'web_search',true);
+  assert.equal(field('web_search_policy'),undefined);
+  assert.equal(toEditableCatalog(f.view.draft()).providers.fixture.plugin,'fixture');
+  f.view.updateProviderField(current().key,'plugin','plain');
+  assert.equal(current().web_search,false);
+  assert.equal(field('web_search'),undefined);
+});
+
 test('web extraction shares the selected search provider but never inherits its approval policy', async t => {
   const matrix = manifestMatrix(), catalog = clone(editable);
   matrix.plugins[0].web_extract = true;

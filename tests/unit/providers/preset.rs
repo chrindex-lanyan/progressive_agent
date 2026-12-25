@@ -91,6 +91,38 @@ fn plugin(base: String) -> ChatClient {
 }
 
 #[tokio::test]
+async fn slow_headers_do_not_hide_a_chunked_quota_error() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let preset = plugin(format!("http://{}/v1", listener.local_addr().unwrap()));
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            // The gateway queues our request longer than the optional body probe.
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            let body = axum::body::Body::from_stream(futures_util::stream::once(async {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok::<_, std::io::Error>(r#"{"error":{"code":"insufficient_quota"}}"#)
+            }));
+            (axum::http::StatusCode::TOO_MANY_REQUESTS, body)
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for client in [preset.clone().use_deepseek_plugin(false).unwrap(), preset] {
+        let request = client
+            .build_request(&[json!({"role":"user","content":"hello"})], &[])
+            .unwrap();
+        let err = client
+            .complete(request, CancellationToken::new(), None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.http_status(), Some(429));
+        assert_eq!(err.retry_policy(), RetryPolicy::Never);
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn preset_model_uses_core_projection_stream_validation_and_usage() {
     let (base, _, task) = server().await;
     let client = plugin(base);
@@ -258,56 +290,125 @@ async fn preset_cancel_reaps_child_and_closes_inflight_socket() {
 
 #[tokio::test]
 async fn preset_inference_preserves_only_actionable_http_hints() {
-    for (status, body, retry, code) in [
+    use RetryPolicy::{Bounded, Never};
+
+    let limited = r#"{"error":{"type":"rate_limit_error","message":"private"}}"#;
+    for (status, body, header, retry, seconds, code) in [
+        (429, limited, None, Bounded, None, "http_status"),
+        (429, limited, Some("12"), Bounded, Some(12), "http_status"),
+        // A valid legacy HTTP date previously understood only by the preset.
         (
             429,
-            r#"{"error":{"type":"rate_limit_error","message":"private"}}"#,
-            true,
+            limited,
+            Some("Sun Nov  6 08:49:37 1994"),
+            Bounded,
+            Some(0),
             "http_status",
         ),
         (
             429,
             r#"{"error":{"code":"insufficient_quota","message":"private"}}"#,
-            false,
+            Some("12"),
+            Never,
+            Some(12),
             "http_status",
         ),
-        (429, "private, not json", true, "http_status"),
+        (
+            429,
+            r#"{"type":"quota_exceeded"}"#,
+            None,
+            Never,
+            None,
+            "http_status",
+        ),
+        (
+            429,
+            "private, not json",
+            Some("12"),
+            Bounded,
+            Some(12),
+            "http_status",
+        ),
+        (
+            429,
+            r#"{"error":{"code":"other","message":"private insufficient_quota"}}"#,
+            Some("invalid"),
+            Bounded,
+            None,
+            "http_status",
+        ),
+        (
+            503,
+            r#"{"error":{"code":"insufficient_quota"}}"#,
+            Some("999"),
+            Bounded,
+            Some(60),
+            "http_status",
+        ),
         (
             413,
             r#"{"error":{"code":"context_length_exceeded"}}"#,
-            false,
+            Some("12"),
+            Never,
+            None,
             "context_window_exceeded",
+        ),
+        (
+            400,
+            r#"{"error":{"type":"model_context_window_exceeded"}}"#,
+            None,
+            Never,
+            None,
+            "context_window_exceeded",
+        ),
+        (
+            400,
+            r#"{"error":{"code":"other","message":"private context_length_exceeded"}}"#,
+            None,
+            Never,
+            None,
+            "http_status",
         ),
     ] {
         let app = Router::new().route(
             "/v1/chat/completions",
             post(move || async move {
-                (
-                    axum::http::StatusCode::from_u16(status).unwrap(),
-                    [("retry-after", "12")],
-                    body,
-                )
+                let status = axum::http::StatusCode::from_u16(status).unwrap();
+                let mut response = (status, body).into_response();
+                if let Some(value) = header {
+                    response
+                        .headers_mut()
+                        .insert("retry-after", value.parse().unwrap());
+                }
+                response
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = plugin(format!("http://{}/v1", listener.local_addr().unwrap()));
+        let preset = plugin(format!("http://{}/v1", listener.local_addr().unwrap()));
+        let builtin = preset.clone().use_deepseek_plugin(false).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let req = client
-            .build_request(&[json!({"role":"user","content":"hello"})], &[])
-            .unwrap();
-        let error = client
-            .complete(req, CancellationToken::new(), None)
-            .await
-            .err()
-            .unwrap();
-        server.abort();
-        assert_eq!(error.http_status(), Some(status));
-        assert_eq!(error.is_retryable(), retry);
-        assert_eq!(error.code(), code);
-        if retry {
-            assert_eq!(error.retry_after(), Some(Duration::from_secs(12)));
+        for (route, client) in [("built-in", builtin), ("preset", preset)] {
+            let req = client
+                .build_request(&[json!({"role":"user","content":"hello"})], &[])
+                .unwrap();
+            let error = client
+                .complete(req, CancellationToken::new(), None)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.http_status(), Some(status), "{route}");
+            assert_eq!(error.retry_policy(), retry, "{route} {body}");
+            assert_eq!(error.is_retryable(), retry == Bounded, "{route} {body}");
+            assert_eq!(error.code(), code, "{route} {body}");
+            assert_eq!(
+                error.retry_after(),
+                seconds.map(Duration::from_secs),
+                "{route} {body}"
+            );
+            assert!(!format!("{error:?}").contains("private"));
+            assert!(error.partial().is_none());
         }
-        assert!(!format!("{error:?}").contains("private"));
+        server.abort();
     }
 }
 

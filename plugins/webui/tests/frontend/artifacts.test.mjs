@@ -195,6 +195,21 @@ function previewFixture({handlePreview=pdfResult,handleInputPreview,handleCancel
 }
 const drainMicrotasks=async()=>{for(let i=0;i<8;i++)await Promise.resolve();};
 
+test('large plugin screenshots use verified asset pages and release the thumbnail', async () => {
+  const bytes=Buffer.concat([PNG,Buffer.alloc(1024*1024)]);
+  const f=fixture({bytes,media:'image/png'});
+  f.row.artifact_display.tool='plugin_browser__screenshot';
+  f.row.artifact_display.items[0].filename='plugin_browser__screenshot-123-1.png';
+  const [root]=f.view.nodes(doc,f.row);
+  assert.match(root.textContent,/插件工具成果 · PNG 图片/);
+  await find(root,'预览图片').onclick();
+  assert.ok(f.calls.length>1);
+  assert.equal(f.created[0].size,bytes.length);
+  assert.equal(f.created[0].type,'image/png');
+  assert.equal(descendants(root).find(node=>node.tagName==='IMG').src,'blob:artifact-1');
+  f.view.clear();assert.deepEqual(f.revoked,['blob:artifact-1']);
+});
+
 test('MCP image artifacts render verified inline thumbnail preview and revoke blob on collapse', async () => {
   const f = fixture({bytes: PNG, media: 'image/png'});
   f.row.artifact_display.tool = 'mcp__playwright__browser_take_screenshot';

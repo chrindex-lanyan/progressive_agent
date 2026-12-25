@@ -148,6 +148,20 @@ function canonicalRows(rows) {
   })));
 }
 
+function parseEnvironment(row) {
+  if (!row.envJson) return parseKeyValueLines(row.envText, '=', '环境变量');
+  try {
+    const map = JSON.parse(row.envText.trim() || '{}');
+    if (map && typeof map === 'object' && !Array.isArray(map)
+        && Object.entries(map).every(([name, value]) => ENV_NAME_PATTERN.test(name) && typeof value === 'string')) {
+      return {ok: true, map};
+    }
+  } catch {
+    // Report a field error without echoing environment values.
+  }
+  return {ok: false, error: '环境变量需为 JSON 对象，变量名须有效，值须为字符串。'};
+}
+
 function validateAndBuildInput(row, pendingToken, limits, {allowEmptyId = false} = {}) {
   const id = row.id.trim();
   if (!id) {
@@ -170,7 +184,7 @@ function validateAndBuildInput(row, pendingToken, limits, {allowEmptyId = false}
     if (!command) return {ok: false, error: `${id || 'MCP 服务'}：请填写启动命令。`};
     const parsedArgs = parseArgsText(row.argsText);
     if (!parsedArgs.ok) return {ok: false, error: `${id || 'MCP 服务'}：${parsedArgs.error}`};
-    const parsedEnv = parseKeyValueLines(row.envText, '=', '环境变量');
+    const parsedEnv = parseEnvironment(row);
     if (!parsedEnv.ok) return {ok: false, error: `${id || 'MCP 服务'}：${parsedEnv.error}`};
     payload.command = command;
     if (parsedArgs.args.length) payload.args = parsedArgs.args;
@@ -293,6 +307,9 @@ export function createMcpSettingsView(state, {
     rowSeq += 1;
     const defaultMs = limits?.default_timeout_ms ?? DEFAULT_TIMEOUT_MS;
     const transport = item?.transport === 'stdio' ? 'stdio' : 'http';
+    // One KEY=VALUE per line cannot represent embedded newlines or outer spaces.
+    const envJson = Object.values(item?.env ?? {}).some(value =>
+      typeof value === 'string' && (/[\r\n]/.test(value) || value !== value.trim()));
     return {
       key: 'mcp-row-' + rowSeq,
       savedId: typeof item?.id === 'string' ? item.id : null,
@@ -302,7 +319,8 @@ export function createMcpSettingsView(state, {
       command: typeof item?.command === 'string' ? item.command : '',
       argsText: formatArgsText(item?.args),
       cwd: typeof item?.cwd === 'string' ? item.cwd : '',
-      envText: formatKeyValueLines(item?.env, '='),
+      envJson,
+      envText: envJson ? JSON.stringify(item.env, null, 2) : formatKeyValueLines(item?.env, '='),
       url: typeof item?.url === 'string' ? item.url : '',
       headersText: formatKeyValueLines(item?.headers, ':'),
       bearerTokenEnv: typeof item?.bearer_token_env === 'string' ? item.bearer_token_env : '',
@@ -669,7 +687,7 @@ export function createMcpSettingsView(state, {
 
     if (row.transport === 'stdio') {
       const envField = el(document, 'div', 'settings-field');
-      const envLabel = el(document, 'label', '', '环境变量（每行 KEY=VALUE）');
+      const envLabel = el(document, 'label', '', row.envJson ? '环境变量（JSON 对象，保留换行和空格）' : '环境变量（每行 KEY=VALUE）');
       const envId = `${row.key}-env`;
       envLabel.htmlFor = envId;
       const envArea = el(document, 'textarea', '');
@@ -677,7 +695,7 @@ export function createMcpSettingsView(state, {
       envArea.rows = 3;
       envArea.autocomplete = 'off';
       envArea.spellcheck = false;
-      envArea.placeholder = 'KEY=VALUE';
+      envArea.placeholder = row.envJson ? '{}' : 'KEY=VALUE';
       envArea.value = row.envText;
       envArea.disabled = busy !== null;
       envArea.oninput = () => {

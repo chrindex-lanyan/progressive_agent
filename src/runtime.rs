@@ -83,12 +83,25 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+/// Forward only the gate's static reason and counts, never the full audit.
+fn copy_context_block(source: &Value, destination: &mut Value) {
+    for field in [
+        "context_block_reason",
+        "context_input_tokens",
+        "context_input_limit_tokens",
+    ] {
+        if let Some(value) = source.get(field) {
+            destination[field] = value.clone();
+        }
+    }
+}
 
 fn default_max_team_members() -> u32 {
     crate::team::DEFAULT_MAX_TEAM_MEMBERS as u32
@@ -264,6 +277,9 @@ pub struct RuntimeService {
     history_access: OnceLock<Arc<crate::history_access::HistoryAccess>>,
     jobs: OnceLock<Arc<crate::jobs::JobService>>,
     plugin_supervisor: OnceLock<Arc<crate::plugin_supervisor::PluginSupervisor>>,
+    /// Actual ingress listener, set by the host after binding (including port 0).
+    pub(crate) webui_port: AtomicU16,
+    plugin_registry: OnceLock<Arc<crate::plugin_registry::PluginRegistry>>,
     mcp_manager: OnceLock<Arc<crate::mcp::McpManager>>,
     #[cfg(test)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -816,11 +832,40 @@ impl RuntimeService {
         &self.workspace_gate
     }
 
+    pub(crate) fn configure_plugin_registry(
+        &self,
+        registry: Arc<crate::plugin_registry::PluginRegistry>,
+    ) {
+        if self.plugin_registry.set(registry).is_ok() {
+            self.refresh_provider_plugins();
+        }
+    }
+
+    fn enabled_provider_plugins(
+        &self,
+    ) -> Option<Vec<crate::plugin_registry::PluginProviderDeclaration>> {
+        self.plugin_registry
+            .get()
+            .map(|registry| registry.enabled_provider_plugins())
+    }
+
+    pub(crate) fn refresh_provider_plugins(&self) {
+        if let Some(plugins) = self.enabled_provider_plugins() {
+            self.registry().set_provider_plugins(&plugins);
+        }
+    }
+
     pub fn configure_plugin_supervisor(
         &self,
         supervisor: Arc<crate::plugin_supervisor::PluginSupervisor>,
     ) {
+        self.configure_plugin_registry(Arc::clone(supervisor.registry()));
         let _ = self.plugin_supervisor.set(supervisor);
+    }
+    pub(crate) fn tool_supervisor(
+        &self,
+    ) -> Option<&Arc<crate::plugin_supervisor::PluginSupervisor>> {
+        self.plugin_supervisor.get()
     }
     pub fn configure_mcp_manager(&self, manager: Arc<crate::mcp::McpManager>) {
         let _ = self.mcp_manager.set(manager);
@@ -858,6 +903,8 @@ impl RuntimeService {
             history_access: OnceLock::new(),
             jobs: OnceLock::new(),
             plugin_supervisor: OnceLock::new(),
+            webui_port: AtomicU16::new(0),
+            plugin_registry: OnceLock::new(),
             mcp_manager: OnceLock::new(),
             team_member_runs: OnceLock::new(),
             team_coordinator: OnceLock::new(),
@@ -1109,6 +1156,7 @@ impl RuntimeService {
             .registry
             .write()
             .unwrap_or_else(|error| error.into_inner());
+        registry.inherit_plugins(&live);
         *live = registry;
         self.tools.publish_credential_protection(protection);
         *self
@@ -1644,7 +1692,20 @@ impl RuntimeService {
         approval_state["evaluations"] = evaluations.into();
         let project_instructions = instructions::projection(self, &snapshots).await?;
         let skills = skills::projection(self, &snapshots).await?;
-        let mut usage = usage::project(&history, &configuration, &live.settings);
+        let mut usage =
+            usage::project_with_checkpoint(&history, &configuration, &live.settings, |frozen| {
+                metadata.selection.as_ref().is_some_and(|selection| {
+                    self.registry()
+                        .catalog()
+                        .resolve_with_thinking(selection, metadata.thinking_level.as_deref())
+                        .is_ok_and(|model| {
+                            crate::projection::checkpoint_config_matches(
+                                frozen,
+                                &json!(model.config),
+                            )
+                        })
+                })
+            });
         usage["cumulative"] =
             self.budget_projection(session, &history, &live.settings.cumulative)?;
         let c = self.lock();
@@ -1664,6 +1725,17 @@ impl RuntimeService {
             "effective_controls":live.map(|s|s.controls.clone()),"control_persistence_pending":live.is_some_and(|s|s.control_pending),
             "auto_continue":live.map(|s|s.auto_continue.clone()).unwrap_or_default(),
             "configuration":configuration,"approval_state":approval_state,"project_instructions":project_instructions,"skills":skills,"usage":usage});
+        // Reconnects can have a chat window newer than the failed turn.
+        if let Some(finished) = history.iter().rev().find(|e| e.kind == "run.finished")
+            && finished.payload["context_block_reason"].is_string()
+            && let Some(run) = result["runs"].as_array_mut().and_then(|runs| {
+                runs.iter_mut()
+                    .rev()
+                    .find(|r| r["id"] == finished.payload["run_id"])
+            })
+        {
+            copy_context_block(&finished.payload, run);
+        }
         if let Some(window) = window {
             result["window"] = window;
         }
@@ -1748,12 +1820,23 @@ impl RuntimeService {
                             "context_estimator",
                             "context_estimate_before_tokens",
                             "context_estimate_tokens",
+                            "manual_compact",
+                            "manual_l1_reuse",
                             "selection",
                             crate::projection::CHECKPOINT_FIELD,
                         ],
                     );
                     view["request_body_asset"] = fields(&p["request_body_asset"], &["bytes"]);
-                    view["provider_config"] = fields(&p["provider_config"], &["max_output_tokens"]);
+                    view["provider_config"] = if event.kind == crate::projection::CHECKPOINT_KIND {
+                        p["provider_config"].clone()
+                    } else {
+                        fields(&p["provider_config"], &["profile", "model", "max_output_tokens"])
+                    };
+                    if p["projection_version"] == 4
+                        && let Some(ids) = p["context_event_ids"].as_array()
+                    {
+                        view["context_event_count"] = json!(ids.len());
+                    }
                     let plan = &p["context_plan_summary"];
                     let l2 = &plan["l2"];
                     view["context_plan_summary"] = json!({
@@ -1764,7 +1847,8 @@ impl RuntimeService {
                         fields(&l2["covered"], &["count"]);
                     view
                 }
-                "model.response" => fields(
+                "model.failed" if !p["usage"].is_object() => return,
+                "model.response" | "model.failed" => fields(
                     p,
                     &[
                         "run_id",
@@ -1823,7 +1907,7 @@ impl RuntimeService {
                         "tool_call_count",
                     ],
                 ),
-                "audit.note" if p["action"] == "manual_compact_failed" => {
+                "audit.note" if p["action"] == "manual_compact_failed" || p["action"] == "context_blocked" => {
                     fields(p, &["action", "reason"])
                 }
                 "audit.note" if p["action"] == "project_instructions_unavailable" => {
@@ -1926,6 +2010,10 @@ impl RuntimeService {
             return Err(RpcError::new(NOT_READY, "runtime is not available"));
         }
         self.hydrate(session).await?;
+        // A local context stop is precisely what the summary can resolve.
+        // Keep it paused; neither a session spending cap nor a review stop
+        // authorizes this operation.
+        let retry = self.context_retry_revision(session, None).await?;
         let already_queued = {
             let mut c = self.lock();
             let state = c
@@ -1935,7 +2023,11 @@ impl RuntimeService {
             if !state.is_active() {
                 return Err(problem("session is not active"));
             }
-            if state.controls.needs_review || state.controls.budget_exhausted {
+            if state.controls.needs_review
+                || (state.controls.budget_exhausted
+                    && !state.manual_compact.standalone()
+                    && retry != Some(state.revision))
+            {
                 return Err(problem("请先处理待核验操作或已耗尽的预算，再压缩上下文"));
             }
             if state.management.is_some() || state.control_pending || state.stop_drains != 0 {
@@ -3010,6 +3102,7 @@ fn wire_tool_name(name: &str) -> &str {
         "team.wait" => "team_wait",
         "skill.read" => "skill_read",
         "web.search" => "web_search",
+        "web.extract" => "web_extract",
         "web.read" => "web_read",
         "user.question" => "user_question",
         other => other,
@@ -3038,6 +3131,7 @@ pub(crate) fn core_tool_name(name: &str) -> &str {
         "team_wait" => "team.wait",
         "skill_read" => "skill.read",
         "web_search" => "web.search",
+        "web_extract" => "web.extract",
         "web_read" => "web.read",
         "user_question" => "user.question",
         other => other,

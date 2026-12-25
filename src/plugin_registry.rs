@@ -31,10 +31,28 @@ pub const CONFIG_VERSION: u32 = 1;
 pub const BUILTIN_WEBUI_ID: &str = "webui";
 pub const PRESET_SSH_ID: &str = "ssh";
 pub const PRESET_DEEPSEEK_ID: &str = "deepseek";
+pub const PRESET_BROWSER_ID: &str = "browser";
+
+pub(crate) fn manifest_change(method: &str) -> Option<&'static str> {
+    [
+        "plugin.install",
+        "plugin.uninstall",
+        "plugin.update",
+        "plugin.enable",
+        "plugin.disable",
+    ]
+    .into_iter()
+    .find(|name| *name == method)
+}
+
 /// Bundled first-party presets `(dir_name, warn_if_missing)`.
 /// `ssh` warns if missing from a release layout; `deepseek` is seeded
 /// automatically whenever bundled alongside Core without warning on minimal fixtures.
-const PRESET_PLUGIN_SPECS: &[(&str, bool)] = &[(PRESET_SSH_ID, true), (PRESET_DEEPSEEK_ID, false)];
+const PRESET_PLUGIN_SPECS: &[(&str, bool)] = &[
+    (PRESET_SSH_ID, true),
+    (PRESET_DEEPSEEK_ID, false),
+    (PRESET_BROWSER_ID, false),
+];
 
 pub const MAX_PLUGINS: usize = 64;
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
@@ -358,8 +376,16 @@ pub struct PluginProviderDeclaration {
     pub protocol: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_base_url: Option<String>,
+    /// Legacy manifests inherit the adapter vocabulary. An explicit empty
+    /// list disables thinking levels for this plugin route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_levels: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_image_input: Option<bool>,
     #[serde(default)]
     pub supports_web_search: bool,
+    #[serde(default)]
+    pub supports_web_extract: bool,
 }
 
 fn default_workspace_protocol_version() -> u16 {
@@ -680,6 +706,22 @@ impl PluginRegistry {
         }
     }
 
+    /// Human control frames are reserved for the bundled browser.
+    pub(crate) fn browser_enabled(&self) -> bool {
+        let Ok(_guard) = self.lock.lock() else {
+            return false;
+        };
+        self.read_registry_strict().is_ok_and(|doc| {
+            doc.plugins.iter().any(|record| {
+                record.enabled
+                    && record.origin == InstalledOrigin::Preset
+                    && record.manifest.id == PRESET_BROWSER_ID
+                    && record.manifest.kind == "tool"
+                    && record.manifest.lifecycle == PluginLifecycle::Daemon
+            })
+        })
+    }
+
     /// Returns all active (enabled, non-builtin-backed) adaptor tools exposed by
     /// installed `kind == "tool"` plugins. Collision-free wire names are assigned
     /// as `plugin_<sanitized_id>__<tool>`.
@@ -848,7 +890,7 @@ impl PluginRegistry {
                 manifest: loaded.manifest,
                 manifest_digest: loaded.digest,
                 source_path: loaded.source_dir.to_string_lossy().into_owned(),
-                enabled: true,
+                enabled: preset_dir_name != PRESET_BROWSER_ID,
                 installed_at: now.clone(),
                 updated_at: now,
                 config_revision: 0,
@@ -904,26 +946,41 @@ impl PluginRegistry {
             .find(|item| item.backend_id == backend_id)
     }
 
-    /// Returns provider IDs declared by installed and enabled `provider` plugins.
-    pub fn enabled_provider_plugin_ids(&self) -> Vec<String> {
+    /// Read route declarations and enablement from the same registry snapshot.
+    pub fn enabled_provider_plugins(&self) -> Vec<PluginProviderDeclaration> {
         let Ok(_guard) = self.lock.lock() else {
             return Vec::new();
         };
         let Ok(doc) = self.read_registry_strict() else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        for record in &doc.plugins {
+        let mut out: Vec<PluginProviderDeclaration> = Vec::new();
+        for record in doc.plugins {
             if !record.enabled || record.manifest.kind != "provider" {
                 continue;
             }
-            for provider in &record.manifest.provides.providers {
-                if !out.iter().any(|existing| existing == &provider.id) {
-                    out.push(provider.id.clone());
+            for provider in record.manifest.provides.providers {
+                // A separate adapter (e.g. the Python example) can expose
+                // DeepSeek too, but cannot enable the bundled Rust route.
+                if provider.id == PRESET_DEEPSEEK_ID
+                    && (record.manifest.id != PRESET_DEEPSEEK_ID
+                        || provider.protocol != "deep_seek")
+                {
+                    continue;
+                }
+                if !out.iter().any(|existing| existing.id == provider.id) {
+                    out.push(provider);
                 }
             }
         }
         out
+    }
+
+    pub fn enabled_provider_plugin_ids(&self) -> Vec<String> {
+        self.enabled_provider_plugins()
+            .into_iter()
+            .map(|provider| provider.id)
+            .collect()
     }
 
     pub fn capabilities_manifest(&self, snapshot: &RuntimeSnapshot) -> Result<Value, RpcError> {
@@ -2169,6 +2226,19 @@ fn validate_provides(kind: &str, provides: &mut PluginProvides) -> Result<(), Rp
                 "invalid_manifest_field",
                 format!("unsupported provider protocol '{}'", provider.protocol),
             ));
+        }
+        if let Some(levels) = &provider.thinking_levels {
+            use crate::providers::catalog::{MAX_LEVELS, valid_id};
+            let mut seen = HashSet::new();
+            if levels.len() > MAX_LEVELS
+                || levels.iter().any(|id| !valid_id(id) || !seen.insert(id))
+            {
+                return Err(invalid(
+                    "provides.providers.thinking_levels",
+                    "invalid_thinking_levels",
+                    format!("expected at most {MAX_LEVELS} unique thinking level IDs"),
+                ));
+            }
         }
         if let Some(url) = provider.default_base_url.as_mut() {
             *url = url.trim().to_string();

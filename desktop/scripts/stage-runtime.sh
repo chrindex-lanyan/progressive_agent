@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage Core, WebUI, optional preset SSH/DeepSeek plugins + Linux pa-helper assets,
+# Stage Core, WebUI, optional preset SSH, DeepSeek, browser plugins + pa-helper assets,
 # and a SHA-256 digest manifest for the Tauri bundle.
 #
 # Usage:
@@ -9,6 +9,7 @@
 #   PA_STAGE_DEST       Override staging destination (default: desktop/runtime)
 #   PA_SSH_PLUGIN       Path to pa-workspace-ssh binary (default: sibling of CORE)
 #   PA_DEEPSEEK_PLUGIN  Path to pa-provider-deepseek binary (default: sibling of CORE)
+#   PA_BROWSER_PLUGIN   Path to pa-browser binary (default: sibling of CORE)
 #   PA_HELPER_X86_64    Path to linux/x86_64 pa-helper binary
 #   PA_HELPER_AARCH64   Path to linux/aarch64 pa-helper binary
 #
@@ -80,6 +81,10 @@ if [[ -n "${PA_DEEPSEEK_PLUGIN:-}" && ( ! -f "$PA_DEEPSEEK_PLUGIN" || ! -x "$PA_
     printf 'error: PA_DEEPSEEK_PLUGIN is missing or not executable: %s\n' "$PA_DEEPSEEK_PLUGIN" >&2
     exit 1
 fi
+if [[ -n "${PA_BROWSER_PLUGIN:-}" && ( ! -f "$PA_BROWSER_PLUGIN" || ! -x "$PA_BROWSER_PLUGIN" ) ]]; then
+    printf 'error: PA_BROWSER_PLUGIN is missing or not executable: %s\n' "$PA_BROWSER_PLUGIN" >&2
+    exit 1
+fi
 if [[ -n "${PA_HELPER_X86_64:-}" && ! -f "$PA_HELPER_X86_64" ]]; then
     printf 'error: PA_HELPER_X86_64 is missing: %s\n' "$PA_HELPER_X86_64" >&2
     exit 1
@@ -100,14 +105,15 @@ if [[ -f "$ssh_plugin" && -x "$ssh_plugin" ]]; then
     stage_ssh=1
 fi
 deepseek_plugin=${PA_DEEPSEEK_PLUGIN:-"$core_dir/pa-provider-deepseek"}
-stage_deepseek=0
-if [[ -f "$deepseek_plugin" && -x "$deepseek_plugin" ]]; then
-    if [[ ! -f "$repo_dir/plugins/deepseek/plugin.json" ]]; then
-        printf 'error: DeepSeek plugin manifest is missing: %s\n' "$repo_dir/plugins/deepseek/plugin.json" >&2
+browser_plugin=${PA_BROWSER_PLUGIN:-"$core_dir/pa-browser"}
+for plugin in deepseek browser; do
+    binary="$deepseek_plugin"
+    if [[ "$plugin" == "browser" ]]; then binary="$browser_plugin"; fi
+    if [[ -f "$binary" && -x "$binary" && ! -f "$repo_dir/plugins/$plugin/plugin.json" ]]; then
+        printf 'error: plugin manifest is missing: %s\n' "$repo_dir/plugins/$plugin/plugin.json" >&2
         exit 1
     fi
-    stage_deepseek=1
-fi
+done
 
 helper_x64=""
 helper_arm64=""
@@ -174,12 +180,14 @@ PY
     fi
 fi
 
-# Preset native Rust DeepSeek provider/search plugin (pa-provider-deepseek).
-if [[ "$stage_deepseek" == "1" ]]; then
-    install -d -m 0755 "$dest/plugins/deepseek"
-    install -m 0755 "$deepseek_plugin" "$dest/plugins/deepseek/pa-provider-deepseek"
+stage_preset_plugin() {
+    local name="$1" source="$2" command="$3"
+    if [[ ! -f "$source" || ! -x "$source" ]]; then return 0; fi
+    local dir="plugins/$name"
+    install -d -m 0755 "$dest/$dir"
+    install -m 0755 "$source" "$dest/$dir/$command"
     if command -v python3 >/dev/null 2>&1; then
-        python3 - "$repo_dir/plugins/deepseek/plugin.json" "$dest/plugins/deepseek/plugin.json" "$version" <<'PY'
+        python3 - "$repo_dir/$dir/plugin.json" "$dest/$dir/plugin.json" "$version" <<'PY'
 import json, sys
 from pathlib import Path
 src, dst, ver = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
@@ -187,12 +195,14 @@ data = json.loads(src.read_text(encoding="utf-8"))
 data["version"] = ver
 dst.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 PY
-        chmod 0644 "$dest/plugins/deepseek/plugin.json"
+        chmod 0644 "$dest/$dir/plugin.json"
     else
-        install -m 0644 "$repo_dir/plugins/deepseek/plugin.json" "$dest/plugins/deepseek/plugin.json"
+        install -m 0644 "$repo_dir/$dir/plugin.json" "$dest/$dir/plugin.json"
     fi
-    staged_paths+=("plugins/deepseek/pa-provider-deepseek" "plugins/deepseek/plugin.json")
-fi
+    staged_paths+=("$dir/$command" "$dir/plugin.json")
+}
+stage_preset_plugin deepseek "$deepseek_plugin" pa-provider-deepseek
+stage_preset_plugin browser "$browser_plugin" pa-browser
 
 tmp_manifest=$(mktemp "$dest/.runtime-manifest.json.XXXXXX")
 cleanup() {

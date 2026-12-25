@@ -230,7 +230,10 @@ test('workspace files lists, filters, edits with SHA-256 CAS, handles conflict, 
     },
   };
 
-  const view = createWorkspaceFilesView(state, {document: doc, rpc, confirmDiscard: () => false});
+  let allowDiscard = false;
+  const prompts = [];
+  const view = createWorkspaceFilesView(state, {document: doc, rpc,
+    confirmDiscard: message => { prompts.push(message); return allowDiscard; }});
   await view.fetchDirectory('');
   await view.toggleDir('src');
   assert.equal(findButtons(doc.getElementById('wf-tree'), b => b.dataset.path === 'src/main.rs').length, 1);
@@ -273,9 +276,29 @@ test('workspace files lists, filters, edits with SHA-256 CAS, handles conflict, 
   doc.getElementById('wf-editor').value = 'fn main() { /* local draft */ }\n';
   doc.getElementById('wf-editor').oninput();
   triggerConflict = true;
+  diskContent = 'fn main() { /* external */ }\n';
+  diskSha = 'd'.repeat(64);
   assert.equal(await view.saveEntry(), false);
   assert.equal(doc.getElementById('wf-conflict-banner').hidden, false);
   assert.equal(view.state().draftText, 'fn main() { /* local draft */ }\n');
+  const reloadConflict = doc.getElementById('wf-conflict-reload');
+  const reads = () => calls.filter(([method]) => method === 'workspace.files.read').length;
+  const before = reads();
+  prompts.length = 0;
+  await reloadConflict.onclick();
+  assert.equal(reads(), before);
+  assert.match(prompts[0], /放弃并重读磁盘版本/);
+  assert.equal(view.state().conflictActive, true);
+  assert.equal(view.hasDirty(), true);
+  assert.equal(doc.getElementById('wf-editor').value, 'fn main() { /* local draft */ }\n');
+  allowDiscard = true;
+  await reloadConflict.onclick();
+  assert.equal(prompts.length, 2);
+  assert.equal(reads(), before + 1);
+  assert.equal(view.state().currentFile.content, diskContent);
+  assert.equal(view.state().currentFile.sha256, diskSha);
+  assert.equal(view.hasDirty(), false);
+  assert.equal(doc.getElementById('wf-conflict-banner').hidden, true);
   assert.equal(hostCalls.length, 0, 'normal edit/save must never touch python venv');
 });
 
@@ -808,6 +831,58 @@ test('switching to another file while saveEntry is in flight does not corrupt th
   assert.equal(view.state().currentFile.sha256, 'b'.repeat(64));
   assert.equal(view.state().conflictActive, false);
 });
+
+for (const lost of [false, true]) {
+  test('draft survives a delayed file write ' + (lost ? 'with a lost receipt' : 'until the next save'), async () => {
+    const {doc, state} = buildFixture();
+    state.session = {id:'original'};
+    const disk = {content:'before', sha256:'a'.repeat(64)};
+    let release;
+    const ack = new Promise(resolve => { release = resolve; });
+    const rpc = {async call(method, params) {
+      if (method === 'workspace.files.read') {
+        return {...disk, path:params.path, encoding:'utf8', writable:true};
+      }
+      assert.equal(method, 'workspace.files.write');
+      if (params.expected_sha256 !== disk.sha256) {
+        throw Object.assign(Error('file changed'), {data:{code:'workspace_file_conflict'}});
+      }
+      disk.content = params.content;
+      disk.sha256 = (disk.content === 'saved' ? 'b' : 'c').repeat(64);
+      await ack;
+      if (lost) throw Error('connection closed');
+      return {bytes:disk.content.length, sha256:disk.sha256};
+    }};
+    const view = createWorkspaceFilesView(state, {document:doc, rpc, confirmDiscard:() => false});
+    await view.openEntry('note.txt', {startEdit:true});
+    const editor = doc.getElementById('wf-editor');
+    editor.value = 'saved';
+    editor.oninput();
+    const first = view.saveEntry();
+    editor.value = 'newer';
+    editor.oninput();
+    state.session = {id:'other'};
+    view.syncCapabilities({visible:false});
+    release();
+    assert.equal(await first, !lost);
+    state.session = {id:'original'};
+    view.syncCapabilities();
+    assert.equal(disk.content, 'saved');
+    assert.equal(editor.value, 'newer');
+    assert.equal(view.hasDirty(), true);
+    assert.equal(doc.getElementById('wf-viewer-dirty').hidden, false);
+    assert.equal(await view.saveEntry(), !lost);
+    assert.equal(view.state().conflictActive, lost);
+    assert.equal(view.hasDirty(), lost);
+    assert.equal(view.state().draftText, 'newer');
+    assert.equal(disk.content, lost ? 'saved' : 'newer');
+    if (lost) {
+      await doc.getElementById('wf-conflict-reload').onclick();
+      assert.equal(view.state().draftText, 'newer');
+      assert.equal(view.hasDirty(), true);
+    }
+  });
+}
 
 test('a pending file read checks only edits made since the last discard confirmation', async () => {
   const {doc, state} = buildFixture();

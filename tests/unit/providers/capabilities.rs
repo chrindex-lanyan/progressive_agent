@@ -12,6 +12,82 @@ fn config(profile: Profile) -> ProviderConfig {
 }
 
 #[test]
+fn legacy_manifest_inherits_the_adapter_and_only_routable_plugins_are_listed() {
+    let legacy = json!({"id":"deepseek","protocol":"deep_seek","supports_web_search":true});
+    let plugins = serde_json::from_value::<Vec<PluginProviderDeclaration>>(json!([
+        {"id":"another","protocol":"deep_seek"},
+        {"id":"deepseek","protocol":"custom"},
+        legacy,
+    ]))
+    .unwrap();
+    let matrix = describe_with_plugins(&plugins);
+    assert_eq!(matrix["plugins"].as_array().unwrap().len(), 1);
+    let preset = &matrix["plugins"][0];
+    assert_eq!(preset["id"], "deepseek");
+    assert_eq!(preset["profile"], "deep_seek");
+    assert_eq!(
+        preset["thinking"],
+        describe_profile(Profile::DeepSeek)["thinking"]
+    );
+    assert_eq!(
+        preset["declared"]["thinking_levels"],
+        preset["thinking"]["efforts"]
+    );
+    assert_eq!(preset["web_search"], true);
+    assert_eq!(preset["web_extract"], false);
+    assert_eq!(describe_with_plugins(&[])["plugins"], json!([]));
+}
+
+#[test]
+fn plugin_limits_match_runtime_and_cannot_extend_the_native_adapter() {
+    let plugin: PluginProviderDeclaration = serde_json::from_value(json!({
+        "id":"deepseek", "protocol":"deep_seek",
+        "thinking_levels":["high","future","none"],
+        "supports_image_input":true, "supports_web_search":false, "supports_web_extract":true
+    }))
+    .unwrap();
+    let caps = effective_plugin(&plugin).unwrap();
+    assert!(caps.supports_thinking(Some(true), Some("high")));
+    assert!(!caps.supports_thinking(Some(true), Some("max")));
+    assert!(!caps.supports_thinking(None, Some("future")));
+    let matrix = describe_with_plugins(&[plugin]);
+    assert_eq!(matrix["profiles"], describe()["profiles"]);
+    let row = &matrix["plugins"][0];
+    assert_eq!(row["thinking"]["efforts"], json!(["high", "none"]));
+    assert_eq!(
+        row["thinking"]["mapping"]["implicit_efforts"],
+        json!(caps.efforts)
+    );
+    assert_eq!(row["image_input"], false);
+    assert_eq!(row["web_search"], false);
+    assert_eq!(row["web_extract"], false);
+    assert_eq!(
+        row["declared"],
+        json!({
+            "thinking_levels":["high","future","none"],
+            "image_input":true, "web_search":false, "web_extract":true
+        })
+    );
+}
+
+#[test]
+fn empty_levels_keep_plain_requests_and_independent_search_available() {
+    let plugin: PluginProviderDeclaration = serde_json::from_value(json!({
+        "id":"deepseek","protocol":"deep_seek","thinking_levels":[],"supports_web_search":true
+    }))
+    .unwrap();
+    let caps = effective_plugin(&plugin).unwrap();
+    assert!(caps.supports_thinking(None, None));
+    assert!(caps.supports_thinking(Some(false), None));
+    assert!(!caps.supports_thinking(Some(true), None));
+    assert!(!caps.supports_thinking(None, Some("high")));
+    let matrix = describe_with_plugins(&[plugin]);
+    assert_eq!(matrix["plugins"][0]["thinking"]["mode"], "unsupported");
+    assert_eq!(matrix["plugins"][0]["thinking"]["efforts"], json!([]));
+    assert_eq!(matrix["plugins"][0]["web_search"], true);
+}
+
+#[test]
 fn matrix_text_tools_and_explicit_image_activation_match_every_adapter() {
     let matrix = describe();
     assert_eq!(matrix["version"], 1);

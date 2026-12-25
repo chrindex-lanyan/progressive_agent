@@ -168,7 +168,7 @@ def _exercise_typed_compact(ui: Browser, api: Api, session_id: str, fixture: bas
     audit, outcome = events[-2:]
     base.require(outcome.get('type') == 'audit.note' and outcome.get('session_id') == session_id
                  and outcome['payload'].get('action') == 'manual_compact_failed'
-                 and outcome['payload'].get('reason') == 'l2_no_legal_coverage',
+                 and outcome['payload'].get('reason') == 'l2_recent_window',
                  'typed /compact must report why this short history was skipped')
     event_id = audit.get('event_id')
     base.require(audit.get('session_id') == session_id and audit.get('type') == 'audit.note'

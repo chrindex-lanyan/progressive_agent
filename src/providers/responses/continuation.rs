@@ -1107,6 +1107,7 @@ pub(super) fn strip_reused_ids(items: &mut [Value], seen_ids: &mut HashSet<Strin
 struct DoneItem {
     item: Value,
     omitted_arguments: bool,
+    output_index: Option<u64>,
 }
 
 pub(super) struct Stream {
@@ -1259,6 +1260,7 @@ impl Stream {
         self.done_items.push(DoneItem {
             item,
             omitted_arguments,
+            output_index: root.get("output_index").and_then(Value::as_u64),
         });
         Ok(())
     }
@@ -1278,6 +1280,7 @@ impl Stream {
         &mut self,
         response: &Map<String, Value>,
         streamed_call_args: &HashMap<String, String>,
+        allow_message_recovery: bool,
     ) -> Result<(), ProviderError> {
         let raw_output = match response.get("output") {
             None | Some(Value::Null) => None,
@@ -1292,8 +1295,12 @@ impl Stream {
             normalized_output
                 .iter_mut()
                 .for_each(normalize_streamed_item);
-            let sanitized = sanitize_output_items(normalized_output, &mut self.existing_input_ids);
+            let mut sanitized =
+                sanitize_output_items(normalized_output, &mut self.existing_input_ids);
             self.verify_done_consistency(&sanitized)?;
+            if allow_message_recovery && sanitized.iter().all(|item| item["type"] == "reasoning") {
+                self.restore_done_messages(&mut sanitized)?;
+            }
             sanitized
         } else if !self.done_items.is_empty() {
             // Match OpenAI Codex: gateways that omit `response.completed.output`
@@ -1323,6 +1330,53 @@ impl Stream {
         project_output(&output, carrier_accepts_unencrypted_output(&self.carrier))?;
         self.output = Some(output);
         Ok(())
+    }
+
+    /// Some gateways send the completed assistant message but only repeat the
+    /// reasoning prefix at the terminal event. Keep the terminal ciphertext and
+    /// recover only complete, unambiguous message items following that prefix.
+    fn restore_done_messages(&mut self, output: &mut Vec<Value>) -> Result<(), ProviderError> {
+        let prefix = output.len();
+        let mut ids = HashSet::new();
+        for (position, done) in self.done_items.iter().enumerate() {
+            if done.item["type"] != "message" {
+                continue;
+            }
+            // Without an explicit index the completed sequence must itself
+            // account for the preceding items. Never guess a missing slot.
+            if done.output_index.unwrap_or(position as u64) != output.len() as u64
+                || done.item["id"].as_str().is_some_and(|id| !ids.insert(id))
+            {
+                return Err(fail("protocol", "continuation_output_mismatch"));
+            }
+            output.push(done.item.clone());
+        }
+        if output.len() != prefix {
+            strip_reused_ids(&mut output[prefix..], &mut self.existing_input_ids);
+            validate_output_limit(output)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn output_counts(&self, response: &Map<String, Value>) -> Value {
+        fn counts<'a>(items: impl Iterator<Item = &'a Value>) -> Value {
+            let (mut reasoning, mut messages, mut calls) = (0, 0, 0);
+            for item in items {
+                match item["type"].as_str() {
+                    Some("reasoning") => reasoning += 1,
+                    Some("message") => messages += 1,
+                    Some("function_call") => calls += 1,
+                    _ => {}
+                }
+            }
+            json!({"reasoning":reasoning,"message":messages,"function_call":calls})
+        }
+        let terminal = response.get("output").and_then(Value::as_array);
+        json!({
+            "event":"response.completed",
+            "done":counts(self.done_items.iter().map(|done| &done.item)),
+            "terminal":terminal.map(|items| counts(items.iter())),
+        })
     }
 
     /// Guard against genuine silent state loss or ciphertext/tool corruption

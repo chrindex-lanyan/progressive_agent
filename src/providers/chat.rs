@@ -10,6 +10,12 @@ use std::fmt;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+pub(super) use pa_plugin_protocol::inference_error::provider_error_code;
+use pa_plugin_protocol::inference_error::{
+    InferenceCode, InferenceErrorBody, MAX_RETRY_AFTER, StreamError, error_body_timeout,
+    retry_after, stream_error,
+};
+use pa_plugin_protocol::provider::{Event, MAX_EVENT_BYTES};
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -19,7 +25,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::sse::{Decoder, SseError, SseEvent};
 
-const MAX_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 256 * 1024;
 const MAX_TOOLS: usize = 1024;
@@ -335,7 +340,7 @@ impl ProviderConfig {
                 if self
                     .reasoning_effort
                     .as_deref()
-                    .is_some_and(|v| !super::capabilities::DEEPSEEK_EFFORTS.contains(&v)) =>
+                    .is_some_and(|v| !pa_deepseek_projection::EFFORTS.contains(&v)) =>
             {
                 return Err(fail("configuration", "invalid_deepseek_reasoning_effort"));
             }
@@ -376,11 +381,14 @@ impl ProviderConfig {
         Ok(())
     }
 
-    pub(crate) fn thinking_enabled(&self) -> bool {
-        self.profile == Profile::DeepSeek
-            && self
-                .thinking
-                .unwrap_or(self.reasoning_effort.as_deref() != Some("none"))
+    // The same offline projection produces the frozen digest for either route.
+    pub(crate) fn deepseek_projection(&self) -> Option<pa_deepseek_projection::Projection<'_>> {
+        (self.profile == Profile::DeepSeek).then_some(pa_deepseek_projection::Projection {
+            model: &self.model,
+            max_output_tokens: self.max_output_tokens,
+            thinking: self.thinking,
+            reasoning_effort: self.reasoning_effort.as_deref(),
+        })
     }
 
     pub(super) fn endpoint(&self) -> Result<reqwest::Url, ProviderError> {
@@ -418,14 +426,12 @@ pub(crate) enum RetryPolicy {
     /// Transient transport/rate-limit/server/timeout failures governed by
     /// `model_retry_limit`.
     Bounded,
+    /// No assistant turn was committed. Both attempt and empty reply limits apply.
+    Empty,
     /// A malformed tool-call response that never became a committed `Completion`.
     /// It may be replayed at most once per step, within the configured attempt budget.
     Once,
 }
-
-/// Cap server-supplied `Retry-After` hints so a broken upstream cannot stall a
-/// turn indefinitely.
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// Deliberately has no derived Debug: neither credentials nor audit data may leak.
 /// Display/Debug contain ONLY static codes and an optional numeric HTTP status.
@@ -545,6 +551,7 @@ pub(super) fn fail(kind: &'static str, code: &'static str) -> ProviderError {
         status: None,
         retry: match (kind, code) {
             ("transport" | "rate_limit" | "server" | "timeout", _) => RetryPolicy::Bounded,
+            ("incomplete", "responses_empty_output") => RetryPolicy::Empty,
             // Mid-stream SSE drops/aborts leave no committed assistant turn or
             // tool dispatch, so replaying the same frozen request is safe.
             // Semantic incomplete outcomes (output_length, restricted_output,
@@ -574,79 +581,17 @@ pub(super) fn tool_call_protocol_error(code: &'static str) -> ProviderError {
     fail("protocol", code).retry_once()
 }
 
-/// Only structured identifiers can affect retry; free-form messages never do.
-pub(super) fn provider_error_code(error: &Value) -> Option<&str> {
-    error
-        .get("code")
-        .and_then(Value::as_str)
-        .or_else(|| error.get("type").and_then(Value::as_str))
-}
-
-fn is_quota_exhaustion(code: &str) -> bool {
-    matches!(code, "insufficient_quota" | "quota_exceeded")
-}
-
-fn is_context_window_exceeded(code: &str) -> bool {
-    matches!(
-        code,
-        "context_length_exceeded" | "model_context_window_exceeded"
-    )
-}
-
 pub(super) fn classify_provider_error(code: Option<&str>, fallback: &'static str) -> ProviderError {
-    match code {
-        Some(code) if is_context_window_exceeded(code) => {
-            fail("context", "context_window_exceeded").without_retry()
-        }
-        Some(code) if is_quota_exhaustion(code) => {
-            fail("rate_limit", "provider_rate_limit").without_retry()
-        }
-        Some(
-            "rate_limit_exceeded"
-            | "rate_limit_error"
-            | "rate_limit"
-            | "rate_limited"
-            | "upstream_rate_limit"
-            | "too_many_requests"
-            | "throttled"
-            | "throttling"
-            | "concurrency_limit_exceeded"
-            | "too_many_concurrent_requests"
-            | "requests_limit_exceeded"
-            | "429",
-        ) => fail("rate_limit", "provider_rate_limit"),
-        Some(
-            "server_error"
-            | "internal_error"
-            | "internal_server_error"
-            | "service_unavailable"
-            | "service_unavailable_error"
-            | "overloaded"
-            | "overloaded_error"
-            | "server_overloaded"
-            | "model_overloaded"
-            | "engine_overloaded"
-            | "server_busy"
-            | "api_error"
-            | "model_error"
-            | "timeout"
-            | "timeout_error"
-            | "gateway_timeout"
-            | "upstream_error"
-            | "upstream_server_error"
-            | "upstream_timeout"
-            | "bad_gateway"
-            | "gateway_error"
-            | "connection_error"
-            | "capacity_exceeded"
-            | "insufficient_capacity"
-            | "temporarily_unavailable"
-            | "500"
-            | "502"
-            | "503"
-            | "504",
-        ) => fail("server", "provider_server_error"),
-        _ => fail("protocol", fallback),
+    classify_stream_error(StreamError::from_code(code), fallback)
+}
+
+pub(super) fn classify_stream_error(kind: StreamError, fallback: &'static str) -> ProviderError {
+    match kind {
+        StreamError::Context => fail("context", "context_window_exceeded").without_retry(),
+        StreamError::Quota => fail("rate_limit", "provider_rate_limit").without_retry(),
+        StreamError::RateLimit => fail("rate_limit", "provider_rate_limit"),
+        StreamError::Server => fail("server", "provider_server_error"),
+        StreamError::Unknown => fail("protocol", fallback),
     }
 }
 
@@ -702,23 +647,7 @@ pub(super) fn http_error(status: u16) -> ProviderError {
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let raw = headers
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if let Ok(seconds) = raw.parse::<u64>() {
-        return Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER));
-    }
-    if let Ok(target) = chrono::DateTime::parse_from_rfc2822(raw) {
-        let delta = target.signed_duration_since(chrono::Utc::now());
-        let millis = delta.num_milliseconds().max(0) as u64;
-        return Some(Duration::from_millis(millis).min(MAX_RETRY_AFTER));
-    }
-    None
+    retry_after(headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?)
 }
 
 /// Only complete, small 429/400/413 JSON bodies with structured error codes can
@@ -732,29 +661,18 @@ pub(super) async fn inference_http_error(
     deadline: Instant,
     idle: Duration,
 ) -> ProviderError {
-    const MAX_ERROR_BYTES: usize = 4096;
-    let status = response.status();
-    let mut fallback = http_error(status.as_u16());
+    let status = response.status().as_u16();
+    let mut fallback = http_error(status);
     if fallback.is_retryable()
         && let Some(delay) = parse_retry_after(response.headers())
     {
         fallback = fallback.with_retry_after(delay);
     }
-    let probe_body = matches!(
-        status,
-        reqwest::StatusCode::TOO_MANY_REQUESTS
-            | reqwest::StatusCode::BAD_REQUEST
-            | reqwest::StatusCode::PAYLOAD_TOO_LARGE
-    );
-    if !probe_body
-        || response
-            .content_length()
-            .is_some_and(|n| n > MAX_ERROR_BYTES as u64)
-    {
+    let Some(mut body) = InferenceErrorBody::new(status, response.content_length()) else {
         return fallback;
-    }
+    };
 
-    let mut bytes = Vec::with_capacity(MAX_ERROR_BYTES);
+    let deadline = deadline.min(Instant::now() + error_body_timeout(idle));
     loop {
         let chunk = tokio::select! {
             biased;
@@ -762,35 +680,30 @@ pub(super) async fn inference_http_error(
             // The status already arrived within the attempt. A timed-out probe
             // cannot override it, and must not extend that attempt's deadline.
             _ = tokio::time::sleep_until(deadline) => return fallback,
-            result = tokio::time::timeout(idle, response.chunk()) => result,
+            result = response.chunk() => result,
         };
         match chunk {
-            Ok(Ok(Some(chunk))) if chunk.len() <= MAX_ERROR_BYTES - bytes.len() => {
-                bytes.extend_from_slice(&chunk);
-            }
-            Ok(Ok(None)) => break,
+            Ok(Some(chunk)) if body.push(&chunk) => {}
+            Ok(None) => break,
             _ => return fallback,
         }
     }
-    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-        return fallback;
-    };
-    let code = provider_error_code(value.get("error").unwrap_or(&value));
-    refine_inference_error(fallback, code)
+    refine_inference_error(fallback, body.finish())
 }
 
-pub(super) fn refine_inference_error(fallback: ProviderError, code: Option<&str>) -> ProviderError {
-    if fallback.status == Some(429) && code.is_some_and(is_quota_exhaustion) {
-        return fallback.without_retry();
-    }
-    if matches!(fallback.status, Some(400 | 413)) && code.is_some_and(is_context_window_exceeded) {
-        return ProviderError {
+pub(super) fn refine_inference_error(
+    fallback: ProviderError,
+    code: Option<InferenceCode>,
+) -> ProviderError {
+    match code {
+        Some(InferenceCode::InsufficientQuota) => fallback.without_retry(),
+        Some(InferenceCode::ContextLengthExceeded) => ProviderError {
             status: fallback.status,
             retry: RetryPolicy::Never,
             ..fail("context", "context_window_exceeded")
-        };
+        },
+        None => fallback,
     }
-    fallback
 }
 
 pub(super) fn transport_error(error: reqwest::Error) -> ProviderError {
@@ -1201,6 +1114,7 @@ pub(crate) fn build_request_for_snapshot(
             messages,
             tools,
             allow_canonical_fallback,
+            responses_options.checkpoint_history,
         );
     }
     config.validate()?;
@@ -1220,12 +1134,11 @@ pub(crate) fn build_request_for_snapshot(
         !tools.is_empty(),
         Some(&mut projected),
     )?;
-    chat_envelope(
+    Ok(Value::Object(chat_envelope(
         config,
         Value::Array(projected),
         (!tools.is_empty()).then_some(Value::Array(tools)),
-    )
-    .map(Value::Object)
+    )))
 }
 
 // Only the bounded settings and container keys are needed to check an existing
@@ -1234,41 +1147,23 @@ fn chat_envelope(
     config: &ProviderConfig,
     messages: Value,
     tools: Option<Value>,
-) -> Result<Map<String, Value>, ProviderError> {
+) -> Map<String, Value> {
+    if let Some(projection) = config.deepseek_projection() {
+        return projection.envelope(messages, tools);
+    }
+    // The other adapters dispatch before the Chat projection.
+    debug_assert_eq!(config.profile, Profile::OpenAi);
     let mut body = Map::from_iter([
         ("model".into(), config.model.clone().into()),
         ("messages".into(), messages),
         ("stream".into(), true.into()),
         ("n".into(), 1.into()),
         ("stream_options".into(), json!({"include_usage":true})),
+        (
+            "max_completion_tokens".into(),
+            config.max_output_tokens.into(),
+        ),
     ]);
-    match config.profile {
-        Profile::OpenAi => {
-            body.insert(
-                "max_completion_tokens".into(),
-                config.max_output_tokens.into(),
-            );
-        }
-        Profile::DeepSeek => {
-            body.insert("max_tokens".into(), config.max_output_tokens.into());
-            if let Some(enabled) = config.thinking {
-                body.insert(
-                    "thinking".into(),
-                    json!({ "type": if enabled { "enabled" } else { "disabled" } }),
-                );
-            }
-        }
-        // Responses bodies are built by the responses adapter before this
-        // function reaches the Chat projection.
-        Profile::OpenAiResponses => {
-            return Err(fail("unsupported", "responses_request_projection"));
-        }
-        // Anthropic bodies are built by the anthropic adapter before this
-        // function reaches the Chat projection.
-        Profile::AnthropicMessages => {
-            return Err(fail("unsupported", "anthropic_messages_request_projection"));
-        }
-    }
     if let Some(effort) = &config.reasoning_effort {
         body.insert("reasoning_effort".into(), effort.clone().into());
     }
@@ -1276,7 +1171,7 @@ fn chat_envelope(
         body.insert("tools".into(), tools);
         body.insert("tool_choice".into(), "auto".into());
     }
-    Ok(body)
+    body
 }
 
 impl ChatClient {
@@ -1719,29 +1614,45 @@ impl ChatClient {
     ) -> Result<Completion, ProviderError> {
         let mut params = self.plugin_transport.clone();
         params["endpoint"] = self.endpoint.as_str().into();
-        params["body"] = body;
         let mut collector = Collector::new(self.config.profile);
         let mut decoder = Decoder::new(MAX_EVENT_BYTES);
         let mut total = 0usize;
         let result = super::plugin::call(
-            "provider.complete",
+            super::plugin::Operation::Inference {
+                config: &self.config,
+                body,
+            },
             params,
             Duration::from_millis(self.config.idle_timeout_ms),
             deadline,
             cancel.clone(),
             admission,
-            |bytes| {
-                total = total.saturating_add(bytes.len());
-                if total > MAX_RESPONSE_BYTES {
-                    return Err(fail("protocol", "response_too_large"));
+            |chunk| {
+                use super::plugin::Chunk;
+                match chunk {
+                    Chunk::Legacy(bytes) => {
+                        total = total.saturating_add(bytes.len());
+                        if total > MAX_RESPONSE_BYTES {
+                            return Err(fail("protocol", "response_too_large"));
+                        }
+                        let events = decoder.push(bytes).map_err(sse_error)?;
+                        consume_events(&mut collector, events, deltas.as_ref())?;
+                    }
+                    Chunk::Semantic(event) => collector.event(event, deltas.as_ref())?,
+                    Chunk::End => collector.done = true,
                 }
-                let events = decoder.push(bytes).map_err(sse_error)?;
-                consume_events(&mut collector, events, deltas.as_ref())?;
                 Ok(collector.done)
             },
         )
         .await;
-        result.map_err(|error| collector.attach(error))?;
+        // HTTP failures precede the stream and carry no audit partial.
+        result.map_err(|error| {
+            if error.http_status().is_some() {
+                error
+            } else {
+                collector.attach(error)
+            }
+        })?;
         let tail = decoder
             .finish()
             .map_err(|error| collector.attach(sse_error(error)))?;
@@ -1778,7 +1689,7 @@ impl ChatClient {
         validate_tools(tools)?;
         let has_tools = !tools.is_empty();
         project_messages(messages, &self.config, has_tools, None)?;
-        let envelope = chat_envelope(&self.config, Value::Null, has_tools.then_some(Value::Null))?;
+        let envelope = chat_envelope(&self.config, Value::Null, has_tools.then_some(Value::Null));
         if object.len() != envelope.len()
             || envelope.iter().any(|(key, value)| {
                 !matches!(key.as_str(), "messages" | "tools") && object.get(key) != Some(value)
@@ -1891,6 +1802,7 @@ fn project_messages(
     let mut pending = HashSet::<&str>::new();
     let mut pending_tool_images: Vec<crate::images::InlineImage> = Vec::new();
     let mut image_budget = super::images::ImageBudget::default();
+    let projection = config.deepseek_projection();
     let mut canonical = true;
     for message in messages {
         let message = object(message)?;
@@ -1989,20 +1901,11 @@ fn project_messages(
             }
             projected_calls = result;
         }
-        let reasoning = if role == "assistant" && config.profile == Profile::DeepSeek {
-            let reasoning = message.get("reasoning_content").filter(|v| !v.is_null());
-            if config.thinking_enabled() && has_tools && !reasoning.is_some_and(Value::is_string) {
-                return Err(fail(
-                    "unsupported",
-                    "incompatible_history_missing_reasoning",
-                ));
-            }
-            if reasoning.is_some_and(|v| !v.is_string()) {
-                return Err(fail("unsupported", "reasoning_content_type"));
-            }
-            reasoning
-        } else {
-            None
+        let reasoning = match (&projection, role) {
+            (Some(dialect), "assistant") => dialect
+                .assistant_reasoning(message, has_tools)
+                .map_err(|code| fail("unsupported", code))?,
+            _ => None,
         };
         if let Some(projected) = projected.as_deref_mut() {
             let content = if images.is_empty() || role == "tool" {
@@ -2021,7 +1924,10 @@ fn project_messages(
                 output.insert("tool_calls".into(), Value::Array(calls));
             }
             if let Some(reasoning) = reasoning {
-                output.insert("reasoning_content".into(), reasoning.clone());
+                output.insert(
+                    pa_deepseek_projection::REASONING_FIELD.into(),
+                    reasoning.clone(),
+                );
             }
             projected.push(Value::Object(output));
             if role == "tool" && !images.is_empty() {
@@ -2202,14 +2108,63 @@ impl Collector {
     }
 
     fn data(&mut self, data: &str) -> Result<(), ProviderError> {
+        self.checked(|collector| collector.data_inner(data))
+    }
+
+    fn checked(
+        &mut self,
+        apply: impl FnOnce(&mut Self) -> Result<(), ProviderError>,
+    ) -> Result<(), ProviderError> {
         let previous_metadata = self.metadata.clone();
-        let result = self.data_inner(data);
+        let result = apply(self);
         if let Err(error) = self.check_metadata() {
             // Failed attempts must obey the metadata bound as well.
             self.metadata = previous_metadata;
             return Err(self.attach(error));
         }
         result.map_err(|error| self.attach(error))
+    }
+
+    fn event(&mut self, event: Event, deltas: Option<&Sender<Value>>) -> Result<(), ProviderError> {
+        match event {
+            Event::Delta {
+                delta,
+                choice_metadata,
+            } => {
+                self.checked(|collector| {
+                    collector.metadata_fields("choice", &choice_metadata, &[])?;
+                    collector.apply_delta(&delta)
+                })?;
+                self.preview(deltas);
+                Ok(())
+            }
+            Event::Metadata { response } => {
+                self.checked(|collector| collector.metadata_fields("response", &response, &[]))
+            }
+            Event::Usage { usage } => self.apply_usage(usage),
+            Event::Finish { reason } => self.apply_finish(&reason),
+            Event::Error { kind } => Err(classify_stream_error(kind, "provider_error_event")),
+            Event::Progress => Ok(()),
+        }
+    }
+
+    fn preview(&self, deltas: Option<&Sender<Value>>) {
+        // Bounded, lossy previews never become durable or executable messages.
+        if let Some(sender) = deltas
+            && sender.capacity() > 0
+            && !sender.is_closed()
+        {
+            let _ = sender.try_send(json!({ "type": "preview", "message": self.message() }));
+        }
+    }
+
+    fn apply_usage(&mut self, usage: Value) -> Result<(), ProviderError> {
+        if !usage.is_null() && !usage.is_object() {
+            return Err(fail("protocol", "invalid_usage"));
+        }
+        self.metadata["usage_state"] = if usage.is_null() { "null" } else { "value" }.into();
+        self.usage = Some(usage);
+        Ok(())
     }
 
     fn data_inner(&mut self, data: &str) -> Result<(), ProviderError> {
@@ -2238,11 +2193,7 @@ impl Collector {
         }
         self.metadata_fields("response", root, &["choices", "usage", "error"])?;
         if let Some(usage) = root.get("usage") {
-            if !usage.is_null() && !usage.is_object() {
-                return Err(fail("protocol", "invalid_usage"));
-            }
-            self.usage = Some(usage.clone());
-            self.metadata["usage_state"] = if usage.is_null() { "null" } else { "value" }.into();
+            self.apply_usage(usage.clone())?;
         }
         let choices = root
             .get("choices")
@@ -2266,6 +2217,18 @@ impl Collector {
                 .get("delta")
                 .ok_or_else(|| fail("protocol", "missing_delta"))?,
         )?;
+        self.apply_delta(delta)?;
+        if let Some(finish) = choice.get("finish_reason").filter(|v| !v.is_null()) {
+            self.apply_finish(
+                finish
+                    .as_str()
+                    .ok_or_else(|| fail("protocol", "invalid_finish_reason"))?,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn apply_delta(&mut self, delta: &Map<String, Value>) -> Result<(), ProviderError> {
         reject_content_extensions(delta)?;
         if self.finish.is_some() {
             // Only usage-only chunks are accepted after the finishing choice.
@@ -2363,24 +2326,23 @@ impl Collector {
                 }
             }
         }
-        if let Some(finish) = choice.get("finish_reason").filter(|v| !v.is_null()) {
-            let finish = finish
-                .as_str()
-                .ok_or_else(|| fail("protocol", "invalid_finish_reason"))?;
-            self.finish = Some(finish.into());
-            match finish {
-                "stop" | "tool_calls" => {}
-                "length" => return Err(fail("incomplete", "output_length")),
-                "content_filter" | "refusal" => {
-                    return Err(fail("incomplete", "restricted_output"));
-                }
-                "insufficient_system_resource" | "aborted" => {
-                    return Err(fail("incomplete", "provider_aborted"));
-                }
-                _ => return Err(fail("unsupported", "finish_reason")),
-            }
-        }
         Ok(())
+    }
+
+    fn apply_finish(&mut self, finish: &str) -> Result<(), ProviderError> {
+        if self.finish.is_some() {
+            return Err(fail("protocol", "choice_after_finish"));
+        }
+        self.finish = Some(finish.into());
+        match finish {
+            "stop" | "tool_calls" => Ok(()),
+            "length" => Err(fail("incomplete", "output_length")),
+            "content_filter" | "refusal" => Err(fail("incomplete", "restricted_output")),
+            "insufficient_system_resource" | "aborted" => {
+                Err(fail("incomplete", "provider_aborted"))
+            }
+            _ => Err(fail("unsupported", "finish_reason")),
+        }
     }
 
     fn complete(self) -> Result<Completion, ProviderError> {
@@ -2447,11 +2409,7 @@ pub(super) fn sse_error(error: SseError) -> ProviderError {
 }
 
 fn chat_error_event(root: &Value) -> ProviderError {
-    let code = root
-        .get("error")
-        .and_then(provider_error_code)
-        .or_else(|| provider_error_code(root));
-    classify_provider_error(code, "provider_error_event")
+    classify_stream_error(stream_error(root), "provider_error_event")
 }
 
 fn consume_events(
@@ -2478,14 +2436,7 @@ fn consume_events(
             }
         }
         collector.data(&event.data)?;
-        if let Some(sender) = deltas {
-            // A bounded channel is deliberately lossy; no await, task, or unbounded queue.
-            // These are preview snapshots, not executable deltas or the durable truth.
-            if sender.capacity() > 0 && !sender.is_closed() {
-                let _ =
-                    sender.try_send(json!({ "type": "preview", "message": collector.message() }));
-            }
-        }
+        collector.preview(deltas);
     }
     Ok(())
 }
@@ -2501,3 +2452,7 @@ mod transport_probe_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/providers/preset.rs"]
 mod preset_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/providers/semantic.rs"]
+mod semantic_tests;

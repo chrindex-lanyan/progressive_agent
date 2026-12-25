@@ -286,11 +286,23 @@ fn valid_managed_control_frame(line: &str) -> bool {
     }
 }
 
+pub(crate) fn ingress_port(ready: &PluginReady) -> u16 {
+    url::Url::parse(&ready.endpoint)
+        .ok()
+        .and_then(|endpoint| endpoint.port_or_known_default())
+        .unwrap_or(0)
+}
+
 /// Optional UI connection for the Core workspace service. The normal
 /// PluginReady handshake still supervises the child, but business requests
 /// use the private Core endpoint, not this control channel.
 #[cfg(any(target_os = "linux", windows))]
-pub async fn run_workspace_ingress(config: &Config, socket: &Path, stop: CancellationToken) {
+pub async fn run_workspace_ingress(
+    config: &Config,
+    socket: &Path,
+    stop: CancellationToken,
+    webui_port: Arc<std::sync::atomic::AtomicU16>,
+) {
     let mut budget = RestartBudget::new(config.ingress.restart_attempts);
     loop {
         if stop.is_cancelled() {
@@ -298,6 +310,10 @@ pub async fn run_workspace_ingress(config: &Config, socket: &Path, stop: Cancell
         }
         match start(config, &stop, Some(socket)).await {
             Ok(mut plugin) => {
+                webui_port.store(
+                    ingress_port(&plugin.ready),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 let stopping =
                     workspace_ingress_stopping(&mut plugin.child, &mut plugin.input, &stop).await;
                 if stopping {

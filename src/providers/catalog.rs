@@ -276,7 +276,7 @@ impl<'de> Deserialize<'de> for ModelDefinition {
     }
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThinkingLevelMapping {
     pub thinking: Option<bool>,
@@ -429,7 +429,21 @@ impl ProviderDefinition {
 }
 
 impl ModelDefinition {
-    fn capabilities(&self) -> ModelCapabilities {
+    pub(super) fn deepseek_level<'a>(
+        &'a self,
+        level: &'a str,
+    ) -> Result<(Option<bool>, Option<&'a str>), ProviderError> {
+        let mapping = self.thinking_level_map.get(level);
+        if mapping.is_some_and(|m| m.anthropic_thinking.is_some()) {
+            return Err(fail("unsupported", "deepseek_thinking_mapping"));
+        }
+        pa_deepseek_projection::resolve_level(
+            level,
+            mapping.map(|m| (m.thinking, m.reasoning_effort.as_deref())),
+        )
+        .map_err(|code| fail("unsupported", code))
+    }
+    pub(super) fn capabilities(&self) -> ModelCapabilities {
         ModelCapabilities {
             context_window: self.context_window,
             context_window_source: self.context_window_source,
@@ -753,21 +767,10 @@ impl ProviderCatalog {
                 } else {
                     config.reasoning_effort = Some(level.to_owned());
                 }
-            } else if let Some(mapping) = model.thinking_level_map.get(level) {
-                if mapping.anthropic_thinking.is_some()
-                    || mapping.reasoning_effort.as_deref().is_some_and(|effort| {
-                        !super::capabilities::DEEPSEEK_EFFORTS.contains(&effort)
-                    })
-                {
-                    return Err(fail("unsupported", "deepseek_thinking_mapping"));
-                }
-                config.thinking = mapping.thinking;
-                config.reasoning_effort = mapping.reasoning_effort.clone();
-            } else if super::capabilities::DEEPSEEK_EFFORTS.contains(&level) {
-                config.thinking = Some(level != "none");
-                config.reasoning_effort = Some(level.to_owned());
             } else {
-                return Err(fail("unsupported", "unmapped_thinking_level"));
+                let (thinking, effort) = model.deepseek_level(level)?;
+                config.thinking = thinking;
+                config.reasoning_effort = effort.map(str::to_owned);
             }
         }
         config.validate()?;
@@ -879,7 +882,7 @@ impl ProviderCatalog {
             anthropic_allow_empty_signature: config.anthropic_allow_empty_signature,
             thinking: config.profile == Profile::DeepSeek || responses_off,
             thinking_levels: if config.profile == Profile::DeepSeek {
-                super::capabilities::DEEPSEEK_EFFORTS
+                pa_deepseek_projection::EFFORTS
                     .iter()
                     .copied()
                     .map(str::to_owned)

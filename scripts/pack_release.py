@@ -43,6 +43,7 @@ PRODUCT = "progressive_agent"
 BIN_PACKAGES = {
     "progressive-agent": ("Cargo.toml", "progressive-agent"),
     "webui": ("plugins/webui/Cargo.toml", "plugins/webui/webui"),
+    "pa-browser": ("plugins/browser/Cargo.toml", "plugins/browser/pa-browser"),
     "pa-provider-deepseek": (
         "plugins/deepseek/Cargo.toml",
         "plugins/deepseek/pa-provider-deepseek",
@@ -1076,18 +1077,10 @@ def _collect_package_sources(
     cargo_lock_sha256 = files["Cargo.lock"].expected_sha256
     if cargo_lock_sha256 is None:
         raise PackError("internal error: Cargo.lock digest was not recorded")
-    deepseek_manifest = _regular_source(
-        root,
-        "plugins/deepseek/plugin.json",
-        root,
-        "DeepSeek preset plugin manifest",
-    )
-    _record_source(
-        files,
-        "plugins/deepseek/plugin.json",
-        deepseek_manifest,
-        _sha256_file(deepseek_manifest),
-    )
+    for plugin in ("deepseek", "browser"):
+        rel = f"plugins/{plugin}/plugin.json"
+        manifest = _regular_source(root, rel, root, f"{plugin} preset plugin manifest")
+        _record_source(files, rel, manifest, _sha256_file(manifest))
     if _ssh_plugin_expected(root):
         ssh_manifest = _regular_source(
             root,
@@ -1657,12 +1650,14 @@ def _stage_desktop_runtime(
     for key in (
         "PA_SSH_PLUGIN",
         "PA_DEEPSEEK_PLUGIN",
+        "PA_BROWSER_PLUGIN",
         "PA_HELPER_X86_64",
         "PA_HELPER_AARCH64",
     ):
         env.pop(key, None)
     env["PA_STAGE_NO_FALLBACK_HELPERS"] = "1"
     env["PA_DEEPSEEK_PLUGIN"] = str(binary_paths["pa-provider-deepseek"])
+    env["PA_BROWSER_PLUGIN"] = str(binary_paths["pa-browser"])
 
     if ssh_plugin_path is not None:
         env["PA_SSH_PLUGIN"] = str(ssh_plugin_path)
@@ -2165,7 +2160,7 @@ def _stage_package(ctx: BuildContext) -> dict[str, StagedFile]:
 
     for rel in sorted(ctx.sources.files):
         source = ctx.sources.files[rel]
-        if rel in ("plugins/deepseek/plugin.json", SSH_PLUGIN_MANIFEST):
+        if rel in ("plugins/deepseek/plugin.json", "plugins/browser/plugin.json", SSH_PLUGIN_MANIFEST):
             try:
                 source_stat = os.lstat(source.source)
             except OSError as exc:
@@ -2292,7 +2287,8 @@ def _readme_text(ctx: BuildContext) -> str:
 {debug_note}{rc_note}## 包内文件
 
 - progressive-agent：核心宿主进程。
-- plugins/deepseek/：原生 Rust DeepSeek 预置插件（pa-provider-deepseek），实现模型对话流与网页搜索，使用已有官方 API Key。
+- plugins/deepseek/ 下的 pa-provider-deepseek 使用已有 API Key，支持模型对话流、网页搜索和网页提取。
+- plugins/browser/ 下的 pa-browser 使用本机安装的 Chrome、Edge 或 Chromium。需要浏览器自动化时，请先启用该插件。
 - plugins/ssh/：原生 Rust SSH 远程工作区预置插件（pa-workspace-ssh），完整携带 Linux `x86_64` 与 `aarch64` 静态 musl `pa-helper`（位于 `plugins/ssh/helpers/{{x86_64,aarch64}}/pa-helper`）。
 - PDF、DOCX、XLSX、PPTX 支持在 WebUI 文件面板内进行零外部依赖的只读预览（内嵌纯 Rust/JS 预览组件），也可点“下载到本机打开”由浏览器下载到当前设备用本机默认应用打开。
 - 包内不包含 Python 虚拟环境或 LibreOffice 转换依赖；需要领域文档写入/处理时，通过清单式外部 tool 插件或 MCP 按需接入。

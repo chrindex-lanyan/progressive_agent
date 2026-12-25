@@ -291,6 +291,7 @@ test('terminal deduplicates resize, keeps session alive across tab switch, and c
   const {FakeTerminal, FakeFitAddon, instances} = makeFakeXtermEnv();
   const state = {authenticated: true, capabilities: new Set(['workspace.terminal.open'])};
   const resizeCalls = [];
+  let resizeReply;
   const closedIds = [];
   let resolveSecondOpen = null;
   let openCalls = 0;
@@ -304,6 +305,7 @@ test('terminal deduplicates resize, keeps session alive across tab switch, and c
       }
       if (method === 'workspace.terminal.resize') {
         resizeCalls.push({cols: params.cols, rows: params.rows});
+        if (resizeReply) return resizeReply;
         return Promise.resolve({shell_id: params.shell_id, cols: params.cols, rows: params.rows});
       }
       if (method === 'workspace.terminal.output') {
@@ -341,6 +343,26 @@ test('terminal deduplicates resize, keeps session alive across tab switch, and c
   await new Promise(r => setTimeout(r, 10));
   view.fitAndResize();
   assert.deepEqual(resizeCalls, [{cols: 120, rows: 34}]);
+
+  // Return to the original width before the PTY responds to a resize.
+  // Even a timed-out write may have changed the actual PTY size.
+  for (const timeout of [false, true]) {
+    const previous = fitAddon.nextDims;
+    const narrow = {cols: 92, rows: 26};
+    const first = Promise.withResolvers();
+    const before = resizeCalls.length;
+    resizeReply = first.promise;
+    fitAddon.nextDims = narrow;
+    view.fitAndResize();
+    resizeReply = null;
+    fitAddon.nextDims = previous;
+    view.fitAndResize();
+    assert.deepEqual(resizeCalls.slice(before), [narrow]);
+    if (timeout) first.reject(Error('resize timed out'));
+    else first.resolve(narrow);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(resizeCalls.slice(before), [narrow, previous]);
+  }
 
   // Switching to another tab keeps the PTY open.
   view.setVisible(false);
@@ -444,15 +466,13 @@ test('terminal drains has_more chunks on exit, guards stale input flushes, and r
   };
 
   let prevented = false;
+  const clipboard = {readText: async () => 'line1\nline2'};
   const view = createTerminalView(state, {
     rpc,
     document: doc,
     window: {
       requestAnimationFrame: fn => fn(),
-      navigator: {
-        platform: 'Win32',
-        clipboard: {readText: async () => 'line1\nline2'},
-      },
+      navigator: {platform: 'Win32', clipboard},
     },
     TerminalCtor: PasteFakeTerminal,
     FitAddonCtor: FakeFitAddon,
@@ -494,7 +514,7 @@ test('terminal drains has_more chunks on exit, guards stale input flushes, and r
   );
   assert.equal(prevented, false, 'plain Ctrl+V must not call preventDefault');
 
-  keyHandler({
+  const paste = () => keyHandler({
     type: 'keydown',
     ctrlKey: true,
     metaKey: false,
@@ -503,9 +523,21 @@ test('terminal drains has_more chunks on exit, guards stale input flushes, and r
     key: 'V',
     preventDefault() { prevented = true; },
   });
-  await new Promise(r => setTimeout(r, 15));
+  paste();
+  await Promise.resolve();
   assert.deepEqual(pasted, ['line1\nline2']);
   assert.ok(sentInputs.some(x => x.shell_id === 'sh-2' && x.data === 'line1\nline2'));
+
+  // The same xterm instance serves the next shell after a restart.
+  const pendingRead = Promise.withResolvers();
+  clipboard.readText = () => pendingRead.promise;
+  paste();
+  assert.equal(await view.restart(), true);
+  pendingRead.resolve('for sh-2');
+  await Promise.resolve();
+  assert.deepEqual(pasted, ['line1\nline2']);
+  await view.sendData('for sh-3');
+  assert.deepEqual(sentInputs.filter(x => x.shell_id === 'sh-3'), [{shell_id: 'sh-3', data: 'for sh-3'}]);
 
   // Resolve any leftover promise if created.
   if (resolveFirstInput) resolveFirstInput();

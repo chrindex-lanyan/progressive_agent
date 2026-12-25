@@ -58,6 +58,7 @@ function formatToolSource(source) {
   if (kind === 'internal') {
     if (id === 'blackboard') return '大黑板';
     if (id === 'web_read') return '联网读取';
+    if (id.startsWith('web_extract:')) return '网页提取（' + clipped(id.slice('web_extract:'.length), 60) + '）';
     if (id.startsWith('web_search:')) return '联网搜索（' + clipped(id.slice('web_search:'.length), 60) + '）';
     return id ? '内置（' + id + '）' : '内置';
   }
@@ -75,12 +76,27 @@ const executionBoundaryLabels = new Map([
   ['bubblewrap_writable_bash_cwd_only','Bubblewrap 隔离：Bash 仅可写入挂载到 /workspace 的所选工作目录，不挂载父目录或同级目录'],
   ['bubblewrap_masked_host','Bubblewrap 宿主机提权隔离：可访问宿主机路径与网络，仍屏蔽敏感目录与受保护路径'],
 ]);
+// Only the inspected, Core-assigned origin can describe a grant. Tool
+// arguments and the developer preview address are not permission scopes.
+function approvalOrigin(display) {
+  const origin = display?.origin_grant;
+  if (typeof origin !== 'string') return '';
+  try {
+    const url = new URL(origin);
+    return ['https:', 'http:'].includes(url.protocol) && url.origin === origin ? origin : '';
+  } catch { return ''; }
+}
 function appendApprovalOperation(document, body, a, state) {
   const display=a?.display;
   if (!display) return;
   const fact=(label,value)=>body.append(el(document,'p','approval-facts',label+'：'+value));
   const toolSourceText=formatToolSource(display.tool_source);
   if(toolSourceText)fact('工具来源',toolSourceText);
+  if (display.tool_source?.kind === 'internal' && typeof display.tool_source.id === 'string' && display.tool_source.id.startsWith('web_extract:')) {
+    body.append(el(document,'strong','approval-facts is-warn','完整网址将发送给网页搜索服务商。请核对网址及查询参数，本次提取单独审批。'));
+  }
+  const origin = approvalOrigin(display);
+  if (origin) fact('授权站点',origin);
   if(display.arguments?.source_workspace_id && display.arguments?.source_session_id) {
     fact('来源工作区',display.arguments.source_workspace_id);
     fact('来源会话',display.arguments.source_session_id);
@@ -347,7 +363,9 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       setNote(active&&result.can_allow===true?'':result.can_allow===true?'详情可能含敏感参数，请勿转发。':'审批状态可能已变化；详情仅供查看，允许保持禁用。');
       if(active&&result.can_allow===true){
         li.dataset.inspected='true';
-        if(result.can_remember_session===true)li.dataset.canRememberSession='true';
+        const origin = approvalOrigin(result.display);
+        if(origin)li.dataset.approvalOrigin=origin;
+        if(result.can_remember_session===true && (origin || result.display.origin_grant==null))li.dataset.canRememberSession='true';
         else delete li.dataset.canRememberSession;
       }
       if(active){inspect.textContent=details.hidden?'展开操作详情':'收起操作详情';inspect.disabled=false;inspect.onclick=toggle;}
@@ -357,6 +375,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       details.replaceChildren();details.hidden=false;reset();
       delete li.dataset.inspected;
       delete li.dataset.canRememberSession;
+      delete li.dataset.approvalOrigin;
       setNote(active?'查看完整操作后才能允许；仍可直接拒绝。':'');
     }
     if(collapse)collapse.ontoggle=()=>{if(!collapse.open)clear();};
@@ -598,9 +617,10 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       if(actions&&allowRemember&&!rememberBtn){
         const denyBtn=actionButtons.find(b=>b.dataset?.decision==='deny')??null;
         const reasonInput=actions.querySelector('textarea');
-        rememberBtn=el(document,'button','secondary','本会话允许');
+        const origin=row.node.dataset.approvalOrigin;
+        rememberBtn=el(document,'button','secondary',origin?'本次会话允许该站点':'本会话允许');
         rememberBtn.dataset.decision='allow_session';
-        rememberBtn.setAttribute('aria-label','允许并在本会话记住该工具');
+        rememberBtn.setAttribute('aria-label',origin?'本次会话允许该站点 '+origin:'允许并在本会话记住该工具');
         rememberBtn.onclick=()=>{
           if(rememberBtn.disabled)return;
           decide(pending,true,reasonInput?.value??'',{rememberSession:true});

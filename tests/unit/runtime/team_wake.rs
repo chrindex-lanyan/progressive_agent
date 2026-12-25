@@ -181,3 +181,257 @@ async fn unavailable_member_model_notifies_idle_leader_once() {
         .unwrap();
     assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
 }
+
+async fn send_review(f: &Fixture) -> (Uuid, Uuid) {
+    let session = f.session;
+    f.runtime
+        .db(move |store| {
+            store.ensure_team(session)?;
+            let worker = store.create_member(session, "reviewer", None, "")?;
+            let request = store.send_message(session, None, Some(worker.id), "review-change-42")?;
+            Ok((worker.id, request.id))
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn member_retry_settles_once_and_wakes_idle_leader_with_terminal_outcome() {
+    for failures in 0..=2 {
+        let mut replies = vec![(503, Value::Null); failures];
+        let succeeded = failures < 2;
+        if succeeded {
+            replies.push(text("review-report-42"));
+        }
+        let attempts = replies.len();
+        replies.push(text("leader acknowledged"));
+        let f = fixture(
+            replies,
+            RuntimeSettings {
+                model_retry_limit: 1,
+                ..RuntimeSettings::default()
+            },
+        )
+        .await;
+        let coordinator = install_coordinator(&f).await;
+        let session = f.session;
+        let (member, message) = send_review(&f).await;
+        coordinator.notify(session);
+        wait_for_requests(&f, attempts + 1).await;
+        assert!(coordinator.shutdown(Duration::from_secs(2)).await);
+        // A delayed duplicate wake cannot consume the outcome twice.
+        f.runtime.notify_team_input(session).await.unwrap();
+        done(&f).await;
+        let (run, notice) = f
+            .runtime
+            .db(move |store| {
+                let mut runs = store.member_runs(session, member)?;
+                let mut completions = store.completion_list(session, 10)?;
+                assert_eq!(runs.len(), 1);
+                assert_eq!(completions.len(), 1);
+                let run = runs.pop().unwrap();
+                let completion = completions.pop().unwrap();
+                assert_eq!(completion.run_id, run.id);
+                assert_eq!(completion.status, run.status);
+                assert_eq!(completion.error_code, run.error_code);
+                let receipt = store
+                    .member_wait_result(session, crate::team::MemberWaitTarget::Message(message))?;
+                assert_eq!(receipt["run_id"], json!(run.id));
+                assert_eq!(receipt["status"], run.status);
+                assert!(!store.has_pending_inputs(session)?);
+                assert!(store.busy_member_ids(session)?.is_empty());
+                Ok((run, completion.id))
+            })
+            .await
+            .unwrap();
+        assert_eq!(run.requests_used, attempts as u64);
+        assert_eq!(run.status, if succeeded { "completed" } else { "failed" });
+        let history = events(&f).await;
+        assert_eq!(
+            history
+                .iter()
+                .filter(|e| e.kind == "user.message" && e.payload["input_id"] == json!(notice))
+                .count(),
+            1
+        );
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), attempts + 1);
+        assert!(
+            requests[0]["messages"]
+                .to_string()
+                .contains("review-change-42")
+        );
+        if attempts > 1 {
+            assert_eq!(requests[0], requests[1]);
+        }
+        let leader = requests[attempts]["messages"].to_string();
+        assert!(leader.contains(&run.id.to_string()));
+        if succeeded {
+            assert!(leader.contains("review-report-42"));
+        } else {
+            assert!(leader.contains(run.error_code.as_deref().unwrap()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn stop_during_member_retry_defers_failure_until_leader_resume_after_reopen() {
+    let mut f = fixture(
+        vec![
+            (503, Value::Null),
+            (503, Value::Null),
+            text("failure noted"),
+        ],
+        RuntimeSettings {
+            model_retry_limit: 1,
+            ..RuntimeSettings::default()
+        },
+    )
+    .await;
+    let session = f.session;
+    f.runtime.hydrate(session).await.unwrap();
+    f.runtime.bind_session_model(session).await.unwrap();
+    let coordinator = install_coordinator(&f).await;
+    let gate = Arc::new(ModelAdmissionGate {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    *f.mock.hold_reply.lock().unwrap() = Some((2, gate.clone()));
+    let mut notices = f.runtime.events.subscribe();
+    let (member, _) = send_review(&f).await;
+    coordinator.notify(session);
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    f.runtime.stop(session, StopMode::Immediate).await.unwrap();
+    gate.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let notice = notices.recv().await.unwrap();
+            if notice["method"] == "team.activity"
+                && notice["params"]["kind"] == "completion"
+                && notice["params"]["member_id"] == json!(member)
+            {
+                assert_eq!(notice["params"]["status"], "failed");
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(coordinator.shutdown(Duration::from_secs(2)).await);
+    reopen_fixture(&mut f).await;
+    f.runtime.activate();
+    done(&f).await;
+    assert!(controls(&f).await.user_stopped);
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
+    let report = f
+        .runtime
+        .db(move |store| {
+            let reports = store.completion_list(session, 10)?;
+            assert_eq!(reports.len(), 1);
+            assert!(store.has_pending_inputs(session)?);
+            Ok(reports.into_iter().next().unwrap())
+        })
+        .await
+        .unwrap();
+    f.runtime.resume(session, false).await.unwrap();
+    wait_for_requests(&f, 3).await;
+    assert!(
+        !f.runtime
+            .db(move |store| store.has_pending_inputs(session))
+            .await
+            .unwrap()
+    );
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let leader = requests[2]["messages"].to_string();
+    assert!(leader.contains(&report.run_id.to_string()));
+    assert!(leader.contains(report.error_code.as_deref().unwrap()));
+}
+
+#[tokio::test]
+async fn one_startup_wake_settles_both_messages_when_member_model_is_unavailable() {
+    let mut f = fixture(
+        vec![text("acknowledged"), text("acknowledged again")],
+        RuntimeSettings::default(),
+    )
+    .await;
+    let session = f.session;
+    f.runtime.hydrate(session).await.unwrap();
+    f.runtime.bind_session_model(session).await.unwrap();
+    let (member, a, b) = f
+        .runtime
+        .db(move |store| {
+            store.ensure_team(session)?;
+            // Simulate an existing member pinned to a model removed before restart.
+            let old = crate::storage::ModelSelection {
+                provider_id: "removed".into(),
+                model_id: "stale".into(),
+            };
+            let member = store.create_member(session, "reviewer", Some(&old), "")?.id;
+            let a = store
+                .send_message(session, None, Some(member), "inspect changes")?
+                .id;
+            let b = store
+                .send_message(session, None, Some(member), "also check tests")?
+                .id;
+            Ok((member, a, b))
+        })
+        .await
+        .unwrap();
+    reopen_fixture(&mut f).await;
+    let coordinator = install_coordinator(&f).await;
+    // Mirror Core readiness, which notifies once per pending session.
+    let pending = f
+        .runtime
+        .db(|store| store.pending_member_delivery_sessions())
+        .await
+        .unwrap();
+    assert_eq!(pending, vec![session]);
+    let mut notices = f.runtime.events.subscribe();
+    coordinator.notify(session);
+    // The leader may receive both notices in one turn or in separate turns.
+    // Wait for the two terminal writes, not a particular number of model calls.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut settled = 0;
+        while settled < 2 {
+            let event = notices.recv().await.unwrap();
+            let params = &event["params"];
+            if event["method"] == "team.activity"
+                && params["kind"] == "run"
+                && params["member_id"] == json!(member)
+                && params["status"] == "failed"
+            {
+                settled += 1;
+            }
+        }
+    })
+    .await
+    .expect("one startup wake must settle both queued messages");
+    assert!(coordinator.shutdown(Duration::from_secs(2)).await);
+    done(&f).await;
+    f.runtime
+        .db(move |store| {
+            let mut ids = std::collections::BTreeSet::new();
+            for message in [a, b] {
+                let receipt = store
+                    .member_wait_result(session, crate::team::MemberWaitTarget::Message(message))?;
+                assert_eq!(receipt["status"], "failed");
+                assert_eq!(receipt["error_code"], "member_model_unavailable");
+                assert!(
+                    ids.insert(serde_json::from_value::<Uuid>(receipt["run_id"].clone()).unwrap())
+                );
+            }
+            let completions = store.completion_list(session, 10)?;
+            assert_eq!(completions.len(), 2);
+            for completion in completions {
+                assert!(ids.remove(&completion.run_id));
+            }
+            assert!(store.busy_member_ids(session)?.is_empty());
+            assert!(!store.has_pending_inputs(session)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

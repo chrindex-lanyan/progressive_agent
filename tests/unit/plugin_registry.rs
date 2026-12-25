@@ -1073,36 +1073,119 @@ fn enabled_provider_plugin_ids_tracks_install_enable_disable_and_managed_by() {
     );
 }
 
+fn deepseek_manifest() -> Value {
+    serde_json::from_str(include_str!("../../plugins/deepseek/plugin.json")).unwrap()
+}
+
+#[test]
+fn provider_thinking_levels_preserve_explicit_empty_and_reject_invalid_ids() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut manifest = deepseek_manifest();
+    manifest["provides"]["providers"][0]["thinking_levels"] = json!([]);
+    write_manifest(dir.path(), manifest.clone());
+    let loaded = load_manifest_from_path(path).unwrap();
+    assert_eq!(
+        loaded.manifest.provides.providers[0].thinking_levels,
+        Some(vec![])
+    );
+
+    let too_many: Vec<_> = (0..=crate::providers::catalog::MAX_LEVELS)
+        .map(|id| id.to_string())
+        .collect();
+    for levels in [
+        json!(["high", "high"]),
+        json!(["not valid"]),
+        json!(too_many),
+    ] {
+        manifest["provides"]["providers"][0]["thinking_levels"] = levels;
+        write_manifest(dir.path(), manifest.clone());
+        let err = load_manifest_from_path(path).unwrap_err();
+        assert_eq!(err.data.unwrap()["code"], "invalid_thinking_levels");
+    }
+}
+
+#[test]
+fn another_deepseek_adapter_does_not_activate_the_preset() {
+    let data = tempdir().unwrap();
+    let src = tempdir().unwrap();
+    let mut other = deepseek_manifest();
+    other["id"] = json!("python-deepseek");
+    other["provides"]["providers"][0]["thinking_levels"] = json!(["low"]);
+    let other_dir = src.path().join("python-deepseek");
+    write_manifest(&other_dir, other);
+    let registry = PluginRegistry::new(data.path().to_path_buf());
+    let snap = RuntimeSnapshot::default();
+    registry
+        .dispatch_rpc("plugin.install", json!({"path": other_dir}), &snap)
+        .unwrap();
+    assert!(registry.enabled_provider_plugins().is_empty());
+
+    write_manifest(&src.path().join("deepseek"), deepseek_manifest());
+    let _ = registry.ensure_preset_plugins(Some(src.path()));
+    let enabled = registry.enabled_provider_plugins();
+    assert_eq!(enabled.len(), 1);
+    assert_eq!(
+        json!(enabled[0].thinking_levels),
+        json!(pa_deepseek_projection::EFFORTS)
+    );
+    registry
+        .dispatch_rpc("plugin.disable", json!({"id":"deepseek"}), &snap)
+        .unwrap();
+    assert!(registry.enabled_provider_plugins().is_empty());
+    registry
+        .dispatch_rpc("plugin.enable", json!({"id":"deepseek"}), &snap)
+        .unwrap();
+    assert_eq!(registry.enabled_provider_plugins(), enabled);
+}
+
+#[test]
+fn bundled_browser_is_opt_in_and_remains_enabled_after_relocation() {
+    let data = tempdir().unwrap();
+    let reg = PluginRegistry::new(data.path().to_path_buf());
+    let snap = RuntimeSnapshot::default();
+    let manifest: Value =
+        serde_json::from_str(include_str!("../../plugins/browser/plugin.json")).unwrap();
+    let first = tempdir().unwrap();
+    write_manifest(&first.path().join("browser"), manifest.clone());
+    assert_eq!(
+        reg.ensure_preset_plugins(Some(first.path())),
+        vec!["preset_missing:ssh"]
+    );
+    assert!(!reg.browser_enabled());
+    assert!(reg.enabled_adaptor_tools().is_empty());
+    reg.dispatch_rpc("plugin.enable", json!({"id":"browser"}), &snap)
+        .unwrap();
+    assert!(reg.browser_enabled());
+    assert_eq!(
+        reg.enabled_adaptor_tools()[0].wire_name,
+        "plugin_browser__browser"
+    );
+    let relocated = tempdir().unwrap();
+    write_manifest(&relocated.path().join("browser"), manifest);
+    reg.ensure_preset_plugins(Some(relocated.path()));
+    assert!(reg.browser_enabled());
+    reg.dispatch_rpc("plugin.disable", json!({"id":"browser"}), &snap)
+        .unwrap();
+    assert!(!reg.browser_enabled());
+}
+
 #[test]
 fn preset_deepseek_auto_seeds_and_relocates_when_bundled() {
     let data = tempdir().unwrap();
     let bundled_v1 = tempdir().unwrap();
     let bundled_v2 = tempdir().unwrap();
-    for (root, version) in [(bundled_v1.path(), "0.2.5"), (bundled_v2.path(), "0.2.6")] {
-        write_manifest(
-            &root.join("deepseek"),
-            json!({
-                "id": "deepseek",
-                "name": "deepseek",
-                "title": "DeepSeek 预置插件",
-                "version": version,
-                "kind": "provider",
-                "lifecycle": "oneshot",
-                "command": "pa-provider-deepseek",
-                "args": [],
-                "env_allowlist": [],
-                "capabilities": ["provider.chat", "web.search"],
-                "provides": {
-                    "providers": [{
-                        "id": "deepseek",
-                        "protocol": "deep_seek",
-                        "default_base_url": "https://api.deepseek.com",
-                        "supports_web_search": true
-                    }]
-                }
-            }),
-        );
-    }
+    let mut manifest = deepseek_manifest();
+    manifest["version"] = json!("0.2.6");
+    write_manifest(&bundled_v2.path().join("deepseek"), manifest.clone());
+    manifest["version"] = json!("0.2.5");
+    let declaration = manifest["provides"]["providers"][0]
+        .as_object_mut()
+        .unwrap();
+    declaration.remove("thinking_levels");
+    declaration.remove("supports_image_input");
+    declaration.remove("supports_web_extract");
+    write_manifest(&bundled_v1.path().join("deepseek"), manifest);
 
     let reg = PluginRegistry::new(data.path().to_path_buf());
     let snap = RuntimeSnapshot::default();
@@ -1113,6 +1196,11 @@ fn preset_deepseek_auto_seeds_and_relocates_when_bundled() {
         reg.enabled_provider_plugin_ids()
             .contains(&"deepseek".to_string())
     );
+    let old = reg.enabled_provider_plugins();
+    assert_eq!(old[0].thinking_levels, None);
+    assert_eq!(old[0].supports_image_input, None);
+    assert!(old[0].supports_web_search);
+    assert!(!old[0].supports_web_extract);
 
     // Upgrade bundled directory -> version and source_path refresh while preserving preset origin.
     let _ = reg.ensure_preset_plugins(Some(bundled_v2.path()));
@@ -1126,6 +1214,18 @@ fn preset_deepseek_auto_seeds_and_relocates_when_bundled() {
     assert_eq!(row["origin"], "preset");
     assert_eq!(row["version"], "0.2.6");
     assert_eq!(row["enabled"], true);
+    assert_eq!(
+        row["provides"]["providers"],
+        json!(reg.enabled_provider_plugins())
+    );
+    let declaration = &row["provides"]["providers"][0];
+    assert_eq!(
+        declaration["thinking_levels"],
+        json!(["none", "low", "high", "max"])
+    );
+    assert_eq!(declaration["supports_image_input"], false);
+    assert_eq!(declaration["supports_web_search"], true);
+    assert_eq!(declaration["supports_web_extract"], true);
 
     // Respect user uninstall across subsequent restarts.
     reg.dispatch_rpc(

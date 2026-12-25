@@ -5,7 +5,7 @@ use crate::providers::chat::{self, ProviderConfig};
 use crate::wire::{CONFLICT, RpcError};
 pub(crate) use checkpoint::{
     CHECKPOINT_FIELD, CHECKPOINT_HINT_FIELD, CHECKPOINT_KIND, ContextCheckpoint,
-    context_checkpoint, is_main_projection, live_checkpoint,
+    checkpoint_config_matches, context_checkpoint, is_main_projection, live_checkpoint,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -1297,29 +1297,32 @@ fn project_snapshot_inner(
     let mut messages = vec![frozen_system_message(&system, p, &config)];
     let mut frozen_history = Vec::new();
     let mut remaining = history.iter();
-    if let Some(base) = checkpoint {
-        // The board may have been disabled or edited since this request.
-        // Reproduce the decision from the receipt and the text from the plan.
-        let hint = if p[CHECKPOINT_HINT_FIELD] == true {
-            base.pending_blackboard_hint(read, &history[..before_snapshot])?
-        } else {
-            None
-        };
-        messages.push(crate::compaction::l2_summary_message_with_hint(
-            &base.summary,
-            hint.as_deref(),
-            &config,
-        ));
-        if version == 4 {
-            frozen_history.push(
-                history
-                    .iter()
-                    .find(|e| e.event_id == base.snapshot_id)
-                    .ok_or_else(|| problem("missing context checkpoint source"))?,
-            );
+    for id in &ids {
+        if let Some(base) = checkpoint
+            && let Some((_, summary)) = base.summaries.get(id)
+        {
+            // The board may have been disabled or edited since this request.
+            // Reproduce the decision from the receipt and the text from the plan.
+            let hint = if *id == base.snapshot_id && p[CHECKPOINT_HINT_FIELD] == true {
+                base.pending_blackboard_hint(read, &history[..before_snapshot])?
+            } else {
+                None
+            };
+            messages.push(crate::compaction::l2_summary_message_with_hint(
+                summary,
+                hint.as_deref(),
+                &config,
+            ));
+            if version == 4 {
+                frozen_history.push(
+                    history
+                        .iter()
+                        .find(|e| e.event_id == *id)
+                        .ok_or_else(|| problem("missing context checkpoint source"))?,
+                );
+            }
+            continue;
         }
-    }
-    for id in ids.iter().skip(usize::from(checkpoint.is_some())) {
         let matches = |e: &&JournalEvent| {
             e.event_id == *id
                 && if is_gated_periodic_notice(e) {
@@ -1359,11 +1362,14 @@ fn project_snapshot_inner(
     {
         crate::providers::continuation::strip_carriers(&mut messages, &config);
     }
-    if checkpoint.is_some() && crate::compaction::has_provider_continuation(&messages) {
-        return Err(problem(
-            "context checkpoint cannot replace opaque model history",
-        ));
+    if checkpoint.is_some()
+        && messages
+            .iter()
+            .any(|m| m.get(crate::images::MESSAGE_FIELD).is_some())
+    {
+        return Err(problem("context checkpoint cannot replace image history"));
     }
+    let mut checkpoint_history = checkpoint.map_or(0, |c| c.projected_len);
     if let Some(value) = p.get("auxiliary_messages_asset") {
         let reference: AssetRef = parse(value.clone())?;
         let auxiliary: Vec<Value> = serde_json::from_slice(&verified_asset(read, &reference)?)
@@ -1432,6 +1438,7 @@ fn project_snapshot_inner(
                 &config,
                 (source.as_deref(), checkpoint),
             )?;
+            checkpoint_history = ids.len() - l2.covered.messages.len() + 1;
         }
         Some(plan)
     } else {
@@ -1452,6 +1459,11 @@ fn project_snapshot_inner(
             crate::providers::responses::ProjectionOptions {
                 parallel_tool_calls,
                 preserve_duplicate_ids,
+                checkpoint_history: if crate::providers::continuation::enabled(&config) {
+                    checkpoint_history
+                } else {
+                    0
+                },
             },
         )
     };
@@ -1642,21 +1654,23 @@ fn apply_l2_context(
     config: &ProviderConfig,
     (source, checkpoint): (Option<&[L2SummarySource]>, Option<&ContextCheckpoint>),
 ) -> Result<(), RpcError> {
-    if crate::compaction::has_provider_continuation(messages) {
-        return Err(problem(
-            "frozen L2 cannot rewrite continuation or image input",
-        ));
-    }
     let covered = &l2.covered;
     let count = covered.messages.len();
     let start = l2.insertion_index as usize;
-    if start != 0 && source.is_some_and(|chain| chain.len() > 1) {
-        return Err(problem("L2 extension is not a history prefix"));
-    }
     let end = start
         .checked_add(count)
         .filter(|end| *end <= ids.len())
         .ok_or_else(|| problem("L2 coverage is outside the frozen view"))?;
+    if !crate::compaction::l2_interval_allowed(messages, start, end)
+        || (crate::compaction::has_provider_continuation(messages)
+            && (source.is_none()
+                || frozen
+                    .get(end - 1)
+                    .is_none_or(|e| e.kind != "model.response")
+                || frozen.get(end).is_none_or(|e| e.kind != "user.message")))
+    {
+        return Err(problem("invalid checkpoint boundary for protected history"));
+    }
     // Use the larger frozen L1 window and the L2 claim. A v2 plan cannot shrink
     // the recent protection by declaring a smaller keep_recent_messages.
     end.checked_add(l2.keep_recent_messages.max(l2.l1_keep_recent_messages) as usize)
@@ -1670,13 +1684,14 @@ fn apply_l2_context(
             return Err(problem("L2 coverage interval mismatch"));
         }
         let event = frozen[start + offset];
-        let (seq, kind) = if let Some(base) = checkpoint.filter(|b| b.snapshot_id == id) {
-            (base.last_seq.as_str(), CHECKPOINT_KIND)
-        } else if is_history(event) {
-            (event.seq.as_str(), event.kind.as_str())
-        } else {
-            return Err(problem("L2 coverage references missing history"));
-        };
+        let (seq, kind) =
+            if let Some((cutoff, _)) = checkpoint.and_then(|base| base.summaries.get(&id)) {
+                (cutoff.as_str(), CHECKPOINT_KIND)
+            } else if is_history(event) {
+                (event.seq.as_str(), event.kind.as_str())
+            } else {
+                return Err(problem("L2 coverage references missing history"));
+            };
         if seq != expected.seq {
             return Err(problem("L2 coverage sequence mismatch"));
         }

@@ -21,6 +21,7 @@ pub(super) struct MainPrefix {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct MainViewFlags {
+    checkpoint_history: usize,
     pre_stripped_continuation: bool,
     checkpoint_blackboard_hint: bool,
 }
@@ -67,17 +68,22 @@ impl PrefixLayout {
             }
             let frozen_names = names(frozen);
             let mut current_names = names(&current);
-            // A pre-release anchor can omit the additive host clock, including
-            // its help enum entry. Other visibility changes still go through the
-            // normal prefix validator: never restore revoked authority.
+            // Keep additive defaults (including their help entries) out of
+            // an existing protected prefix. A newly configured provider or a
+            // revoked tool still changes visibility and must be revalidated.
             let clock = crate::tools::SYSTEM_TIME_TOOL;
             let defer_clock = !frozen_names.contains(clock) && current_names.remove(clock);
             let auto_continue = auto_continue_tools::WIRE_NAME;
             let defer_auto =
                 !frozen_names.contains(auto_continue) && current_names.remove(auto_continue);
-            if frozen.len() + usize::from(defer_clock) + usize::from(defer_auto) == current.len()
-                && frozen_names == current_names
-            {
+            let defer_extract = frozen_names.contains("web_search")
+                && !frozen_names.contains("web_extract")
+                && current_names.remove("web_extract");
+            let additions = [defer_clock, defer_auto, defer_extract]
+                .into_iter()
+                .filter(|deferred| *deferred)
+                .count();
+            if frozen.len() + additions == current.len() && frozen_names == current_names {
                 return frozen.clone();
             }
         }
@@ -141,6 +147,8 @@ pub(super) struct PendingCompaction {
     pub(super) summary: Option<Vec<u8>>,
     /// Asset-only application audit appended only after the v4 main snapshot exists.
     pub(super) summary_audit: Option<Value>,
+    continue_manual: bool,
+    manual_l1_reuse: bool,
     pub(super) prefix: MainPrefix,
 }
 
@@ -192,6 +200,8 @@ enum L1PinScope {
     Pv3Only,
     ActivePrefix { allow_l2_pins: bool },
     Pv4All,
+    Manual,
+    ManualTail,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,7 +265,7 @@ impl RuntimeService {
             registry.extend(super::skills::definitions());
         }
         if super::search_tools::available(self) {
-            registry.extend(super::search_tools::definitions());
+            registry.extend(super::search_tools::definitions(self));
         }
         registry
     }
@@ -335,7 +345,7 @@ impl RuntimeService {
             // Help's schema enum gets a copy that names the leader-visible set.
             super::plan_tools::extend_help_schema(&mut registry);
             if super::search_tools::available(self) {
-                super::extend_help_names(&mut registry, &["web.search"]);
+                super::extend_help_names(&mut registry, super::search_tools::names(self));
             }
             super::questions::extend_help_schema(&mut registry);
             // Periodic progress help retired alongside tool registration.
@@ -620,6 +630,7 @@ impl RuntimeService {
                         .map_err(|_| problem("invalid checkpoint sequence"))?
                         .unwrap_or(0);
                     if let (Some(base), Some((_, config))) = (base, &checkpoint_config) {
+                        flags.checkpoint_history = base.projected_len;
                         let mut hint = if standalone {
                             None
                         } else {
@@ -629,12 +640,26 @@ impl RuntimeService {
                             hint = None;
                         }
                         flags.checkpoint_blackboard_hint = hint.is_some();
-                        ids.push(base.snapshot_id);
-                        messages.push(crate::compaction::l2_summary_message_with_hint(
-                            &base.summary,
-                            hint.as_deref(),
-                            config,
-                        ));
+                        let mut retained = history.iter();
+                        for id in &base.prefix {
+                            ids.push(*id);
+                            messages.push(if let Some((_, text)) = base.summaries.get(id) {
+                                crate::compaction::l2_summary_message_with_hint(
+                                    text,
+                                    if *id == base.snapshot_id {
+                                        hint.as_deref()
+                                    } else {
+                                        None
+                                    },
+                                    config,
+                                )
+                            } else {
+                                let event = retained
+                                    .find(|e| e.event_id == *id)
+                                    .ok_or_else(|| problem("missing retained history"))?;
+                                message_from(s, event)?
+                            });
+                        }
                     }
                     for event in history.iter().filter(|e| {
                         (cutoff == 0 || e.seq.parse::<u64>().is_ok_and(|n| n > cutoff))
@@ -665,7 +690,11 @@ impl RuntimeService {
             };
             let (mut ids, mut messages, mut flags) = collect(checkpoint.as_ref())?;
             flags.pre_stripped_continuation = strip_for_non_continuation(&mut messages);
-            if checkpoint.is_some() && crate::compaction::has_provider_continuation(&messages) {
+            if checkpoint.is_some()
+                && messages
+                    .iter()
+                    .any(|m| m.get(crate::images::MESSAGE_FIELD).is_some())
+            {
                 (ids, messages, flags) = collect(None)?;
                 flags.pre_stripped_continuation = strip_for_non_continuation(&mut messages);
             }
@@ -675,24 +704,40 @@ impl RuntimeService {
         .await
     }
 
-    fn build_body(
-        step: &Step,
-        messages: &[Value],
-        tools: &[Value],
-    ) -> Result<(Value, Vec<u8>, usize), RpcError> {
-        let (body, bytes, estimate, _) =
-            Self::build_body_with_config(&step.model.config, messages, tools)?;
-        Ok((body, bytes, estimate))
-    }
-
     pub(super) fn build_body_with_config(
         config: &ProviderConfig,
         messages: &[Value],
         tools: &[Value],
     ) -> Result<(Value, Vec<u8>, usize, bool), RpcError> {
-        let (body, continuation_reset) = match chat::build_request(config, messages, tools) {
-            Ok(body) => (body, false),
-            Err(error) if crate::providers::continuation::is_resettable_error(&error) => {
+        Self::build_projected_body(config, messages, tools, 0)
+    }
+
+    fn build_projected_body(
+        config: &ProviderConfig,
+        messages: &[Value],
+        tools: &[Value],
+        checkpoint_history: usize,
+    ) -> Result<(Value, Vec<u8>, usize, bool), RpcError> {
+        let rebased = checkpoint_history > 0 && crate::providers::continuation::enabled(config);
+        let built = if rebased {
+            chat::build_request_for_snapshot(
+                config,
+                messages,
+                tools,
+                true,
+                crate::providers::responses::ProjectionOptions {
+                    checkpoint_history,
+                    ..Default::default()
+                },
+            )
+        } else {
+            chat::build_request(config, messages, tools)
+        };
+        let (body, continuation_reset) = match built {
+            Ok(body) => (body, rebased),
+            Err(error)
+                if !rebased && crate::providers::continuation::is_resettable_error(&error) =>
+            {
                 let body = chat::build_request_with_fallback(config, messages, tools, true)
                     .map_err(|fallback_error| {
                         let provider_code = fallback_error.code();
@@ -789,6 +834,7 @@ impl RuntimeService {
         messages: &mut Vec<Value>,
         tools: &[Value],
         auxiliary: &[Value],
+        checkpoint_history: usize,
     ) -> Result<(usize, usize), RpcError> {
         // These request-only messages count towards the gate. Restore the history
         // before propagating an encoding error or planning a compression range.
@@ -796,8 +842,8 @@ impl RuntimeService {
         messages.extend_from_slice(auxiliary);
         let hydrated = self.hydrate_tool_images(&step.model.config, messages).await;
         let measured = hydrated.and_then(|hydrated| {
-            Self::build_body(step, &hydrated, tools)
-                .map(|(_, bytes, estimate)| (bytes.len(), estimate))
+            Self::build_projected_body(&step.model.config, &hydrated, tools, checkpoint_history)
+                .map(|(_, bytes, estimate, _)| (bytes.len(), estimate))
         });
         messages.truncate(history_len);
         measured
@@ -819,17 +865,12 @@ impl RuntimeService {
     }
 
     fn checkpoint_id_for_view(ids: &[Uuid], history: &[JournalEvent]) -> Option<Uuid> {
-        let id = *ids.first()?;
+        let selected: std::collections::HashSet<_> = ids.iter().copied().collect();
         history
             .iter()
-            .find(|e| e.event_id == id)
-            .filter(|e| {
-                matches!(
-                    e.kind.as_str(),
-                    "request.snapshot" | crate::projection::CHECKPOINT_KIND
-                )
-            })
-            .map(|_| id)
+            .rev()
+            .find(|e| crate::projection::is_main_projection(e) && selected.contains(&e.event_id))
+            .map(|e| e.event_id)
     }
 
     fn snapshot_checkpoint_id(snapshot: &JournalEvent) -> Option<Uuid> {
@@ -840,19 +881,26 @@ impl RuntimeService {
             .and_then(|raw| Uuid::parse_str(raw).ok())
     }
 
+    fn matches_calibration_model(step: &Step) -> impl Fn(&Value) -> bool {
+        let selection = json!(step.model.selection);
+        let profile = json!(step.model.config.profile);
+        let model = json!(step.model.config.model);
+        move |snapshot| usage::calibration_model(snapshot) == (&selection, &profile, &model)
+    }
+
     fn last_main_snapshot_pv(
         history: &[JournalEvent],
         step: &Step,
         checkpoint_id: Option<Uuid>,
     ) -> Option<u64> {
-        let selection = json!(step.model.selection);
+        let matches_model = Self::matches_calibration_model(step);
         history
             .iter()
             .rev()
             .find(|e| {
                 e.kind == "request.snapshot"
                     && e.payload["purpose"] == "main"
-                    && e.payload["selection"] == selection
+                    && matches_model(&e.payload)
                     && Self::snapshot_checkpoint_id(e) == checkpoint_id
             })
             .map(|snap| snap.payload["projection_version"].as_u64().unwrap_or(2))
@@ -860,19 +908,19 @@ impl RuntimeService {
 
     /// Pure synchronous lookup of the newest matching main-model protocol anchor.
     ///
-    /// Anchors are scoped by `(selection, checkpoint_id, projection_version)` so a
+    /// Anchors are scoped by model, protocol, checkpoint and projection version so a
     /// compacted `pv=3`/`pv=4` response (whose stripped tool outputs have a very
     /// different tokenization density) cannot poison calibration of raw `pv=2`
     /// requests and cause compaction ping-pong. When no anchor exists yet for
     /// `target_projection_version`, falls back to the newest anchor with the same
-    /// `selection` and `checkpoint_id`.
+    /// model, protocol and checkpoint.
     fn scan_protocol_anchor(
         history: &[JournalEvent],
         step: &Step,
         target_projection_version: Option<u64>,
         checkpoint_id: Option<Uuid>,
     ) -> Option<crate::compaction::ProtocolTokenAnchor> {
-        let selection = json!(step.model.selection);
+        let matches_model = Self::matches_calibration_model(step);
         let mut fallback: Option<crate::compaction::ProtocolTokenAnchor> = None;
         for event in history.iter().rev() {
             if event.kind != "model.response" || event.payload["purpose"] != "main" {
@@ -900,7 +948,7 @@ impl RuntimeService {
             else {
                 continue;
             };
-            if snapshot.payload["selection"] != selection
+            if !matches_model(&snapshot.payload)
                 || Self::snapshot_checkpoint_id(snapshot) != checkpoint_id
                 || snapshot.payload["context_estimator"].as_str()
                     != Some(crate::compaction::ESTIMATOR)
@@ -956,16 +1004,25 @@ impl RuntimeService {
         }
     }
 
-    async fn record_gate_failure(
-        &self,
-        session: Uuid,
-        _step: &Step,
-        failure: GateFailure,
-    ) -> Result<(), RpcError> {
-        self.flag(session, ControlFlag::BudgetExhausted).await?;
-        Err(problem(
-            "context budget exceeded; M1 never truncates or invents summaries",
-        ).with_data(json!({"reason":match failure { GateFailure::Budget => "context_input_budget_exceeded", GateFailure::Window => "context_window_exceeded" }})))
+    fn context_gate_error(failure: GateFailure, reason: &str, detail: &Value) -> RpcError {
+        let result_reason = match (failure, reason) {
+            (GateFailure::Budget, _) => "context_input_budget_exceeded",
+            (GateFailure::Window, "l2_summary_insufficient") => "l2_summary_insufficient",
+            (GateFailure::Window, _) => "context_window_exceeded",
+        };
+        let wire_overflow = detail["before_body_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > crate::compaction::MAX_MAIN_REQUEST_WIRE_BYTES);
+        // The rejected main request has no snapshot. Keep its calibrated
+        // estimate separate from usage of the last request actually sent.
+        problem("context blocked before sending the main request; history is unchanged").with_data(
+            json!({
+                "reason": result_reason,
+                "context_block_reason": if wire_overflow { "request_wire_limit" } else { reason },
+                "context_input_tokens": detail["pressure_input_tokens"],
+                "context_input_limit_tokens": detail["input_limit_tokens"],
+            }),
+        )
     }
 
     async fn block_context(
@@ -997,14 +1054,7 @@ impl RuntimeService {
             }),
         )
         .await?;
-        let result_reason = match (failure, reason) {
-            (GateFailure::Budget, _) => "context_input_budget_exceeded",
-            (GateFailure::Window, "l2_summary_insufficient") => "l2_summary_insufficient",
-            (GateFailure::Window, _) => "context_window_exceeded",
-        };
-        Err(problem(
-            "context blocked; no legal L1/L2 transform fits the context budget; session history is unchanged",
-        ).with_data(json!({"reason":result_reason})))
+        Err(Self::context_gate_error(failure, reason, &detail))
     }
 
     async fn manual_compact_failed(
@@ -1107,7 +1157,7 @@ impl RuntimeService {
         self.bind_session_model(session).await?;
         let step = self.begin_step(session, run).await?;
         let mut manual = false;
-        if let Some(plan) = self
+        while let Some(plan) = self
             .prepare_main_request_plan(session, run, &step, &[], &mut manual, None)
             .await?
         {
@@ -1122,21 +1172,28 @@ impl RuntimeService {
                 Some(&plan),
             )
             .await?;
+            if !plan.continue_manual {
+                break;
+            }
         }
         Ok(())
+    }
+
+    fn summary_budget_refused(error: &RpcError) -> bool {
+        error
+            .data
+            .as_ref()
+            .is_some_and(|data| data["kind"] == "budget")
     }
 
     pub(super) async fn run_manual_compaction(self: &Arc<Self>, session: Uuid, run: Uuid) {
         if let Ok(state) = self.state_window(session).await {
             self.emit("session.state", state);
         }
-        if let Err(error) = self.compact_history(session, run).await {
-            let reason = if self
-                .lock()
-                .sessions
-                .get(&session)
-                .is_some_and(|s| s.controls.budget_exhausted)
-            {
+        let result = self.compact_history(session, run).await;
+        let budget_refused = result.as_ref().is_err_and(Self::summary_budget_refused);
+        if let Err(error) = result {
+            let reason = if budget_refused {
                 "budget_exhausted"
             } else if self.token(session, run).is_ok_and(|t| t.is_cancelled()) {
                 "cancelled"
@@ -1147,23 +1204,28 @@ impl RuntimeService {
                 .manual_compact_failed(session, reason, json!({"code":error.code}))
                 .await;
         }
-        let wake = {
+        let pending = {
             let mut coordinator = self.lock();
             let s = coordinator
                 .sessions
                 .get_mut(&session)
                 .expect("owned session");
             s.owner = None;
-            matches!(
-                std::mem::take(&mut s.manual_compact),
-                ManualCompact::Standalone { wake: true }
-            )
+            std::mem::take(&mut s.manual_compact)
         };
         self.changed.notify_waiters();
         if let Ok(state) = self.state_window(session).await {
             self.emit("session.state", state);
         }
-        if wake {
+        if let ManualCompact::Standalone {
+            wake: true,
+            retry_input,
+        } = pending
+            && !budget_refused
+        {
+            if let Some(id) = retry_input {
+                let _ = self.wake_context_blocked_by_input(session, id).await;
+            }
             self.kick(session);
         }
     }
@@ -1208,7 +1270,7 @@ impl RuntimeService {
             })
         };
         *manual_consumed = manual;
-        let Some((ids, context, history, _)) = main_view else {
+        let Some((ids, context, history, flags)) = main_view else {
             if manual {
                 self.manual_compact_failed(session, "compaction_disabled", json!({}))
                     .await?;
@@ -1227,14 +1289,8 @@ impl RuntimeService {
             }
             return Ok(None);
         }
-        // An idle Anthropic thinking conversation can end with an assistant
-        // message. Check the protected history before measuring a main body
-        // that would require a new user boundary.
-        if standalone && crate::compaction::has_provider_continuation(&context) {
-            self.manual_compact_failed(session, "provider_continuation_protected", json!({}))
-                .await?;
-            return Ok(None);
-        }
+        let boundary = Self::checkpoint_boundary(standalone, &step.model.config, &context);
+        let auxiliary = boundary.as_deref().unwrap_or(auxiliary);
         let prefix = self
             .main_prefix_from_history(session, step, &history)
             .await?;
@@ -1243,7 +1299,13 @@ impl RuntimeService {
         view.extend(context);
         let checkpoint_id = Self::checkpoint_id_for_view(&ids, &history);
         let (body_bytes, estimate) = self
-            .measure_main_body(step, &mut view, &prefix.tools, auxiliary)
+            .measure_main_body(
+                step,
+                &mut view,
+                &prefix.tools,
+                auxiliary,
+                flags.checkpoint_history,
+            )
             .await?;
         let raw_anchor = Self::scan_protocol_anchor(&history, step, Some(2), checkpoint_id);
         let body_input_tokens = Self::body_input_tokens(&step.model.config, estimate);
@@ -1259,8 +1321,18 @@ impl RuntimeService {
             && effective_soft_limit > 0
             && calibrated_input >= effective_soft_limit.saturating_mul(95) / 100;
         let stay_l2 = prev_main_pv == Some(4) && stay_compacted;
-        if raw_fits && !manual && !under_pressure && !stay_compacted && !overflow_recovery {
-            return Ok(None);
+        // Below the automatic threshold only keep the manual checkpoint's
+        // existing replacements. Never promote newer results into L1 here.
+        let reuse_only =
+            raw_fits && !manual && !under_pressure && !stay_compacted && !overflow_recovery;
+        if reuse_only {
+            let manual_l1 = checkpoint_id
+                .and_then(|id| history.iter().rev().find(|e| e.event_id == id))
+                .filter(|e| e.payload["manual_compact"] == true)
+                .and_then(|e| e.payload["context_plan_summary"]["l1"]["transforms"].as_u64());
+            if !settings.l1_enabled || manual_l1.unwrap_or(0) == 0 {
+                return Ok(None);
+            }
         }
         let failure = gate.unwrap_or(GateFailure::Budget);
         let base_detail = json!({
@@ -1271,6 +1343,7 @@ impl RuntimeService {
             "pressure_threshold_tokens": threshold,
             "input_estimate_tokens": body_input_tokens.saturating_add(256),
             "input_budget_tokens": budget.input_budget_tokens(),
+            "input_limit_tokens": budget.main_strict_limit(),
             "effective_window_tokens": budget.effective_window(),
             "output_reserve_tokens": budget.output_reserve,
             "model_input_window_tokens": step.model.capabilities.context_window,
@@ -1306,24 +1379,8 @@ impl RuntimeService {
             settings.l1_keep_recent_messages,
             budget.recent_keep_budget(),
         );
-        if ((raw_fits || standalone) && manual) || !settings.l1_enabled {
-            // Manual compaction with a fitting raw request (or L1 disabled)
-            // skips L1 and asks L2 to summarize the oldest legal prefix. If L2
-            // cannot be produced, the untouched raw request is the fallback.
-            let (sources, _, _, _) = self
-                .l1_plan(
-                    session,
-                    step,
-                    &ids,
-                    &history,
-                    &view,
-                    settings,
-                    keep_recent_messages,
-                    false,
-                    None,
-                    None,
-                )
-                .await?;
+        if !settings.l1_enabled {
+            let (sources, _) = self.build_l1_inputs(session, &ids, &history).await?;
             let l1 = L1Parts {
                 applied: 0,
                 replaced_bytes: 0,
@@ -1347,6 +1404,7 @@ impl RuntimeService {
                     auxiliary,
                     body_bytes,
                     estimate,
+                    &base_detail,
                     failure,
                     manual,
                     non_blocking,
@@ -1371,7 +1429,7 @@ impl RuntimeService {
         // outputs as long as the reused request stays admissible and below soft
         // pressure. This keeps the prompt prefix byte-identical for KV caching
         // instead of busting cache on every step as new tool results age out.
-        if prev_main_pv == Some(3)
+        if (reuse_only || prev_main_pv == Some(3))
             && !manual
             && !overflow_recovery
             && let Some((ref sources, ref verified)) = cached_l1_inputs
@@ -1385,13 +1443,24 @@ impl RuntimeService {
                     verified,
                     settings,
                     keep_recent_messages,
+                    if reuse_only {
+                        L1PinScope::ManualTail
+                    } else {
+                        L1PinScope::Pv3Only
+                    },
                 )
                 .await?
         {
             let mut sticky_view = view.clone();
             if sticky_draft.apply(&mut sticky_view, &ids).is_ok()
                 && let Ok((after_bytes, after_estimate)) = self
-                    .measure_main_body(step, &mut sticky_view, &prefix.tools, auxiliary)
+                    .measure_main_body(
+                        step,
+                        &mut sticky_view,
+                        &prefix.tools,
+                        auxiliary,
+                        flags.checkpoint_history,
+                    )
                     .await
             {
                 let after_input_tokens =
@@ -1403,7 +1472,7 @@ impl RuntimeService {
                     && after_input_tokens <= budget.main_strict_limit()
                     && !Self::compaction_pressure(step, after_input_tokens, l1_anchor).0;
                 if sticky_ok
-                    && let Ok(pending) = Self::finalize_l1_only_plan(
+                    && let Ok(mut pending) = Self::finalize_l1_only_plan(
                         sticky_draft,
                         budget,
                         body_bytes,
@@ -1413,9 +1482,13 @@ impl RuntimeService {
                         prefix.clone(),
                     )
                 {
+                    pending.manual_l1_reuse = reuse_only;
                     return Ok(Some(pending));
                 }
             }
+        }
+        if reuse_only {
+            return Ok(None);
         }
         // Sticky L1+L2 fast path: when the previous main step was `pv=4` (L2),
         // keep ALL previously active L1 transforms (both L2-covered and
@@ -1461,6 +1534,7 @@ impl RuntimeService {
                         auxiliary,
                         body_bytes,
                         estimate,
+                        &base_detail,
                         failure,
                         false,
                         true,
@@ -1504,6 +1578,7 @@ impl RuntimeService {
                     settings,
                     keep_recent_messages,
                     use_l1_pins,
+                    manual,
                     settings.l2_enabled.then(|| budget.summary_input_budget()),
                     cached_l1_inputs.take(),
                 )
@@ -1513,7 +1588,7 @@ impl RuntimeService {
             // cannot admit the gate (e.g. JSON double-escaping or parallel
             // multi-tool groups), retry once with pure unpinned top-K before
             // pausing with `context_blocked`.
-            let can_retry_unpinned = use_l1_pins && pinned_evicted;
+            let can_retry_unpinned = use_l1_pins && pinned_evicted && !(manual && non_blocking);
             let saved_for_unpinned = if can_retry_unpinned {
                 Some((pass_history.clone(), pass_view.clone()))
             } else {
@@ -1541,7 +1616,13 @@ impl RuntimeService {
             }
             if l1_apply_ok {
                 let measured = match self
-                    .measure_main_body(step, &mut transformed, &prefix.tools, auxiliary)
+                    .measure_main_body(
+                        step,
+                        &mut transformed,
+                        &prefix.tools,
+                        auxiliary,
+                        flags.checkpoint_history,
+                    )
                     .await
                 {
                     Ok(value) => Some(value),
@@ -1588,6 +1669,7 @@ impl RuntimeService {
                                     auxiliary,
                                     body_bytes,
                                     estimate,
+                                    &base_detail,
                                     failure,
                                     manual,
                                     non_blocking,
@@ -1626,6 +1708,7 @@ impl RuntimeService {
                                     auxiliary,
                                     body_bytes,
                                     estimate,
+                                    &base_detail,
                                     failure,
                                     manual,
                                     non_blocking,
@@ -1658,16 +1741,9 @@ impl RuntimeService {
                                     Ok(pending) => pass_pending = Some(pending),
                                     Err(_) if pass_non_blocking => {}
                                     Err(error) => {
-                                        return self
-                                            .block_context(
-                                                session,
-                                                failure,
-                                                json!({
-                                                    "before_body_bytes": body_bytes as u64,
-                                                    "l1_error": error.code(),
-                                                }),
-                                            )
-                                            .await;
+                                        let mut detail = base_detail;
+                                        detail["l1_error"] = json!(error.code());
+                                        return self.block_context(session, failure, detail).await;
                                     }
                                 }
                             } else if !pass_non_blocking {
@@ -1969,7 +2045,13 @@ impl RuntimeService {
                             &step.model.config,
                         );
                         let (previous_bytes, previous_estimate) = self
-                            .measure_main_body(step, &mut previous_view, &prefix.tools, auxiliary)
+                            .measure_main_body(
+                                step,
+                                &mut previous_view,
+                                &prefix.tools,
+                                auxiliary,
+                                sources.len() - count + 1,
+                            )
                             .await?;
                         let previous_input =
                             Self::body_input_tokens(&step.model.config, previous_estimate);
@@ -2074,6 +2156,9 @@ impl RuntimeService {
             .await
         {
             Ok(completion) => completion,
+            // A cumulative refusal cancels the owner. Keep the actual reason
+            // before wait_control sees the resulting cancellation.
+            Err(error) if Self::summary_budget_refused(&error) => return Err(error),
             Err(error) => {
                 self.wait_control(session, run, step.id).await?;
                 if error.code == STORAGE_ERROR || self.is_poisoned() {
@@ -2158,6 +2243,7 @@ impl RuntimeService {
         auxiliary: &[Value],
         before_body_bytes: usize,
         before_estimate: usize,
+        raw_detail: &Value,
         failure: GateFailure,
         manual: bool,
         fallback_raw: bool,
@@ -2167,23 +2253,42 @@ impl RuntimeService {
         mut deferred_failure: Option<&mut Option<DeferredL2Failure>>,
     ) -> Result<Option<PendingCompaction>, RpcError> {
         let keep = l1.keep_recent_messages;
+        let standalone = manual && self.is_standalone_compaction(session, run);
+        let max_new_summaries = if standalone {
+            let spent = self.lock().sessions[&session]
+                .owner
+                .as_ref()
+                .map_or(0, |owner| owner.requests);
+            max_new_summaries.min(2u8.saturating_sub(spent.min(2) as u8))
+        } else {
+            max_new_summaries
+        };
         let checkpoint_id = Self::checkpoint_id_for_view(ids, &history);
         let anchor = Self::scan_protocol_anchor(&history, step, Some(4), checkpoint_id);
         let before_input = Self::body_input_tokens(&step.model.config, before_estimate);
         let fail_non_blocking = fallback_raw || defer_block;
         let fail_manual = manual && !defer_block;
-        let base_detail = json!({
-            "before_body_bytes": before_body_bytes as u64,
-            "before_estimate_tokens": before_estimate as u64,
-            "l1": {"applied": l1.applied, "candidates": l1.candidates},
-        });
+        let mut base_detail = raw_detail.clone();
+        base_detail["l1"] = json!({"applied": l1.applied, "candidates": l1.candidates});
         // Retain the canonical input bound separately from the encoded
         // provider body limit, which also counts the envelope and escaping.
         let budget = Self::context_budget(step);
         let max_summary_input = budget.summary_input_budget();
-        let (coverage, new_ends) = match crate::compaction::plan_l2_coverage_after(
-            &l1_view,
-            sources,
+        let mut skip_reason = "l2_no_legal_coverage";
+        let start = if manual && !crate::compaction::has_provider_continuation(&l1_view) {
+            match crate::compaction::manual_l2_start(&l1_view, sources, keep, max_summary_input) {
+                Ok(start) => start,
+                Err(reason) => {
+                    skip_reason = reason;
+                    sources.len()
+                }
+            }
+        } else {
+            0
+        };
+        let (mut coverage, new_ends) = match crate::compaction::plan_l2_coverage_after(
+            &l1_view[start..],
+            &sources[start..],
             keep,
             &l1.skipped,
             max_summary_input,
@@ -2191,22 +2296,10 @@ impl RuntimeService {
         ) {
             Ok(Some(coverage)) => coverage,
             Ok(None) => {
-                // A manual request may quietly fall back to the original input.
-                // Explain the exact protection that prevented the rewrite.
-                let reason = if fail_manual
-                    && fallback_raw
-                    && crate::compaction::has_provider_continuation(&l1_view)
-                {
-                    if l1_view
-                        .iter()
-                        .any(|m| m.get(crate::images::MESSAGE_FIELD).is_some())
-                    {
-                        "root_image_context_protected"
-                    } else {
-                        "provider_continuation_protected"
-                    }
+                let reason = if crate::compaction::has_provider_continuation(&l1_view) {
+                    crate::compaction::protected_l2_skip_reason(&l1_view, sources, keep)
                 } else {
-                    "l2_no_legal_coverage"
+                    skip_reason
                 };
                 return self
                     .l2_failure(
@@ -2234,6 +2327,7 @@ impl RuntimeService {
                     .await;
             }
         };
+        coverage.insertion_index = start as u32;
         let initial = match Self::fit_l2_input(step, &l1_view, sources, &coverage, &new_ends, None)
         {
             Ok(Some(input)) => input,
@@ -2280,8 +2374,8 @@ impl RuntimeService {
                 ))
             })
             .await?;
-        let advanced = self
-            .advance_l2(
+        let advanced = if start == 0 {
+            self.advance_l2(
                 step,
                 prefix,
                 &history,
@@ -2300,7 +2394,10 @@ impl RuntimeService {
                 overflow_recovery,
                 blackboard_hint.as_deref(),
             )
-            .await?;
+            .await?
+        } else {
+            None
+        };
         let L2Input {
             coverage,
             user: summary_user,
@@ -2308,12 +2405,15 @@ impl RuntimeService {
             extension,
         } = advanced.unwrap_or(initial);
         // Wire fitting can shorten the prefix to the previous checkpoint alone.
-        if manual && checkpoint_id.is_some() && coverage.covered.len() == 1 {
+        if manual
+            && coverage.covered.len() == 1
+            && Some(coverage.covered[0].event_id) == checkpoint_id
+        {
             return self
                 .l2_failure(
                     session,
                     failure,
-                    "l2_no_legal_coverage",
+                    "l2_input_limit",
                     base_detail,
                     fail_non_blocking,
                     fail_manual,
@@ -2451,18 +2551,30 @@ impl RuntimeService {
                     }
                 }
             };
+        let summary_event_candidate = candidate_id;
         let mut coverage = coverage;
         // Keep the un-drained L1 view through the retry decision: it is the
         // canonical prefix from which a second, wider coverage is derived.
-        let mut applied_view = crate::compaction::view_with_l2_summary(
-            &l1_view,
-            coverage.len(),
-            &summary,
-            blackboard_hint.as_deref(),
-            &step.model.config,
-        );
+        let apply = |count: usize, text: &str| {
+            let mut view = Vec::with_capacity(l1_view.len() + 1 - count);
+            view.extend_from_slice(&l1_view[..=start]);
+            view.push(crate::compaction::l2_summary_message_with_hint(
+                text,
+                blackboard_hint.as_deref(),
+                &step.model.config,
+            ));
+            view.extend_from_slice(&l1_view[start + 1 + count..]);
+            view
+        };
+        let mut applied_view = apply(coverage.len(), &summary);
         let (mut after_bytes, mut after_estimate) = match self
-            .measure_main_body(step, &mut applied_view, &prefix.tools, auxiliary)
+            .measure_main_body(
+                step,
+                &mut applied_view,
+                &prefix.tools,
+                auxiliary,
+                ids.len() - coverage.len() + 1,
+            )
             .await
         {
             Ok(value) => value,
@@ -2482,10 +2594,8 @@ impl RuntimeService {
                     .await;
             }
         };
-        // C2: one bounded, append-only continuation. The first candidate is
-        // still over the strict gate; use its rendered summary as prior data and
-        // ask for one wider coverage. This cannot loop: only a first candidate
-        // generated in this attempt is eligible, and only one extension is sent.
+        // Automatic continuation still requires a strict gate failure. An
+        // explicit command may spend its second request under soft pressure.
         let mut extension_retry: Option<Value> = None;
         let after_input = Self::body_input_tokens(&step.model.config, after_estimate);
         let needs_strict_retry = Self::gate_failure(step, after_bytes, after_input, anchor)
@@ -2493,14 +2603,15 @@ impl RuntimeService {
             || after_input > budget.main_strict_limit();
         if first_was_new
             && max_new_summaries >= 2
-            && needs_strict_retry
+            && (needs_strict_retry
+                || (manual && Self::compaction_pressure(step, after_input, anchor).0))
             && after_bytes < before_body_bytes
         {
             let prior_count = coverage.len();
             let prior_summary = summary.as_str();
             let extension_plan = crate::compaction::plan_l2_coverage_after(
-                &l1_view,
-                sources,
+                &l1_view[start..],
+                &sources[start..],
                 keep,
                 &l1.skipped,
                 max_summary_input,
@@ -2508,7 +2619,11 @@ impl RuntimeService {
             )
             .ok()
             .flatten();
-            if let Some((extension_coverage, extension_ends)) = extension_plan
+            if let Some((extension_coverage, extension_ends)) =
+                extension_plan.map(|(mut next, ends)| {
+                    next.insertion_index = start as u32;
+                    (next, ends)
+                })
                 && extension_coverage.len() > prior_count
                 && let Ok(Some(next)) = Self::fit_l2_input(
                     step,
@@ -2540,15 +2655,15 @@ impl RuntimeService {
                     .await?
                 {
                     Ok(second) => {
-                        let mut second_view = crate::compaction::view_with_l2_summary(
-                            &l1_view,
-                            next_coverage.len(),
-                            &second.summary,
-                            blackboard_hint.as_deref(),
-                            &step.model.config,
-                        );
+                        let mut second_view = apply(next_coverage.len(), &second.summary);
                         match self
-                            .measure_main_body(step, &mut second_view, &prefix.tools, auxiliary)
+                            .measure_main_body(
+                                step,
+                                &mut second_view,
+                                &prefix.tools,
+                                auxiliary,
+                                ids.len() - next_coverage.len() + 1,
+                            )
                             .await
                         {
                             Ok((second_bytes, second_estimate))
@@ -2603,6 +2718,27 @@ impl RuntimeService {
                 }
             }
         }
+        // A closed but unresolvable group prevents a contiguous extension.
+        // Commit the first interval before starting another on its far side.
+        let end = start + coverage.len();
+        let continue_manual = standalone
+            && first_was_new
+            && max_new_summaries == 2
+            && extension_retry.is_none()
+            && candidate_id == summary_event_candidate
+            && Self::compaction_pressure(
+                step,
+                Self::body_input_tokens(&step.model.config, after_estimate),
+                anchor,
+            )
+            .0
+            && crate::compaction::manual_l2_start(
+                &l1_view[end..],
+                &sources[end..],
+                keep,
+                max_summary_input,
+            )
+            .is_ok_and(|offset| offset > 0);
         // The retry is decided; the original full view is no longer needed.
         drop(l1_view);
         let final_after_input = Self::body_input_tokens(&step.model.config, after_estimate);
@@ -2779,6 +2915,8 @@ impl RuntimeService {
             replacements: l1.replacements.clone(),
             summary: Some(summary_bytes),
             summary_audit: Some(summary_event),
+            continue_manual,
+            manual_l1_reuse: false,
             prefix: prefix.clone(),
         }))
     }
@@ -2793,6 +2931,9 @@ impl RuntimeService {
     ///   expansion/L2 advance remains possible when pressure returns.
     /// * `L1PinScope::Pv4All` matches `pv=4` only and pins ALL L1 transforms
     ///   (both L2-covered and uncovered tail) for cache-stable sticky reuse.
+    /// * `Manual` keeps existing L1 pins from either version before adding
+    ///   new candidates. `ManualTail` restores only the manual checkpoint's
+    ///   replacements outside its summarized range.
     async fn latest_pinned_l1(
         &self,
         history: &[JournalEvent],
@@ -2805,7 +2946,14 @@ impl RuntimeService {
             &step.model.config
         ));
         let Some(latest_compacted) = history.iter().rev().find(|event| {
-            event.kind == "request.snapshot"
+            // The checkpoint itself names its parent. It cannot match the
+            // child snapshot lookup below, even when its tail is still live.
+            if Some(event.event_id) == checkpoint_id {
+                return event.payload["manual_compact"] == true
+                    && !matches!(scope, L1PinScope::Pv3Only | L1PinScope::Pv4All);
+            }
+            scope != L1PinScope::ManualTail
+                && event.kind == "request.snapshot"
                 && event.payload["purpose"] == "main"
                 && event.payload["selection"] == selection
                 && Self::snapshot_checkpoint_id(event) == checkpoint_id
@@ -2816,13 +2964,16 @@ impl RuntimeService {
         let pv = latest_compacted.payload["projection_version"]
             .as_u64()
             .unwrap_or(0);
-        let allow_pv4 = matches!(
-            scope,
-            L1PinScope::Pv4All
-                | L1PinScope::ActivePrefix {
-                    allow_l2_pins: true
-                }
-        );
+        let checkpoint_tail = Some(latest_compacted.event_id) == checkpoint_id;
+        let allow_pv4 = checkpoint_tail
+            || matches!(
+                scope,
+                L1PinScope::Pv4All
+                    | L1PinScope::Manual
+                    | L1PinScope::ActivePrefix {
+                        allow_l2_pins: true
+                    }
+            );
         let allow_pv3 = !matches!(scope, L1PinScope::Pv4All);
         let Some(reference) = (match pv {
             4 if allow_pv4 => {
@@ -2834,7 +2985,11 @@ impl RuntimeService {
                     )
                     .ok()
                     .filter(|cfg| {
-                        json!(crate::compaction::l2_summary_provider_config(cfg)) == summary_config
+                        // live_checkpoint already checked the manual checkpoint
+                        // owning this tail. Other plans require a full match.
+                        checkpoint_tail
+                            || json!(crate::compaction::l2_summary_provider_config(cfg))
+                                == summary_config
                     })
                     .and_then(|_| {
                         serde_json::from_value::<crate::journal::AssetRef>(
@@ -2878,7 +3033,8 @@ impl RuntimeService {
             let Some(l2) = plan.l2 else {
                 return Ok(None);
             };
-            let include_tail = matches!(scope, L1PinScope::Pv4All);
+            let include_tail =
+                !checkpoint_tail && matches!(scope, L1PinScope::Pv4All | L1PinScope::Manual);
             let covered: std::collections::BTreeSet<Uuid> = if include_tail {
                 std::collections::BTreeSet::new()
             } else {
@@ -2890,12 +3046,20 @@ impl RuntimeService {
             };
             let mut pinned = std::collections::BTreeMap::new();
             for transform in plan.l1.transforms {
-                if include_tail || covered.contains(&transform.target_event_id) {
+                let keep = if checkpoint_tail {
+                    !covered.contains(&transform.target_event_id)
+                } else {
+                    include_tail || covered.contains(&transform.target_event_id)
+                };
+                if keep {
                     pinned.insert(
                         transform.target_event_id,
                         transform.replacement_asset.sha256,
                     );
                 }
+            }
+            if checkpoint_tail {
+                return Ok(Some((pinned, None)));
             }
             let prior_summary_bytes = usize::try_from(l2.summary_asset.bytes).unwrap_or(usize::MAX);
             return Ok(Some((pinned, Some(prior_summary_bytes))));
@@ -2980,6 +3144,8 @@ impl RuntimeService {
             replacements,
             summary: None,
             summary_audit: None,
+            continue_manual: false,
+            manual_l1_reuse: false,
             prefix,
         })
     }
@@ -3076,10 +3242,11 @@ impl RuntimeService {
         verified: &std::collections::BTreeSet<Uuid>,
         settings: &crate::compaction::CompactionSettings,
         keep_recent_messages: usize,
+        scope: L1PinScope,
     ) -> Result<Option<crate::compaction::L1Draft>, RpcError> {
         let checkpoint_id = Self::checkpoint_id_for_view(ids, history);
         let Some((pinned, None)) = self
-            .latest_pinned_l1(history, step, checkpoint_id, L1PinScope::Pv3Only)
+            .latest_pinned_l1(history, step, checkpoint_id, scope)
             .await?
         else {
             return Ok(None);
@@ -3147,6 +3314,7 @@ impl RuntimeService {
         settings: &crate::compaction::CompactionSettings,
         keep_recent_messages: usize,
         use_pins: bool,
+        manual: bool,
         l2_pin_budget: Option<usize>,
         precomputed: Option<(
             Vec<crate::compaction::MessageSource>,
@@ -3178,7 +3346,11 @@ impl RuntimeService {
                     history,
                     step,
                     checkpoint_id,
-                    L1PinScope::ActivePrefix { allow_l2_pins },
+                    if manual {
+                        L1PinScope::Manual
+                    } else {
+                        L1PinScope::ActivePrefix { allow_l2_pins }
+                    },
                 )
                 .await?
             {
@@ -3443,6 +3615,20 @@ impl RuntimeService {
         .await
     }
 
+    // An idle Anthropic session may end in an assistant turn. Its unsent
+    // checkpoint projection needs a user boundary to pass the wire validator.
+    // The placeholder never enters history or a subsequent live request.
+    fn checkpoint_boundary(
+        standalone: bool,
+        config: &ProviderConfig,
+        context: &[Value],
+    ) -> Option<Vec<Value>> {
+        (standalone
+            && config.anthropic_thinking.is_some()
+            && context.last().is_some_and(|m| m["role"] == "assistant"))
+        .then(|| vec![json!({"role":"user","content":"[checkpoint]"})])
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn snapshot_with(
         &self,
@@ -3600,12 +3786,22 @@ impl RuntimeService {
                 )],
             )
         };
+        let auxiliary = auxiliary.or_else(|| {
+            Self::checkpoint_boundary(
+                purpose == "main" && self.is_standalone_compaction(session, run),
+                &config,
+                &messages,
+            )
+        });
+        let checkpoint_history = compaction
+            .and_then(|c| c.plan.l2.as_ref())
+            .map_or(flags.checkpoint_history, |_| messages.len() - 1);
         if let Some(extra) = &auxiliary {
             messages.extend(extra.clone());
         }
         let hydrated = self.hydrate_tool_images(&config, &messages).await?;
         let (body, body_bytes, estimate, body_reset) =
-            Self::build_body_with_config(&config, &hydrated, &prefix.tools)?;
+            Self::build_projected_body(&config, &hydrated, &prefix.tools, checkpoint_history)?;
         let continuation_reset = body_reset || flags.pre_stripped_continuation;
         if let Some(pending) = compaction {
             if pending.plan.gate.after_body_bytes != body_bytes.len() as u64
@@ -3631,8 +3827,33 @@ impl RuntimeService {
             Self::body_input_tokens(&config, estimate),
             main_anchor,
         ) {
-            self.record_gate_failure(session, step, failure).await?;
-            unreachable!();
+            let settings = &step.settings.compaction;
+            let reason = if !settings.enabled {
+                "compaction_disabled"
+            } else if messages
+                .iter()
+                .any(|m| m.get(crate::images::MESSAGE_FIELD).is_some())
+            {
+                "root_image_context_protected"
+            } else if !settings.l2_enabled {
+                "l2_disabled"
+            } else {
+                "no_legal_transform"
+            };
+            let (input, _) = crate::compaction::calibrate_input_tokens(
+                Self::body_input_tokens(&config, estimate),
+                main_anchor,
+            );
+            self.flag(session, ControlFlag::BudgetExhausted).await?;
+            return Err(Self::context_gate_error(
+                failure,
+                reason,
+                &json!({
+                    "before_body_bytes": body_bytes.len(),
+                    "pressure_input_tokens": input,
+                    "input_limit_tokens": Self::context_budget(step).main_strict_limit(),
+                }),
+            ));
         }
         let prompt_asset = self.asset(prefix.raw_prompt.into_bytes()).await?;
         let system_asset = self.asset(prefix.system.into_bytes()).await?;
@@ -3733,6 +3954,9 @@ impl RuntimeService {
             payload["context_plan_sha256"] = json!(plan_asset.sha256);
             payload["context_plan_format_version"] = json!(pending.plan.version);
             payload["context_plan_summary"] = crate::compaction::plan_summary(&pending.plan);
+            if pending.manual_l1_reuse {
+                payload["manual_l1_reuse"] = json!(true);
+            }
             if let Some(audit) = &pending.summary_audit {
                 payload["context_summary_candidate_event_id"] = audit["candidate_event_id"].clone();
                 if audit["mode"] == "manual" {
@@ -3839,6 +4063,7 @@ impl RuntimeService {
         // so it may be replayed once per step. This is separate from the
         // transient retry budget but still bounded by `attempts`.
         let mut protocol_retry_used = false;
+        let mut empty_replies = 0;
         for attempt in 0..attempts {
             self.wait_control(session, run, step.id).await?;
             let attempt_id = Uuid::new_v4();
@@ -3963,14 +4188,24 @@ impl RuntimeService {
                         attempt,
                         attempts,
                         &mut protocol_retry_used,
+                        &mut empty_replies,
+                        step.settings.empty_reply_limit,
                     );
                     let partial = match error.partial() {
                         Some(value) => Some(self.asset(encode(value)?).await?),
                         None => None,
                     };
-                    self.append(session,"model.failed",json!({"run_id":run,"step_id":step.id,"purpose":purpose,"attempt_id":attempt_id,
+                    let mut failure = json!({"run_id":run,"step_id":step.id,"purpose":purpose,"attempt_id":attempt_id,
                         "snapshot_event_id":snapshot.0,"kind":error.kind(),"code":error.code(),"http_status":error.http_status(),
-                        "usage":usage,"partial_audit_asset":partial,"retryable":retryable})).await?;
+                        "usage":usage,"partial_audit_asset":partial,"retryable":retryable,
+                        "attempt":attempt,"max_attempts":attempts});
+                    if let Some(counts) = error
+                        .partial()
+                        .and_then(|p| p["metadata"].get("responses_output"))
+                    {
+                        failure["responses_output"] = counts.clone();
+                    }
+                    self.append(session, "model.failed", failure).await?;
                     if !retryable {
                         let mut data = json!({"model_failure_attempt_id": attempt_id});
                         if error.code() == "context_window_exceeded" {
@@ -4199,6 +4434,32 @@ mod tests {
             layout.wire_tools(expanded.clone()),
             wire_definitions_with_version(expanded, layout.title_version),
             "new grants must reach the unchanged prefix validator"
+        );
+    }
+
+    #[test]
+    fn protected_search_prefix_defers_new_extract_without_masking_revocations() {
+        let tool = |name| json!({"type":"function","function":{"name":name,"parameters":{"type":"object","properties":{}}}});
+        let search = tool("web.search");
+        let read = tool("web.read");
+        let extract = tool("web.extract");
+        let mut layout = PrefixLayout::for_version(TitleVersion::OptionalV2);
+        let frozen = layout.wire_tools(vec![search.clone(), read.clone()]);
+        layout.frozen_tools = Some(frozen.clone());
+        let all = vec![search.clone(), read.clone(), extract.clone()];
+        assert_eq!(layout.wire_tools(all.clone()), frozen);
+        let revoked = vec![search, extract];
+        assert_eq!(
+            layout.wire_tools(revoked.clone()),
+            wire_definitions_with_version(revoked, layout.title_version)
+        );
+        layout.frozen_tools = Some(wire_definitions_with_version(
+            vec![read],
+            layout.title_version,
+        ));
+        assert_eq!(
+            layout.wire_tools(all.clone()),
+            wire_definitions_with_version(all, layout.title_version)
         );
     }
 

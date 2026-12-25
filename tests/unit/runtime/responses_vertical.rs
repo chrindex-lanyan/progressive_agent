@@ -846,6 +846,154 @@ fn continuation_reply(suffix: &str, tool: bool, encrypted: &str) -> Vec<u8> {
     sse(&events)
 }
 
+fn metered_reply(id: &str, tokens: u64) -> Vec<u8> {
+    let mut value = String::from_utf8(continuation_reply(id, false, "OPAQUE_TEST")).unwrap();
+    value = value
+        .replace(
+            "\"input_tokens\":12",
+            &format!("\"input_tokens\":{}", tokens),
+        )
+        .replace(
+            "\"total_tokens\":15",
+            &format!("\"total_tokens\":{}", tokens + 3),
+        );
+    value.into_bytes()
+}
+
+fn million_token_model(f: &Fixture, level: &str) {
+    let mut catalog = f.runtime.registry().catalog().clone();
+    let model = catalog
+        .providers
+        .get_mut("legacy")
+        .unwrap()
+        .models
+        .get_mut("default")
+        .unwrap();
+    model.context_window = 1_000_000;
+    model.legacy_context = false;
+    model.context_window_source = crate::providers::catalog::ContextWindowSource::Declared;
+    model.thinking = true;
+    model.thinking_level_map.clear();
+    model.thinking_levels = vec!["high".into(), "none".into()];
+    model.default_thinking_level = Some(level.into());
+    *f.runtime.registry.write().unwrap() = Arc::new(
+        crate::runtime::ProviderRegistry::with_test_lookup(
+            catalog,
+            Arc::new(|_| Some("mock".into())),
+        )
+        .unwrap(),
+    );
+}
+
+#[tokio::test]
+async fn responses_protected_checkpoint_resumes_at_the_local_limit_and_replays() {
+    for manual in [false, true] {
+        let summary = json!({"goal":"retain old","constraints":[],"completed":[],"open":[],"risks":[],"next":[]});
+        let mut frames = vec![
+            metered_reply("first", 600000),
+            metered_reply("second", 799118),
+        ];
+        if manual {
+            frames.push(text_reply("malformed summary"));
+        }
+        frames.extend([
+            text_reply(&summary.to_string()),
+            continuation_reply("after", false, "NEW_PROOF"),
+            continuation_reply("next", false, "LAST_PROOF"),
+        ]);
+        let f = fixture_with_effort(
+            frames,
+            RuntimeSettings {
+                compaction: crate::compaction::CompactionSettings {
+                    enabled: true,
+                    l1_keep_recent_messages: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Some("high"),
+        )
+        .await;
+        million_token_model(&f, "high");
+        submit(&f, &"older context details ".repeat(1100)).await;
+        done(&f).await;
+        submit(&f, "more work").await;
+        done(&f).await;
+        submit(&f, &"add enough text to cross the hard gate ".repeat(360)).await;
+        done(&f).await;
+        if manual {
+            assert!(history(&f).iter().any(|e| e.kind == "run.finished"
+                && e.payload["context_block_reason"] == "l2_summary_invalid_output"));
+            f.runtime.request_compact(f.session).await.unwrap();
+            done(&f).await;
+            assert_eq!(f.mock.requests.lock().unwrap().len(), 4);
+            f.runtime.resume(f.session, false).await.unwrap();
+            done(&f).await;
+        }
+        submit(&f, "verify continuation").await;
+        done(&f).await;
+        let requests = f.mock.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), if manual { 6 } else { 5 });
+        let input = requests[requests.len() - 3].to_string();
+        assert!(input.contains("older context details"));
+        assert!(!input.contains("OPAQUE_TEST"));
+        let main = requests.last().unwrap()["input"].to_string();
+        assert!(main.contains("retain old"));
+        assert!(!main.contains("older context details"));
+        assert!(main.contains("NEW_PROOF"));
+        assert_eq!(main.matches("OPAQUE_TEST").count(), 1);
+        assert_eq!(
+            f.runtime.replay(f.session).await.unwrap()["replayable"],
+            true
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_idle_protected_checkpoint_keeps_tool_pair_after_reopen() {
+    let summary = json!({"goal":"retain named goal","constraints":[],"completed":[],"open":[],"risks":[],"next":[]});
+    let mut f = fixture_with_effort(
+        vec![
+            continuation_reply("first", false, "OLD_PROOF"),
+            continuation_reply("paired", true, "TOOL_PROOF"),
+            continuation_reply("last", false, "RETAINED_PROOF"),
+            text_reply(&summary.to_string()),
+            continuation_reply("next", false, "NEW_PROOF"),
+        ],
+        RuntimeSettings {
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Some("high"),
+    )
+    .await;
+    submit(&f, &"old context ".repeat(800)).await;
+    done(&f).await;
+    submit(&f, "do work").await;
+    done(&f).await;
+    f.runtime.request_compact(f.session).await.unwrap();
+    done(&f).await;
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 4);
+    reopen_continuation_fixture(&mut f).await;
+    submit(&f, "continue").await;
+    done(&f).await;
+    let requests = f.mock.requests.lock().unwrap().clone();
+    let main = requests.last().unwrap()["input"].to_string();
+    assert!(main.contains("retain named goal"));
+    assert!(!main.contains("OLD_PROOF"));
+    assert!(main.contains("TOOL_PROOF"));
+    assert!(main.contains("RETAINED_PROOF"));
+    assert_eq!(main.matches("function_call_output").count(), 1);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
 async fn reopen_continuation_fixture(f: &mut Fixture) {
     f.runtime.shutdown();
     done(f).await;
@@ -2197,6 +2345,94 @@ fn stream_error_event(code: &str) -> Vec<u8> {
         "code": code,
         "message": "secret provider text"
     })])
+}
+
+#[tokio::test]
+async fn responses_empty_reasoning_retries_without_committing_a_phantom_turn() {
+    let empty = sse(&[json!({"type":"response.completed","response":{
+        "status":"completed","usage":usage(),"output":[reasoning_output("empty","NOT_FOR_REPLAY")]
+    }})]);
+    let answer = sse(&[
+        json!({"type":"response.output_item.done","output_index":1,"item":{
+            "type":"message","id":"m","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":"recovered"}]
+        }}),
+        json!({"type":"response.completed","response":{
+            "status":"completed","usage":usage(),"output":[reasoning_output("ok","REPLAY_ME")]
+        }}),
+    ]);
+    let f = fixture_with_effort(
+        vec![empty, answer, continuation_reply("next", false, "NEXT")],
+        RuntimeSettings {
+            model_retry_limit: 1,
+            empty_reply_limit: 2,
+            ..Default::default()
+        },
+        Some("high"),
+    )
+    .await;
+    let wire = f.mock.retry_bodies.get_or_init(Default::default);
+    submit(&f, "begin").await;
+    done(&f).await;
+    {
+        let attempts = wire.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts[0] == attempts[1]);
+    }
+    let events = history(&f);
+    let failed = events.iter().find(|e| e.kind == "model.failed").unwrap();
+    assert_eq!(failed.payload["code"], "responses_empty_output");
+    assert_eq!(failed.payload["retryable"], true);
+    assert_eq!(failed.payload["usage"]["prompt_tokens"], 12);
+    assert_eq!(
+        failed.payload["responses_output"]["terminal"]["reasoning"],
+        1
+    );
+    assert!(!failed.payload.to_string().contains("NOT_FOR_REPLAY"));
+    assert_eq!(model_responses(&events).len(), 1);
+    submit(&f, "continue").await;
+    done(&f).await;
+    let requests = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3);
+    let input = requests[2]["input"].to_string();
+    assert!(input.contains("REPLAY_ME") && input.contains("recovered"));
+    assert!(!input.contains("NOT_FOR_REPLAY"));
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn responses_empty_reasoning_stops_at_either_configured_limit() {
+    let empty = sse(&[json!({"type":"response.completed","response":{
+        "status":"completed","output":[reasoning_output("empty","OPAQUE")]
+    }})]);
+    for (empty_reply_limit, model_retry_limit, expected) in [(2, 5, 2), (3, 0, 1), (1, 5, 1)] {
+        let f = fixture_with_effort(
+            vec![empty.clone(); 3],
+            RuntimeSettings {
+                empty_reply_limit,
+                model_retry_limit,
+                ..Default::default()
+            },
+            Some("high"),
+        )
+        .await;
+        submit(&f, "begin").await;
+        done(&f).await;
+        assert_eq!(f.mock.requests.lock().unwrap().len(), expected);
+        let events = history(&f);
+        let failed = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == "model.failed")
+            .unwrap();
+        assert_eq!(failed.payload["retryable"], false);
+        assert_eq!(failed.payload["code"], "responses_empty_output");
+        assert!(model_responses(&events).is_empty());
+        assert!(!events.iter().any(|event| event.kind == "tool.started"));
+    }
 }
 
 #[tokio::test]

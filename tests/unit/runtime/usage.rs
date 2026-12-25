@@ -87,6 +87,8 @@ fn missing_usage_is_null_counted_and_never_zero() {
     assert!(budget["context_window"].is_null());
     assert!(budget["last_prompt_tokens"].is_null());
     assert!(budget["remaining_context_tokens"].is_null());
+    assert!(budget["remaining_input_tokens"].is_null());
+    assert!(budget["input_limit_tokens"].is_null());
     assert_eq!(budget["source"], "unavailable");
 }
 
@@ -311,6 +313,94 @@ fn malformed_usage_never_panics_and_never_fakes_numbers() {
 }
 
 #[test]
+fn local_input_headroom_is_distinct_from_window_and_blocked_attempts() {
+    let old_request = snapshot(1, Some(2_000_000));
+    let history = [
+        old_request.clone(),
+        response(
+            2,
+            "a",
+            Some(&old_request),
+            Some(json!({"prompt_tokens":799_118})),
+        ),
+        event(
+            3,
+            "audit.note",
+            json!({
+                "action":"context_blocked", "reason":"provider_continuation_protected",
+                "detail":{"pressure_input_tokens":801_600}
+            }),
+        ),
+    ];
+    let config = configuration(Some(1_000_000), "declared");
+    let projected = project(&history, &config, &RuntimeSettings::default());
+    let budget = &projected["budget"];
+    assert_eq!(budget["remaining_context_tokens"], 200_882);
+    assert_eq!(budget["input_limit_tokens"], 800_000);
+    assert_eq!(budget["remaining_input_tokens"], 882);
+    assert_eq!(projected["requests"], 1);
+    let blocked = &projected["compaction"]["history"][0];
+    assert_eq!(blocked["trigger"], "hard_gate");
+    assert_eq!(blocked["outcome"], "blocked");
+    assert_eq!(blocked["reason"], "provider_continuation_protected");
+
+    let capped = project(&history, &config, &with_budget(900_000));
+    assert_eq!(
+        capped["budget"]["input_limit_tokens"],
+        900_000 - 128_000 - 256
+    );
+    assert_eq!(capped["budget"]["remaining_input_tokens"], 0);
+}
+
+#[test]
+fn local_input_limit_uses_current_reserve_without_repricing_old_requests() {
+    let settings = RuntimeSettings::default();
+    let mut config = json!({
+        "selection": {"provider_id":"gateway","model_id":"default"},
+        "capabilities": {
+            "context_window":100_000, "max_output_tokens":32_768, "max_output_source":"declared"
+        },
+        "output_reserve_tokens":8_192
+    });
+    let initial = project(&[], &config, &settings);
+    assert_eq!(initial["budget"]["input_limit_tokens"], 80_000);
+    assert_eq!(initial["budget"]["max_output_tokens"], 32_768);
+
+    let history = [event(
+        1,
+        "request.snapshot",
+        json!({
+            "selection":config["selection"],
+            "provider_config":{"max_output_tokens":8_192},
+            "context_estimator":crate::compaction::ESTIMATOR,
+            "context_estimate_tokens":50_000 + 8_192 + 256
+        }),
+    )];
+    config["output_reserve_tokens"] = json!(32_768);
+    let changed = project(&history, &config, &settings);
+    assert_eq!(changed["budget"]["current_input_tokens"], 50_000);
+    assert_eq!(changed["budget"]["input_limit_tokens"], 66_976);
+    assert_eq!(changed["budget"]["remaining_input_tokens"], 16_976);
+    assert_eq!(
+        changed["compaction"]["predicted_trigger"]["strict_limit_tokens"],
+        66_976
+    );
+
+    config
+        .as_object_mut()
+        .unwrap()
+        .remove("output_reserve_tokens");
+    assert_eq!(
+        project(&history, &config, &settings)["budget"]["input_limit_tokens"],
+        80_000
+    );
+    assert_eq!(
+        project(&[], &config, &settings)["budget"]["input_limit_tokens"],
+        66_976
+    );
+}
+
+#[test]
 fn budget_uses_current_window_source_and_latest_valid_prompt() {
     let history = [
         response(
@@ -530,6 +620,7 @@ fn compaction_projection_reports_plan_and_summary_without_text() {
     assert_eq!(compaction["plan"]["l1"]["applied"], 2);
     assert_eq!(compaction["plan"]["l1"]["replaced_bytes"], 50);
     assert_eq!(compaction["plan"]["l2"]["count"], 2);
+    assert!(compaction["plan"]["l2"]["remaining_count"].is_null());
     assert_eq!(compaction["plan"]["l2"]["covered_count"], 2);
     assert_eq!(compaction["plan"]["l2"]["keep_recent_messages"], 2);
     assert_eq!(compaction["plan"]["l2"]["l1_keep_recent_messages"], 2);
@@ -541,6 +632,161 @@ fn compaction_projection_reports_plan_and_summary_without_text() {
     assert_eq!(compaction["last_summary"]["summary_asset"]["bytes"], 8);
     assert!(compaction["last_summary"].get("content").is_none());
     assert!(compaction["last_summary"].get("summary_text").is_none());
+}
+
+#[test]
+fn standalone_checkpoint_keeps_reported_usage_and_survives_skipped_commands() {
+    let mut config = configuration(Some(1_000_000), "declared");
+    config["selection"] = json!({"provider_id":"local","model_id":"one"});
+    let settings = RuntimeSettings::default();
+    let main = event(
+        1,
+        "request.snapshot",
+        json!({
+            "purpose":"main", "selection":config["selection"],
+            "provider_config":{"max_output_tokens":256_000}
+        }),
+    );
+    let result = response(
+        2,
+        "first",
+        Some(&main),
+        Some(json!({"prompt_tokens":500_000})),
+    );
+    let checkpoint = event(
+        3,
+        crate::projection::CHECKPOINT_KIND,
+        json!({
+            "purpose":"main", "projection_version":4, "manual_compact":true,
+            "selection":config["selection"], "provider_config":{"max_output_tokens":128_000},
+            "context_estimator":crate::compaction::ESTIMATOR,
+            "context_estimate_tokens":128_000 + 256 + 70_000,
+            "context_event_ids":["previous-checkpoint","a","b","c","d"],
+            "context_plan_summary":{"l2":{"covered":{"count":3},"insertion_index":1}}
+        }),
+    );
+    let mut history = vec![main, result, checkpoint];
+    // The checkpoint itself is durable even before context.summary arrives.
+    let committed = project(&history, &config, &settings);
+    assert_eq!(committed["compaction"]["mode"], "manual");
+    assert_eq!(committed["compaction"]["plan"]["l2"]["remaining_count"], 2);
+    let id = history[2].event_id;
+    history.push(event(
+        4,
+        "context.summary",
+        json!({
+            "status":"ok", "mode":"manual", "covered_count":3,
+            "main_snapshot_event_id":id, "reused":false
+        }),
+    ));
+    for reason in [
+        "l2_protected_tool",
+        "l2_input_limit",
+        "l2_recent_window",
+        "l2_no_new_history",
+    ] {
+        history.push(event(
+            history.len() as u64 + 1,
+            "audit.note",
+            json!({
+                "action":"manual_compact_failed", "reason":reason
+            }),
+        ));
+    }
+    history.push(event(
+        9,
+        "request.snapshot",
+        json!({"purpose":"context_summary"}),
+    ));
+    let usage = project(&history, &config, &settings);
+    assert_eq!(usage["requests"], 1);
+    assert_eq!(usage["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(usage["budget"]["last_prompt_tokens"], 500_000);
+    assert_eq!(usage["budget"]["compacted_input_tokens"], 70_000);
+    assert_eq!(usage["budget"]["remaining_context_tokens"], 930_000);
+    assert_eq!(usage["budget"]["remaining_input_tokens"], 730_000);
+    let comp = &usage["compaction"];
+    assert_eq!(comp["predicted_trigger"]["current_input_tokens"], 70_000);
+    // The new checkpoint reserves 128K, not the previous request's 256K.
+    assert_eq!(comp["predicted_trigger"]["strict_limit_tokens"], 800_000);
+    assert_eq!(
+        comp["predicted_trigger"]["current_source"],
+        "checkpoint_estimate"
+    );
+    assert_eq!(comp["last_summary"]["mode"], "manual");
+    assert_eq!(comp["history_total"], 5);
+    let rows = comp["history"].as_array().unwrap();
+    assert!(
+        rows[..4]
+            .iter()
+            .all(|row| row["outcome"] == "skipped" && row["mode"] == "manual")
+    );
+    assert_eq!(rows[4]["outcome"], "applied");
+    assert_eq!(rows[0]["reason"], "l2_no_new_history");
+
+    // The compact state projection retains just the ID count.
+    history[2]
+        .payload
+        .as_object_mut()
+        .unwrap()
+        .remove("context_event_ids");
+    history[2].payload["context_event_count"] = json!(5);
+    assert_eq!(project(&history, &config, &settings), usage);
+    let changed = project_with_checkpoint(&history, &config, &settings, |_| false);
+    assert!(changed["budget"]["compacted_input_tokens"].is_null());
+    assert_eq!(changed["budget"]["remaining_context_tokens"], 500_000);
+    let mut disabled = settings.clone();
+    disabled.compaction.l2_enabled = false;
+    assert!(project(&history, &config, &disabled)["budget"]["compacted_input_tokens"].is_null());
+    let mut switched = config.clone();
+    switched["selection"]["model_id"] = json!("two");
+    assert!(project(&history, &switched, &settings)["budget"]["compacted_input_tokens"].is_null());
+
+    history.push(event(10, "request.snapshot", json!({"purpose":"main"})));
+    let resumed = project(&history, &config, &settings);
+    assert!(resumed["budget"]["compacted_input_tokens"].is_null());
+    assert_eq!(resumed["budget"]["last_prompt_tokens"], 500_000);
+}
+
+#[test]
+fn manual_l1_reuse_counts_the_request_without_replacing_the_checkpoint_plan() {
+    let checkpoint = event(
+        1,
+        crate::projection::CHECKPOINT_KIND,
+        json!({
+            "purpose":"main", "projection_version":4, "manual_compact":true,
+            "context_estimate_tokens":70_000, "context_event_count":12,
+            "context_plan_summary":{"l1":{"transforms":2},"l2":{"covered":{"count":8}}}
+        }),
+    );
+    let reuse = event(
+        2,
+        "request.snapshot",
+        json!({
+            "purpose":"main", "projection_version":3, "manual_l1_reuse":true,
+            "context_plan_summary":{"l1":{"transforms":1}}
+        }),
+    );
+    let result = response(
+        3,
+        "next",
+        Some(&reuse),
+        Some(json!({"prompt_tokens":75_000})),
+    );
+    let projected = project(
+        &[checkpoint, reuse, result],
+        &configuration(Some(1_000_000), "declared"),
+        &RuntimeSettings::default(),
+    );
+    assert_eq!(projected["requests"], 1);
+    assert_eq!(projected["budget"]["last_prompt_tokens"], 75_000);
+    assert!(projected["budget"]["compacted_input_tokens"].is_null());
+    let comp = &projected["compaction"];
+    assert_eq!(comp["mode"], "manual");
+    assert_eq!(comp["history_total"], 1);
+    assert_eq!(comp["history"][0]["seq"], "1");
+    assert_eq!(comp["plan"]["l1"]["applied"], 2);
+    assert_eq!(comp["plan"]["l2"]["remaining_count"], 4);
 }
 
 #[test]
@@ -764,7 +1010,50 @@ fn predicted_trigger_prefers_protocol_prompt_tokens_and_calibrates() {
     );
     let trig2 = &projected2["compaction"]["predicted_trigger"];
     assert_eq!(trig2["current_input_tokens"], 41_686);
+    assert_eq!(
+        projected2["budget"]["remaining_input_tokens"],
+        800_000 - 41_686
+    );
     assert_eq!(trig2["current_source"], "protocol_calibrated");
+}
+
+#[test]
+fn calibration_follows_the_wire_model_and_protocol_behind_a_catalog_entry() {
+    let mut first = snapshot(1, None);
+    first.payload = json!({
+        "purpose":"main","selection":{"provider_id":"gateway","model_id":"default"},
+        "provider_config":{"profile":"open_ai","model":"alpha","idle_timeout_ms":2000},
+        "context_estimator":crate::compaction::ESTIMATOR,"context_estimate_tokens":28_000+256
+    });
+    let reply = event(
+        2,
+        "model.response",
+        json!({
+            "purpose":"main","snapshot_event_id":first.event_id,"usage":{"prompt_tokens":31_000}
+        }),
+    );
+    for (profile, model, expected) in [
+        ("open_ai", "alpha", 41_000),
+        ("open_ai", "beta", 38_000),
+        ("open_ai_responses", "alpha", 38_000),
+    ] {
+        let mut next = snapshot(3, None);
+        next.payload = first.payload.clone();
+        next.payload["context_estimate_tokens"] = json!(38_000 + 256);
+        next.payload["provider_config"] =
+            json!({"profile":profile,"model":model,"idle_timeout_ms":2200});
+        let usage = project(
+            &[first.clone(), reply.clone(), next],
+            &configuration(Some(100_000), "declared"),
+            &RuntimeSettings::default(),
+        );
+        assert_eq!(usage["budget"]["current_input_tokens"], expected);
+        assert_eq!(
+            usage["compaction"]["predicted_trigger"]["current_input_tokens"],
+            expected
+        );
+        assert_eq!(usage["budget"]["last_prompt_tokens"], 31_000);
+    }
 }
 
 #[test]

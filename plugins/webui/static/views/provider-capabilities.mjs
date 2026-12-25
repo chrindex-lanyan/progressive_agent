@@ -19,13 +19,26 @@ const efforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'm
 const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const known = (map, key) => typeof key === 'string' && Object.hasOwn(map, key);
 
-export function adapterCapabilityRows(matrix, profile) {
+// null denotes an older Core. An empty list means no active plugin for this protocol.
+export function adapterPlugins(matrix, profile) {
+  if (matrix?.version !== 1 || matrix.scope !== 'adapter_implementation' || !Array.isArray(matrix.plugins)) return null;
+  return matrix.plugins.filter(row => row?.profile === profile && typeof row.id === 'string' && row.id);
+}
+
+export function adapterRoute(matrix, profile, plugin = '') {
+  if (matrix?.version !== 1 || matrix.scope !== 'adapter_implementation' || !Array.isArray(matrix.profiles)) return null;
+  const plugins = plugin && adapterPlugins(matrix, profile);
+  const rows = plugins ? plugins.filter(row => row.id === plugin) : matrix.profiles.filter(row => row?.profile === profile);
+  return rows.length === 1 ? rows[0] : null;
+}
+
+export function adapterCapabilityRows(matrix, profile, plugin = '') {
   if (!profiles.has(profile) || !plain(matrix) || matrix.version !== 1
       || matrix.scope !== 'adapter_implementation' || matrix.unsupported_behavior !== 'reject'
       || !Array.isArray(matrix.profiles) || matrix.profiles.length > 16) return null;
-  const matches = matrix.profiles.filter(row => plain(row) && row.profile === profile);
-  if (matches.length !== 1) return null;
-  const row = matches[0], thinking = row.thinking, continuation = row.continuation;
+  const row = adapterRoute(matrix, profile, plugin);
+  if (!row) return null;
+  const {thinking, continuation, declared} = row;
   const flags = ['text_input', 'function_tools', 'multiple_function_calls', 'image_input', 'structured_output'];
   if (flags.some(key => typeof row[key] !== 'boolean')
       || !plain(thinking) || !known(modes, thinking.mode) || !Array.isArray(thinking.efforts)
@@ -34,15 +47,21 @@ export function adapterCapabilityRows(matrix, profile) {
       || !plain(continuation) || !known(states, continuation.state)
       || ['instructions', 'tools', 'effort'].some(key => !known(updates, continuation[key]))
       || !known(compactions, continuation.compaction)) return null;
-  const supported = value => value ? '支持' : '未支持';
+  const supported = (value, advertised) => value ? '支持' : advertised ? '插件已声明，当前未接入' : '未支持';
+  const plugins = adapterPlugins(matrix, profile);
+  const webSupport = key => supported(plugins.some(item => item[key] === true), plugins.some(item => item.declared?.[key] === true));
+  const omitted = Array.isArray(declared?.thinking_levels)
+    ? declared.thinking_levels.filter(level => typeof level === 'string' && !thinking.efforts.includes(level)) : [];
   return [
     ['文本输入', supported(row.text_input)],
     ['函数工具', supported(row.function_tools)],
     ['同轮多个函数调用', supported(row.multiple_function_calls)],
-    ['图片输入', supported(row.image_input)],
+    ['图片输入', supported(row.image_input, declared?.image_input)],
+    ...(plugins?.length ? [['插件网页搜索', webSupport('web_search')], ['插件网页提取', webSupport('web_extract')]] : []),
     ['强制 JSON Schema 回复', row.structured_output ? supported(true) : '未启用；普通对话和函数工具不需要此能力'],
     ['思考模式', modes[thinking.mode]],
     ['思考挡位参数', thinking.efforts.length ? thinking.efforts.join('、') : '尚未接通'],
+    ...(omitted.length ? [['插件声明但未接入的挡位', omitted.join('、')]] : []),
     ['历史保留', states[continuation.state]],
     ['思考续接中的指令变更', updates[continuation.instructions]],
     ['思考续接中的工具变更', updates[continuation.tools]],
@@ -51,8 +70,8 @@ export function adapterCapabilityRows(matrix, profile) {
   ];
 }
 
-export function renderAdapterCapabilities(doc, matrix, profile) {
-  const rows = adapterCapabilityRows(matrix, profile);
+export function renderAdapterCapabilities(doc, matrix, profile, plugin = '') {
+  const rows = adapterCapabilityRows(matrix, profile, plugin);
   if (!rows) return null;
   const element = (tag, text) => {
     const node = doc.createElement(tag);

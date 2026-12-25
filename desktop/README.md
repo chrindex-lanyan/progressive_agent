@@ -13,7 +13,7 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
   日志轮转。无图形库依赖，可直接 `cargo test`。
 - `src-tauri/`：薄 Tauri 2 壳，独立 `Cargo.lock`，调用 `shell-core` 与平台原生对话框
   （Linux 复用 GTK3/WebKitGTK，Windows 使用 Win32 API 与 WebView2，均不注册任何 Tauri IPC 命令）。
-- `runtime/`：打包前暂存 Core、WebUI、预置 DeepSeek 插件（`pa-provider-deepseek`）、SSH 插件（含双架构 Linux `pa-helper`）、许可文件与 `runtime-manifest.json` 的目录
+- `runtime/`：打包前暂存 Core、WebUI、预置 DeepSeek 插件（`pa-provider-deepseek`）、可选的浏览器插件（`pa-browser`）、SSH 插件（含双架构 Linux `pa-helper`）、许可文件与 `runtime-manifest.json` 的目录
   （产物被 `.gitignore` 忽略，不提交到仓库）。
 - `scripts/stage-runtime.sh`（Linux）与 `scripts/stage-runtime.py` / `scripts/stage-runtime.ps1`（Windows）：把构建产物复制到 `runtime/` 并原子生成 `runtime-manifest.json`。
 

@@ -8,6 +8,8 @@ import {imageInputAvailable,imageMetadataNodes} from '../images.mjs';
 import {artifactDeliveryAvailable} from '../artifacts.mjs';
 import {imageUploadSupported} from '../image-uploads.mjs';
 import {createTranscriptPreview} from './transcript-preview.mjs';
+import {modelFailureTags,runNotices} from './run-notices.mjs';
+import {compactionReason} from './usage.mjs';
 export const TRANSCRIPT_ROW_LIMIT=800;
 export const TURN_FOLD_BATCH=48;
 export const TURN_FOLD_WINDOW=144;
@@ -456,11 +458,10 @@ function latestModelFailure(events, runId) {
   for(const event of relevant)if((event.type==='model.failed'||event.type==='model.response')&&event.payload.snapshot_event_id===snapshot.event_id&&newer(event,latest))latest=event;
   return latest?.type==='model.failed' ? latest.payload : null;
 }
-function modelFailureTags(failure) {
-  if (!failure) return '';
-  const {http_status,kind,code}=failure;
-  const tag=value=>typeof value==='string'&&/^[a-z][a-z0-9_]{0,79}$/.test(value)?value:'';
-  return [Number.isInteger(http_status)&&http_status>=400&&http_status<=599?'HTTP '+http_status:'',tag(kind),tag(code)].filter(Boolean).join(' · ');
+function runNoticeNode(doc,item) {
+  const node=el(doc,'p','run-notice'+(item.tone?' is-'+item.tone:''),item.text);
+  if(item.tone==='pending')node.setAttribute('role','status');
+  return node;
 }
 function latestRunFinished(events, runId) {
   if (!runId || !events) return null;
@@ -478,14 +479,34 @@ function runFinishedProviderTags(events, runId) {
   const payload = latestRunFinished(events, runId);
   return payload ? modelFailureTags({kind: payload.provider_kind, code: payload.provider_code}) : '';
 }
+function contextBlockMessage(run, events) {
+  const blocked = run.context_block_reason ? run : latestRunFinished(events, run.id);
+  const reason = blocked?.context_block_reason;
+  const explanation = compactionReason({reason});
+  if (!explanation) return '';
+  const input = blocked.context_input_tokens, limit = blocked.context_input_limit_tokens;
+  const detail = reason !== 'request_wire_limit' && Number.isSafeInteger(input) && input >= 0 && Number.isSafeInteger(limit) && limit >= 0
+    ? `主请求初始估算 ${input.toLocaleString('en-US')} tok，本地发送上限 ${limit.toLocaleString('en-US')} tok。` : '';
+  let next = '请缩短输入或改用更大的上下文窗口后恢复。';
+  if (reason === 'compaction_disabled') next = '可开启上下文压缩后点「恢复运行」。';
+  else if (reason === 'l2_disabled') next = '可开启 L2 摘要压缩后点「恢复运行」。';
+  else if (reason === 'l2_protected_tool') next = '请核对工具执行结果，避免重复操作。';
+  else if (reason === 'request_wire_limit') next = '请减少输入或附件大小。';
+  else if (reason === 'l2_summary_request_failed' || reason === 'l2_summary_invalid_output') next = '请核对摘要模型和服务状态后恢复。';
+  return `Core 未发送本次主请求。${explanation}。${detail}${next}`;
+}
 export function explainRunFailure(run, events) {
+  if (['context_window_exceeded', 'context_input_budget_exceeded', 'l2_summary_insufficient'].includes(run?.reason)) {
+    const message = contextBlockMessage(run, events);
+    if (message) return message;
+  }
   const reasons = {
     budget_exhausted: '运行已达到会话限制。请查看用量和运行设置，再决定是否恢复。',
     turn_tool_call_limit: '本轮已达到「最大工具调用数」。可在高级运行参数中调高上限，然后在活动面板勾选「重置预算」并恢复运行。',
     turn_step_limit: '本轮已达到「最大步数」。可在高级运行参数中调高上限，然后在活动面板勾选「重置预算」并恢复运行。',
     turn_request_limit: '本轮已达到「最大模型请求数」。可在高级运行参数中调高上限，然后在活动面板勾选「重置预算」并恢复运行。',
-    context_window_exceeded: 'Core 在发送前估算主请求超出模型窗口，服务商未收到主请求。历史未删除。开启压缩后，点「恢复运行」或发新消息可重新尝试；若仍超限，请改用更大的上下文窗口。',
-    context_input_budget_exceeded: '主请求超过 Core 配置的输入上限，未发送。开启压缩时，恢复运行或发新消息可重新尝试；若仍超限，请检查输入预算设置。',
+    context_window_exceeded: 'Core 在发送前估算主请求超出本地发送限制，服务商未收到主请求。请查看压缩记录，缩短输入或改用更大的上下文窗口后恢复。',
+    context_input_budget_exceeded: '主请求超过 Core 配置的输入上限，未发送。请查看压缩记录和输入预算设置后恢复。',
     l2_summary_insufficient: 'L2 摘要已生成，但压缩后的主请求仍超出本地放行上限，未发送。历史未删除。请改用更大的上下文窗口后再恢复。',
     active_time_budget: '本次运行超过可用运行时长。请核对运行时长限制后再恢复。',
     empty_reply_limit: '模型连续返回空回复，运行已暂停。请核对模型与协议配置后再恢复。',
@@ -514,6 +535,8 @@ export function explainRunFailure(run, events) {
     else if (failure.code==='context_window_exceeded') message='模型服务商判定主请求超出上下文窗口。请缩短输入或换用更大的上下文窗口。';
     else if (status===413) message='模型服务商拒绝了主请求的大小。请缩短输入后重试。';
     else if (status===400||status===422) message='模型服务商不接受本次请求。请核对模型协议、输入和模型能力。';
+    else if (failure.code==='responses_empty_output') message='Responses 请求已结束，未收到正文或工具调用。请核对输出用量和思考挡位，或切换模型后恢复。';
+    else if (failure.code==='continuation_missing_visible_output') message='模型续接缺少完整的正文或工具调用。已保留原会话，请检查网关转发的输出项是否完整。';
     else if (failure.code==='duplicate_input_item_id') message='Responses 会话历史中仍有重复的输出项 ID，本次请求未发送。请保留原会话，可先在新会话中继续。不要重复执行已完成的工具。';
     else if (failure.code==='duplicate_output_item') message='Responses 输出项 ID 重复。冲突可能来自会话历史或本次响应。请保留原会话，确认 Core 已更新后再继续。';
     else if (failure.code==='response_continuation_not_supported') message='Responses 返回了当前模式无法续接的思考或压缩状态。若该模型支持思考，请在模型设置中声明思考能力、选定端点支持的默认思考挡位后开启新会话。接口必须返回可用于续接的加密思考状态。';
@@ -648,6 +671,7 @@ function annotateTranscriptTurns(rows,{state,older,canExpand}) {
     open=null;
   };
   rows.forEach((row,index)=>{
+    if(row.item?.type==='runtime.notice'&&row.item.tone==='error'){closeSegment(-1);return;}
     if(isDirectUserRow(row)){closeSegment(-1);return;}
     if(isAnswerRow(row)){
       if(!open&&hasReasoningContent(row.item,canExpand))open={work:[]};
@@ -1722,6 +1746,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const transcript=$('transcript-list');
     const timeline=state.timeline,archive=timeline.archive;
     const archiveRecords=archive?mergeRecords(archive.messages,[]):[];
+    const notices=runNotices(state);
     const liveRecords=mergeRecords(state.messages,[]);
     const gap=!!(archive&&archive.after!==null);
     const records=gap?[...archiveRecords,...liveRecords]:mergeRecords(new Map([...(archive?.messages??[]),...state.messages]),[]);
@@ -1738,7 +1763,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       (Array.isArray(state.data?.runs)?state.data.runs:[]).map(run=>[run?.id??null,run?.status??null,run?.reason??null,run?.finished_at??null])]);
     const renderDir=timeline.requestDirection==='older'&&pendingJump!=='earliest'?null:timeline.requestDirection;
     const signature=JSON.stringify([state.epoch,state.connectionEpoch,gap,archive?.before??null,archive?.after??null,archiveRecords.length,windowRevision,pendingJump,
-      renderDir,timeline.error,timeline.errorDirection,variant,canExpand,turnState,
+      renderDir,timeline.error,timeline.errorDirection,variant,canExpand,turnState,notices,
       records.map(record=>[record.event_id,effects.get(record.event_id),record.request_duration_ms??null,record.duration_ms??null])]);
     if(signature!==transcriptSignature){
       const active=document.activeElement,focusSelector='button,summary,a[href],[tabindex]';
@@ -1774,7 +1799,9 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       }
       const options={imageNodes:imageViews?.nodes,artifactNodes:artifactViews?.nodes,toolEffect:id=>effects.get(id),expandTranscript:canExpand?lazyPreview.bind:null,fileLink:typeof openFile==='function'?(path=>void openFile(path)):null};
       const makeEntries=(segmentRecords,segmentIndex,historical)=>{
-        const rows=transcriptRows(segmentRecords);
+        const visibleRecords=historical||!notices.length?segmentRecords:
+          mergeRecords(new Map(segmentRecords.map(record=>[record.event_id,record])),notices);
+        const rows=transcriptRows(visibleRecords);
         const annotations=annotateTranscriptTurns(rows,{state,older:historical,canExpand});
         const entries=[];
         for(let i=0;i<rows.length;i++){
@@ -1784,7 +1811,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           const key=transcriptRowKey(row);
           const omitReasoning=annotation?.omitReasoning===true;
           const attachments=item?.images?.length||item?.documents?.length||item?.artifact_display?.items?.length;
-          const token=JSON.stringify([row.result?.event_id,effects.get(row.result?.event_id),row.item?.request_duration_ms??null,row.result?.duration_ms??null,attachments?variant:null,attachments?state.connectionEpoch:null,canExpand,omitReasoning]);
+          const token=JSON.stringify([row.result?.event_id,effects.get(row.result?.event_id),row.item?.request_duration_ms??null,row.result?.duration_ms??null,attachments?variant:null,attachments?state.connectionEpoch:null,canExpand,omitReasoning,item?.type==='runtime.notice'?item.text:null]);
           const resultId=row.result?.event_id;
           const orphanKey=resultId&&JSON.stringify(['result',resultId,null]);
           const priorResultKey=oldByResult.get(resultId);
@@ -1900,7 +1927,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         const row=entry.row,old=entry.old;
         const rowOptions=entry.annotation?.omitReasoning===true?{...options,omitReasoning:true}:options;
         const reuse=entry.oldKey===entry.key&&!!old?.node&&old.token===entry.token;
-        const node=reuse?old.node:row.item?messageNode(document,row.item,rowOptions):toolCard(document,row,options,old?.node??undefined);
+        const node=reuse?old.node:row.item?.type==='runtime.notice'?runNoticeNode(document,row.item)
+          :row.item?messageNode(document,row.item,rowOptions):toolCard(document,row,options,old?.node??undefined);
         if(!node)return null;
         if(old?.node&&node!==old.node){
           const open=new Set([...old.node.querySelectorAll?.('details[data-fold-key][open]')??[]].map(fold=>fold.dataset.foldKey));
@@ -2639,7 +2667,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         else if(!d)noteText='';
         else if(!e.active)noteText='当前会话不可写，消息不会发送。';
         else if(!modelReady)noteText=(c?.configured===true?'模型未就绪（草稿已保留）':'未配置模型，请到「设置 → 服务商与模型」配置');
-        else if(!e.send){
+        else if(!e.send&&!e.modelPending){
           // A normal permission write disables send for a moment; keep the
           // composer quiet while it is in flight. Ambiguous or stale CAS
           // outcomes still surface a durable warning.
@@ -2653,7 +2681,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       }
       composerBlocked.textContent=noteText;composerBlocked.hidden=!noteText;
       const sendNode=$('send-btn');
-      if(sendNode)sendNode.title=noteText||'Ctrl / ⌘ + Enter 发送';
+      if(sendNode)sendNode.title=noteText||(e.modelPending?'模型切换确认后可发送':'Ctrl / ⌘ + Enter 发送');
     }
     const composerResume=$('composer-resume-btn');
     if(composerResume){

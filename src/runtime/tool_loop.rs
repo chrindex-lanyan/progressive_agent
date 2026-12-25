@@ -348,7 +348,7 @@ impl RuntimeService {
             // same intent/started/result chain, but never reach ToolHost.
             return super::plan_tools::call_plan_tool(self, session, run, step, slot, args).await;
         }
-        if slot.name == "web.search" {
+        if matches!(slot.name.as_str(), "web.search" | "web.extract") {
             return super::search_tools::call(self, session, run, step, slot, args).await;
         }
         if slot.name == super::skills::TOOL_NAME {

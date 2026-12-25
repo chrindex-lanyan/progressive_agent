@@ -1,17 +1,18 @@
 # 功能迭代待办
 
-> 本索引记录未完成的迭代项及下一步，2026-12-24 按 v0.2.16 核对。早期方案（[团队协作增强](团队协作增强方案-2026-12-13.md)、[长程任务预算简化](长程任务预算简化方案-2026-12-13.md)、[桌面端实施](桌面端实施方案-2026-12-13.md)、[SSH 远程工作区](SSH远程工作区方案-2026-12-11.md)）保留在同目录供架构决策与设计文档追溯。
+> 2026-12-25 按 v0.2.18 候选版核对。发布前保留人工验收清单，订阅插件与 OpenHarmony 等新分支再启动。早期方案（[团队协作增强](团队协作增强方案-2026-12-13.md)、[长程任务预算简化](长程任务预算简化方案-2026-12-13.md)、[桌面端实施](桌面端实施方案-2026-12-13.md)、[SSH 远程工作区](SSH远程工作区方案-2026-12-11.md)）保留在同目录供架构决策与设计文档追溯。
 
 | 顺序 | 事项 | 当前状态 | 目标与下一步 |
 | --- | --- | --- | --- |
-| 待验收 | [S1、S2、S3、S5](v0.2.16-功能全景与独立审核.md#design-results) | 已实现黑板草稿保护、自动续跑状态、跨平台检索和桌面退出调整。用户确认 Debian 13 GNOME X11 的托盘误判已解决 | 用配套的 Core、SSH 插件及 1.1 助手验收集中命中翻页。按[桌面验收项](../../desktop/README.md#实机验收关注项)复核 AppIndicator、无托盘和扩展重启 |
-| 暂缓 | [S6 长会话导出](v0.2.16-功能全景与独立审核.md#design) | 暂无实测卡顿证据，保留现有快照导出和大小上限 | 有实际长会话样本和性能需求时，先测导出耗时、峰值内存及并发写入延迟，再决定是否分段读取 |
-| 待复核 | Debian 开发虚拟机的 6 项 Rust 测试失败 | [基线与复测](v0.2.16-功能全景与独立审核.md#validation)失败项一致 | 分别核对前台产物、命令执行、成员工具与远端助手的预期和运行环境 |
-| 待实测 | Responses 旧会话续接 | 已修复跨轮输出项 ID 冲突和同文消息误删，已通过离线回归 | 在原聚合网关上使用含修复的构建，保留旧会话并验证能连续续跑两步，工具结果只回填一次。见[续接兼容说明](../03-详细设计/模型服务商协议适配说明.md#responses-continuation) |
-| 1 | Provider 协议分层与插件化重构 | 已有 DeepSeek 原生插件、对话传输及搜索 | 固定旧配置和历史快照兼容测试，定义版本化语义接口时一并处理 [S4 推理错误分类](v0.2.16-功能全景与独立审核.md#design) |
-| 2 | 内置浏览器与 Direct CDP 自动化插件（P1/P2） | P0 图片回传已完成，已有常驻进程管理 | 先让工具调用复用常驻进程并支持截图产物，再接入浏览器、按站点授权和接管面板 |
-| 3 | Windows x64 / Ubuntu 22.04 桌面端实机点验 | Windows 两种便携包及 Debian 12 上的 AppImage 已核对校验值 | 按[实机验收项](../../desktop/README.md#实机验收关注项)核对 Windows 顶栏拖动、托盘、原生对话框、长会话及可选 NSIS 安装包，另在 Ubuntu 22.04 复核 AppImage 的构建与运行 |
-| 4 | OpenHarmony ARM64 平台适配 | 待前置条件确认 | 确定设备、SDK/API 版本、部署形态、权限和验证环境后按[目标平台与验证矩阵](../02-系统规格需求/目标平台与验证矩阵.md)推进 |
+| 待验收 | [S1、S2、S3、S5](v0.2.16-功能全景与独立审核.md#design-results) | 已实现黑板草稿保护、自动续跑状态、跨平台检索和桌面退出调整。[S3 集中命中翻页](场景审查试点/README.md#linux-validation)已通过配套版本验收。用户确认 Debian 13 GNOME X11 的托盘误判已解决 | 按[桌面验收项](../../desktop/README.md#实机验收关注项)复核 AppIndicator、无托盘和扩展重启 |
+| 已完成 | [S6 长会话导出](v0.2.16-功能全景与独立审核.md#design) | JSON 和 Markdown 按固定日志边界逐条读取，释放共享存储锁后校验并输出 | 约 15 MiB 合成会话完成并发追加测试，旧快照排除新消息，超过 16 MiB 时两种导出均拒绝 |
+| 待实测 | Responses 旧会话续接 | 已修复跨轮 ID 冲突、同文消息误删及终帧遗漏已完成正文的问题。仅有推理的空回复按限额重试，失败记录含输出项计数 | 在原聚合网关上使用含修复的构建，保留旧会话并验证能连续续跑两步，工具结果只回填一次。见[续接兼容说明](../03-详细设计/模型服务商协议适配说明.md#responses-continuation) |
+| 已完成 | [受保护续接历史压缩](../03-详细设计/上下文压缩设计.md#含模型续接状态的会话) | 支持完整轮次检查点、暂停时独立压缩、发送余量及阻断原因。自动触发条件保持不变 | 已验证 Responses 与 Anthropic 近期输出保留、工具配对、重新打开和回放 |
+| 已完成 | Provider 协议分层与插件化重构 | 已完成[兼容基线](场景审查试点/README.md#provider-compatibility)、[语义接口 v1](../04-插件接口文档/插件接口参考.md#provider-inference)、S4、DeepSeek 投影与清单能力、搜索和网页提取 | 模拟服务验证搜索、直连读取与服务端提取。真实付费服务按需人工验收 |
+| 已完成 | 内置浏览器与 Direct CDP（P1/P2） | 常驻工具、截图产物、浏览器插件、按站点审批和接管面板已接入 | 本机隔离浏览器已验证。打包后的跨平台交互留作人工验收 |
+| 待验收 | Windows x64 / Ubuntu 22.04 桌面端实机点验 | Windows 两种便携包及 Debian 12 上的 AppImage 已核对校验值 | 按[实机验收项](../../desktop/README.md#实机验收关注项)核对 Windows 顶栏拖动、托盘、原生对话框、长会话及可选 NSIS 安装包，另在 Ubuntu 22.04 复核 AppImage 的构建与运行 |
+| 4（暂停） | Provider 插件适配 | 待接入 OpenAI OAuth、Kimi Plan、GLM Plan、MiniMax M Plan | 基于第 1 项的语义接口，参考 [dsh 订阅适配](#subscription-reference)，逐项核对授权、模型与思考档位，验证对话和工具续接 |
+| 5（暂停） | OpenHarmony ARM64 平台适配 | 待前置条件确认 | 确定设备、SDK/API 版本、部署形态、权限和验证环境后按[目标平台与验证矩阵](../02-系统规格需求/目标平台与验证矩阵.md)推进 |
 
 ---
 
@@ -28,29 +29,30 @@
 
 ### 实施顺序
 
-现有 Rust 预置插件随包分发，支持独立的网页搜索。选择插件对话路由后，插件转发响应字节，Core 仍负责组装请求、解析事件流和处理历史续接。
+随包分发的 Rust 预置插件已能协商推理语义接口，独立搜索沿用原协议。Core 和插件共用不依赖网络的 DeepSeek 投影库，支持直连、旧插件和离线回放。
 
-1. **固定兼容基线**。用旧版 `provider-catalog.json` 和含 `"profile": "deep_seek"` 的 `request.snapshot` 建立回归样例。验证离线回放重建的 `request_sha256` 与原值一致，升级后能继续含思考和工具调用的会话。
-2. **定义语义级协议**。为 stdio JSON-RPC 增加版本协商和契约测试。Core 传入规范化消息、工具、思考档位及连接配置，插件返回文本、推理、工具调用、用量、续接载荷和结束事件。覆盖取消、超时与异常结束。
-   - **S4 随此步骤实施**。内建与插件推理应传递一致的 HTTP 状态、明确错误分类及等待提示。用临时限流、带等待提示的限流、额度耗尽三种 429 响应验证 Core 的统一重试决策。搜索涉及独立费用和审批，本次不扩展到搜索。
-3. **迁移 DeepSeek**。把厂商请求拼装、流解析与思考续接移到插件，对照旧路由验证结果一致，保留历史回放兼容路径。
-4. **按清单配置能力**。让 Core 和 WebUI 从 `plugin.json` 读取思考档位、视觉输入、搜索与网页提取能力，逐步移除新请求路径中的 DeepSeek 特判。覆盖插件启停和旧配置回读。
-5. **补齐网页提取与验收**。确认服务端接口后实现可选 `web.extract`，复测 `web.search` 和通用 `web.read`，完成 Windows 与 Linux 回归。同步[模型服务商协议适配说明](../03-详细设计/模型服务商协议适配说明.md)、[插件接口参考](../04-插件接口文档/插件接口参考.md)与[架构决策记录](../03-详细设计/架构决策记录.md)。
+1. **兼容基线已固定**　[DeepSeek 回归用例](../../tests/unit/runtime/deepseek_compat.rs)读取 v0.2.17 生成的配置和合成快照，校验离线重建的 `request_sha256`，并验证带思考内容和工具调用的会话重启后能继续运行。后续迁移保留旧样本和原始校验值。
+2. **语义接口 v1 已接入**　Core 在发出请求前协商版本，传入消息、工具、思考档位及连接配置。新版 DeepSeek 插件组装请求并解析事件流，旧版保持字节转发。已补充[跨进程契约](../../plugins/deepseek/tests/protocol.rs)及[取消、超时、异常结束、工具续接与用量对照](../../tests/unit/providers/semantic.rs)。
+   - **S4 已实施**　内建与插件推理共享 HTTP 错误分类、等待提示与流内错误映射，由 Core 决定是否重试。[对照用例](../../tests/unit/providers/preset.rs)覆盖普通限流、带等待提示的限流、额度耗尽、慢网关分块响应和上下文超限。搜索审批与费用独立。
+3. **DeepSeek 字段与续接已迁移**　[插件投影库](../../plugins/deepseek/projection/src/lib.rs)负责请求字段、档位映射和思考内容处理。Core 负责通用工具配对、回退时机及快照校验。[重开回归](../../tests/unit/runtime/deepseek_compat.rs)核对两步请求摘要与唯一工具回执。
+4. **插件能力已接入**　Core 读取 [DeepSeek 清单](../../plugins/deepseek/plugin.json)，向 WebUI 提供可用思考档位、视觉输入、搜索与网页提取状态。已覆盖[停用、升级与旧配置保存](../../tests/unit/runtime/settings.rs)和[双工作区刷新](../../tests/native_workspace_service.rs)。网页提取随服务商和已启用的插件能力生效。
+5. **网页提取与验收已接入**　[DeepSeek Fetch](https://api-docs.deepseek.com/guides/search/) 通过独立审批接收单个网址。保留搜索与直连读取的原有行为。见[协议说明](../03-详细设计/模型服务商协议适配说明.md)、[插件接口](../04-插件接口文档/插件接口参考.md)与[架构决策](../03-详细设计/架构决策记录.md#adr-098)。
 
 ---
 
 ## 2. 内置浏览器与 Direct CDP 自动化插件（P1/P2）
 
-### 背景与目标
+### 已实现范围
 
-P0 已在 Core 与 WebUI 打通 MCP / 工具图片回传与缩略图预览（可直接配合官方 `playwright-mcp` / `chrome-devtools-mcp` 使用）。后续迭代旨在提供零 Node.js 依赖的一等浏览器自动化与可视接管体验，同时保持 Core 与插件边界清晰、不在 Tauri 壳内引入跨引擎（WebKitGTK / WebView2）子 WebView 复杂度：
+- **常驻工具**　`tool.invoke` 支持复用 daemon，保留 oneshot。截图文件经私有目录导入并验证，不占用工具响应帧。
+- **浏览器**　[pa-browser](../../plugins/browser/plugin.json) 默认关闭。启用后可使用本机 Chrome、Edge 或 Chromium 浏览已授权站点、查看无障碍树、点击、输入、截图及读取控制台和网络摘要。授权限定到协议、主机和端口。
+- **接管面板**　右栏可查看实时画面、接管、输入、交回和关闭页面。本地开发预览只接受回环地址。SSH 工作区的浏览器同样运行在 PA 宿主机上。有头实例可切到本机窗口。无桌面环境使用无头模式。
+- **范围外**　原可选 P3 的既有用户配置接入与 WebDriver 暂不开展。
 
-1. **P1 — 常驻 `tool` 插件 + 纯 Rust Direct CDP 引擎 `pa-browser`**：
-   - 现有常驻 JSON-RPC 仅供 `workspace` 使用，`tool.invoke` 仍逐次启动进程。让 `tool` + `daemon` 复用同一进程，测试连续调用、取消、崩溃和重启，保留 `oneshot` 行为。
-   - 普通工具插件尚未将截图交给 Core 的产物管理模块。通过插件私有数据目录交换大文件并校验后导入，验证超过 1 MiB 的截图可预览且不挤占 RPC 帧。
-   - 实现纯 Rust `plugins/browser/`（`pa-browser`），自动发现系统已安装的 Chrome / Edge / Chromium 并通过 WebSocket 直连 CDP（避免 `chromedriver` 与浏览器大版本锁死），提供导航、无障碍树快照（`Accessibility.getFullAXTree`）、点击/输入、截图与控制台/网络读取。
-   - 在审批体系中补充 Origin 级会话授权（`origin_grant`），硬拒绝 PA 自身 WebUI loopback 地址、`file://`/`chrome://`/`javascript:`/`data:`、URL 内嵌凭据与工作区外文件上传。
-2. **P2 — WebUI 右栏内置浏览器与人工接管面板**：
-   - 在 WebUI 右栏新增浏览器标签页，基于 CDP `Page.startScreencast` 在 `<canvas>` 上实时预览并支持“接管交互”（人工输入密码/验证码或完成登录后交回模型），辅以一键弹出本机有头窗口与严格仅限 `localhost` 的开发预览模式，确保浏览器版、Linux WebKitGTK、Windows WebView2 与远程 SSH 体验完全一致。
-3. **可选 P3**：
-   - 按需扩展浏览器插件附着已有登录态，或以独立适配层兼容 W3C WebDriver（Firefox/Selenium）。
+---
+
+<a id="subscription-reference"></a>
+
+## 4. Provider 插件适配参考
+
+1 号开发工作区的 `reference/dsh-chatgpt-subscription/src/host/providers/` 下可对照四种订阅实现。OpenAI OAuth 参考 `codex-chatgpt`，Kimi Plan 参考 `kimi-code`，GLM Plan 参考 `glm-coding-plan`，MiniMax M Plan 参考 `minimax-code`。

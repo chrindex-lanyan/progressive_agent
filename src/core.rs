@@ -523,8 +523,12 @@ impl Core {
         registry: Arc<crate::plugin_registry::PluginRegistry>,
     ) -> Result<(), RpcError> {
         self.plugin_registry
-            .set(registry)
-            .map_err(|_| RpcError::new(wire::CONFLICT, "plugin registry is already configured"))
+            .set(Arc::clone(&registry))
+            .map_err(|_| RpcError::new(wire::CONFLICT, "plugin registry is already configured"))?;
+        if let Some(runtime) = self.runtime.get() {
+            runtime.configure_plugin_registry(registry);
+        }
+        Ok(())
     }
 
     pub fn configure_plugin_supervisor(
@@ -598,21 +602,28 @@ impl Core {
         params: Value,
     ) -> Result<Value, RpcError> {
         let snapshot = self.plugin_runtime_snapshot();
-        if let Some(supervisor) = self.plugin_supervisor.get() {
-            return supervisor.dispatch_rpc(method, params, snapshot).await;
+        let result = if let Some(supervisor) = self.plugin_supervisor.get() {
+            supervisor.dispatch_rpc(method, params, snapshot).await?
+        } else {
+            let registry =
+                self.plugin_registry.get().cloned().ok_or_else(|| {
+                    RpcError::new(wire::NOT_READY, "plugin registry is unavailable")
+                })?;
+            tokio::task::spawn_blocking(move || registry.dispatch_rpc(method, params, &snapshot))
+                .await
+                .map_err(|_| RpcError::new(wire::STORAGE_ERROR, "plugin registry task failed"))??
+        };
+        if crate::plugin_registry::manifest_change(method).is_some()
+            && let Some(runtime) = self.runtime.get()
+        {
+            runtime.refresh_provider_plugins();
         }
-        let registry = self
-            .plugin_registry
-            .get()
-            .cloned()
-            .ok_or_else(|| RpcError::new(wire::NOT_READY, "plugin registry is unavailable"))?;
-        tokio::task::spawn_blocking(move || registry.dispatch_rpc(method, params, &snapshot))
-            .await
-            .map_err(|_| RpcError::new(wire::STORAGE_ERROR, "plugin registry task failed"))?
+        Ok(result)
     }
 
     /// Called only after the owned Host validates a real plugin.ready handshake.
     pub fn plugin_running(&self, instance: Uuid, ready: &wire::PluginReady) {
+        self.set_webui_port(crate::host::ingress_port(ready));
         let Some(status) = self.plugins.get() else {
             return;
         };
@@ -812,6 +823,9 @@ impl Core {
         self.install_jobs_into(&runtime, tools.clone());
         runtime.install_history_access(self.history_access.clone());
         runtime.install_team_member_runs(self.team_runs.clone());
+        if let Some(registry) = self.plugin_registry.get() {
+            runtime.configure_plugin_registry(Arc::clone(registry));
+        }
         runtime.recover().await?;
         if let Some(sup) = self.plugin_supervisor.get() {
             runtime.configure_plugin_supervisor(Arc::clone(sup));
@@ -918,6 +932,9 @@ impl Core {
         self.install_jobs_into(&runtime, tools.clone());
         runtime.install_history_access(self.history_access.clone());
         runtime.install_team_member_runs(self.team_runs.clone());
+        if let Some(registry) = self.plugin_registry.get() {
+            runtime.configure_plugin_registry(Arc::clone(registry));
+        }
         runtime.recover().await?;
         if let Some(sup) = self.plugin_supervisor.get() {
             runtime.configure_plugin_supervisor(Arc::clone(sup));
@@ -1141,6 +1158,77 @@ impl Core {
             runtime.prompt_settings(),
             false,
         ))
+    }
+
+    /// Local workers read the host registry and launch tool daemons on demand.
+    /// Register only on the runtime, leaving plugin management with the host.
+    pub fn configure_worker_plugins(
+        &self,
+        data_dir: std::path::PathBuf,
+    ) -> Result<Arc<crate::plugin_supervisor::PluginSupervisor>, RpcError> {
+        let registry = Arc::new(crate::plugin_registry::PluginRegistry::new(data_dir));
+        let supervisor = crate::plugin_supervisor::PluginSupervisor::new(registry);
+        self.runtime()?
+            .configure_plugin_supervisor(supervisor.clone());
+        Ok(supervisor)
+    }
+
+    pub(crate) fn set_webui_port(&self, port: u16) {
+        if let Some(runtime) = self.runtime.get() {
+            runtime.webui_port.store(port, Ordering::Relaxed);
+        }
+    }
+
+    fn browser_supervisor(&self) -> Option<&Arc<crate::plugin_supervisor::PluginSupervisor>> {
+        self.runtime
+            .get()?
+            .tool_supervisor()
+            .filter(|supervisor| supervisor.registry().browser_enabled())
+    }
+
+    /// Manual keyboard input and preview frames go directly to the bundled
+    /// daemon. They are never model tool calls or session journal events.
+    async fn browser_control(&self, mut params: Value) -> Result<Value, RpcError> {
+        let session = params["session_id"]
+            .as_str()
+            .and_then(|id| id.parse::<Uuid>().ok())
+            .ok_or_else(|| RpcError::invalid_params("session_id is required"))?;
+        let Some(
+            action @ ("frame" | "navigate" | "takeover" | "release" | "show" | "click" | "type"
+            | "scroll" | "key" | "close"),
+        ) = params["action"].as_str()
+        else {
+            return Err(RpcError::invalid_params("invalid browser action"));
+        };
+        let runtime = self.runtime()?;
+        let _lease = runtime.workspace_gate().execute()?;
+        let supervisor = self
+            .browser_supervisor()
+            .ok_or_else(|| RpcError::new(wire::NOT_READY, "browser_unavailable"))?;
+        let lifecycle = self
+            .with_store(move |store| Ok(store.session_metadata(session)?.lifecycle))
+            .await?;
+        if lifecycle != crate::journal::SessionLifecycle::Active && action != "close" {
+            return Err(RpcError::new(wire::CONFLICT, "session is not active"));
+        }
+        if action == "navigate" && runtime.management_pending(session) {
+            return Err(RpcError::new(wire::BUSY, "session management is pending"));
+        }
+        params["webui_port"] = json!(runtime.webui_port.load(Ordering::Relaxed));
+        supervisor
+            .call_tool_daemon_rpc(
+                "browser",
+                "browser.control",
+                params,
+                std::time::Duration::from_secs(28),
+            )
+            .await
+    }
+
+    pub(crate) async fn reconcile_worker_tool(&self, id: &str) {
+        if let Some(supervisor) = self.runtime.get().and_then(|rt| rt.tool_supervisor()) {
+            supervisor.reconcile_tool_if_running(id).await;
+        }
     }
 
     /// Hot-reload provider settings from the host-owned settings directory on a running worker.
@@ -2414,6 +2502,9 @@ impl Core {
                         "session.transcript.preview",
                     ]);
                     if operator {
+                        if self.browser_supervisor().is_some() {
+                            capabilities.push("browser.control");
+                        }
                         capabilities.extend([
                             "session.title.set",
                             "session.permission.set",
@@ -2866,6 +2957,15 @@ impl Core {
                     .map_err(|_| internal())?
                 }
             }
+            "browser.control" => {
+                if !operator {
+                    return Err(RpcError::new(
+                        wire::NOT_FOUND,
+                        "browser control requires an operator ingress",
+                    ));
+                }
+                self.browser_control(params).await
+            }
             "workspace.terminal.open"
             | "workspace.terminal.input"
             | "workspace.terminal.output"
@@ -2913,14 +3013,7 @@ impl Core {
             }
             "provider.settings.get" => {
                 object::<Empty>(params)?;
-                let enabled_plugins = self
-                    .plugin_registry
-                    .get()
-                    .map(|reg| reg.enabled_provider_plugin_ids())
-                    .unwrap_or_default();
-                self.runtime()?
-                    .provider_settings_get_with_plugins(&enabled_plugins)
-                    .await
+                self.runtime()?.provider_settings_get().await
             }
             "provider.settings.save" => {
                 let args: SaveProviderSettings = object(params)?;
@@ -5005,6 +5098,9 @@ struct TeamGet {
 #[path = "../tests/unit/core/basic.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "../tests/unit/core/browser.rs"]
+mod browser_control_tests;
 #[cfg(test)]
 #[path = "../tests/unit/core/operator_session_controls.rs"]
 mod operator_session_controls_tests;

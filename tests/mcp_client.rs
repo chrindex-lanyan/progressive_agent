@@ -185,6 +185,25 @@ for line in sys.stdin:
 "#;
 
 #[test]
+fn mcp_preserves_empty_arguments_and_multiline_values_across_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = McpSettingsStore::load(dir.path().to_owned(), McpSettings::default());
+    let args = vec!["--prefix", "", "--format", "short"];
+    let input: McpServerSaveInput = serde_json::from_value(json!({
+        "id":"notes","transport":"stdio","enabled":false,"command":"notes-server",
+        "args":args,"env":{"OPTIONS":"LANGUAGE=zh\nSTYLE=short"}
+    }))
+    .unwrap();
+    let (_, draft, _) = store.build_draft_config(&input).unwrap();
+    store.save(0, vec![input]).unwrap();
+    let reload = McpSettingsStore::load(dir.path().to_owned(), McpSettings::default());
+    let saved = &reload.effective().servers["notes"];
+    assert_eq!(draft.args, args);
+    assert_eq!(saved.env["OPTIONS"], "LANGUAGE=zh\nSTYLE=short");
+    assert_eq!(saved.args, args);
+}
+
+#[test]
 fn mcp_settings_store_overlay_cas_and_secret_isolation() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");

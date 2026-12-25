@@ -20,25 +20,53 @@ const MAX_STEPS: usize = 20;
 /// Maximum number of compaction history entries returned (newest first).
 const MAX_COMPACTION_HISTORY: usize = 50;
 
-/// Projects `session.state().usage` from an already loaded event history.
-///
-/// * `configuration` is the session configuration JSON built by
-///   `RuntimeService::configuration_for_metadata`; only its resolved
-///   `capabilities` block participates (current bound model window/source).
-/// * `settings` is the current runtime generation, never a historical value.
-///   Its optional cap is projected separately from the effective input budget.
+/// A catalog edit can change the protocol or wire model behind a local selection.
+/// Compare the same frozen fields for admission and for the usage panel.
+pub(super) fn calibration_model(snapshot: &Value) -> (&Value, &Value, &Value) {
+    let config = &snapshot["provider_config"];
+    (&snapshot["selection"], &config["profile"], &config["model"])
+}
+
+#[cfg(test)]
 pub(super) fn project(
     history: &[JournalEvent],
     configuration: &Value,
     settings: &RuntimeSettings,
 ) -> Value {
+    project_with_checkpoint(history, configuration, settings, |_| true)
+}
+
+/// Project journal facts for the current model. Resolve its provider settings
+/// only while a standalone checkpoint is the latest main projection.
+pub(super) fn project_with_checkpoint(
+    history: &[JournalEvent],
+    configuration: &Value,
+    settings: &RuntimeSettings,
+    matches_provider: impl FnOnce(&Value) -> bool,
+) -> Value {
+    // Only a still-applicable standalone checkpoint can supersede the last
+    // prompt estimate. A skipped command or an auxiliary request cannot.
+    let checkpoint = history
+        .iter()
+        .rev()
+        .find(|event| crate::projection::is_main_projection(event))
+        .filter(|event| {
+            event.kind == crate::projection::CHECKPOINT_KIND
+                && settings.compaction.enabled
+                && settings.compaction.l2_enabled
+                && event.payload["projection_version"] == 4
+                && event.payload["selection"] == configuration["selection"]
+                && matches_provider(&event.payload["provider_config"])
+        });
+    let compacted_input_tokens =
+        checkpoint.and_then(|event| snapshot_input_estimate(event, "context_estimate_tokens"));
     // Request body sizes are diagnostic asset references recorded by
     // request.snapshot. Only the recorded byte length is used: the body text is
     // never read and a missing reference simply yields an unknown estimate.
     let mut request_sizes: HashMap<Uuid, u64> = HashMap::new();
     let mut request_input_estimates: HashMap<Uuid, u64> = HashMap::new();
     let mut request_estimators: HashMap<Uuid, &str> = HashMap::new();
-    let mut request_selections: HashMap<Uuid, &Value> = HashMap::new();
+    let mut main_snapshots: HashMap<Uuid, &Value> = HashMap::new();
     let mut request_pvs: HashMap<Uuid, u64> = HashMap::new();
     let mut request_checkpoints: HashMap<Uuid, Option<Uuid>> = HashMap::new();
     let mut request_timestamps: HashMap<Uuid, i64> = HashMap::new();
@@ -47,14 +75,11 @@ pub(super) fn project(
     let mut last_main_snapshot_id: Option<Uuid> = None;
     let mut last_main_input_estimate: Option<u64> = None;
     let mut last_main_estimator: Option<&str> = None;
-    let mut last_main_selection: Option<&Value> = None;
+    let mut last_main_snapshot: Option<&Value> = None;
     let mut last_main_pv: Option<u64> = None;
     let mut last_main_checkpoint: Option<Uuid> = None;
     for event in history {
-        if !matches!(
-            event.kind.as_str(),
-            "request.snapshot" | crate::projection::CHECKPOINT_KIND
-        ) {
+        if event.kind != "request.snapshot" {
             continue;
         }
         let is_main = event
@@ -73,16 +98,15 @@ pub(super) fn project(
             request_pvs.insert(event.event_id, pv);
             request_checkpoints.insert(event.event_id, checkpoint);
             last_main_snapshot_id = Some(event.event_id);
+            last_main_request_bytes = event.payload["request_body_asset"]["bytes"].as_u64();
             last_main_pv = Some(pv);
             last_main_checkpoint = checkpoint;
             if let Some(reserve) = reserve {
                 last_main_output_reserve = Some(reserve);
             }
-            if let Some(selection) = event.payload.get("selection") {
-                request_selections.insert(event.event_id, selection);
-                last_main_selection = Some(selection);
-            } else {
-                last_main_selection = None;
+            last_main_snapshot = Some(&event.payload);
+            if event.payload.get("selection").is_some() {
+                main_snapshots.insert(event.event_id, &event.payload);
             }
         }
         if let Some(estimator) = event.payload["context_estimator"]
@@ -105,9 +129,6 @@ pub(super) fn project(
         }
         if let Some(bytes) = event.payload["request_body_asset"]["bytes"].as_u64() {
             request_sizes.insert(event.event_id, bytes);
-            if is_main {
-                last_main_request_bytes = Some(bytes);
-            }
         }
         if let Some(timestamp) = timestamp_ms(&event.created_at) {
             request_timestamps.insert(event.event_id, timestamp);
@@ -169,8 +190,8 @@ pub(super) fn project(
                     .and_then(|raw| Uuid::parse_str(raw).ok())
             {
                 last_main_response_snapshot_id = Some(snap_id);
-                if let (Some(&selection), Some(&estimator), Some(&body_est)) = (
-                    request_selections.get(&snap_id),
+                if let (Some(&snapshot), Some(&estimator), Some(&body_est)) = (
+                    main_snapshots.get(&snap_id),
                     request_estimators.get(&snap_id),
                     request_input_estimates.get(&snap_id),
                 ) && body_est > 0
@@ -179,7 +200,7 @@ pub(super) fn project(
                     let pv = request_pvs.get(&snap_id).copied().unwrap_or(2);
                     main_anchors.push((
                         pv,
-                        selection,
+                        snapshot,
                         estimator,
                         checkpoint,
                         crate::compaction::ProtocolTokenAnchor {
@@ -236,10 +257,69 @@ pub(super) fn project(
         (Some(cap), Some(window)) if cap <= window as usize => "operator_cap",
         _ => "model_window",
     };
-    let remaining_context_tokens = match (last_prompt_tokens, effective_budget) {
-        (Some(prompt), Some(budget)) => Some(budget.saturating_sub(prompt)),
-        _ => None,
+    // The next request uses the resolved output setting even when the model ID
+    // is unchanged. Frozen reserves still govern each historical input estimate.
+    let output_reserve = configuration["output_reserve_tokens"]
+        .as_u64()
+        .or_else(|| checkpoint?.payload["provider_config"]["max_output_tokens"].as_u64())
+        .or_else(|| {
+            legacy_output_reserve(
+                model_window,
+                max_output_tokens,
+                max_output_source,
+                last_main_output_reserve,
+                last_main_snapshot.and_then(|p| p.get("selection")),
+                configuration
+                    .get("selection")
+                    .filter(|value| !value.is_null()),
+            )
+        });
+    let current_input = if let Some(tokens) = compacted_input_tokens {
+        (Some(tokens), Some("checkpoint_estimate"))
+    } else {
+        resolve_current_input_tokens(
+            last_prompt_tokens,
+            last_main_snapshot_id,
+            last_main_response_snapshot_id,
+            last_main_input_estimate,
+            last_main_estimator,
+            last_main_snapshot,
+            last_main_pv,
+            last_main_checkpoint,
+            &main_anchors,
+            last_main_request_bytes,
+        )
     };
+    // Keep historical metering separate from the input of the current request.
+    // A newer snapshot can be in flight or have completed without prompt usage.
+    let current_is_estimate = compacted_input_tokens.is_some()
+        || (last_main_snapshot_id.is_some()
+            && last_main_snapshot_id != last_main_response_snapshot_id);
+    let current_tokens = if current_is_estimate {
+        current_input.0
+    } else {
+        last_prompt_tokens
+    };
+    let remaining_context_tokens = effective_budget
+        .zip(current_tokens)
+        .map(|(budget, input)| budget.saturating_sub(input));
+    let predicted = predicted_compaction_trigger(
+        model_window,
+        output_reserve,
+        configured_budget,
+        checkpoint
+            .and_then(|e| e.payload["request_body_asset"]["bytes"].as_u64())
+            .or(last_main_request_bytes),
+        current_input,
+        settings.compaction.enabled,
+        settings.compaction.soft_trigger_pct,
+    );
+    // The local main-input limit also reserves output and enforces the hard
+    // ratio cap. Both balances use the same current prompt as the usage panel.
+    let input_limit = predicted.as_ref().map(|(limit, _)| *limit);
+    let remaining_input_tokens = input_limit
+        .zip(current_tokens)
+        .map(|(limit, input)| limit.saturating_sub(input));
     json!({
         "requests": requests,
         "missing_usage": missing_usage,
@@ -253,43 +333,19 @@ pub(super) fn project(
             "max_output_tokens": max_output_tokens,
             "max_output_source": max_output_source,
             "last_prompt_tokens": last_prompt_tokens,
+            "current_input_tokens": current_tokens,
+            "current_input_estimated": current_is_estimate && current_tokens.is_some(),
+            "compacted_input_tokens": compacted_input_tokens,
             "remaining_context_tokens": remaining_context_tokens,
+            "input_limit_tokens": input_limit,
+            "remaining_input_tokens": remaining_input_tokens,
             // Retain the original wire key while the explicit name above makes
             // the provenance unambiguous to new consumers.
             "source": context_window_source,
         },
         "last": last_usage.unwrap_or(Value::Null),
         "steps": steps,
-        "compaction": compaction_projection(
-            history,
-            predicted_compaction_trigger(
-                model_window,
-                effective_predicted_output_reserve(
-                    model_window,
-                    max_output_tokens,
-                    max_output_source,
-                    last_main_output_reserve,
-                    last_main_selection,
-                    configuration.get("selection").filter(|value| !value.is_null()),
-                ),
-                configured_budget,
-                last_main_request_bytes,
-                resolve_current_input_tokens(
-                    last_prompt_tokens,
-                    last_main_snapshot_id,
-                    last_main_response_snapshot_id,
-                    last_main_input_estimate,
-                    last_main_estimator,
-                    last_main_selection,
-                    last_main_pv,
-                    last_main_checkpoint,
-                    &main_anchors,
-                    last_main_request_bytes,
-                ),
-                settings.compaction.enabled,
-                settings.compaction.soft_trigger_pct,
-            ),
-        ),
+        "compaction": compaction_projection(history, predicted),
     })
 }
 
@@ -311,7 +367,7 @@ fn resolve_current_input_tokens<'a>(
     last_main_response_snapshot_id: Option<Uuid>,
     last_main_input_estimate: Option<u64>,
     last_main_estimator: Option<&str>,
-    last_main_selection: Option<&Value>,
+    last_main_snapshot: Option<&Value>,
     last_main_pv: Option<u64>,
     last_main_checkpoint: Option<Uuid>,
     main_anchors: &[(
@@ -340,6 +396,7 @@ fn resolve_current_input_tokens<'a>(
         return (Some(prompt), Some("protocol"));
     }
     if let Some(est) = last_main_input_estimate {
+        let current_model = last_main_snapshot.map(calibration_model);
         let matches_regime = |entry: &(
             u64,
             &Value,
@@ -347,7 +404,7 @@ fn resolve_current_input_tokens<'a>(
             Option<Uuid>,
             crate::compaction::ProtocolTokenAnchor,
         )| {
-            last_main_selection == Some(entry.1)
+            current_model == Some(calibration_model(entry.1))
                 && last_main_estimator == Some(entry.2)
                 && last_main_checkpoint == entry.3
         };
@@ -366,7 +423,9 @@ fn resolve_current_input_tokens<'a>(
         let (calibrated, source) = crate::compaction::calibrate_input_tokens(est, matching_anchor);
         return (Some(calibrated), Some(source));
     }
-    if let Some(prompt) = last_prompt_tokens.filter(|&v| v > 0) {
+    if last_main_snapshot_id.is_none()
+        && let Some(prompt) = last_prompt_tokens.filter(|&v| v > 0)
+    {
         return (Some(prompt), Some("protocol"));
     }
     if let Some(bytes) = last_main_request_bytes {
@@ -426,7 +485,7 @@ fn predicted_compaction_trigger(
     ))
 }
 
-fn effective_predicted_output_reserve(
+fn legacy_output_reserve(
     model_window: Option<u32>,
     max_output_tokens: Option<u64>,
     max_output_source: &str,
@@ -509,7 +568,17 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
     }
     let mut history_rows: Vec<Value> = Vec::new();
     let mut last_compaction_sig: Option<CompactionRunSig> = None;
+    let mut mode = None;
     for event in history {
+        if event.kind == "audit.note" && event.payload["action"] == "context_blocked" {
+            history_rows.push(json!({
+                "seq": event.seq, "created_at": event.created_at,
+                "mode": "automatic", "trigger": "hard_gate",
+                "outcome": "blocked", "reason": event.payload["reason"],
+            }));
+            last_compaction_sig = None;
+            continue;
+        }
         if event.kind == "audit.note" && event.payload["action"] == "manual_compact_failed" {
             let reason = event.payload["reason"].as_str();
             let skipped = matches!(
@@ -520,6 +589,10 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
                         | "root_image_context_protected"
                         | "provider_continuation_protected"
                         | "l2_no_legal_coverage"
+                        | "l2_protected_tool"
+                        | "l2_input_limit"
+                        | "l2_recent_window"
+                        | "l2_no_new_history"
                 )
             );
             history_rows.push(json!({
@@ -566,7 +639,9 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
             .and_then(Value::as_str)
             .is_none_or(|purpose| purpose == "main");
         let version = event.payload["projection_version"].as_u64();
-        if !matches!(version, Some(3 | 4)) {
+        // Reusing existing manual previews is still a real main request, but
+        // it does not replace the last compaction plan or add a history row.
+        if !matches!(version, Some(3 | 4)) || event.payload["manual_l1_reuse"] == true {
             if is_main {
                 last_compaction_sig = None;
             }
@@ -574,9 +649,20 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
         }
         let summary = &event.payload["context_plan_summary"];
         let l2 = if version == Some(4) {
+            // Both counts include a preceding checkpoint as one message.
+            // The state cache keeps only the length of the original ID list.
+            let total = event.payload["context_event_count"].as_u64().or_else(|| {
+                event.payload["context_event_ids"]
+                    .as_array()
+                    .map(|ids| ids.len() as u64)
+            });
+            let remaining = total
+                .zip(summary["l2"]["covered"]["count"].as_u64())
+                .and_then(|(total, covered)| total.checked_sub(covered));
             json!({
                 "count": summary["l2"]["covered"]["count"],
                 "covered_count": summary["l2"]["covered"]["count"],
+                "remaining_count": remaining,
                 "insertion_index": summary["l2"]["insertion_index"],
                 "keep_recent_messages": summary["l2"]["keep_recent_messages"],
                 "l1_keep_recent_messages": summary["l2"]["l1_keep_recent_messages"],
@@ -606,15 +692,25 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
             (Some(before), Some(after)) => Some(before.saturating_sub(after)),
             _ => None,
         };
-        let (row_mode, l2_reused) = if version == Some(4) {
+        // A committed checkpoint can be observed before its summary audit.
+        // The explicit marker takes precedence over legacy asset matching.
+        let manual = event.kind == crate::projection::CHECKPOINT_KIND
+            || event.payload["manual_compact"] == true;
+        let audit = if version == Some(4) {
             summary_by_snapshot
                 .get(&event.event_id)
-                .or_else(|| summary_by_sha.get(&summary_asset))
+                .or_else(|| summary_by_sha.get(&summary_asset).filter(|_| !manual))
                 .copied()
-                .unwrap_or(("automatic", None))
         } else {
-            ("automatic", None)
+            Some(("automatic", None))
         };
+        mode = if manual {
+            Some("manual")
+        } else {
+            audit.map(|(mode, _)| mode)
+        };
+        let row_mode = mode.unwrap_or("automatic");
+        let l2_reused = audit.and_then(|(_, reused)| reused);
         let l1_transforms = summary["l1"]["transforms"]
             .as_array()
             .map(|items| items.len() as u64)
@@ -700,7 +796,6 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
     history_rows.truncate(MAX_COMPACTION_HISTORY);
     let last_plan = plans.last();
     let mut last_summary: Option<Value> = None;
-    let mut matching_mode: Option<&'static str> = None;
     for event in history {
         if event.kind != "context.summary" || event.payload["status"] != "ok" {
             continue;
@@ -739,17 +834,7 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
             projected["reused"] = json!(reused);
         }
         last_summary = Some(projected);
-        if last_plan.is_some_and(matches_plan) {
-            matching_mode = Some(mode);
-        }
     }
-    let mode = match last_plan {
-        Some((_, _, plan)) if plan["projection_version"] == 4 => {
-            matching_mode.map_or(Value::Null, |mode| json!(mode))
-        }
-        Some(_) => json!("automatic"),
-        None => Value::Null,
-    };
     json!({
         "mode": mode,
         "summary_requests": summary_requests,

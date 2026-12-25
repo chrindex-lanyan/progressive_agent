@@ -4,14 +4,86 @@
 use serde_json::{Value, json};
 
 use super::chat::Profile;
+use crate::plugin_registry::{PRESET_DEEPSEEK_ID, PluginProviderDeclaration};
 
 // Wire values accepted by the adapters, not assertions about a given model.
-pub(super) const DEEPSEEK_EFFORTS: &[&str] = &["none", "low", "high", "max"];
 pub(super) const RESPONSES_EFFORTS: &[&str] =
     &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 pub(super) const OPENAI_CHAT_EFFORTS: &[&str] = RESPONSES_EFFORTS;
 pub(super) const ANTHROPIC_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 pub(super) const ANTHROPIC_MIN_BUDGET_TOKENS: u32 = 1024;
+
+fn supports_images(profile: Profile) -> bool {
+    profile != Profile::DeepSeek
+}
+
+/// The manifest can narrow a working route, but cannot create a new adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PluginCapabilities {
+    pub id: &'static str,
+    pub profile: Profile,
+    pub efforts: Vec<&'static str>,
+    pub image_input: bool,
+    pub web_search: bool,
+    pub web_extract: bool,
+}
+
+impl PluginCapabilities {
+    pub(super) fn project(
+        &self,
+        model: &super::catalog::ModelDefinition,
+        caps: &mut super::catalog::ModelCapabilities,
+    ) {
+        caps.vision &= self.image_input;
+        caps.thinking_levels
+            .retain(|level| self.supports_level(model, level));
+        caps.default_thinking_level = caps
+            .default_thinking_level
+            .take()
+            .filter(|level| caps.thinking_levels.contains(level));
+        caps.thinking &= !caps.thinking_levels.is_empty();
+    }
+
+    pub(super) fn supports_level(
+        &self,
+        model: &super::catalog::ModelDefinition,
+        level: &str,
+    ) -> bool {
+        model
+            .deepseek_level(level)
+            .is_ok_and(|(thinking, effort)| self.supports_thinking(thinking, effort))
+    }
+
+    /// Check the resolved wire settings, not the user's local level name.
+    /// No override and explicit off remain usable without an effort list.
+    pub fn supports_thinking(&self, thinking: Option<bool>, effort: Option<&str>) -> bool {
+        effort.is_none_or(|value| self.efforts.contains(&value))
+            && (thinking != Some(true) || self.efforts.iter().any(|value| *value != "none"))
+    }
+}
+
+pub(crate) fn effective_plugin(plugin: &PluginProviderDeclaration) -> Option<PluginCapabilities> {
+    if plugin.id != PRESET_DEEPSEEK_ID || plugin.protocol != "deep_seek" {
+        return None;
+    }
+    let profile = Profile::DeepSeek;
+    let supported = pa_deepseek_projection::EFFORTS;
+    let efforts = match &plugin.thinking_levels {
+        None => supported.to_vec(),
+        Some(levels) => levels
+            .iter()
+            .filter_map(|level| supported.iter().copied().find(|id| *id == level.as_str()))
+            .collect(),
+    };
+    Some(PluginCapabilities {
+        id: PRESET_DEEPSEEK_ID,
+        profile,
+        efforts,
+        image_input: supports_images(profile) && plugin.supports_image_input.unwrap_or(true),
+        web_search: plugin.supports_web_search,
+        web_extract: plugin.supports_web_search && plugin.supports_web_extract,
+    })
+}
 
 pub(super) fn thinking_mode(profile: Profile) -> &'static str {
     match profile {
@@ -40,6 +112,37 @@ pub(crate) fn describe() -> Value {
     })
 }
 
+pub(crate) fn describe_with_plugins(plugins: &[PluginProviderDeclaration]) -> Value {
+    let mut matrix = describe();
+    matrix["plugins"] = plugins
+        .iter()
+        .filter_map(|plugin| {
+            let caps = effective_plugin(plugin)?;
+            let mut row = describe_profile(caps.profile);
+            row["id"] = caps.id.into();
+            row["image_input"] = caps.image_input.into();
+            row["web_search"] = caps.web_search.into();
+            row["web_extract"] = caps.web_extract.into();
+            if caps.efforts.is_empty() {
+                row["thinking"]["mode"] = "unsupported".into();
+            }
+            row["thinking"]["efforts"] = json!(caps.efforts);
+            row["thinking"]["mapping"]["implicit_efforts"] = json!(caps.efforts);
+            // Diagnostics only. Older manifests inherit the adapter defaults.
+            row["declared"] = json!({
+                "image_input": plugin.supports_image_input.unwrap_or(caps.image_input),
+                "web_search": plugin.supports_web_search,
+                "web_extract": plugin.supports_web_extract,
+                "thinking_levels": plugin.thinking_levels.as_ref().map_or_else(
+                    || json!(caps.efforts), |levels| json!(levels)
+                ),
+            });
+            Some(row)
+        })
+        .collect();
+    matrix
+}
+
 fn describe_profile(profile: Profile) -> Value {
     // These describe the active reasoning contract. With no explicit reasoning
     // configuration, Responses and Anthropic retain their original text mode.
@@ -53,8 +156,8 @@ fn describe_profile(profile: Profile) -> Value {
             "text",
         ),
         Profile::DeepSeek => (
-            DEEPSEEK_EFFORTS,
-            "reasoning_content",
+            pa_deepseek_projection::EFFORTS,
+            pa_deepseek_projection::REASONING_FIELD,
             "reproject",
             "reproject",
             "reproject",
@@ -98,7 +201,7 @@ fn describe_profile(profile: Profile) -> Value {
         "text_input": true,
         "function_tools": true,
         "multiple_function_calls": true,
-        "image_input": profile != Profile::DeepSeek,
+        "image_input": supports_images(profile),
         "structured_output": false,
         "thinking": {"mode": thinking_mode(profile), "efforts": efforts, "mapping": {
             "implicit_efforts": implicit_efforts,

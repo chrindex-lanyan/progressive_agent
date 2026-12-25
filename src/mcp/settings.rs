@@ -492,13 +492,7 @@ impl McpSettingsStore {
         match cfg.resolved_transport() {
             McpTransportKind::Stdio => {
                 cfg.command = clean_opt(input.command.as_deref());
-                cfg.args = input
-                    .args
-                    .clone()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|a| !a.is_empty())
-                    .collect();
+                cfg.args = input.args.clone().unwrap_or_default();
                 cfg.cwd = clean_opt(input.cwd.as_deref());
                 cfg.env = input.env.clone().unwrap_or_default();
             }

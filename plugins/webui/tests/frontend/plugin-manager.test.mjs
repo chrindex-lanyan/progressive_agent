@@ -265,10 +265,49 @@ test('collectSchemaFormValues rejects non-integer floats and enforces numeric bo
   assert.deepEqual(ok.values, {endpoint: 'https://ok.test', retries: 3, cache: true, mode: 'fast', tags: ['alpha', 'beta']});
 });
 
+test('workbench manages on-demand tools per workspace without exposing host process controls', async () => {
+  const browser = {
+    id:'browser', name:'browser', kind:'tool', lifecycle:'daemon', autostart:false, enabled:true,
+    runtime_state:'stopped', generation:3, last_error:'host-only', origin:'preset', version:'1.0',
+  };
+  const running = {...browser, id:'another', runtime_state:'running', pid:4212};
+  const managed = {...running, id:'host', autostart:true};
+  const {doc, view, calls} = setup({workbench:true, handler:async (method, params) => {
+    if (method === 'workbench.plugin.list') return {revision:1, plugins:[browser,running,managed]};
+    if (method === 'workbench.plugin.config.get') {
+      return {id:params.id,revision:1,schema:{type:'object',properties:{headless:{type:'boolean'}}},values:{headless:false}};
+    }
+    if (method === 'workbench.plugin.disable') return {plugin:{...browser,enabled:false},revision:2};
+    throw Error('unexpected ' + method);
+  }});
+  assert.equal(await view.load(),true);
+  const find = (key,id) => descendants(doc.getElementById('pm-list')).find(n=>n.dataset?.[key]===id);
+  assert.equal(find('pluginStart','browser'),undefined);
+  assert.equal(find('pluginStop','another'),undefined);
+  assert.equal(find('pluginRestart','another'),undefined);
+  assert.ok(find('pluginStop','host'));
+  assert.ok(find('pluginRestart','host'));
+  assert.equal(doc.getElementById('pm-reload-all-btn').textContent,'重载宿主插件');
+  assert.match(find('pluginId','browser').textContent,/按工作区调用已启用/);
+  assert.doesNotMatch(find('pluginId','browser').textContent,/未运行/);
+  assert.equal(await view.openDetail('another'),true);
+  assert.equal(doc.getElementById('pm-logs-details').hidden,true);
+  const meta = doc.getElementById('pm-detail-meta').textContent;
+  assert.match(meta,/按工作区调用，首次使用时启动/);
+  assert.doesNotMatch(meta,/4212|host-only|代际|运行中/);
+  assert.match(doc.getElementById('pm-config-form').textContent,/headless/);
+  const toggle = find('pluginToggle','browser');
+  assert.equal(toggle.disabled,false);
+  toggle.checked = false;
+  assert.equal(await toggle.onchange(),true);
+  assert.match(find('pluginId','browser').textContent,/已禁用/);
+  assert.deepEqual(calls.map(c=>c.method),['workbench.plugin.list','workbench.plugin.config.get','workbench.plugin.disable']);
+});
+
 test('daemon lifecycle controls start, stop, reload, fetch logs, and oneshot hides daemon buttons', async () => {
   let daemon = {
     id: 'svc', name: 'svc', title: 'Service', version: '1.0.0', kind: 'tool', lifecycle: 'daemon',
-    origin: 'local', installed: true, enabled: true, protected: false, runtime_state: 'stopped',
+    origin: 'local', installed: true, enabled: true, protected: false, autostart: false, runtime_state: 'stopped',
     pid: null, generation: 0, restart_attempt: 0, restart_required: false, command: 'python3',
     args: ['run.py'], env_allowlist: ['PATH'], capabilities: [],
   };

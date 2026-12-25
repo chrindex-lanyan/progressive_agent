@@ -67,6 +67,11 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/vendor/office/pptx-renderer.browser.mjs"),
     },
     StaticAsset {
+        path: "/static/views/browser.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/views/browser.mjs"),
+    },
+    StaticAsset {
         path: "/static/views/terminal.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/views/terminal.mjs"),
@@ -340,6 +345,11 @@ pub const ASSETS: &[StaticAsset] = &[
         path: "/static/views/field-help.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/views/field-help.mjs"),
+    },
+    StaticAsset {
+        path: "/static/views/run-notices.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/views/run-notices.mjs"),
     },
     StaticAsset {
         path: "/static/views/workspace.mjs",

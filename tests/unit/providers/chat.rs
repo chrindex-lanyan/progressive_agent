@@ -283,7 +283,10 @@ fn deepseek_thinking_switch_and_openai_effort_are_separate() {
             reasoning_effort: Some(effort.into()),
             ..ProviderConfig::default()
         };
-        assert_eq!(config.thinking_enabled(), effort != "none");
+        assert_eq!(
+            config.deepseek_projection().unwrap().thinking_enabled(),
+            effort != "none"
+        );
         let adapter = ChatClient::new(config, "fake".into()).unwrap();
         let body = adapter
             .build_request(&[json!({ "role": "user", "content": "x" })], &tools())
@@ -298,7 +301,10 @@ fn deepseek_thinking_switch_and_openai_effort_are_separate() {
             reasoning_effort: Some("none".into()),
             ..ProviderConfig::default()
         };
-        assert_eq!(config.thinking_enabled(), enabled);
+        assert_eq!(
+            config.deepseek_projection().unwrap().thinking_enabled(),
+            enabled
+        );
         let adapter = ChatClient::new(config, "fake".into()).unwrap();
         let body = adapter
             .build_request(&[json!({ "role": "user", "content": null })], &[])

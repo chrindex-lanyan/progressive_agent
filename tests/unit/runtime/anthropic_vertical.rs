@@ -1776,7 +1776,7 @@ async fn anthropic_streaming_context_window_exceeded_recovers_once() {
 }
 
 #[tokio::test]
-async fn anthropic_streaming_overflow_never_rewrites_signed_thinking_history() {
+async fn anthropic_streaming_overflow_keeps_signed_thinking_inside_recent_window() {
     let signed_turn = sse(&[
         (
             "message_start",
@@ -1839,7 +1839,7 @@ async fn anthropic_streaming_overflow_never_rewrites_signed_thinking_history() {
                 enabled: true,
                 l1_enabled: true,
                 l2_enabled: true,
-                l1_keep_recent_messages: 2,
+                l1_keep_recent_messages: 4,
                 ..Default::default()
             },
             ..Default::default()
@@ -1854,7 +1854,7 @@ async fn anthropic_streaming_overflow_never_rewrites_signed_thinking_history() {
     let idle = f.runtime.state_window(f.session).await.unwrap();
     assert_eq!(
         idle["usage"]["compaction"]["history"][0]["reason"],
-        "provider_continuation_protected"
+        "l2_recent_window"
     );
     assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
     f.runtime.queue_compact(f.session).await.unwrap();
@@ -1865,10 +1865,7 @@ async fn anthropic_streaming_overflow_never_rewrites_signed_thinking_history() {
     let state = f.runtime.state_window(f.session).await.unwrap();
     let compact = &state["usage"]["compaction"];
     assert_eq!(compact["manual_pending"], false);
-    assert_eq!(
-        compact["history"][0]["reason"],
-        "provider_continuation_protected"
-    );
+    assert_eq!(compact["history"][0]["reason"], "l2_recent_window");
     submit(&f, "overflow with signed thinking").await;
     done(&f).await;
 
@@ -1886,6 +1883,52 @@ async fn anthropic_streaming_overflow_never_rewrites_signed_thinking_history() {
     assert!(!events.iter().any(|e| {
         e.kind == "audit.note" && e.payload["action"] == "provider_overflow_recovery"
     }));
+}
+
+#[tokio::test]
+async fn anthropic_idle_protected_checkpoint_retains_signed_tail_after_reopen() {
+    let summary =
+        json!({"goal":"keep goal","constraints":[],"completed":[],"open":[],"risks":[],"next":[]});
+    let mut f = fixture_with_thinking(
+        vec![
+            signed_reply(text_reply("first"), "old-signature"),
+            signed_reply(text_reply("recent"), "recent-signature"),
+            text_reply(&summary.to_string()),
+            signed_reply(text_reply("after"), "new-signature"),
+        ],
+        RuntimeSettings {
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    submit(&f, &"old context ".repeat(800)).await;
+    done(&f).await;
+    submit(&f, "recent work").await;
+    done(&f).await;
+    f.runtime.request_compact(f.session).await.unwrap();
+    done(&f).await;
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
+    reopen_thinking_fixture(&mut f).await;
+    submit(&f, "continue").await;
+    done(&f).await;
+    let requests = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 4);
+    assert!(!requests[2].to_string().contains("old-signature"));
+    let main = requests[3]["messages"].to_string();
+    assert!(main.contains("keep goal"));
+    assert!(!main.contains("old-signature"));
+    assert!(!main.contains("[checkpoint]"));
+    assert!(main.contains("recent-signature"));
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
 }
 
 #[tokio::test]

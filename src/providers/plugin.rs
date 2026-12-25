@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use futures_util::StreamExt;
+use pa_plugin_protocol::provider::{Event, InferenceRequest, VERSION};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -14,7 +15,7 @@ use tokio::time::Instant;
 use tokio_util::codec::{FramedRead, LinesCodec};
 use tokio_util::sync::CancellationToken;
 
-use super::chat::{ProviderError, fail, http_error};
+use super::chat::{ProviderConfig, ProviderError, fail, http_error};
 
 const MAX_FRAME: usize = 24 * 1024 * 1024;
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
@@ -46,9 +47,87 @@ fn locate(directory: &Path) -> Result<PathBuf, String> {
     ))
 }
 
+pub(super) enum Operation<'a> {
+    Inference {
+        config: &'a ProviderConfig,
+        body: Value,
+    },
+    Search,
+    Extract,
+}
+
+pub(super) enum Chunk<'a> {
+    Legacy(&'a [u8]),
+    Semantic(Event),
+    End,
+}
+
+impl Operation<'_> {
+    fn initialize(&self) -> Value {
+        let mut params = json!({"protocol_version":1});
+        if matches!(self, Self::Inference { .. }) {
+            params["provider_versions"] = json!([VERSION]);
+        }
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":params})
+    }
+
+    // Resolve the wire format once before admission. Never replay a failed
+    // inference with a different method: the first request may be billable.
+    fn prepare(self, hello: &Value, params: &mut Value) -> Result<&'static str, ProviderError> {
+        let result = &hello["result"];
+        let invalid = || fail("protocol", "plugin_handshake");
+        if hello["jsonrpc"] != "2.0"
+            || hello["id"] != 1
+            || hello.get("error").is_some()
+            || result["protocol_version"] != 1
+            || result["name"] != "deepseek"
+        {
+            return Err(invalid());
+        }
+        let capabilities = result["capabilities"].as_array().ok_or_else(invalid)?;
+        let has = |method: &str| capabilities.iter().any(|v| v == method);
+        let Self::Inference { config, mut body } = self else {
+            let method = if matches!(self, Self::Extract) {
+                "web.extract"
+            } else {
+                "web.search"
+            };
+            return has(method).then_some(method).ok_or_else(invalid);
+        };
+        match result.get("provider_version") {
+            None if has("provider.complete") => {
+                params["body"] = body;
+                Ok("provider.complete")
+            }
+            Some(version) if version == VERSION && has("provider.infer") => {
+                // Reuse the exact projection already validated by ChatClient.
+                // The persisted request, digest and continuation stay unchanged.
+                let Value::Array(messages) = body["messages"].take() else {
+                    return Err(fail("configuration", "invalid_request_messages"));
+                };
+                let tools = match body["tools"].take() {
+                    Value::Array(tools) => tools,
+                    _ => Vec::new(),
+                };
+                params["request"] = serde_json::to_value(InferenceRequest {
+                    model: config.model.clone(),
+                    messages,
+                    tools,
+                    max_output_tokens: config.max_output_tokens,
+                    thinking: config.thinking,
+                    reasoning_effort: config.reasoning_effort.clone(),
+                })
+                .map_err(|_| fail("configuration", "plugin_request_encoding"))?;
+                Ok("provider.infer")
+            }
+            _ => Err(invalid()),
+        }
+    }
+}
+
 pub(super) async fn call<F>(
-    method: &str,
-    params: Value,
+    operation: Operation<'_>,
+    mut params: Value,
     idle: Duration,
     deadline: Instant,
     cancel: CancellationToken,
@@ -56,7 +135,7 @@ pub(super) async fn call<F>(
     mut on_chunk: F,
 ) -> Result<Value, ProviderError>
 where
-    F: FnMut(&[u8]) -> Result<bool, ProviderError>,
+    F: FnMut(Chunk<'_>) -> Result<bool, ProviderError>,
 {
     if cancel.is_cancelled() {
         return Err(fail("cancelled", "cancelled"));
@@ -70,12 +149,6 @@ where
         log::warn!("{detail}");
         fail("configuration", "preset_plugin_missing")
     })?;
-    let request =
-        serde_json::to_vec(&json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}))
-            .map_err(|_| fail("configuration", "plugin_request_encoding"))?;
-    if request.len() >= MAX_FRAME {
-        return Err(fail("configuration", "plugin_request_too_large"));
-    }
     let mut command = Command::new(&program);
     // Clean environment: only minimal Windows runtime vars (SystemRoot/WINDIR/TEMP/TMP)
     // reach the plugin. No API keys, proxy variables, or workspace environment leak in.
@@ -102,18 +175,18 @@ where
             .take()
             .ok_or_else(|| fail("transport", "plugin_stdout"))?;
         let mut lines = FramedRead::new(stdout, LinesCodec::new_with_max_length(MAX_FRAME));
-        stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocol_version\":1}}\n").await
+        let init = format!("{}\n", operation.initialize());
+        stdin
+            .write_all(init.as_bytes())
+            .await
             .map_err(|_| fail("transport", "plugin_write"))?;
         let hello = next_frame(&mut lines, idle).await?;
-        if hello["jsonrpc"] != "2.0"
-            || hello["id"] != 1
-            || hello["result"]["protocol_version"] != 1
-            || hello["result"]["name"] != "deepseek"
-            || !hello["result"]["capabilities"]
-                .as_array()
-                .is_some_and(|v| v.iter().any(|v| v == method))
-        {
-            return Err(fail("protocol", "plugin_handshake"));
+        let method = operation.prepare(&hello, &mut params)?;
+        let request =
+            serde_json::to_vec(&json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}))
+                .map_err(|_| fail("configuration", "plugin_request_encoding"))?;
+        if request.len() >= MAX_FRAME {
+            return Err(fail("configuration", "plugin_request_too_large"));
         }
         // No request body or credential has crossed the pipe before this gate.
         super::chat::admit(admission)?;
@@ -128,15 +201,23 @@ where
         drop(stdin);
         let mut total = 0usize;
         loop {
-            let frame = next_frame(&mut lines, idle).await?;
-            total = total.saturating_add(frame.to_string().len());
+            let mut frame = next_frame(&mut lines, idle).await?;
+            total = total.saturating_add(output_size(&frame));
             if total > MAX_OUTPUT {
                 return Err(fail("protocol", "plugin_output_too_large"));
             }
             if frame["jsonrpc"] != "2.0" {
                 return Err(fail("protocol", "plugin_frame"));
             }
-            if frame["method"] == "provider.stream"
+            if frame["method"] == "provider.event"
+                && method == "provider.infer"
+                && frame["params"]["request_id"] == 2
+                && frame.get("id").is_none()
+            {
+                let event = serde_json::from_value(frame["params"]["event"].take())
+                    .map_err(|_| fail("protocol", "plugin_event"))?;
+                on_chunk(Chunk::Semantic(event))?;
+            } else if frame["method"] == "provider.stream"
                 && method == "provider.complete"
                 && frame["params"]["request_id"] == 2
                 && frame.get("id").is_none()
@@ -147,12 +228,18 @@ where
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(data)
                     .map_err(|_| fail("protocol", "plugin_stream"))?;
-                if on_chunk(&bytes)? {
+                if on_chunk(Chunk::Legacy(&bytes))? {
                     return Ok(json!({"stream_end":true}));
                 }
             } else if frame["id"] == 2 && frame.get("method").is_none() {
                 if let Some(error) = frame.get("error") {
                     return Err(plugin_error(error));
+                }
+                if method == "provider.infer" {
+                    if frame["result"]["stream_end"] != true {
+                        return Err(fail("incomplete", "missing_done"));
+                    }
+                    on_chunk(Chunk::End)?;
                 }
                 return frame
                     .get("result")
@@ -176,6 +263,16 @@ where
     result
 }
 
+fn output_size(frame: &Value) -> usize {
+    // One upstream chunk can produce several semantic notifications. Charge
+    // their payloads, without repeating the fixed RPC envelope for each one.
+    if frame["method"] == "provider.event" {
+        frame["params"]["event"].to_string().len()
+    } else {
+        frame.to_string().len()
+    }
+}
+
 async fn next_frame<R: tokio::io::AsyncRead + Unpin>(
     lines: &mut FramedRead<R, LinesCodec>,
     idle: Duration,
@@ -189,20 +286,23 @@ async fn next_frame<R: tokio::io::AsyncRead + Unpin>(
 }
 
 fn plugin_error(error: &Value) -> ProviderError {
+    use pa_plugin_protocol::inference_error::InferenceCode;
+
     if let Some(status) = error["data"]["http_status"]
         .as_u64()
         .filter(|v| (100..=599).contains(v))
     {
-        let mut failure = http_error(status as u16);
+        let status = status as u16;
+        let mut failure = http_error(status);
         if failure.is_retryable()
             && let Some(ms) = error["data"]["retry_after_ms"].as_u64()
         {
             failure = failure.with_retry_after(Duration::from_millis(ms));
         }
-        return super::chat::refine_inference_error(
-            failure,
-            error["data"]["inference_code"].as_str(),
-        );
+        let code = error["data"]["inference_code"]
+            .as_str()
+            .and_then(|id| InferenceCode::for_status(status, id));
+        return super::chat::refine_inference_error(failure, code);
     }
     match error["data"]["code"].as_str() {
         Some("unsupported_proxy_scheme") => fail("unsupported", "preset_proxy_scheme"),
@@ -210,13 +310,102 @@ fn plugin_error(error: &Value) -> ProviderError {
         Some("transport") => fail("transport", "plugin_transport"),
         Some("response_too_large") => fail("protocol", "response_too_large"),
         Some("invalid_search_response") => fail("protocol", "invalid_search_response"),
+        Some("invalid_extract_response") => fail("protocol", "invalid_extract_response"),
+        Some("missing_done") => fail("incomplete", "missing_done"),
+        Some("unterminated_sse_event") => fail("incomplete", "unterminated_sse_event"),
+        Some("multiple_choices") => fail("unsupported", "multiple_choices"),
+        Some("choice_index") => fail("unsupported", "choice_index"),
+        Some("sse_event_type") => fail("unsupported", "sse_event_type"),
+        Some("invalid_json") => fail("protocol", "invalid_json"),
+        Some("invalid_sse_utf8") => fail("protocol", "invalid_sse_utf8"),
+        Some("sse_event_too_large") => fail("protocol", "sse_event_too_large"),
+        Some("sse_decoder_poisoned") => fail("protocol", "sse_decoder_poisoned"),
+        Some("provider_error_event") => fail("protocol", "provider_error_event"),
+        Some("data_after_done") => fail("protocol", "data_after_done"),
+        Some("expected_object") => fail("protocol", "expected_object"),
+        Some("missing_choices") => fail("protocol", "missing_choices"),
+        Some("missing_choice_index") => fail("protocol", "missing_choice_index"),
+        Some("missing_delta") => fail("protocol", "missing_delta"),
+        Some("invalid_finish_reason") => fail("protocol", "invalid_finish_reason"),
         _ => fail("protocol", "preset_plugin_failed"),
     }
 }
 
 #[cfg(test)]
-mod locate_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn negotiation_selects_one_request_format_before_admission() {
+        let config = ProviderConfig {
+            thinking: Some(false),
+            ..Default::default()
+        };
+        let body = json!({"messages":[{"role":"user","content":"hello"}],"stream":true});
+        let infer = || Operation::Inference {
+            config: &config,
+            body: body.clone(),
+        };
+        let mut hello = json!({"jsonrpc":"2.0","id":1,"result":{
+            "protocol_version":1,"name":"deepseek","capabilities":["provider.complete","web.search"]
+        }});
+        assert_eq!(
+            infer().initialize()["params"],
+            json!({"protocol_version":1, "provider_versions":[1]})
+        );
+        assert_eq!(
+            Operation::Search.initialize()["params"],
+            json!({"protocol_version":1})
+        );
+        let mut params = json!({});
+        assert_eq!(
+            infer().prepare(&hello, &mut params).unwrap(),
+            "provider.complete"
+        );
+        assert_eq!(params, json!({"body":body}));
+
+        hello["result"]["provider_version"] = json!(1);
+        assert!(infer().prepare(&hello, &mut json!({})).is_err());
+        hello["result"]["capabilities"] = json!(["provider.complete", "provider.infer"]);
+        let mut params = json!({});
+        assert_eq!(
+            infer().prepare(&hello, &mut params).unwrap(),
+            "provider.infer"
+        );
+        assert!(params.get("body").is_none());
+        assert_eq!(params["request"]["messages"], body["messages"]);
+        assert_eq!(params["request"]["thinking"], false);
+        assert!(params["request"].get("stream").is_none());
+        hello["result"]["provider_version"] = json!(2);
+        assert_eq!(
+            infer().prepare(&hello, &mut json!({})).unwrap_err().code(),
+            "plugin_handshake"
+        );
+    }
+
+    #[test]
+    fn long_stream_budget_counts_content_once_per_event() {
+        let response = json!({"id":"chatcmpl-xyzuvwxy","object":"chat.completion.chunk",
+            "created":1785566473,"model":"deepseek-flash"});
+        let delta = json!({"content":"abc"});
+        let mut upstream = response.clone();
+        upstream["usage"] = Value::Null;
+        upstream["choices"] = json!([{"index":0,"delta":delta,"finish_reason":null}]);
+        let chunks = 80_000;
+        assert!(format!("data: {upstream}\n\n").len() * chunks < 16 * 1024 * 1024);
+        let per_chunk: usize = [
+            json!({"type":"metadata","response":response}),
+            json!({"type":"usage","usage":null}),
+            json!({"type":"delta","delta":delta}),
+        ]
+        .iter()
+        .map(|event| {
+            output_size(&json!({"jsonrpc":"2.0","method":"provider.event",
+            "params":{"request_id":2,"event":event}}))
+        })
+        .sum();
+        assert!(per_chunk * chunks < MAX_OUTPUT);
+    }
 
     #[test]
     fn locate_finds_packaged_sibling_and_cargo_deps_parent_without_scanning_repo_target() {

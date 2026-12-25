@@ -45,6 +45,8 @@ def _base_files() -> dict[str, tuple[bytes, int]]:
         "Cargo.lock": (b"# lock\n", 0o644),
         "plugins/webui/webui": (b"#!/bin/sh\n", 0o755),
         "plugins/deepseek/pa-provider-deepseek": (b"#!/bin/sh\n", 0o755),
+        "plugins/browser/pa-browser": (b"#!/bin/sh\n", 0o755),
+        "plugins/browser/plugin.json": (b'{"id":"browser","version":"0.2.0-rc.1+daf03f7"}\n', 0o644),
         "plugins/deepseek/plugin.json": (b'{"id":"deepseek","version":"0.2.0-rc.1+daf03f7"}\n', 0o644),
         "plugins/ssh/pa-workspace-ssh": (b"#!/bin/sh\n", 0o755),
         "plugins/ssh/plugin.json": (b'{"id":"ssh","version":"0.2.0-rc.1+daf03f7"}\n', 0o644),
@@ -301,6 +303,8 @@ class ArchiveAcceptanceTests(unittest.TestCase):
             "config/default.toml",
             "plugins/deepseek/pa-provider-deepseek",
             "plugins/deepseek/plugin.json",
+            "plugins/browser/pa-browser",
+            "plugins/browser/plugin.json",
             "plugins/ssh/pa-workspace-ssh",
             "plugins/ssh/plugin.json",
             "plugins/ssh/helpers/x86_64/pa-helper",
@@ -337,6 +341,7 @@ class ArchiveAcceptanceTests(unittest.TestCase):
             "progressive-agent",
             "plugins/webui/webui",
             "plugins/deepseek/pa-provider-deepseek",
+            "plugins/browser/pa-browser",
             "plugins/ssh/pa-workspace-ssh",
         ):
             with self.subTest(rel=rel):
@@ -402,6 +407,15 @@ class ArchiveAcceptanceTests(unittest.TestCase):
                                overrides={"assets/blob.bin": b"sk-" + b"a" * 40 + bytes([10])})
         with self.assertRaisesRegex(acceptance.AcceptanceError, "secret-like"):
             acceptance.verify_archive(archive, self._output(), HEAD, VERSION)
+
+    def test_openssh_format_constant_is_distinct_from_a_key_header(self) -> None:
+        marker = b"-----BEGIN OPENSSH PRIVATE KEY-----"
+        acceptance._scan_bytes("parser", marker + b"-----BEGIN PUBLIC KEY-----")
+        for separator in (b"\n", b"\r\n", b"\\n", b"\\r\\n", b""):
+            with self.subTest(separator=separator), self.assertRaisesRegex(
+                acceptance.AcceptanceError, "secret-like",
+            ):
+                acceptance._scan_bytes("fixture", marker + separator + b"b3BlbnNzaC1rZXktdjE")
 
     def test_large_secret_is_scanned(self) -> None:
         body = b"x" * (17 * 1024 * 1024) + bytes([10]) + b"PA_PROVIDER_API_KEY=sk-" + b"b" * 40 + bytes([10])

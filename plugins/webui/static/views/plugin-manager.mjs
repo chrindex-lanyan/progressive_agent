@@ -38,7 +38,7 @@ function formatError(error) {
   }
   return humanizeError(error);
 }
-import {pluginRegistryOperationSupported, pluginRegistrySupported} from '../state.mjs';
+import {pluginRegistryDomain, pluginRegistryOperationSupported, pluginRegistrySupported} from '../state.mjs';
 
 const KIND_LABELS = Object.freeze({
   ingress: '接入',
@@ -244,6 +244,11 @@ export function createPluginManagerView(state, {
   const currentLogs = token => token === logsSequence && state?.authenticated === true;
   const callPlugin = (op, params = {}) =>
     callGlobalOrScopedRpc(state, rpc, 'plugin.' + op, params, undefined, ['plugin.' + op]);
+
+  // The host owns installation and configuration. An on-demand tool runs in
+  // each worker, so the host's PID, state and process controls are unrelated.
+  const workspaceTool = plugin => pluginRegistryDomain(state) === 'host'
+    && plugin.kind === 'tool' && plugin.lifecycle === 'daemon' && plugin.autostart === false;
 
   function isProviderManaged(plugin, config = detailConfig) {
     if (plugin?.config_managed_by === 'provider.settings' || config?.managed_by === 'provider.settings') return true;
@@ -680,12 +685,15 @@ export function createPluginManagerView(state, {
     const meta = $('pm-detail-meta');
     if (meta) {
       meta.replaceChildren();
+      const perWorkspace = workspaceTool(plugin);
+      const enabled = plugin.enabled ? '已启用' : '已禁用';
       const rows = [
         ['标识', plugin.id],
         ['类型', kindLabel(plugin.kind)],
-        ['运行模式', plugin.lifecycle === 'oneshot' ? '按次调用（oneshot）' : '常驻托管（daemon）'],
+        ['运行模式', perWorkspace ? '按工作区调用，首次使用时启动' : plugin.lifecycle === 'oneshot' ? '按次调用（oneshot）' : '常驻托管（daemon）'],
         ['来源', originLabel(plugin)],
-        ['状态', `${runtimeLabel(plugin)} · ${plugin.enabled ? '已启用' : '已禁用'}${plugin.restart_required ? ' · 待重启' : ''}`],
+        ['状态', perWorkspace ? (plugin.source_missing ? '目录缺失 · ' : '') + enabled
+          : `${runtimeLabel(plugin)} · ${enabled}${plugin.restart_required ? ' · 待重启' : ''}`],
         ['命令', text(plugin.command) + (Array.isArray(plugin.args) && plugin.args.length ? ' ' + plugin.args.join(' ') : '')],
         ['环境变量', Array.isArray(plugin.env_allowlist) && plugin.env_allowlist.length ? plugin.env_allowlist.join(', ') : '无'],
         ['能力', Array.isArray(plugin.capabilities) && plugin.capabilities.length ? plugin.capabilities.join(', ') : '无'],
@@ -696,11 +704,13 @@ export function createPluginManagerView(state, {
       ...(Array.isArray(plugin.provides?.providers) && plugin.provides.providers.length
         ? [['服务商协议', plugin.provides.providers.map(p => p.id + ' (' + p.protocol + ')').join('、')]] : []),
       ];
-      if (plugin.pid) rows.push(['PID', String(plugin.pid)]);
-      if (plugin.generation > 0) rows.push(['代际 / 重试', `#${plugin.generation} · ${plugin.restart_attempt ?? 0} 次`]);
-      if (plugin.started_at) rows.push(['启动时间', plugin.started_at]);
-      if (plugin.last_exit_code !== null && plugin.last_exit_code !== undefined) rows.push(['最近退出码', String(plugin.last_exit_code)]);
-      if (plugin.last_error) rows.push(['最近错误', plugin.last_error]);
+      if (!perWorkspace) {
+        if (plugin.pid) rows.push(['PID', String(plugin.pid)]);
+        if (plugin.generation > 0) rows.push(['代际 / 重试', `#${plugin.generation} · ${plugin.restart_attempt ?? 0} 次`]);
+        if (plugin.started_at) rows.push(['启动时间', plugin.started_at]);
+        if (plugin.last_exit_code !== null && plugin.last_exit_code !== undefined) rows.push(['最近退出码', String(plugin.last_exit_code)]);
+        if (plugin.last_error) rows.push(['最近错误', plugin.last_error]);
+      }
       if (plugin.source_path) rows.push(['路径', plugin.source_path]);
       if (plugin.manifest_digest) rows.push(['清单摘要', shortDigest(plugin.manifest_digest)]);
       for (const [label, value] of rows) {
@@ -720,7 +730,7 @@ export function createPluginManagerView(state, {
   function renderLogs(plugin) {
     const details = $('pm-logs-details');
     if (!details) return;
-    const show = !plugin.protected && plugin.lifecycle !== 'oneshot' && pluginRegistryOperationSupported(state, 'logs');
+    const show = !plugin.protected && plugin.lifecycle !== 'oneshot' && !workspaceTool(plugin) && pluginRegistryOperationSupported(state, 'logs');
     details.hidden = !show;
     if (!show) return;
     const meta = $('pm-logs-meta');
@@ -765,6 +775,7 @@ export function createPluginManagerView(state, {
     const canUpdate = pluginRegistryOperationSupported(state, 'update');
     const canUninstall = pluginRegistryOperationSupported(state, 'uninstall');
     for (const plugin of plugins) {
+      const perWorkspace = workspaceTool(plugin);
       const li = el(document, 'li', 'card pm-card' + (plugin.id === selectedId ? ' is-selected' : ''));
       li.dataset.pluginId = plugin.id;
       const body = el(document, 'div', 'pm-card-body');
@@ -774,14 +785,18 @@ export function createPluginManagerView(state, {
       if (plugin.origin === 'preset') head.append(el(document, 'span', 'badge pm-badge-builtin', '内置'));
       head.append(el(document, 'span', 'badge', kindLabel(plugin.kind)));
       if (!plugin.protected && plugin.lifecycle) {
-        head.append(el(document, 'span', 'badge', lifecycleLabel(plugin)));
+        head.append(el(document, 'span', 'badge', perWorkspace ? '按工作区调用' : lifecycleLabel(plugin)));
       }
-      const rtTone = runtimeTone(plugin);
-      head.append(el(document, 'span', rtTone ? 'badge ' + rtTone : 'badge', runtimeLabel(plugin)));
+      if (perWorkspace && !plugin.source_missing) {
+        head.append(el(document, 'span', 'badge', plugin.enabled ? '已启用' : '已禁用'));
+      } else {
+        const rtTone = runtimeTone(plugin);
+        head.append(el(document, 'span', rtTone ? 'badge ' + rtTone : 'badge', runtimeLabel(plugin)));
+      }
       if (plugin.protected) {
         head.append(el(document, 'span', 'badge pm-badge-protected', '内置保护'));
       }
-      if (plugin.restart_required) {
+      if (!perWorkspace && plugin.restart_required) {
         head.append(el(document, 'span', 'badge pm-badge-restart', '待重启'));
       }
       body.append(head);
@@ -817,7 +832,7 @@ export function createPluginManagerView(state, {
       controls.append(detailBtn);
 
       if (!plugin.protected) {
-        if (plugin.lifecycle !== 'oneshot') {
+        if (!perWorkspace && plugin.lifecycle !== 'oneshot') {
           if (isDaemonActive(plugin)) {
             if (canStop) {
               const stopBtn = el(document, 'button', '', '停止');
@@ -873,6 +888,7 @@ export function createPluginManagerView(state, {
     if (!supported) return;
     const reloadAllBtn = $('pm-reload-all-btn');
     if (reloadAllBtn) {
+      reloadAllBtn.textContent = pluginRegistryDomain(state) === 'host' ? '重载宿主插件' : '热重载';
       reloadAllBtn.hidden = !pluginRegistryOperationSupported(state, 'reload');
       reloadAllBtn.disabled = busy !== null;
     }
@@ -1141,7 +1157,8 @@ export function createPluginManagerView(state, {
     if (busy) return false;
     busy = 'reload';
     render();
-    setStatus('pm-status', id ? `正在重启 ${id}…` : '正在热重载全部插件…');
+    const scope = pluginRegistryDomain(state) === 'host' ? '宿主插件' : '全部插件';
+    setStatus('pm-status', id ? `正在重启 ${id}…` : `正在热重载${scope}…`);
     const token = ++sequence;
     try {
       const params = id ? {id, force} : {force};
@@ -1159,8 +1176,8 @@ export function createPluginManagerView(state, {
         restartRequired = result?.restart_required === true;
         const failed = (result?.results ?? []).filter(r => r?.error).length;
         setStatus('pm-status', failed
-          ? `热重载完成，但有 ${failed} 个插件异常。`
-          : '全部插件已完成热重载。', failed ? 'is-error' : 'is-ok');
+          ? `${scope}热重载完成，但有 ${failed} 个插件异常。`
+          : `${scope}已完成热重载。`, failed ? 'is-error' : 'is-ok');
       }
       notifyPluginsChanged();
       return true;

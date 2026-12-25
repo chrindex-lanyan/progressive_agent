@@ -65,6 +65,8 @@ REQUIRED_FILES = (
     "plugins/webui/webui",
     "plugins/deepseek/pa-provider-deepseek",
     "plugins/deepseek/plugin.json",
+    "plugins/browser/pa-browser",
+    "plugins/browser/plugin.json",
     "plugins/ssh/pa-workspace-ssh",
     "plugins/ssh/plugin.json",
     "plugins/ssh/helpers/x86_64/pa-helper",
@@ -74,6 +76,7 @@ EXECUTABLE_FILES = frozenset({
     "progressive-agent",
     "plugins/webui/webui",
     "plugins/deepseek/pa-provider-deepseek",
+    "plugins/browser/pa-browser",
     "plugins/ssh/pa-workspace-ssh",
 })
 BANNED_COMPONENTS = frozenset({
@@ -91,8 +94,11 @@ MAX_ARCHIVE_UNPACKED_BYTES = 2 * 1024 * 1024 * 1024
 SECRET_SCAN_CHUNK = 1024 * 1024
 SECRET_SCAN_OVERLAP = 64 * 1024
 SECRET_PATTERNS = (
-    re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
-    re.compile(rb"-----BEGIN OPENSSH PRIVATE KEY-----"),
+    re.compile(rb"-----BEGIN (?:RSA |EC |DSA )?PRIVATE KEY-----"),
+    # The SSH parser embeds the OpenSSH header as a standalone format
+    # constant. Match a line boundary (including serialized newlines) or
+    # the encoded OpenSSH body, without exempting any binary from scanning.
+    re.compile(rb"-----BEGIN OPENSSH PRIVATE KEY-----(?=\s|\\[rn]|b3BlbnNzaC1rZXktdjE)"),
     re.compile(rb"PA_DEBUG_UI_TOKEN\s*=\s*[^\s#]+"),
     re.compile(rb"PA_PROVIDER_API_KEY\s*=\s*[^\s#]+"),
     re.compile(rb"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"),

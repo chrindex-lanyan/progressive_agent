@@ -50,10 +50,16 @@ pub(super) fn should_retry_provider(
     attempt: u32,
     attempts: u32,
     protocol_retry_used: &mut bool,
+    empty_replies: &mut u32,
+    empty_reply_limit: u32,
 ) -> bool {
     match error.retry_policy() {
         RetryPolicy::Never => false,
         RetryPolicy::Bounded => attempt.saturating_add(1) < attempts,
+        RetryPolicy::Empty => {
+            *empty_replies += 1;
+            *empty_replies < empty_reply_limit && attempt.saturating_add(1) < attempts
+        }
         RetryPolicy::Once => {
             if *protocol_retry_used || attempt.saturating_add(1) >= attempts {
                 false

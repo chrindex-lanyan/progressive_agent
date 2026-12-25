@@ -34,6 +34,99 @@ function fixture(t){
   return {state,node,view,render,work,set};
 }
 
+function noticeFixture(t){
+  const f=fixture(t),{state}=f;
+  f.set('u','user.message',1,{message:{role:'user',content:'检查一下'}});
+  state.timeline.messageReady=true;
+  state.data.active_run_id='r';
+  const emit=(seq,type,payload)=>state.events.set('e'+seq,{
+    event_id:'e'+seq,session_id:state.session.id,seq:String(seq),type,payload:{run_id:'r',...payload},
+  });
+  const notices=()=>descendants(f.render()).filter(n=>n.className?.startsWith('run-notice')).map(n=>n.textContent);
+  return {...f,emit,notices};
+}
+
+test('one visible retry row follows a frozen request without changing transcript records',t=>{
+  const f=noticeFixture(t);
+  const failed={purpose:'main',snapshot_event_id:'s',retryable:true,max_attempts:4,http_status:503,code:'<private>',body:'private'};
+  f.emit(2,'model.failed',{...failed,attempt:0});
+  assert.deepEqual(f.notices(),['正在重试（1/3）… · HTTP 503']);
+  f.emit(3,'model.failed',{...failed,attempt:1});
+  assert.deepEqual(f.notices(),['正在重试（2/3）… · HTTP 503']);
+  assert.deepEqual([...f.state.messages.keys()],['u']);
+  assert.match(f.node('transcript-status').textContent,/1 条/);
+  f.emit(4,'model.response',{purpose:'main',snapshot_event_id:'s'});
+  f.set('e4','model.response',4,{run_id:'r',message:{role:'assistant',content:'检查完成'}});
+  assert.deepEqual(f.notices(),['重试成功（第 2 次）']);
+  assert.ok(f.render().textContent.indexOf('重试成功')<f.render().textContent.indexOf('检查完成'));
+  assert.equal(f.state.messages.size,2);
+});
+
+test('run failure stays at its original turn with only the linked error tags',t=>{
+  const f=noticeFixture(t);
+  f.emit(2,'model.failed',{purpose:'main',snapshot_event_id:'s',attempt_id:'a',retryable:true});
+  assert.deepEqual(f.notices(),['正在重试…']);
+  f.emit(3,'model.failed',{purpose:'main',snapshot_event_id:'s',attempt_id:'b',attempt:1,retryable:false,kind:'protocol',code:'missing_terminal',body:'private'});
+  f.emit(4,'model.failed',{purpose:'context_summary',attempt_id:'c',kind:'transport',http_status:403});
+  f.emit(5,'run.finished',{status:'failed',model_failure_attempt_id:'b',reason:'runtime_step_failed'});
+  f.state.data.active_run_id='next';
+  f.set('u2','user.message',6,{message:{role:'user',content:'下一轮'}});
+  assert.deepEqual(f.notices(),['本轮运行失败 · 已重试 1 次 · protocol · missing_terminal']);
+  assert.ok(f.render().textContent.indexOf('本轮运行失败')<f.render().textContent.indexOf('下一轮'));
+  selectSession(f.state,{id:'elsewhere'});
+  assert.deepEqual(f.notices(),[]);
+});
+
+test('a blocked context explains the local cause once in the transcript',t=>{
+  const f=noticeFixture(t);
+  f.state.data.usage={compaction:{history:[{seq:'2',mode:'automatic',outcome:'blocked',trigger:'hard_gate',reason:'l2_recent_window'}]}};
+  f.emit(3,'run.finished',{status:'failed',reason:'context_window_exceeded',context_block_reason:'l2_recent_window'});
+  assert.equal(f.notices().length,1);
+  assert.match(f.notices()[0],/主请求未发送.*近期保护窗口/);
+});
+
+test('manual compaction on a stopped session and automatic summaries settle in the chat',t=>{
+  const f=noticeFixture(t),c={manual_running:true,history:[]};
+  f.state.data.controls.user_stopped=true;
+  f.state.data.usage={compaction:c};
+  f.state.eventCursor='2';
+  assert.deepEqual(f.notices(),['正在压缩上下文…']);
+  c.manual_running=false;
+  c.history.push({mode:'manual',outcome:'skipped',reason:'l2_no_new_history',seq:'3'});
+  assert.match(f.notices()[0],/已跳过压缩.*没有新增/);
+  f.state.data.controls.user_stopped=false;
+  f.emit(4,'request.snapshot',{purpose:'context_summary'});
+  assert.equal(f.notices().at(-1),'正在压缩上下文…');
+  f.emit(5,'request.snapshot',{purpose:'main'});
+  c.history.unshift({seq:'5',mode:'automatic',projection_version:4,outcome:'applied',unit:'tokens',before_bytes:800,after_bytes:200});
+  assert.equal(f.notices().length,2);
+  assert.match(f.notices().at(-1),/上下文已压缩.*800.*200/);
+  assert.equal(f.state.messages.size,1);
+});
+
+test('stopping a retry clears it even before the session state catches up',t=>{
+  const f=noticeFixture(t);
+  f.emit(2,'model.failed',{purpose:'main',snapshot_event_id:'a',retryable:true});
+  f.emit(3,'run.finished',{status:'stopped'});
+  assert.deepEqual(f.notices(),[]);
+});
+
+test('failure stays visible below a folded tool batch and passive compression is quiet',t=>{
+  const f=noticeFixture(t);
+  const calls=Array.from({length:5},(_,i)=>({id:'c'+i,function:{name:'file_read',arguments:'{}'}}));
+  f.set('m','model.response',2,{run_id:'r',message:{role:'assistant',content:'',tool_calls:calls}});
+  calls.forEach(({id},i)=>f.set(id,'tool.result',3+i,{message:{role:'tool',tool_call_id:id,content:'ok'}}));
+  f.state.data.active_run_id=null;
+  f.state.data.runs=[{id:'r',status:'failed'}];
+  f.state.data.usage={compaction:{history:[
+    {seq:'8',mode:'automatic',outcome:'applied',projection_version:3},
+    {seq:'9',mode:'automatic',outcome:'reused',projection_version:4},
+  ]}};
+  f.emit(10,'run.finished',{status:'failed',provider_kind:'protocol',provider_code:'invalid_request'});
+  assert.deepEqual(f.notices(),['本轮运行失败 · protocol · invalid_request']);
+  assert.equal(f.render().children.at(-1).className,'run-notice is-error');
+});
+
 function addWorkTurn(f,{final='最终答案',runStatus='completed'}={}){
   f.set('u1','user.message',1,{turn_index:1,message:{role:'user',content:'请检查文件'}});
   f.set('m1','model.response',2,{run_id:'run-1',request_duration_ms:2000,message:{role:'assistant',reasoning_content:'先读取文件',content:'准备调用工具',

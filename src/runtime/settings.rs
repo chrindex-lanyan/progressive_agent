@@ -18,6 +18,7 @@
 //! other when they send \`expected_revision\`.
 
 use super::*;
+use crate::plugin_registry::PluginProviderDeclaration;
 use crate::providers::catalog::{ProviderCatalog, ProviderDefinition};
 use crate::wire::STORAGE_ERROR;
 use std::collections::{BTreeMap, BTreeSet};
@@ -265,7 +266,7 @@ fn build_provider_settings_view(
     source: CatalogSource,
     revision: String,
     provider_settings: Option<&ProviderSettings>,
-    enabled_provider_plugins: &[String],
+    enabled_provider_plugins: &[PluginProviderDeclaration],
 ) -> Result<Value, RpcError> {
     let catalog = serde_json::to_value(registry.catalog())
         .map_err(|_| problem("provider catalog is unavailable"))?;
@@ -288,12 +289,12 @@ fn build_provider_settings_view(
         "credential_state": credential_state,
         "credentials_supported": provider_settings.is_some(),
         "defaults": {
-            "preset_plugins": enabled_provider_plugins,
+            "preset_plugins": enabled_provider_plugins.iter().map(|plugin| &plugin.id).collect::<Vec<_>>(),
             "provider": crate::providers::catalog::ProviderDefinition::default(),
             "model": crate::providers::catalog::ModelDefinition::default(),
         },
         "limits": crate::providers::catalog::limits(),
-        "adapter_capabilities": crate::providers::capabilities::describe(),
+        "adapter_capabilities": crate::providers::capabilities::describe_with_plugins(enabled_provider_plugins),
         "search_policy_review": registry.search_policy_review(),
     }))
 }
@@ -359,13 +360,6 @@ impl RuntimeService {
     /// names the environment variable to read (`api_key_env`), and header/proxy
     /// secrets are environment references as well.
     pub async fn provider_settings_get(&self) -> Result<Value, RpcError> {
-        self.provider_settings_get_with_plugins(&[]).await
-    }
-
-    pub async fn provider_settings_get_with_plugins(
-        &self,
-        enabled_provider_plugins: &[String],
-    ) -> Result<Value, RpcError> {
         let _guard = self.catalog_write.lock().await;
         // Do not pair a potentially published on-disk revision with the old
         // live registry after an uncertain save or reset.
@@ -377,7 +371,7 @@ impl RuntimeService {
             self.catalog_source(),
             revision,
             self.provider_settings.as_ref(),
-            enabled_provider_plugins,
+            &self.enabled_provider_plugins().unwrap_or_default(),
         )
     }
 
@@ -429,6 +423,7 @@ impl RuntimeService {
         let (registry, mut receipt, referenced) = Self::persist_provider_save(
             &provider_settings,
             &live_catalog,
+            self.enabled_provider_plugins().as_deref(),
             crate::core::SaveProviderSettings {
                 catalog,
                 expected_revision,
@@ -465,6 +460,7 @@ impl RuntimeService {
         self.check_catalog_settings_available()?;
         let (registry, mut receipt, referenced) = Self::persist_provider_reset(
             &provider_settings,
+            self.enabled_provider_plugins().as_deref(),
             expected_revision,
             Some(self.tools.as_ref()),
             || self.poison(),
@@ -487,6 +483,7 @@ impl RuntimeService {
             .provider_settings
             .clone()
             .ok_or_else(settings_unavailable)?;
+        self.refresh_provider_plugins();
         let load_settings = provider_settings.clone();
         let loaded = tokio::task::spawn_blocking(move || load_settings.load())
             .await
@@ -514,6 +511,7 @@ impl RuntimeService {
     pub(crate) async fn persist_provider_save(
         provider_settings: &ProviderSettings,
         live_catalog: &ProviderCatalog,
+        plugins: Option<&[PluginProviderDeclaration]>,
         args: crate::core::SaveProviderSettings,
         tools: Option<&ToolHost>,
         on_uncertain: impl FnOnce(),
@@ -568,6 +566,9 @@ impl RuntimeService {
         // Empty/no-default and fully disabled catalogs remain saveable as long
         // as they do not claim an unusable default.
         registry.require_runnable_default()?;
+        if let Some(plugins) = plugins {
+            registry.validate_plugin_changes(live_catalog, plugins)?;
+        }
         provider_settings.check_workbench_credentials(registry.catalog())?;
         let protection = tools
             .map(|tools| tools.stage_catalog_credentials(registry.catalog()))
@@ -594,7 +595,7 @@ impl RuntimeService {
             protection.clone(),
             on_uncertain,
         )?;
-        let sanitized = registry.describe();
+        let sanitized = registry.describe_with_plugins(plugins);
         let credential_state = credential_states(registry.catalog());
         let referenced = credential_file_references(registry.catalog());
         if let Some(protection) = protection {
@@ -618,6 +619,7 @@ impl RuntimeService {
     /// and the Workbench `Host`.
     pub(crate) async fn persist_provider_reset(
         provider_settings: &ProviderSettings,
+        plugins: Option<&[PluginProviderDeclaration]>,
         expected_revision: Option<String>,
         tools: Option<&ToolHost>,
         on_uncertain: impl FnOnce(),
@@ -640,7 +642,7 @@ impl RuntimeService {
             protection.clone(),
             on_uncertain,
         )?;
-        let sanitized = registry.describe();
+        let sanitized = registry.describe_with_plugins(plugins);
         let referenced = credential_file_references(registry.catalog());
         if let Some(protection) = protection {
             registry = registry.with_credential_protection(protection);
@@ -663,7 +665,7 @@ impl RuntimeService {
         provider_settings: &ProviderSettings,
         registry: &ProviderRegistry,
         source: CatalogSource,
-        enabled_provider_plugins: &[String],
+        enabled_provider_plugins: &[PluginProviderDeclaration],
     ) -> Result<Value, RpcError> {
         let revision = provider_settings
             .revision()

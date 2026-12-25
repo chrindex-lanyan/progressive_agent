@@ -739,6 +739,13 @@ async fn client_control(
                 .await?;
             Ok(json!({}))
         }
+        "workbench.worker.reconcile_tool" => {
+            let id = value["id"]
+                .as_str()
+                .ok_or_else(|| RpcError::invalid_params("missing tool plugin ID"))?;
+            core.reconcile_worker_tool(id).await;
+            Ok(json!({}))
+        }
         "workbench.worker.reload_settings" => {
             let args: WorkerReloadSettings = params(value)?;
             binding.recheck().map_err(|_| {
@@ -814,6 +821,8 @@ fn default_blackboard_enabled() -> bool {
 #[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkspaceForward {
+    #[serde(default)]
+    pub webui_port: u16,
     pub client_ref: Uuid,
     pub request: Value,
     pub team_enabled_by_default: bool,
@@ -825,6 +834,7 @@ pub(crate) struct WorkspaceForward {
 
 async fn forward(core: &Core, instance: Uuid, value: Value) -> Result<Value, RpcError> {
     let frame: WorkspaceForward = params(value)?;
+    core.set_webui_port(frame.webui_port);
     if let Some(workspace) = frame.workspace_id {
         core.bind_workbench_route(workspace)?;
     }

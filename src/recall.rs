@@ -135,11 +135,11 @@ impl View {
     }
     fn representation(&self, source: &Source<'_>) -> &'static str {
         let id = source.event.event_id;
-        // Source contains only canonical main user, model and tool rows. The checkpoint
-        // verifier proves every such row through this sequence belongs to the summary.
-        if self
-            .checkpoint_through
-            .is_some_and(|through| source.seq <= through)
+        // Protected groups before a manual interval remain in the frozen view.
+        if !self.raw.contains(&id)
+            && self
+                .checkpoint_through
+                .is_some_and(|through| source.seq <= through)
             || self.l2.contains(&id)
         {
             "summary_only"

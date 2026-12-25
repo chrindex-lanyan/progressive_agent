@@ -30,7 +30,7 @@ class DefaultCompactTests(unittest.TestCase):
         self.audit = {'event_id': 'new', **self.scope, 'type': 'audit.note',
                       'payload': {'action': 'manual_compact_requested'}}
         self.outcome = {'event_id': 'result', **self.scope, 'type': 'audit.note',
-                        'payload': {'action': 'manual_compact_failed', 'reason': 'l2_no_legal_coverage'}}
+                        'payload': {'action': 'manual_compact_failed', 'reason': 'l2_recent_window'}}
         self.receipt = {
             'id': 9, 'method': 'session.command', 'http': 200, 'params': {**self.scope, 'command': '/compact'},
             'result': {'command': '/compact', 'control_only': True, 'queued': False, 'running': True,

@@ -194,7 +194,7 @@ test('context failure separates local estimates, L2 insufficiency and provider r
     ['finished', {seq:'2',type:'run.finished',payload:{run_id:'r',model_failure_attempt_id:'main-failed'}}],
   ]);
   assert.match(explainRunFailure({...run,reason:'context_window_exceeded'}, events), /Core.*估算.*服务商未收到主请求/);
-  assert.match(explainRunFailure({...run,reason:'context_window_exceeded'}, events), /开启压缩.*恢复运行.*发新消息/);
+  assert.doesNotMatch(explainRunFailure({...run,reason:'context_window_exceeded'}, events), /开启压缩/);
   assert.match(explainRunFailure({...run,reason:'context_input_budget_exceeded'}, events), /Core 配置的输入上限.*未发送/);
   assert.match(explainRunFailure({...run,reason:'l2_summary_insufficient'}, events), /L2 摘要已生成.*仍超出.*未发送/);
   assert.match(explainRunFailure({...run,reason:'runtime_step_failed'}, events), /服务商拒绝了主请求的大小.*HTTP 413/);
@@ -207,6 +207,26 @@ test('context failure separates local estimates, L2 insufficiency and provider r
   assert.match(explainRunFailure(run, events), /模型服务商判定.*超出上下文窗口/);
 });
 
+test('context diagnostics use the blocked request and keep unrelated run data out', () => {
+  const run = {id:'r',reason:'context_window_exceeded'};
+  const payload = {run_id:'r',context_input_tokens:801_100,context_input_limit_tokens:800_000,context_block_reason:'provider_continuation_protected'};
+  const events = new Map([
+    ['r',{type:'run.finished',seq:'9',payload}],
+    ['other',{type:'run.finished',seq:'10',payload:{run_id:'other',context_block_reason:'compaction_disabled'}}],
+  ]);
+  const message = explainRunFailure(run, events);
+  assert.match(message,/未发送本次主请求.*模型续接信息.*801,100 tok.*800,000 tok/);
+  assert.doesNotMatch(message,/开启.*压缩/);
+  assert.equal(explainRunFailure({...run,...payload},new Map()),message);
+  payload.context_block_reason = 'compaction_disabled';
+  assert.match(explainRunFailure(run,events),/上下文压缩已关闭.*开启.*恢复运行/);
+  payload.context_block_reason = 'request_wire_limit';
+  assert.match(explainRunFailure(run,events),/字节上限/);
+  assert.doesNotMatch(explainRunFailure(run,events),/tok/);
+  payload.context_block_reason = '<private>';
+  assert.doesNotMatch(explainRunFailure(run,events),/private/);
+});
+
 test('provider protocol diagnostics distinguish incomplete streams and continuation limits', () => {
   for(const [code,kind,hint] of [
     ['content_block_type','unsupported',/Anthropic Messages.*强制 JSON 回复无关/],
@@ -217,6 +237,8 @@ test('provider protocol diagnostics distinguish incomplete streams and continuat
     ['invalid_function_name','protocol',/协议校验.*未提交.*工具调用.*重试/],
     ['incomplete_or_duplicate_tool_identity','protocol',/协议校验.*重试/],
     ['missing_terminal','incomplete',/结束事件.*SSE/],
+    ['responses_empty_output','incomplete',/未收到正文或工具调用.*思考挡位/],
+    ['continuation_missing_visible_output','protocol',/模型续接.*完整.*网关/],
     ['response_continuation_not_supported','unsupported',/思考挡位.*新会话/],
     ['continuation_encrypted_content_missing','protocol',/未返回.*加密推理状态.*reasoning\.encrypted_content.*允许 Responses 回放未加密推理.*新开会话.*不等同于加密续接.*不要重复执行已完成的工具/],
     ['continuation_thinking_signature','protocol',/Anthropic Messages.*签名不完整或格式不符.*不要重复执行已完成的工具/],

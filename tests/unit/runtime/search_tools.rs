@@ -67,6 +67,73 @@ fn configure_policy(f: &Fixture, base: String, allow: bool) -> Arc<AtomicUsize> 
 }
 
 #[tokio::test]
+async fn extract_requires_its_own_approval_and_preserves_direct_read_and_search() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let (run, step) = admission_owner(&f).await;
+    let app = Router::new().route(
+        "/v1/tools/fetch",
+        post(|Json(body): Json<Value>| async move {
+            assert_eq!(body, json!({"url":"https://example.org/article"}));
+            Json(json!({"title":"fixture","content":"# Test page"}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lookups = configure_policy(
+        &f,
+        format!("http://{}/v1", listener.local_addr().unwrap()),
+        true,
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    assert!(!f.runtime.registry().extract_available());
+    f.runtime.registry().set_provider_plugins(&[serde_json::from_value(json!({
+        "id":"deepseek","protocol":"deep_seek","supports_web_search":true,"supports_web_extract":true
+    })).unwrap()]);
+    let prefix = f.runtime.main_prefix(f.session, &step).await.unwrap();
+    for name in ["web_search", "web_extract", "web_read"] {
+        assert!(
+            prefix.tools.iter().any(|t| t["function"]["name"] == name),
+            "{name}"
+        );
+    }
+    let mut call = slot(json!({"url":"https://example.org/article#fragment"}));
+    call.name = "web.extract".into();
+    call.provider_tool_name = "web_extract".into();
+    let runtime = f.runtime.clone();
+    let session = f.session;
+    let task = tokio::spawn(async move { runtime.call(session, run, &step, &call).await });
+    let approval = waiting(&f, None).await;
+    assert_eq!(lookups.load(Ordering::SeqCst), 0);
+    f.runtime
+        .approve(session, approval, true, "fetch article".into())
+        .await
+        .unwrap();
+    task.await.unwrap().unwrap();
+    let rows = events(&f).await;
+    let plan = &rows
+        .iter()
+        .find(|e| e.kind == "tool.intent")
+        .unwrap()
+        .payload["plan"];
+    assert_eq!(plan["risk"], "ask");
+    assert_eq!(
+        approval::inspection(plan).unwrap()["arguments"]["url"],
+        "https://example.org/article"
+    );
+    let result = &rows
+        .iter()
+        .find(|e| e.kind == "tool.result")
+        .unwrap()
+        .payload["message"]["content"];
+    let outcome: Value = serde_json::from_str(result.as_str().unwrap()).unwrap();
+    assert_eq!(outcome["result"]["untrusted"], true, "{outcome}");
+    assert_eq!(outcome["result"]["content"], "# Test page");
+    assert_eq!(lookups.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn search_approval_freezes_supplier_and_deduplicates_queries() {
     let f = fixture(vec![], RuntimeSettings::default()).await;
     let (run, step) = admission_owner(&f).await;
@@ -224,6 +291,34 @@ async fn search_approval_freezes_supplier_and_deduplicates_queries() {
     }));
     assert!(f.mock.requests.lock().unwrap().is_empty());
     server.abort();
+}
+
+#[tokio::test]
+async fn disabling_search_while_waiting_for_approval_stops_before_credentials() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let (run, step) = admission_owner(&f).await;
+    let lookups = configure(&f, "http://127.0.0.1:1".into());
+    let declaration = serde_json::from_value(json!({
+        "id":"deepseek","protocol":"deep_seek","supports_web_search":true
+    }))
+    .unwrap();
+    f.runtime.registry().set_provider_plugins(&[declaration]);
+    let slot = slot(json!({"queries":["pending"]}));
+    let runtime = f.runtime.clone();
+    let session = f.session;
+    let task = tokio::spawn(async move { runtime.call(session, run, &step, &slot).await });
+    let approval = waiting(&f, None).await;
+    f.runtime.registry().set_provider_plugins(&[]);
+    f.runtime
+        .approve(session, approval, true, "fixture approval".into())
+        .await
+        .unwrap();
+    task.await.unwrap().unwrap();
+    let history = events(&f).await;
+    assert_eq!(lookups.load(Ordering::SeqCst), 0);
+    assert!(!history.iter().any(|event| event.kind == "tool.started"));
+    assert!(history.iter().any(|event| event.kind == "tool.result"
+        && event.payload.to_string().contains("search_not_configured")));
 }
 
 #[tokio::test]

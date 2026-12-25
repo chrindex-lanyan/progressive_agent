@@ -148,6 +148,7 @@ async fn https_proxy_is_rejected_before_connect_or_proxy_auth() {
     let port = proxy.local_addr().expect("proxy addr").port();
     for (method, extra) in [
         ("web.search", json!({"queries": ["evidence"]})),
+        ("web.extract", json!({"url":"https://example.org/doc"})),
         ("provider.complete", json!({"body": {"stream": true}})),
     ] {
         let mut params = json!({
@@ -175,6 +176,87 @@ async fn https_proxy_is_rejected_before_connect_or_proxy_auth() {
             "proxy must not receive any TCP connection"
         );
     }
+}
+
+#[tokio::test]
+async fn extract_sends_only_the_reviewed_url_and_preserves_the_original_source() {
+    let server = start_mock_server(|_| {
+        let page = json!({"title":"资料","content":"# 标题\n正文","url":"https://other.example/"});
+        (StatusCode::OK, vec![], page.to_string().into_bytes())
+    })
+    .await;
+    let url = "https://example.org/说明?lang=zh";
+    let (code, frames, stdout, stderr) = stdio_call(
+        "web.extract",
+        json!({
+            "endpoint":format!("{}/v1/tools/fetch",server.url),
+            "api_key":SECRET,"url":url,
+        }),
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert_eq!(
+        frames[1]["result"],
+        json!({
+            "url":url,"title":"资料","content":"# 标题\n正文","provider":"deepseek","untrusted":true,"truncated":false,
+        })
+    );
+    assert_eq!(
+        *server.requests.lock().unwrap(),
+        vec![(
+            "/v1/tools/fetch".to_owned(),
+            json!({"url":url}),
+            Some(format!("Bearer {SECRET}"))
+        )]
+    );
+    assert!(!stdout.contains(SECRET) && !stderr.contains(SECRET));
+}
+
+#[tokio::test]
+async fn extract_clips_unicode_and_rejects_bad_urls_and_unusable_pages() {
+    let server = start_mock_server(|req| {
+        let page = match req["url"].as_str() {
+            Some("https://example.org/invalid") => json!({"content":["private detail"]}),
+            Some("https://example.org/empty") => json!({"title":"","content":"  "}),
+            Some("https://example.org/missing") => {
+                return (StatusCode::NOT_FOUND, vec![], b"private detail".to_vec());
+            }
+            _ => json!({"title":"题".repeat(301),"content":"📝".repeat(32_769)}),
+        };
+        (StatusCode::OK, vec![], page.to_string().into_bytes())
+    })
+    .await;
+    let endpoint = format!("{}/v1/tools/fetch", server.url);
+    let prefix = "https://example.org/";
+    let url = format!("{prefix}{}", "文".repeat(8192 - prefix.len()));
+    let (code, frames, _, _) = stdio_call(
+        "web.extract",
+        json!({"endpoint":endpoint,"api_key":SECRET,"url":url}),
+    )
+    .await;
+    assert_eq!(code, 0);
+    let page = &frames[1]["result"];
+    assert_eq!(page["title"], "题".repeat(300));
+    assert_eq!(page["content"], "📝".repeat(32_768));
+    assert_eq!(page["truncated"], true);
+    for (input, expected) in [
+        ("file:///local/file", "invalid_extract_request"),
+        ("https://user:pw@example.org/", "invalid_extract_request"),
+        (&format!("{url}a"), "invalid_extract_request"),
+        ("https://example.org/invalid", "invalid_extract_response"),
+        ("https://example.org/empty", "invalid_extract_response"),
+        ("https://example.org/missing", "http_status"),
+    ] {
+        let (code, frames, stdout, stderr) = stdio_call(
+            "web.extract",
+            json!({"endpoint":endpoint,"api_key":SECRET,"url":input}),
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert_eq!(frames[1]["error"]["message"], expected);
+        assert!(!stdout.contains("private detail") && !stderr.contains("private detail"));
+    }
+    assert_eq!(server.requests.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -407,6 +489,7 @@ async fn model_stream_is_forwarded_exactly_for_core_protocol_validation() {
     )
     .await;
     assert_eq!(code, 0, "stdout: {stdout}");
+    assert!(frames[0]["result"].get("provider_version").is_none());
     let mut combined = Vec::new();
     for frame in &frames {
         if frame.get("method").and_then(Value::as_str) == Some("provider.stream") {
@@ -426,6 +509,184 @@ async fn model_stream_is_forwarded_exactly_for_core_protocol_validation() {
         server.requests.lock().expect("lock")[0].0,
         "/chat/completions"
     );
+}
+
+async fn infer(versions: Value, params: Value) -> (i32, Vec<Value>, String, String) {
+    run_stdio(&[
+        json!({"jsonrpc":"2.0", "id":1, "method":"initialize",
+            "params":{"protocol_version":1, "provider_versions":versions}}),
+        json!({"jsonrpc":"2.0", "id":7, "method":"provider.infer", "params":params}),
+    ])
+    .await
+}
+
+#[tokio::test]
+async fn inference_requires_an_agreed_version() {
+    let (code, frames, _, _) = infer(json!([2]), json!({})).await;
+    assert_eq!(code, 1);
+    assert!(frames[0]["result"].get("provider_version").is_none());
+    assert_eq!(
+        frames[0]["result"]["capabilities"],
+        json!(["provider.complete", "web.search", "web.extract"])
+    );
+    assert_eq!(frames[1]["error"]["message"], "unknown_method");
+}
+
+#[tokio::test]
+async fn semantic_inference_projects_the_request_and_emits_ordered_events() {
+    let delta = json!({
+        "role":"assistant", "reasoning_content":"plan", "content":"checking",
+        "tool_calls":[{"index":0, "id":"t1", "type":"function",
+            "function":{"name":"lookup","arguments":"{}"}}]
+    });
+    let payload = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"id":"r", "choices":[{"index":0,"delta":delta,"finish_reason":"tool_calls",
+            "extra":"preserved"}],"usage":null}),
+        json!({"choices":[],"usage":{"total_tokens":21}}),
+    );
+    let server =
+        start_mock_server(move |_| (StatusCode::OK, vec![], payload.clone().into_bytes())).await;
+    let messages = json!([{"role":"user","content":"hello"}]);
+    let tools =
+        json!([{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]);
+    let (code, frames, stdout, stderr) = infer(
+        json!([2, 1]),
+        json!({
+            "endpoint":server.url, "api_key":SECRET,
+            "request":{"model":"deepseek-test", "messages":messages, "max_output_tokens":2048,
+                "thinking":true, "reasoning_effort":"high", "tools":tools}
+        }),
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert!(!stdout.contains(SECRET) && !stderr.contains(SECRET));
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].1,
+        json!({
+            "model":"deepseek-test","stream":true,"n":1,"stream_options":{"include_usage":true},
+            "max_tokens":2048,"messages":messages, "tools":tools,"tool_choice":"auto",
+            "thinking":{"type":"enabled"},"reasoning_effort":"high"
+        })
+    );
+    assert_eq!(frames[0]["result"]["provider_version"], 1);
+    assert!(
+        frames[0]["result"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "provider.infer")
+    );
+    let mut events = Vec::new();
+    for frame in &frames[1..frames.len() - 1] {
+        assert_eq!(frame["method"], "provider.event");
+        assert_eq!(frame["params"]["request_id"], 7);
+        let event = &frame["params"]["event"];
+        if event["type"] != "progress" {
+            events.push(event.clone());
+        }
+    }
+    assert_eq!(
+        Value::Array(events),
+        json!([
+            {"type":"metadata","response":{"id":"r"}},
+            {"type":"usage","usage":null},
+            {"type":"delta","delta":delta,"choice_metadata":{"extra":"preserved"}},
+            {"type":"finish","reason":"tool_calls"},
+            {"type":"usage","usage":{"total_tokens":21}}
+        ])
+    );
+    assert_eq!(
+        frames.last().unwrap(),
+        &json!({"jsonrpc":"2.0","id":7,"result":{"stream_end":true}})
+    );
+}
+
+#[tokio::test]
+async fn semantic_inference_keeps_reasoning_and_never_resets_history_implicitly() {
+    let server = start_mock_server(|_| {
+        (
+            StatusCode::OK,
+            vec![],
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_vec(),
+        )
+    })
+    .await;
+    let mut params = json!({
+        "endpoint":server.url, "api_key":SECRET,
+        "request":{
+            "model":"deepseek-test", "max_output_tokens":2048,
+            "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
+            "messages":[
+                {"role":"user","content":"first"},
+                {"role":"assistant","content":"answer"},
+                {"role":"user","content":"next"},
+                {"role":"assistant","content":null,"reasoning_content":" \noriginal\t ",
+                    "tool_calls":[{"id":"t1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"t1","content":"result"}
+            ]
+        }
+    });
+    let (code, frames, stdout, _) = infer(json!([1]), params.clone()).await;
+    assert_eq!(code, 1);
+    assert_eq!(
+        frames.last().unwrap()["error"]["data"]["code"],
+        "incompatible_history_missing_reasoning"
+    );
+    assert!(!stdout.contains("original"));
+    assert!(server.requests.lock().unwrap().is_empty());
+
+    params["request"]["thinking"] = json!(false);
+    assert_eq!(infer(json!([1]), params.clone()).await.0, 0);
+    params["request"]["thinking"] = Value::Null;
+    params["request"]["messages"][1]["reasoning_content"] = json!("");
+    assert_eq!(infer(json!([1]), params.clone()).await.0, 0);
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let disabled = &requests[0].1;
+    assert_eq!(disabled["thinking"]["type"], "disabled");
+    assert!(disabled["messages"][1].get("reasoning_content").is_none());
+    assert_eq!(
+        disabled["messages"][3]["reasoning_content"],
+        " \noriginal\t "
+    );
+    let reset = &requests[1].1;
+    assert!(reset.get("thinking").is_none());
+    assert_eq!(reset["messages"], params["request"]["messages"]);
+}
+
+#[tokio::test]
+async fn semantic_inference_rejects_truncation_and_redacts_stream_errors() {
+    for (payload, expected) in [
+        (
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "missing_done",
+        ),
+        (
+            "event: error\ndata: {\"code\":\"insufficient_quota\",\"message\":\"hidden detail\"}\n\n",
+            "provider_error_event",
+        ),
+    ] {
+        let server =
+            start_mock_server(move |_| (StatusCode::OK, vec![], payload.as_bytes().to_vec())).await;
+        let (code, frames, stdout, stderr) = infer(
+            json!([1]),
+            json!({
+                "endpoint":server.url,"api_key":SECRET,
+                "request":{"model":"test","messages":[],"tools":[],"max_output_tokens":50}
+            }),
+        )
+        .await;
+        assert_eq!(code, 1, "{stdout}");
+        assert_eq!(frames.last().unwrap()["error"]["data"]["code"], expected);
+        assert!(!stdout.contains("hidden detail") && !stderr.contains("hidden detail"));
+        if expected == "provider_error_event" {
+            assert!(frames.iter().any(|frame| frame["params"]["event"] == json!({"type":"error","kind":"quota"})));
+        }
+    }
 }
 
 #[tokio::test]

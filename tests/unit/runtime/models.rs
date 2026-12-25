@@ -312,6 +312,27 @@ async fn session_thinking_rejects_stale_revision_when_model_changes() {
 }
 
 #[tokio::test]
+async fn first_request_budget_uses_the_resolved_output_override() {
+    let (_temp, runtime, session) = fixture(PromptSettings::default()).await;
+    runtime.bind_session_model(session).await.unwrap();
+    let mut catalog = runtime.registry().catalog().clone();
+    let provider = catalog.providers.get_mut("legacy").unwrap();
+    let model = provider.models.get_mut("default").unwrap();
+    model.context_window = 100_000;
+    model.max_output_tokens = 32_768;
+    model.output_tokens = Some(8_192);
+    runtime.install_catalog(
+        Arc::new(ProviderRegistry::new(catalog).unwrap()),
+        CatalogSource::Config,
+    );
+
+    let state = runtime.state(session).await.unwrap();
+    assert_eq!(state["configuration"]["output_reserve_tokens"], 8_192);
+    assert_eq!(state["usage"]["budget"]["max_output_tokens"], 32_768);
+    assert_eq!(state["usage"]["budget"]["input_limit_tokens"], 80_000);
+}
+
+#[tokio::test]
 async fn configured_metadata_and_management_cannot_clear_shared_poison() {
     let (_temp, runtime, session) = fixture(PromptSettings::default()).await;
     // Explicit metadata is not authorization, even when the model remains usable.

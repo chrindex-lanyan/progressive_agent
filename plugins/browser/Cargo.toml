@@ -1,0 +1,18 @@
+[package]
+name = "pa-browser"
+version = "0.2.4"
+edition = "2024"
+rust-version = "1.95.0"
+license = "MIT"
+
+[dependencies]
+pa-plugin-protocol = { path = "../../crates/plugin-protocol" }
+base64 = "0.22"
+futures-util = { version = "0.3", features = ["sink"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros", "process", "io-std", "io-util", "sync", "time", "net", "fs", "signal"] }
+tokio-tungstenite = "0.29"
+tokio-util = { version = "0.7", features = ["codec"] }
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }

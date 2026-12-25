@@ -76,32 +76,12 @@ pub(super) fn member_history_compatible_model(
     messages: &[Value],
     has_tools: bool,
 ) -> Result<ActiveModel, RpcError> {
-    let has_plain_assistant = messages.iter().any(|message| {
-        message["role"] == "assistant"
-            && message.get(crate::providers::continuation::FIELD).is_none()
-            && !message
-                .get("reasoning_content")
-                .is_some_and(Value::is_string)
-    });
-    if !has_plain_assistant {
+    let Some(mut config) =
+        crate::providers::continuation::plain_history_fallback(&model.config, messages, has_tools)
+    else {
         return Ok(model);
-    }
-    let needs_strip = match model.config.profile {
-        chat::Profile::OpenAiResponses => {
-            crate::providers::responses::continuation::enabled(&model.config)
-        }
-        chat::Profile::DeepSeek => has_tools && model.config.thinking_enabled(),
-        chat::Profile::OpenAi | chat::Profile::AnthropicMessages => false,
     };
-    if !needs_strip {
-        return Ok(model);
-    }
-    let mut config = crate::compaction::l2_summary_provider_config(&model.config);
-    if config.profile == chat::Profile::DeepSeek {
-        // DeepSeek defaults `thinking: None` to thinking_enabled() == true, so
-        // plain-text tool history requires an explicit disabled switch.
-        config.thinking = Some(false);
-    } else if super::turn::responses_supports_explicit_off(&model) {
+    if super::turn::responses_supports_explicit_off(&model) {
         // Responses models that declare explicit off (`none`) send
         // `reasoning: {"effort": "none"}` so default-reasoning gateways do not
         // silently run reasoning when continuation is stripped.
@@ -1559,6 +1539,8 @@ impl Engine {
                             attempt,
                             attempts,
                             &mut protocol_retry_used,
+                            &mut empty_replies,
+                            self.settings.empty_reply_limit,
                         );
                         let retry_after = error.retry_after();
                         let error = provider_error(error);
@@ -1868,7 +1850,7 @@ mod tests {
             max_output_tokens: 128,
             ..ProviderConfig::default()
         };
-        assert!(ds_config.thinking_enabled());
+        assert!(ds_config.deepseek_projection().unwrap().thinking_enabled());
         let ds_client = Arc::new(ChatClient::new(ds_config.clone(), "test-key".into()).unwrap());
         let ds_registry = ProviderRegistry::from_legacy(Some(ds_config), Some(ds_client));
         let ds_model = ds_registry
@@ -1877,9 +1859,26 @@ mod tests {
                 model_id: "default".into(),
             })
             .unwrap();
+        let mut with_reasoning = history.clone();
+        with_reasoning[2]["reasoning_content"] = json!("");
+        for (messages, tools) in [
+            (&history[..2], true),
+            (&history[..], false),
+            (&with_reasoning[..], true),
+        ] {
+            let unchanged =
+                member_history_compatible_model(ds_model.clone(), messages, tools).unwrap();
+            assert!(Arc::ptr_eq(&ds_model.client, &unchanged.client));
+        }
         let adapted_ds = member_history_compatible_model(ds_model, &history, true).unwrap();
         assert_eq!(adapted_ds.config.thinking, Some(false));
-        assert!(!adapted_ds.config.thinking_enabled());
+        assert!(
+            !adapted_ds
+                .config
+                .deepseek_projection()
+                .unwrap()
+                .thinking_enabled()
+        );
         let ds_body = adapted_ds
             .client
             .build_request(&history, &sample_tool)

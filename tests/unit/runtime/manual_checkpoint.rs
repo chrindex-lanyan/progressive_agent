@@ -208,6 +208,13 @@ async fn manual_checkpoint_respects_legacy_threshold_selection_and_candidate_pro
             .unwrap()
             .is_none()
     );
+    let mut changed = config.clone();
+    changed.model = "different-wire-model".into();
+    assert!(
+        live_checkpoint(&read, &history, &selection, &changed, true)
+            .unwrap()
+            .is_none()
+    );
     // Even a matching stored request copy is not evidence of a standalone summary.
     let mut bad = history.clone();
     bad[index].payload["context_summary_candidate_event_id"] = json!(Uuid::new_v4());

@@ -54,7 +54,7 @@ export function tabWorkspaceDrafts(storage){
     const id=workspaceId(workspace),data=id&&read().workspaces[id];
     const inspectors=new Map(Array.isArray(data?.inspectors)?data.inspectors.filter(row=>
       Array.isArray(row)&&workspaceId(row[0])&&typeof row[1]?.open==='boolean'&&
-      ['files','session','terminal'].includes(row[1].space)&&typeof row[1].tab==='string'):[]);
+      ['files','session','terminal','browser'].includes(row[1].space)&&typeof row[1].tab==='string'):[]);
     return {session:workspaceId(data?.session),messages:validDraftMap(data?.messages),images:validDraftMap(data?.images),title:typeof data?.title==='string'?data.title:'',retries:textRetries(data?.retries),inspectors};
   }
   function save(workspace,{session,messages,images,title,retries=new Map(),inspectors=new Map()}){

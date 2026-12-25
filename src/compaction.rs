@@ -894,8 +894,8 @@ pub fn covered_digest(messages: &[PlanCoveredMessage]) -> Result<String, PlanErr
 /// the assistant channel only: summarized tool/web content is untrusted and must
 /// never acquire user/developer/system instruction authority, and a fixed text
 /// prefix is not a security boundary. It carries no tool_calls. Preserve the
-/// frozen synthetic marker for existing projections, except for the pure-text
-/// Responses adapter, which accepts only assistant text here. Choose the shape
+/// frozen synthetic marker for existing projections, except for Responses,
+/// which accepts only assistant text here. Choose the shape
 /// at the trusted L2 producer from the frozen config, never from history text.
 pub fn l2_summary_message(text: &str, config: &crate::providers::chat::ProviderConfig) -> Value {
     l2_summary_message_with_hint(text, None, config)
@@ -906,7 +906,7 @@ pub fn l2_summary_message_with_hint(
     hint: Option<&str>,
     config: &crate::providers::chat::ProviderConfig,
 ) -> Value {
-    use crate::providers::{chat::Profile, responses::continuation};
+    use crate::providers::chat::Profile;
 
     let content = match hint {
         Some(line) => format!("{L2_SUMMARY_PREFIX}\n{text}\n\n{line}"),
@@ -916,7 +916,7 @@ pub fn l2_summary_message_with_hint(
         "role": "assistant",
         "content": content,
     });
-    if config.profile != Profile::OpenAiResponses || continuation::enabled(config) {
+    if config.profile != Profile::OpenAiResponses {
         message["reasoning_content"] = json!(L2_SYNTHETIC_REASONING);
     }
     message
@@ -1302,6 +1302,71 @@ pub(crate) fn has_provider_continuation(messages: &[Value]) -> bool {
     })
 }
 
+fn has_image_input(messages: &[Value]) -> bool {
+    messages
+        .iter()
+        .any(|message| message.get(crate::images::MESSAGE_FIELD).is_some())
+}
+
+/// History indices exclude the leading system message. A tool result may
+/// close a group, but only a final assistant reply closes a user turn.
+fn at_turn_boundary(messages: &[Value], end: usize) -> bool {
+    end >= 2
+        && end < messages.len().saturating_sub(1)
+        && messages[end]["role"] == "assistant"
+        && messages[end]["tool_calls"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+        && messages[end + 1]["role"] == "user"
+}
+
+fn protected_turn_end(messages: &[Value], sources: &[MessageSource], end: usize) -> bool {
+    at_turn_boundary(messages, end)
+        && sources[end - 1].kind == "model.response"
+        && sources[end].kind == "user.message"
+}
+
+/// Explain an empty protected-prefix plan. The planner has already checked
+/// structure and measured the entries. Once a complete first turn exists,
+/// no later (longer) interval can evade the same size or tool constraint.
+pub(crate) fn protected_l2_skip_reason(
+    messages: &[Value],
+    sources: &[MessageSource],
+    keep: usize,
+) -> &'static str {
+    if has_image_input(messages) {
+        return "root_image_context_protected";
+    }
+    let limit = sources.len().saturating_sub(keep);
+    if limit == 0 {
+        return "l2_recent_window";
+    }
+    let Some(end) = (2..sources.len()).find(|&end| protected_turn_end(messages, sources, end))
+    else {
+        return "provider_continuation_protected";
+    };
+    if end > limit {
+        return "l2_recent_window";
+    }
+    if sources[..end].iter().any(|source| {
+        source
+            .tool_result
+            .as_ref()
+            .is_some_and(|tool| !l2_outcome_is_resolved(&tool.status, &tool.effect))
+    }) {
+        return "l2_protected_tool";
+    }
+    "l2_input_limit"
+}
+
+/// A changed prefix invalidates the provider's continuation. Only a new
+/// summary of whole turns may start a fresh prefix. Images stay protected.
+/// The planner and replay additionally check the source event kinds.
+pub(crate) fn l2_interval_allowed(messages: &[Value], start: usize, end: usize) -> bool {
+    !has_provider_continuation(messages)
+        || (start == 0 && at_turn_boundary(messages, end) && !has_image_input(messages))
+}
+
 /// A known failure or a command that did not start is still a resolved result.
 /// An unknown effect never becomes summary data, regardless of its status.
 pub(crate) fn l2_outcome_is_resolved(status: &str, effect: &str) -> bool {
@@ -1312,8 +1377,8 @@ pub(crate) fn l2_outcome_is_resolved(status: &str, effect: &str) -> bool {
 }
 
 /// Picks the longest legal prefix of the oldest contiguous history.
-/// Opaque continuation and image inputs forbid prefix changes; other histories protect recent
-/// messages, unknown effects and complete tool pairs within the input bound.
+/// Respect continuation boundaries, image inputs, recent messages, unknown
+/// effects and complete tool pairs within the input bound.
 pub fn plan_l2_coverage(
     messages: &[Value],
     sources: &[MessageSource],
@@ -1332,6 +1397,82 @@ pub fn plan_l2_coverage(
     .map(|draft| draft.map(|(coverage, _)| coverage))
 }
 
+/// A manual pass can leave a whole tool group verbatim and start a later
+/// interval. Keep every earlier summary in place unless this interval extends it.
+pub(crate) fn manual_l2_start(
+    messages: &[Value],
+    sources: &[MessageSource],
+    keep: usize,
+    max_input: usize,
+) -> Result<usize, &'static str> {
+    let checkpoint = sources
+        .iter()
+        .rposition(|s| s.kind == crate::projection::CHECKPOINT_KIND);
+    let limit = sources.len().saturating_sub(keep);
+    let mut start = checkpoint.map_or(0, |i| i + 1);
+    if start >= limit {
+        return Err(if checkpoint.is_some() {
+            "l2_no_new_history"
+        } else {
+            "l2_recent_window"
+        });
+    }
+    let mut reason = "l2_recent_window";
+    let mut candidate = None;
+    while start < limit {
+        let end = start
+            + 1
+            + messages[start + 1]["tool_calls"]
+                .as_array()
+                .map_or(0, Vec::len);
+        if end > limit {
+            break;
+        }
+        let group = &sources[start..end];
+        if group.iter().any(|s| {
+            s.tool_result
+                .as_ref()
+                .is_some_and(|t| !l2_outcome_is_resolved(&t.status, &t.effect))
+        }) {
+            reason = "l2_protected_tool";
+        } else {
+            let fits = |from: usize| {
+                let entries = l2_summary_entries(&messages[from + 1..=end], &sources[from..end]);
+                encode_l2_summary_entries(&entries, None)
+                    .map(|input| input.len() <= max_input)
+                    .map_err(|_| "l2_planning_failed")
+            };
+            if fits(start)? {
+                let first = *candidate.get_or_insert(start);
+                // A short instruction just before a protected call can be
+                // smaller than the summary marker alone. Keep it verbatim
+                // if the following group forces a new interval.
+                if end == start + 1
+                    && messages[first + 1..=end]
+                        .iter()
+                        .map(|m| m.to_string().len())
+                        .sum::<usize>()
+                        < L2_SUMMARY_PREFIX.len()
+                {
+                    start = end;
+                    continue;
+                }
+                if let Some(i) = checkpoint
+                    && first == i + 1
+                    && fits(i)?
+                {
+                    return Ok(i);
+                }
+                return Ok(first);
+            }
+            reason = "l2_input_limit";
+        }
+        candidate = None;
+        start = end;
+    }
+    candidate.ok_or(reason)
+}
+
 /// Return the maximal canonical coverage and the ordered legal ends for a
 /// new summary request. An already covered prefix is not itself a new end.
 pub(crate) fn plan_l2_coverage_after(
@@ -1342,9 +1483,8 @@ pub(crate) fn plan_l2_coverage_after(
     max_input_bytes: usize,
     prior: Option<(usize, &str)>,
 ) -> Result<Option<(L2Coverage, Vec<usize>)>, PlanError> {
-    // No prefix-changing transform has been admitted for opaque continuation.
-    // A new user turn is not a state-clearing boundary.
-    if has_provider_continuation(messages) {
+    let continuation = has_provider_continuation(messages);
+    if continuation && has_image_input(messages) {
         return Ok(None);
     }
     let history_len = sources.len();
@@ -1374,6 +1514,14 @@ pub(crate) fn plan_l2_coverage_after(
     if prior_count > limit {
         return Ok(None);
     }
+    // A checkpoint is also rendered as an assistant message. Never summarize
+    // it by itself, or treat a reminder in the current turn as a new request.
+    let can_end = |end: usize| {
+        if end == 1 && sources[0].kind == crate::projection::CHECKPOINT_KIND {
+            return false;
+        }
+        !continuation || protected_turn_end(messages, sources, end)
+    };
     let mut size = encode_l2_summary_entries(&[], prior.map(|(_, summary)| summary))?.len();
     let mut calls = BTreeSet::new();
     let mut unresolved_calls = BTreeSet::new();
@@ -1415,10 +1563,10 @@ pub(crate) fn plan_l2_coverage_after(
         }
         // Crossing a protection or input bound ends measurement, not validation.
         if index < limit && index + 1 == prior_count {
-            if unresolved_calls.is_empty() {
+            if unresolved_calls.is_empty() && can_end(prior_count) {
                 selected_end = prior_count;
             } else {
-                // A carried prefix must itself end on a closed tool group.
+                // A carried prefix must itself be a legal boundary.
                 limit = index;
             }
         }
@@ -1434,7 +1582,7 @@ pub(crate) fn plan_l2_coverage_after(
             size = size.saturating_add(comma).saturating_add(entry.len());
             if size > max_input_bytes {
                 limit = index;
-            } else if unresolved_calls.is_empty() {
+            } else if unresolved_calls.is_empty() && can_end(index + 1) {
                 selected_end = index + 1;
                 new_ends.push(selected_end);
             }
@@ -1471,7 +1619,12 @@ pub(crate) fn l2_summary_entry(message: &Value, event_id: Uuid, seq: &str, kind:
         Value::Object(object) => Value::Object(
             object
                 .iter()
-                .filter(|(key, _)| key.as_str() != "reasoning_content")
+                .filter(|(key, _)| {
+                    !matches!(
+                        key.as_str(),
+                        "reasoning_content" | crate::providers::continuation::FIELD
+                    )
+                })
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
         ),
@@ -1524,9 +1677,6 @@ pub(crate) fn l2_summary_input_after(
     coverage: &L2Coverage,
     prior: Option<(usize, &str)>,
 ) -> Result<Vec<u8>, PlanError> {
-    if has_provider_continuation(messages) {
-        return Err(PlanError::InvalidPlan);
-    }
     let start = coverage.insertion_index as usize;
     let end = start
         .checked_add(coverage.covered.len())
@@ -1534,8 +1684,11 @@ pub(crate) fn l2_summary_input_after(
     if messages.len() != sources.len() + 1 || end > sources.len() || coverage.covered.is_empty() {
         return Err(PlanError::Structure);
     }
+    if !l2_interval_allowed(messages, start, end) {
+        return Err(PlanError::InvalidPlan);
+    }
     let prior_count = prior.map_or(0, |(count, _)| count);
-    if prior_count >= coverage.covered.len() || (prior.is_some() && start != 0) {
+    if prior_count >= coverage.covered.len() {
         return Err(PlanError::Structure);
     }
     if sources[start..end]
@@ -1579,13 +1732,13 @@ pub fn apply_l2_summary(
     summary: &[u8],
     config: &crate::providers::chat::ProviderConfig,
 ) -> Result<(), PlanError> {
-    if has_provider_continuation(messages) {
-        return Err(PlanError::InvalidPlan);
-    }
     let start = l2.insertion_index as usize;
     let end = start
         .checked_add(l2.covered.messages.len())
         .ok_or(PlanError::Limits)?;
+    if !l2_interval_allowed(messages, start, end) {
+        return Err(PlanError::InvalidPlan);
+    }
     let ids = context_event_ids
         .get(start..end)
         .ok_or(PlanError::Structure)?;

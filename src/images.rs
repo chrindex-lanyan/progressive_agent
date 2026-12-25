@@ -189,7 +189,13 @@ fn dimensions(width: u32, height: u32) -> Result<(), &'static str> {
 /// Decode a complete, non-animated PNG/JPEG under byte/dimension/allocation limits.
 /// A successful return only describes the original input; decoded pixels are dropped.
 pub fn inspect(bytes: &[u8]) -> Result<ImageInfo, &'static str> {
-    decode_image(bytes, false).map(|decoded| decoded.info)
+    decode_image(bytes, false, MAX_IMAGE_BYTES).map(|decoded| decoded.info)
+}
+
+/// Locally stored tool images use the aggregate byte budget. Large images
+/// remain available for preview without raising the provider's inline limit.
+pub(crate) fn inspect_artifact(bytes: &[u8]) -> Result<ImageInfo, &'static str> {
+    decode_image(bytes, false, MAX_TOTAL_IMAGE_BYTES).map(|decoded| decoded.info)
 }
 
 /// Decode once and encode a private, metadata-free 8-bit RGB/RGBA PNG.
@@ -199,7 +205,7 @@ pub(crate) fn normalize_private(bytes: &[u8]) -> Result<(Vec<u8>, ImageInfo), &'
         pixels,
         mut info,
         color,
-    } = decode_image(bytes, true)?;
+    } = decode_image(bytes, true, MAX_IMAGE_BYTES)?;
     let png = encode_private_png(&pixels, &info, color)?;
     info.media_type = "image/png";
     Ok((png, info))
@@ -213,8 +219,12 @@ struct DecodedImage {
     color: png::ColorType,
 }
 
-fn decode_image(bytes: &[u8], private: bool) -> Result<DecodedImage, &'static str> {
-    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+fn decode_image(
+    bytes: &[u8],
+    private: bool,
+    byte_limit: usize,
+) -> Result<DecodedImage, &'static str> {
+    if bytes.is_empty() || bytes.len() > byte_limit {
         return Err("image_bytes_exceeded");
     }
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {

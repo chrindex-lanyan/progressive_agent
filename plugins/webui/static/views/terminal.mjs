@@ -289,8 +289,11 @@ export function createTerminalView(state, {
         // newline normalization (\r?\n -> \r) and bracketed paste stay intact.
         if (primaryMod && event.shiftKey && !event.altKey && key === 'v') {
           if (win?.navigator?.clipboard?.readText) {
+            // xterm is reused when a shell restarts during the clipboard read.
+            const currentId = shellId;
+            const myGen = generation;
             void win.navigator.clipboard.readText().then(text => {
-              if (!text) return;
+              if (!text || myGen !== generation || shellId !== currentId || !shellId || ended) return;
               if (typeof term?.paste === 'function') {
                 term.paste(text);
               } else {
@@ -389,6 +392,8 @@ export function createTerminalView(state, {
     const currentId = shellId;
     const myGen = generation;
     resizeInFlight = true;
+    // The PTY may change size before the reply arrives, even if it times out.
+    lastSentSize = null;
     try {
       await rpc.call('workspace.terminal.resize', {
         shell_id: currentId,

@@ -1,0 +1,120 @@
+use super::*;
+
+#[tokio::test]
+async fn failed_attempt_usage_reaches_both_state_views() {
+    for retry in [0, 1] {
+        let (status, mut bad) = malformed_tool_call_reply();
+        bad["__mock_usage"] =
+            json!({"prompt_tokens":100,"completion_tokens":11,"total_tokens":111});
+        let f = fixture(
+            vec![(status, bad), text("OK")],
+            RuntimeSettings {
+                model_retry_limit: retry,
+                ..Default::default()
+            },
+        )
+        .await;
+        submit(&f).await;
+        done(&f).await;
+        let history = events(&f).await;
+        let fail = history.iter().find(|e| e.kind == "model.failed").unwrap();
+        let window = f.runtime.state_window(f.session).await.unwrap();
+        let full = f.runtime.state(f.session).await.unwrap();
+        let observed = super::usage::project(
+            &history,
+            &full["configuration"],
+            &RuntimeSettings::default(),
+        );
+        assert_eq!(fail.payload["usage"]["total_tokens"], 111);
+        assert_eq!(observed["totals"]["total_tokens"], 111 + retry * 2);
+        assert_eq!(
+            window["usage"]["cumulative"]["reported_tokens"],
+            111 + retry * 2
+        );
+        assert_eq!(window["usage"]["totals"], full["usage"]["totals"]);
+        assert_eq!(window["usage"]["totals"], observed["totals"]);
+        assert_eq!(window["usage"]["requests"], retry + 1);
+    }
+}
+
+#[tokio::test]
+async fn current_input_after_compaction_follows_the_latest_snapshot() {
+    for reports in [true, false] {
+        let mut first = text("first");
+        first.1["__mock_usage"] =
+            json!({"prompt_tokens":20100,"completion_tokens":3,"total_tokens":20103});
+        let mut second = text("second");
+        second.1["__mock_usage"] =
+            json!({"prompt_tokens":20200,"completion_tokens":3,"total_tokens":20203});
+        let mut last = text("last");
+        last.1["__mock_usage"] = if reports {
+            json!({"prompt_tokens":4000,"completion_tokens":2,"total_tokens":4002})
+        } else {
+            Value::Null
+        };
+        let f = fixture(
+            vec![first, second, l2_reply("short memo"), last],
+            RuntimeSettings {
+                context_budget_tokens: Some(100000),
+                compaction: crate::compaction::CompactionSettings {
+                    l1_keep_recent_messages: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+        f.runtime.activate();
+        f.runtime
+            .submit(f.session, Uuid::new_v4(), "long report ".repeat(5200))
+            .await
+            .unwrap();
+        done(&f).await;
+        submit(&f).await;
+        done(&f).await;
+        f.runtime.request_compact(f.session).await.unwrap();
+        done(&f).await;
+        let checkpoint = f.runtime.state_window(f.session).await.unwrap();
+        submit(&f).await;
+        done(&f).await;
+        let state = f.runtime.state_window(f.session).await.unwrap();
+        let u = &state["usage"];
+        let reqs = f.mock.requests.lock().unwrap();
+        let body = reqs.last().unwrap().to_string();
+        assert!(body.contains("short memo") && !body.contains("long report long report"));
+        assert!(checkpoint["usage"]["budget"]["compacted_input_tokens"].is_number());
+        if reports {
+            assert_eq!(u["budget"]["remaining_context_tokens"], 96000);
+            assert_eq!(u["budget"]["current_input_estimated"], false);
+        } else {
+            assert_eq!(u["missing_usage"], 1);
+            let current = u["compaction"]["predicted_trigger"]["current_input_tokens"]
+                .as_u64()
+                .unwrap();
+            assert_eq!(u["budget"]["last_prompt_tokens"], 20_200);
+            assert_eq!(u["budget"]["current_input_tokens"], current);
+            assert_eq!(u["budget"]["current_input_estimated"], true);
+            assert_eq!(u["budget"]["remaining_context_tokens"], 100_000 - current);
+        }
+    }
+}
+
+#[tokio::test]
+async fn rejected_selection_keeps_the_original_binding_for_later_submissions() {
+    let f = fixture(vec![text("done")], RuntimeSettings::default()).await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime.activate();
+    let selection = crate::journal::ModelSelection {
+        provider_id: "legacy".into(),
+        model_id: "removed".into(),
+    };
+    f.runtime
+        .select_model(f.session, Uuid::new_v4(), selection)
+        .await
+        .unwrap_err();
+    submit(&f).await;
+    done(&f).await;
+    let reqs = f.mock.requests.lock().unwrap();
+    assert_eq!(reqs[0]["model"], "runtime-test");
+}

@@ -48,6 +48,13 @@ fn preview(text: &str, limit: usize) -> String {
 }
 
 impl RuntimeService {
+    pub(crate) fn management_pending(&self, session: Uuid) -> bool {
+        self.lock()
+            .sessions
+            .get(&session)
+            .is_some_and(|state| state.management.is_some())
+    }
+
     pub(super) async fn begin_management(
         self: &Arc<Self>,
         session: Uuid,
@@ -190,6 +197,13 @@ impl RuntimeService {
             .db(move |store| store.session_metadata(session))
             .await?;
         self.adopt_metadata(metadata.clone());
+        if metadata.lifecycle != crate::journal::SessionLifecycle::Active
+            && let Some(supervisor) = self.tool_supervisor()
+        {
+            // Retire the page after committing the lifecycle so a new
+            // navigation cannot be admitted while close is in progress.
+            let _ = supervisor.close_browser_session(session, None).await;
+        }
         self.publish_management_event(session, record.event_id)
             .await?;
         drop(guard);

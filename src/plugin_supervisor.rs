@@ -31,6 +31,8 @@ use tokio_util::sync::CancellationToken;
 
 use std::path::Path;
 
+mod tool_images;
+
 use crate::plugin_registry::{
     BUILTIN_WEBUI_ID, LaunchSpec, MANIFEST_FILE, ManagedStatus, PluginLifecycle, PluginRegistry,
     ResolvedAdaptorTool, RestartPolicy, RuntimeSnapshot, validate_plugin_id,
@@ -155,7 +157,7 @@ struct Slot {
     stop_requested: bool,
     manual_stop: bool,
     shutdown_timeout_ms: u64,
-    rpc_capable: bool,
+    rpc_kind: Option<RpcKind>,
     stdin: Option<Arc<AsyncMutex<ChildStdin>>>,
     next_rpc_id: u64,
     pending_rpc: HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>,
@@ -185,7 +187,7 @@ impl Default for Slot {
             stop_requested: false,
             manual_stop: false,
             shutdown_timeout_ms: 3_000,
-            rpc_capable: false,
+            rpc_kind: None,
             stdin: None,
             next_rpc_id: 1,
             pending_rpc: HashMap::new(),
@@ -196,6 +198,12 @@ impl Default for Slot {
             logs: LogRing::default(),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RpcKind {
+    Tool,
+    Workspace,
 }
 
 impl Slot {
@@ -272,7 +280,7 @@ impl PluginSupervisor {
         params: Value,
         rpc_timeout: Duration,
     ) -> Result<Value, RpcError> {
-        self.call_daemon_rpc_inner(plugin_id, None, method, params, rpc_timeout)
+        self.call_daemon_rpc_inner(plugin_id, None, method, params, rpc_timeout, None)
             .await
     }
 
@@ -283,7 +291,11 @@ impl PluginSupervisor {
         method: &str,
         params: Value,
         rpc_timeout: Duration,
+        cancel: Option<&CancellationToken>,
     ) -> Result<Value, RpcError> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(RpcError::new(wire::NOT_READY, "plugin tool cancelled"));
+        }
         let (stdin, req_id, my_gen, rx) = {
             let mut guard = self
                 .slots
@@ -296,12 +308,12 @@ impl PluginSupervisor {
                 )
                 .with_data(json!({ "code": "plugin_not_running" }))
             })?;
-            let state_ok = if expected_gen.is_some() {
+            let state_ok = if expected_gen.is_some() || slot.rpc_kind == Some(RpcKind::Tool) {
                 slot.state.is_active()
             } else {
                 slot.state == ProcessState::Running
             };
-            if !slot.rpc_capable || !state_ok {
+            if slot.rpc_kind.is_none() || !state_ok {
                 return Err(RpcError::new(
                     wire::NOT_READY,
                     format!("plugin '{plugin_id}' is not ready for RPC"),
@@ -360,7 +372,22 @@ impl PluginSupervisor {
             .with_data(json!({ "code": "plugin_disconnected" })));
         }
 
-        match timeout(rpc_timeout, rx).await {
+        // Finish writing a whole frame before cancelling. The daemon may
+        // still be serving other sessions over the same pipe.
+        let wait = timeout(rpc_timeout, rx);
+        let reply = match cancel {
+            None => wait.await,
+            Some(token) => tokio::select! {
+                biased;
+                reply = wait => reply,
+                _ = token.cancelled() => {
+                    self.remove_pending_rpc(plugin_id, my_gen, req_id);
+                    return Err(RpcError::new(wire::NOT_READY, "plugin tool cancelled")
+                        .with_data(json!({"code":"tool_cancelled"})));
+                }
+            },
+        };
+        match reply {
             Ok(Ok(reply)) => reply,
             Ok(Err(_)) => Err(RpcError::new(
                 wire::NOT_READY,
@@ -485,17 +512,141 @@ impl PluginSupervisor {
             .await
     }
 
+    /// A host-side edit can disable a worker's running tool. Do not launch
+    /// unrelated or as-yet unused plugins when reflecting that change.
+    pub(crate) async fn reconcile_tool_if_running(self: &Arc<Self>, id: &str) {
+        let running = self.slots.lock().is_ok_and(|slots| {
+            slots
+                .get(id)
+                .is_some_and(|slot| slot.rpc_kind == Some(RpcKind::Tool) && slot.state.is_active())
+        });
+        if running {
+            self.reconcile_one(id, false, false).await;
+        }
+    }
+
+    /// Bind the operator RPC to the generation selected before writing.
+    pub(crate) async fn call_tool_daemon_rpc(
+        self: &Arc<Self>,
+        id: &str,
+        method: &str,
+        params: Value,
+        rpc_timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        let spec = self
+            .read_launch_spec(id)
+            .await?
+            .ok_or_else(|| not_found_error(id))?;
+        let generation = self.tool_generation(&spec).await?;
+        self.call_daemon_rpc_inner(id, Some(generation), method, params, rpc_timeout, None)
+            .await
+    }
+
+    /// Close only the affected session. A lifecycle transition must never
+    /// start a new daemon or send an old cancellation to its replacement.
+    pub(crate) async fn close_browser_session(
+        &self,
+        session: uuid::Uuid,
+        cancelled_generation: Option<u64>,
+    ) -> Result<(), RpcError> {
+        let id = crate::plugin_registry::PRESET_BROWSER_ID;
+        let generation = self.slots.lock().ok().and_then(|slots| {
+            slots
+                .get(id)
+                .filter(|s| s.rpc_kind == Some(RpcKind::Tool) && s.state.is_active())
+                .map(|s| s.generation)
+        });
+        let Some(generation) = generation else {
+            return Ok(());
+        };
+        if cancelled_generation.is_some_and(|expected| expected != generation)
+            || !self.registry.browser_enabled()
+        {
+            return Ok(());
+        }
+        self.call_daemon_rpc_inner(
+            id, Some(generation), "browser.control",
+            json!({"action":"close","session_id":session,"cancel_tool":cancelled_generation.is_some()}),
+            Duration::from_secs(5), None,
+        ).await.map(|_| ())
+    }
+
+    async fn tool_generation(self: &Arc<Self>, spec: &LaunchSpec) -> Result<u64, RpcError> {
+        if !spec.enabled
+            || spec.manifest.kind != "tool"
+            || spec.manifest.lifecycle != PluginLifecycle::Daemon
+        {
+            return Err(RpcError::new(wire::NOT_READY, "tool daemon is not enabled"));
+        }
+        let id = &spec.id;
+        let current = |slot: &Slot| {
+            slot.state.is_active()
+                && slot.stdin.is_some()
+                && slot.rpc_kind == Some(RpcKind::Tool)
+                && slot.applied_digest.as_ref() == Some(&spec.manifest_digest)
+                && slot.applied_config_revision == Some(spec.config_revision)
+        };
+        if let Ok(slots) = self.slots.lock()
+            && let Some(slot) = slots.get(id)
+        {
+            if slot.manual_stop {
+                return Err(RpcError::new(
+                    wire::NOT_READY,
+                    "tool daemon is manually stopped",
+                ));
+            }
+            if current(slot) {
+                return Ok(slot.generation);
+            }
+        }
+        let outcome = self.reconcile_one(id, false, true).await;
+        if let Some(err) = outcome.error {
+            return Err(RpcError::new(
+                wire::NOT_READY,
+                format!("tool daemon '{id}' failed: {err}"),
+            ));
+        }
+        let slots = self
+            .slots
+            .lock()
+            .map_err(|_| storage_error("supervisor_lock_poisoned"))?;
+        slots
+            .get(id)
+            .filter(|s| current(s))
+            .map(|s| s.generation)
+            .ok_or_else(|| RpcError::new(wire::NOT_READY, "tool daemon is unavailable or changed"))
+    }
+
     /// Invokes a declared adaptor tool on an enabled `kind == "tool"` plugin using
     /// bounded JSON-RPC 2.0 over stdio (`tool.invoke`). No shell is invoked, host
     /// env is filtered strictly to `env_allowlist`, stdin secret config bytes are
     /// zeroized immediately after write, and the child process group is reaped on
     /// timeout or failure. Output must be treated by callers as untrusted data.
     pub async fn invoke_tool(
-        &self,
+        self: &Arc<Self>,
         wire_name: &str,
         arguments: Value,
         workspace_dir: Option<&Path>,
     ) -> Result<Value, RpcError> {
+        self.invoke_tool_with_context(
+            wire_name,
+            arguments,
+            workspace_dir,
+            json!({}),
+            CancellationToken::new(),
+        )
+        .await
+        .map(|(value, _)| value)
+    }
+
+    pub(crate) async fn invoke_tool_with_context(
+        self: &Arc<Self>,
+        wire_name: &str,
+        arguments: Value,
+        workspace_dir: Option<&Path>,
+        mut context: Value,
+        cancel: CancellationToken,
+    ) -> Result<(Value, Vec<crate::tools::Artifact>), RpcError> {
         let tool = self
             .registry
             .enabled_adaptor_tools()
@@ -507,11 +658,9 @@ impl PluginSupervisor {
                     format!("plugin adaptor tool '{wire_name}' is not enabled"),
                 )
             })?;
-        let registry = Arc::clone(&self.registry);
-        let plugin_id = tool.plugin_id.clone();
-        let spec = tokio::task::spawn_blocking(move || registry.launch_spec(&plugin_id))
-            .await
-            .map_err(|_| storage_error("plugin_tool_spec_task_failed"))??
+        let spec = self
+            .read_launch_spec(&tool.plugin_id)
+            .await?
             .ok_or_else(|| {
                 RpcError::new(
                     wire::NOT_FOUND,
@@ -530,6 +679,106 @@ impl PluginSupervisor {
                 format!("plugin '{}' source directory is missing", tool.plugin_id),
             ));
         }
+        if cancel.is_cancelled() {
+            return Err(RpcError::new(wire::NOT_READY, "plugin tool cancelled"));
+        }
+        let mut result_val = if spec.manifest.lifecycle == PluginLifecycle::Daemon {
+            let generation = self.tool_generation(&spec).await?;
+            context["tool"] = json!(tool.tool_name);
+            context["arguments"] = arguments;
+            context["workspace_dir"] = json!(workspace_dir.map(Path::to_string_lossy));
+            let browser_session = (spec.id == crate::plugin_registry::PRESET_BROWSER_ID
+                && self.registry.browser_enabled())
+            .then(|| context["session_id"].as_str()?.parse::<uuid::Uuid>().ok())
+            .flatten();
+            let result = self
+                .call_daemon_rpc_inner(
+                    &spec.id,
+                    Some(generation),
+                    "tool.invoke",
+                    context,
+                    Duration::from_millis(tool.timeout_ms),
+                    Some(&cancel),
+                )
+                .await;
+            // A hung tool may never read another frame. Stop only the generation
+            // that owned this call, leaving a concurrent hot reload untouched.
+            if let Err(error) = &result
+                && error.data.as_ref().is_some_and(|data| {
+                    matches!(data["code"].as_str(), Some("timeout" | "tool_cancelled"))
+                })
+            {
+                if let Some(session) = browser_session
+                    && self
+                        .close_browser_session(session, Some(generation))
+                        .await
+                        .is_ok()
+                {
+                    return Err(error.clone());
+                }
+                let op = self.op_lock(&spec.id);
+                let _guard = op.lock().await;
+                if self.slots.lock().is_ok_and(|slots| {
+                    slots
+                        .get(&spec.id)
+                        .is_some_and(|s| s.generation == generation && s.state.is_active())
+                }) {
+                    self.stop_locked(&spec.id, false).await;
+                }
+            }
+            result?
+        } else {
+            self.invoke_oneshot(&spec, &tool, arguments, workspace_dir, cancel)
+                .await?
+        };
+        let images = result_val
+            .as_object_mut()
+            .and_then(|obj| obj.remove("pa_image_artifacts"));
+        let (artifacts, image_meta) = if let Some(images) = images {
+            let data = spec.data_dir;
+            tokio::task::spawn_blocking(move || tool_images::import(&data, images))
+                .await
+                .map_err(|_| storage_error("plugin_image_import_failed"))??
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let serialized_len = serde_json::to_vec(&result_val)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        let truncated = serialized_len > MAX_TOOL_RESULT_BYTES;
+        if truncated {
+            let text = serde_json::to_string(&result_val).unwrap_or_default();
+            let mut end = MAX_TOOL_RESULT_BYTES.min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            result_val = json!({
+                "truncated": true,
+                "preview": &text[..end],
+                "original_bytes": serialized_len,
+            });
+        }
+        let mut result = json!({
+            "plugin_id": tool.plugin_id,
+            "tool": tool.tool_name,
+            "untrusted_plugin_output": true,
+            "truncated": truncated,
+            "result": result_val,
+        });
+        if !image_meta.is_empty() {
+            result["images"] = Value::Array(image_meta);
+        }
+        Ok((result, artifacts))
+    }
+
+    async fn invoke_oneshot(
+        &self,
+        spec: &LaunchSpec,
+        tool: &ResolvedAdaptorTool,
+        arguments: Value,
+        workspace_dir: Option<&Path>,
+        cancel: CancellationToken,
+    ) -> Result<Value, RpcError> {
         let program = resolve_plugin_program(&spec.source_dir, &spec.manifest.command);
         let mut cmd = Command::new(program);
         cmd.args(&spec.manifest.args)
@@ -629,7 +878,14 @@ impl PluginSupervisor {
             let (out_res, err_res, status_res) = tokio::join!(out_task, err_task, child.wait());
             (out_res, err_res, status_res)
         };
-        let Ok((out_res, err_res, status_res)) = timeout(deadline, run_fut).await else {
+        let result = tokio::select! {
+            result = timeout(deadline, run_fut) => result,
+            _ = cancel.cancelled() => {
+                kill_tool_child(&mut child, child_pid).await;
+                return Err(RpcError::new(wire::NOT_READY,"plugin tool cancelled"));
+            }
+        };
+        let Ok((out_res, err_res, status_res)) = result else {
             kill_tool_child(&mut child, child_pid).await;
             return Err(RpcError::new(
                 -32603,
@@ -714,30 +970,7 @@ impl PluginSupervisor {
                 msg.chars().take(500).collect::<String>(),
             ));
         }
-        let mut result_val = reply.get("result").cloned().unwrap_or(Value::Null);
-        let serialized_len = serde_json::to_vec(&result_val)
-            .map(|v| v.len())
-            .unwrap_or(usize::MAX);
-        let truncated = serialized_len > MAX_TOOL_RESULT_BYTES;
-        if truncated {
-            let text = serde_json::to_string(&result_val).unwrap_or_default();
-            let mut end = MAX_TOOL_RESULT_BYTES.min(text.len());
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            result_val = json!({
-                "truncated": true,
-                "preview": &text[..end],
-                "original_bytes": serialized_len,
-            });
-        }
-        Ok(json!({
-            "plugin_id": tool.plugin_id,
-            "tool": tool.tool_name,
-            "untrusted_plugin_output": true,
-            "truncated": truncated,
-            "result": result_val,
-        }))
+        Ok(reply.get("result").cloned().unwrap_or(Value::Null))
     }
 
     /// Populates `snapshot.supervised` and `snapshot.managed` from live in-memory state.
@@ -1235,6 +1468,11 @@ impl PluginSupervisor {
             }
 
             let is_workspace = spec.manifest.kind == "workspace";
+            let rpc_kind = match spec.manifest.kind.as_str() {
+                "workspace" => Some(RpcKind::Workspace),
+                "tool" => Some(RpcKind::Tool),
+                _ => None,
+            };
             let my_gen = {
                 let mut guard = self
                     .slots
@@ -1257,7 +1495,7 @@ impl PluginSupervisor {
                 slot.stop_requested = false;
                 slot.manual_stop = false;
                 slot.shutdown_timeout_ms = spec.manifest.shutdown_timeout_ms;
-                slot.rpc_capable = is_workspace;
+                slot.rpc_kind = rpc_kind;
                 slot.stdin = None;
                 slot.workspace_handshake = None;
                 slot.cancel = CancellationToken::new();
@@ -1344,7 +1582,7 @@ impl PluginSupervisor {
                     // Zeroize serialized bootstrap buffer carrying potential plugin secrets.
                     line.fill(0);
                     std::hint::black_box(&line);
-                    if write_res.is_ok() {
+                    if matches!(write_res, Ok(Ok(()))) {
                         stdin = Some(pipe);
                     }
                 }
@@ -1369,7 +1607,7 @@ impl PluginSupervisor {
                 let sup = Arc::clone(self);
                 let pid_id = id.clone();
                 tokio::spawn(async move {
-                    sup.drain_stream(out, "stdout", &pid_id, my_gen, true, is_workspace)
+                    sup.drain_stream(out, "stdout", &pid_id, my_gen, true, rpc_kind.is_some())
                         .await;
                 });
             }
@@ -1423,6 +1661,18 @@ impl PluginSupervisor {
                         child.wait().await
                     }
                 };
+                // A tool process may own a local browser that outlives its
+                // crashed parent. Reap the isolated group before a restart.
+                #[cfg(unix)]
+                if rpc_kind == Some(RpcKind::Tool)
+                    && let Some(pgid) = pid.and_then(|p| i32::try_from(p).ok())
+                    && pgid > 1
+                {
+                    let _ = nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(pgid),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
                 #[cfg(windows)]
                 drop(child_job);
                 watcher_exited.cancel();
@@ -1723,6 +1973,7 @@ impl PluginSupervisor {
                 workspace_proto::METHOD_HANDSHAKE,
                 params,
                 WORKSPACE_HANDSHAKE_TIMEOUT,
+                None,
             )
             .await
             .map_err(|err| err.message)?;
@@ -1828,7 +2079,7 @@ impl PluginSupervisor {
             slot.logs.push(stream, text, log_truncated);
             if ready && slot.generation == my_gen && slot.state == ProcessState::Starting {
                 slot.ready_signaled = true;
-                if !slot.rpc_capable {
+                if slot.rpc_kind != Some(RpcKind::Workspace) {
                     slot.state = ProcessState::Running;
                     slot.restart_attempt = 0;
                 }

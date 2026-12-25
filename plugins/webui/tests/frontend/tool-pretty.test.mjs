@@ -38,6 +38,14 @@ function allText(node) {
   return (self + ' ' + kids).trim();
 }
 
+test('extracted content is inert text with its source and truncation visible', () => {
+  const root = renderToolPretty(makeDoc(), {
+    call:{function:{name:'web_extract'}}, args:{url:'https://example.org/doc'}, hasResult:true,
+    resultValue:{status:'completed',result:{title:'文档',content:'<script>external</script>',provider:'deepseek',untrusted:true,truncated:true}},
+  });
+  assert.match(allText(root),/example.org\/doc.*deepseek.*文档.*未经验证.*已截断.*<script>external<\/script>/);
+});
+
 test('renderToolPretty renders Core command.execute scripts and stream preview objects', () => {
   const doc = makeDoc();
   const root = renderToolPretty(doc, {

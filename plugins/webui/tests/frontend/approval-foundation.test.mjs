@@ -195,6 +195,46 @@ test('remember-eligible approval shows session allow button only after inspectio
   assert.deepEqual(decisionBtns.map(b => b.dataset.decision), ['allow', 'deny']);
 });
 
+test('web extraction names the receiver, displays the reviewed URL and requests a single decision',async t=>{
+  const source={kind:'internal',id:'web_extract:docs',location:'external'};
+  const f = makeFixture(t,{inspectApproval:async approval_id=>({
+    session_id:'session-1',approval_id,can_allow:true,can_remember_session:false,
+    display:{tool_source:source,arguments:{url:'https://example.org/info?lang=zh',provider:'docs'}},
+  })});
+  Object.assign(f.state.approvals[0].request,{tool:'web.extract',tool_source:source});
+  f.view();
+  for (let i=0;i<4;i++) await Promise.resolve();
+  const row=f.node('pending-approval-list').childNodes[0];
+  assert.match(row.textContent,/提取网页正文/);
+  assert.match(row.textContent,/网页提取（docs）.*完整网址将发送给网页搜索服务商.*单独审批/);
+  assert.ok(row.textContent.includes('https://example.org/info?lang=zh'));
+  assert.deepEqual(row.querySelectorAll('button').filter(b=>b.dataset.decision).map(b=>b.dataset.decision),['allow','deny']);
+});
+
+test('browser approval presents the inspected origin and remembers it only after a separate click', async t => {
+  for (const origin_grant of ['https://example.org:7443','https://example.org:7443/accounts']) {
+    const f = makeFixture(t, {inspectApproval: async approval_id => ({
+      session_id: 'session-1',approval_id,can_allow:true,can_remember_session:true,
+      display: {origin_grant,tool_source:{kind:'plugin',id:'browser',location:'external'},
+        arguments:{action:'navigate',url:'https://example.org:7443/accounts',origin_grant:'https://other.example'}},
+    })});
+    f.state.approvals[0].request.tool = 'plugin_browser__browser';
+    f.view();
+    for (let i=0;i<4;i++) await Promise.resolve();
+    const row = f.node('pending-approval-list').childNodes[0];
+    const buttons = row.querySelectorAll('button').filter(b=>b.dataset.decision);
+    assert.deepEqual(f.decisions,[]);
+    if (origin_grant.endsWith('/accounts')) {
+      assert.deepEqual(buttons.map(b=>b.dataset.decision),['allow','deny']);
+      continue;
+    }
+    assert.match(row.textContent,/授权站点：https:\/\/example.org:7443/);
+    assert.equal(buttons[1].textContent,'本次会话允许该站点');
+    buttons[1].onclick();
+    assert.equal(f.decisions[0].options.rememberSession,true);
+  }
+});
+
 test('actions.decide sends remember_session only when approved, requested, and supported', async t => {
   const f = makeFixture(t);
   const calls = [];

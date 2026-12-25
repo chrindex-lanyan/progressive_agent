@@ -1201,6 +1201,44 @@ fn l2_summary_output_is_strict_bounded_and_deterministic() {
 }
 
 #[test]
+fn manual_keeps_oversized_and_uncertain_groups_and_finds_later_history() {
+    let view = selectable_view(&big_content());
+    let mut messages = view.messages.clone();
+    let mut sources = view.sources.clone();
+    sources[0].kind = crate::projection::CHECKPOINT_KIND.into();
+    let keep = sources.len() - 3;
+    assert_eq!(
+        manual_l2_start(&messages, &sources, keep, 1200),
+        Err("l2_input_limit")
+    );
+    sources[2].tool_result.as_mut().unwrap().effect = "unknown".into();
+    assert_eq!(
+        manual_l2_start(&messages, &sources, keep, L2_SUMMARY_INPUT_MAX_BYTES),
+        Err("l2_protected_tool")
+    );
+    messages.insert(4, json!({"role":"user","content":"later history"}));
+    sources.insert(3, source("user.message", 4, None));
+    // A short instruction before an unresolved group cannot pay for
+    // even the fixed summary marker. Do not let it starve the suffix.
+    sources[0].kind = "user.message".into();
+    assert_eq!(
+        manual_l2_start(&messages, &sources, keep, L2_SUMMARY_INPUT_MAX_BYTES),
+        Ok(3)
+    );
+    sources[0].kind = crate::projection::CHECKPOINT_KIND.into();
+    assert_eq!(
+        manual_l2_start(&messages, &sources, keep, L2_SUMMARY_INPUT_MAX_BYTES),
+        Ok(3)
+    );
+    sources[2].tool_result.as_mut().unwrap().effect = "none".into();
+    assert_eq!(manual_l2_start(&messages, &sources, keep, 1200), Ok(3));
+    assert_eq!(
+        manual_l2_start(&messages, &sources, keep, L2_SUMMARY_INPUT_MAX_BYTES),
+        Ok(0)
+    );
+}
+
+#[test]
 fn l2_coverage_keeps_protected_pairs_recent_window_and_input_bound() {
     let view = selectable_view(&big_content());
     let messages = view.messages.clone();
@@ -1614,7 +1652,119 @@ fn l2_enabled_defaults_true_and_old_settings_remain_compatible() {
 }
 
 #[test]
-fn opaque_continuation_refuses_l1_l2_and_forged_transforms_after_new_user() {
+fn continued_history_summarizes_only_whole_turns_without_private_state() {
+    let mut view = selectable_view(&big_content());
+    view.messages[2]["provider_continuation"] = json!({"output":"opaque-call"});
+    view.messages[4]["provider_continuation"] = json!({"signature":"opaque-reply"});
+    view.messages[4]["reasoning_content"] = json!("hidden reasoning");
+    view.messages.push(assistant_call("call-2", "file.read"));
+    view.messages.push(tool_message("call-2", "fresh data"));
+    view.sources.push(source("model.response", 6, None));
+    view.sources.push(source(
+        "tool.result",
+        7,
+        Some(facts(Uuid::new_v4(), "call-2", "completed", "read")),
+    ));
+
+    let plan = |sources: &[MessageSource], keep, limit| {
+        plan_l2_coverage_after(&view.messages, sources, keep, &[], limit, None).unwrap()
+    };
+    let (coverage, ends) = plan(&view.sources, 2, L2_SUMMARY_INPUT_MAX_BYTES).unwrap();
+    assert_eq!(ends, [4]);
+    assert_eq!(coverage.len(), 4);
+    assert_eq!(
+        coverage.covered[3].sha256,
+        message_sha256(&view.messages[4]).unwrap()
+    );
+    let input = l2_summary_input(&view.messages, &view.sources, &coverage).unwrap();
+    let encoded = std::str::from_utf8(&input).unwrap();
+    assert!(encoded.contains("call-1") && encoded.contains("done"));
+    for private in [
+        "opaque-",
+        "provider_continuation",
+        "hidden reasoning",
+        "call-2",
+    ] {
+        assert!(!encoded.contains(private));
+    }
+    assert!(plan(&view.sources, 2, input.len()).is_some());
+    assert!(plan(&view.sources, 2, input.len() - 1).is_none());
+    assert_eq!(
+        protected_l2_skip_reason(&view.messages, &view.sources, 2),
+        "l2_input_limit"
+    );
+    assert!(plan(&view.sources, 4, L2_SUMMARY_INPUT_MAX_BYTES).is_none());
+    assert_eq!(
+        protected_l2_skip_reason(&view.messages, &view.sources, 4),
+        "l2_recent_window"
+    );
+    let mut protected = view.sources.clone();
+    protected[4].kind = "progress.reminder".into();
+    assert!(plan(&protected, 2, L2_SUMMARY_INPUT_MAX_BYTES).is_none());
+    assert_eq!(
+        protected_l2_skip_reason(&view.messages, &protected, 2),
+        "provider_continuation_protected"
+    );
+    protected[4].kind = "user.message".into();
+    protected[2].tool_result.as_mut().unwrap().effect = "unknown".into();
+    assert!(plan(&protected, 2, L2_SUMMARY_INPUT_MAX_BYTES).is_none());
+    assert_eq!(
+        protected_l2_skip_reason(&view.messages, &protected, 2),
+        "l2_protected_tool"
+    );
+    assert!(!l2_interval_allowed(&view.messages, 1, 4));
+    assert!(!l2_interval_allowed(&view.messages, 0, 3));
+    view.messages[1]["image_inputs"] = json!([{}]);
+    assert!(!l2_interval_allowed(&view.messages, 0, 4));
+    assert!(l2_summary_input(&view.messages, &view.sources, &coverage).is_err());
+}
+
+#[test]
+fn continued_history_extends_a_checkpoint_only_with_a_new_completed_turn() {
+    use crate::providers::chat::{Profile, ProviderConfig};
+    let config = ProviderConfig {
+        profile: Profile::OpenAiResponses,
+        reasoning_effort: Some("high".into()),
+        ..Default::default()
+    };
+    let summary = l2_summary_message("prior", &config);
+    assert!(summary.get("reasoning_content").is_none());
+    let mut messages = vec![
+        json!({"role":"system","content":"system"}),
+        summary,
+        json!({"role":"user","content":"second"}),
+        json!({"role":"assistant","content":"reply"}),
+        json!({"role":"user","content":"third"}),
+        json!({"role":"assistant","content":"recent"}),
+    ];
+    let sources = [
+        source(crate::projection::CHECKPOINT_KIND, 1, None),
+        source("user.message", 2, None),
+        source("model.response", 3, None),
+        source("user.message", 4, None),
+        source("model.response", 5, None),
+    ];
+    let plan = |messages: &[Value], keep| {
+        plan_l2_coverage_after(
+            messages,
+            &sources,
+            keep,
+            &[],
+            L2_SUMMARY_INPUT_MAX_BYTES,
+            None,
+        )
+        .unwrap()
+    };
+    assert!(plan(&messages, 4).is_none());
+    messages[5]["provider_continuation"] = json!({"output":"tail"});
+    assert!(plan(&messages, 4).is_none());
+    let (coverage, ends) = plan(&messages, 2).unwrap();
+    assert_eq!(ends, [3]);
+    assert_eq!(coverage.len(), 3);
+}
+
+#[test]
+fn continuation_and_images_refuse_l1_and_mid_turn_l2_even_after_new_user() {
     for image in [false, true] {
         let mut view = selectable_view(&big_content());
         let coverage = plan_l2_coverage(

@@ -757,10 +757,17 @@ fn verify_export_returns_before_any_configuration_environment_parsing() {
 #[test]
 fn shipped_example_passes_check_config_with_python3_and_sh_executors() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // run_agent clears HOME. Give the example its normal account directory
+    // so a deep checkout does not consume the Linux socket path budget.
+    #[cfg(target_os = "linux")]
+    let home = tempfile::tempdir_in("/tmp").unwrap();
     let output = run_agent(
         root,
         &["--config", "config/example.toml", "--check-config"],
-        &[],
+        &[
+            #[cfg(target_os = "linux")]
+            ("HOME", home.path().to_str().unwrap()),
+        ],
     );
     assert!(
         output.status.success(),

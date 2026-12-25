@@ -80,7 +80,7 @@ fn committed(
     }
 }
 
-fn seed_unknowns(
+pub(super) fn seed_unknowns(
     store: &mut Storage,
     session: Uuid,
     count: usize,

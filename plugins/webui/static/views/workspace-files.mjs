@@ -89,57 +89,43 @@ function textToSvgBlobUrl(svgText, urlApi = globalThis.URL) {
 
 /**
  * In-memory segmented Space switcher for the right pane (`#inspector`).
- * Keeps `#inspector-session-space` and `#inspector-files-space` mutually exclusive.
+ * Only the selected panel is visible, including capability-gated panels.
  */
 export function createInspectorSpaceController({
   sessionBtn,
   filesBtn,
   terminalBtn = null,
+  browserBtn = null,
   sessionSpace,
   filesSpace,
   terminalSpace = null,
+  browserSpace = null,
   onChange = () => {},
 } = {}) {
   let active = 'files';
+  const spaces = [
+    ['files', filesBtn, filesSpace], ['session', sessionBtn, sessionSpace],
+    ['terminal', terminalBtn, terminalSpace], ['browser', browserBtn, browserSpace],
+  ];
 
   function visibleSpaces() {
-    const list = ['files', 'session'];
-    if (terminalBtn && !terminalBtn.hidden) list.push('terminal');
-    return list;
+    return spaces.filter(([,btn]) => btn && !btn.hidden).map(([name]) => name);
   }
 
   function apply({focus = false, notify = true} = {}) {
-    if (active === 'terminal' && (!terminalBtn || terminalBtn.hidden)) active = 'files';
-    const isFiles = active === 'files';
-    const isSession = active === 'session';
-    const isTerminal = active === 'terminal';
-    if (sessionBtn) {
-      sessionBtn.setAttribute('aria-selected', String(isSession));
-      sessionBtn.classList.toggle('is-active', isSession);
-      if (focus && isSession) sessionBtn.focus?.();
+    for (const [name, btn, panel] of spaces) {
+      const selected = name === active;
+      if (panel) panel.hidden = !selected;
+      if (!btn) continue;
+      btn.setAttribute('aria-selected', String(selected));
+      btn.classList.toggle('is-active', selected);
+      if (focus && selected) btn.focus?.();
     }
-    if (filesBtn) {
-      filesBtn.setAttribute('aria-selected', String(isFiles));
-      filesBtn.classList.toggle('is-active', isFiles);
-      if (focus && isFiles) filesBtn.focus?.();
-    }
-    if (terminalBtn) {
-      terminalBtn.setAttribute('aria-selected', String(isTerminal));
-      terminalBtn.classList.toggle('is-active', isTerminal);
-      if (focus && isTerminal) terminalBtn.focus?.();
-    }
-    if (sessionSpace) sessionSpace.hidden = !isSession;
-    if (filesSpace) filesSpace.hidden = !isFiles;
-    if (terminalSpace) terminalSpace.hidden = !isTerminal;
     if (notify) onChange(active);
   }
 
   function select(space, opts = {}) {
-    const next = space === 'files'
-      ? 'files'
-      : space === 'terminal' && terminalBtn && !terminalBtn.hidden
-        ? 'terminal'
-        : 'session';
+    const next = visibleSpaces().includes(space) ? space : 'session';
     if (next === active && !opts.force) return active;
     active = next;
     apply(opts);
@@ -167,12 +153,10 @@ export function createInspectorSpaceController({
     });
   }
 
-  if (sessionBtn) sessionBtn.onclick = () => select('session');
-  if (filesBtn) filesBtn.onclick = () => select('files');
-  if (terminalBtn) terminalBtn.onclick = () => select('terminal');
-  bindKeys(sessionBtn);
-  bindKeys(filesBtn);
-  bindKeys(terminalBtn);
+  for (const [name, btn] of spaces) {
+    if (btn) btn.onclick = () => select(name);
+    bindKeys(btn);
+  }
   apply({notify: false});
 
   return {
@@ -697,7 +681,8 @@ export function createWorkspaceFilesView(state, {
   }
 
   async function openEntry(path, {force = false, startEdit = false, externalFallback = false} = {}) {
-    if (!force && !guardDirty('切换文件')) return false;
+    const reason = path === currentFile?.path ? '重读磁盘版本' : '切换文件';
+    if (!force && !guardDirty(reason)) return false;
     if (!syncCapabilityDom()) return false;
     const initialDraft = draftText;
     const myEpoch = epoch;
@@ -706,7 +691,7 @@ export function createWorkspaceFilesView(state, {
     try {
       const res = await rpc.call('workspace.files.read', {path});
       if (myEpoch !== epoch || myReadToken !== readToken) return false;
-      if (draftText !== initialDraft && !guardDirty('切换文件')) {
+      if (draftText !== initialDraft && !guardDirty(reason)) {
         setStatus('');
         return false;
       }
@@ -1247,7 +1232,7 @@ export function createWorkspaceFilesView(state, {
           btns.push(editBtn);
         }
         const reloadBtn = viewerAction('reload', '重读', '重新读取磁盘文件');
-        reloadBtn.onclick = () => void openEntry(currentFile.path, {force: true});
+        reloadBtn.onclick = () => openEntry(currentFile.path);
         btns.push(reloadBtn);
       }
       refs.viewerActions.replaceChildren(...btns);
@@ -1456,9 +1441,7 @@ export function createWorkspaceFilesView(state, {
     if (refs.copyBtn) refs.copyBtn.onclick = () => void copyCurrentFile();
     if (refs.downloadBtn) refs.downloadBtn.onclick = () => void downloadCurrentFile();
     if (refs.conflictReload) {
-      refs.conflictReload.onclick = () => {
-        if (currentFile) void openEntry(currentFile.path, {force: true});
-      };
+      refs.conflictReload.onclick = () => currentFile && openEntry(currentFile.path);
     }
     if (refs.editor) {
       const updateEditorState = () => {

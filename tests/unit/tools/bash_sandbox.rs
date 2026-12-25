@@ -117,15 +117,17 @@ fn bash_view_exact_shape_and_local_explicit_modes() {
     }
 
     // Operator-allowlisted non-reserved env vars are forwarded inside Bubblewrap.
-    let allowlist = &mut Arc::get_mut(&mut host.inner)
-        .unwrap()
-        .settings
-        .executors
-        .get_mut("trusted-shell")
-        .unwrap()
-        .env_allowlist;
-    allowlist.push("PA_FIXTURE".into());
-    allowlist.push("TMPDIR".into());
+    let allow_env = |host: &mut ToolHost, name: &str| {
+        Arc::get_mut(&mut host.inner)
+            .unwrap()
+            .settings
+            .executors
+            .get_mut("trusted-shell")
+            .unwrap()
+            .env_allowlist
+            .push(name.into());
+    };
+    allow_env(&mut host, "PA_FIXTURE");
     let mut item = bash_view_item("-c", "printf fixture", ".");
     item["env"] = json!({"PA_FIXTURE":"marker"});
     let plan = permission_prepare(
@@ -138,7 +140,9 @@ fn bash_view_exact_shape_and_local_explicit_modes() {
     assert_eq!(plan.risk, Risk::Ask);
     assert_eq!(single_command_scope(&plan), Some(Scope::BashWorkspace));
 
-    // Sandbox-reserved env vars (e.g. TMPDIR) still exclude the command from Bubblewrap.
+    // Allowlisting TMPDIR also inherits it from the test runner. Only the
+    // reserved-variable case should include it.
+    allow_env(&mut host, "TMPDIR");
     let mut reserved_item = bash_view_item("-c", "printf fixture", ".");
     reserved_item["env"] = json!({"TMPDIR":"/tmp/override"});
     let reserved_plan = permission_prepare(
@@ -624,7 +628,8 @@ async fn bash_writable_live_git_workspace_and_narrow_cwd() {
     bash_view_git(root, &["init", "--quiet"]);
     std::fs::create_dir(root.join("src")).unwrap();
     std::fs::write(root.join("before.txt"), "old fixture").unwrap();
-    let outside = tempfile::tempdir().unwrap();
+    // /tmp is private in the sandbox. The runner's TMPDIR may be in read-only HOME.
+    let outside = tempfile::tempdir_in("/tmp").unwrap();
     let outside_marker = outside.path().join("sentinel");
     std::fs::write(&outside_marker, "outside fixture").unwrap();
     std::os::unix::fs::symlink(&outside_marker, root.join("external-link")).unwrap();
@@ -728,7 +733,7 @@ async fn bash_writable_gitdir_file_does_not_mount_the_external_target() {
         return;
     }
     let project = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir_in("/tmp").unwrap();
     bash_view_git(outside.path(), &["init", "--quiet"]);
     let gitdir = outside.path().join(".git");
     std::fs::write(

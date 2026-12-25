@@ -479,18 +479,30 @@ impl RuntimeService {
         })
     }
 
-    fn eligible_context_retry(s: &state::Session, from_input: bool) -> bool {
-        s.hydrated
-            && s.is_active()
-            && s.controls.budget_exhausted
-            && !s.controls.needs_review
-            && s.owner.is_none()
-            && s.management.is_none()
-            && !s.control_pending
-            && (!from_input || (!s.controls.user_stopped && s.stop_drains == 0))
+    fn context_retry_or_defer(s: &mut state::Session, input: Option<Uuid>) -> Option<u64> {
+        if !s.hydrated
+            || !s.is_active()
+            || !s.controls.budget_exhausted
+            || s.controls.needs_review
+            || s.management.is_some()
+            || s.control_pending
+            || (input.is_some() && (s.controls.user_stopped || s.stop_drains != 0))
+        {
+            return None;
+        }
+        // The owner can finish before submit's subsequent kick. Hand off the
+        // input under the same lock used to check ownership, then revalidate
+        // its eligibility against the journal once the summary has finished.
+        if let Some(id) = input
+            && let ManualCompact::Standalone { wake, retry_input } = &mut s.manual_compact
+        {
+            *wake = true;
+            *retry_input = Some(id);
+        }
+        s.owner.is_none().then_some(s.revision)
     }
 
-    async fn context_retry_revision(
+    pub(super) async fn context_retry_revision(
         &self,
         session: Uuid,
         fresh_input: Option<Uuid>,
@@ -498,9 +510,8 @@ impl RuntimeService {
         let revision = self
             .lock()
             .sessions
-            .get(&session)
-            .filter(|s| Self::eligible_context_retry(s, fresh_input.is_some()))
-            .map(|s| s.revision);
+            .get_mut(&session)
+            .and_then(|s| Self::context_retry_or_defer(s, fresh_input));
         let Some(revision) = revision else {
             return Ok(None);
         };
@@ -537,10 +548,13 @@ impl RuntimeService {
             let Some(s) = c
                 .sessions
                 .get_mut(&session)
-                .filter(|s| s.revision == revision && Self::eligible_context_retry(s, true))
+                .filter(|s| s.revision == revision)
             else {
                 return Ok(());
             };
+            if Self::context_retry_or_defer(s, Some(input)).is_none() {
+                return Ok(());
+            }
             let previous = s.control_state();
             s.controls.budget_exhausted = false;
             match s.control_snapshot() {

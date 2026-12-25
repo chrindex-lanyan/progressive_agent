@@ -71,6 +71,8 @@ mod blackboard;
 mod budget_tests;
 #[path = "context_policy.rs"]
 mod context_policy_tests;
+mod context_scenario_review;
+mod deepseek_compat;
 #[path = "images.rs"]
 pub(super) mod image_tests;
 mod l2_fallback;
@@ -78,16 +80,20 @@ mod l2_fallback;
 mod m3_combination_tests;
 mod manual_checkpoint;
 mod manual_compaction;
+mod manual_l1;
+mod manual_segments;
 #[path = "questions.rs"]
 mod question_tests;
 #[path = "recall.rs"]
 mod recall_tests;
+mod session_scenarios;
 #[path = "state_window.rs"]
 mod state_window_tests;
 mod team_wake;
 #[path = "title_tools.rs"]
 mod title_tool_tests;
 pub(super) mod tool_labels;
+mod tool_recovery;
 mod wire_help;
 
 // The estimator charges script-weighted tokens for request JSON bytes. This test-only
@@ -1982,6 +1988,8 @@ async fn malformed_tool_call_retries_once_with_frozen_request() {
     assert_eq!(failure.payload["kind"], "protocol");
     assert_eq!(failure.payload["code"], "invalid_function_name");
     assert_eq!(failure.payload["retryable"], true);
+    assert_eq!(failure.payload["attempt"], 0);
+    assert_eq!(failure.payload["max_attempts"], 2);
     assert!(
         !history
             .iter()
@@ -2020,6 +2028,8 @@ async fn malformed_tool_call_recovery_is_consumed_once() {
     assert_eq!(failures.len(), 2);
     assert_eq!(failures[0].payload["retryable"], true);
     assert_eq!(failures[1].payload["retryable"], false);
+    assert_eq!(failures[1].payload["attempt"], 1);
+    assert_eq!(failures[1].payload["max_attempts"], 3);
     assert!(
         !history
             .iter()
@@ -2917,8 +2927,15 @@ async fn context_limit_blocks_before_model_without_truncation() {
     assert!(f.mock.requests.lock().unwrap().is_empty());
     let history = events(&f).await;
     assert!(history.iter().any(|event| event.kind == "user.message"));
-    assert!(history.iter().any(|event| event.kind == "run.finished"
-        && event.payload["reason"] == "context_input_budget_exceeded"));
+    assert!(history.iter().any(|event| {
+        event.kind == "run.finished"
+            && event.payload["reason"] == "context_input_budget_exceeded"
+            && event.payload["context_block_reason"] == "compaction_disabled"
+            && event.payload["context_input_limit_tokens"] == 0
+            && event.payload["context_input_tokens"]
+                .as_u64()
+                .is_some_and(|n| n > 0)
+    }));
     // Disabled compaction keeps the legacy M1 path: no snapshot, no summary,
     // no context_blocked audit, and no truncation was invented.
     assert!(
@@ -3315,6 +3332,20 @@ async fn l1_enabled_still_blocks_without_a_legal_transform_and_audits() {
     // L2 was considered but no legal coverage exists, so the static block
     // reason is explicit rather than the old L1-only diagnostic.
     assert_eq!(blocked.payload["reason"], "l2_no_legal_coverage");
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    let run = &state["runs"][0];
+    assert_eq!(run["context_block_reason"], blocked.payload["reason"]);
+    assert_eq!(
+        run["context_input_tokens"],
+        blocked.payload["detail"]["pressure_input_tokens"]
+    );
+    assert!(run["context_input_tokens"].as_u64().is_some_and(|n| n > 0));
+    assert_eq!(run["context_input_limit_tokens"], 0);
+    assert_eq!(
+        state["usage"]["compaction"]["history"][0]["outcome"],
+        "blocked"
+    );
+    assert!(state["usage"]["budget"]["current_input_tokens"].is_null());
     assert!(
         blocked.payload["detail"]["before_body_bytes"]
             .as_u64()
@@ -4412,7 +4443,11 @@ async fn manual_compact_forces_l2_on_a_fitting_request_and_replays_v4() {
         .unwrap()
         .unwrap();
     assert_eq!(proof.snapshot_id, anchor.event_id);
-    assert!(proof.summary.contains("manual summary"));
+    assert!(
+        proof.summaries[&proof.snapshot_id]
+            .1
+            .contains("manual summary")
+    );
     next.payload["context_event_ids"]
         .as_array_mut()
         .unwrap()

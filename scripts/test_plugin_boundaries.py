@@ -1,4 +1,4 @@
-"""Preset ownership contract: local dependencies may share only the wire schema."""
+"""Preset crates may use their own implementation and the shared wire schema."""
 from pathlib import Path
 import re
 import tomllib
@@ -9,10 +9,11 @@ PROTOCOL = ROOT / 'crates/plugin-protocol'
 
 
 class PluginBoundaryTests(unittest.TestCase):
-    def test_rust_presets_own_their_implementation_dependencies(self):
-        manifests = sorted((ROOT / 'plugins').glob('*/Cargo.toml'))
+    def test_rust_presets_own_their_implementation_dependencies(self) -> None:
+        manifests = sorted((ROOT / 'plugins').rglob('Cargo.toml'))
         self.assertTrue(manifests)
         for manifest in manifests:
+            plugin = ROOT / 'plugins' / manifest.relative_to(ROOT / 'plugins').parts[0]
             data = tomllib.loads(manifest.read_text())
             self.assertIn('package', data)
             tables = [data, *data.get('target', {}).values()]
@@ -23,7 +24,8 @@ class PluginBoundaryTests(unittest.TestCase):
                             continue
                         self.assertFalse(dependency.get('workspace'), (manifest, name))
                         if 'path' in dependency:
-                            self.assertEqual((manifest.parent / dependency['path']).resolve(), PROTOCOL, (manifest, name))
+                            path = (manifest.parent / dependency['path']).resolve()
+                            self.assertTrue(path == PROTOCOL or path.is_relative_to(plugin), (manifest, name))
 
     def test_rust_plugin_source_includes_stay_inside_the_plugin(self):
         include = re.compile(r'(?:\binclude(?:_str|_bytes)?!\s*\(\s*|\bpath\s*=\s*)"([^"]+)"')

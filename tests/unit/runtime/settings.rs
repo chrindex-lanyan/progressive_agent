@@ -148,6 +148,163 @@ async fn adapter_matrix_is_read_only_and_separate_from_model_declarations() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn plugin_manifest_refresh_updates_settings_and_live_routes_without_rewriting_models() {
+    use crate::plugin_registry::{PluginRegistry, RuntimeSnapshot};
+    use crate::plugin_supervisor::PluginSupervisor;
+    use crate::providers::catalog::ThinkingLevelMapping;
+
+    let mut direct = catalog_for("alpha", "Alpha", ENDPOINT);
+    let alpha = direct.providers.get_mut("alpha").unwrap();
+    alpha.profile = crate::providers::chat::Profile::DeepSeek;
+    let model = alpha.models.get_mut("m").unwrap();
+    model.thinking = true;
+    model.thinking_levels = vec!["careful".into(), "max".into()];
+    model.default_thinking_level = Some("careful".into());
+    model.thinking_level_map.insert(
+        "careful".into(),
+        ThinkingLevelMapping {
+            thinking: Some(true),
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        },
+    );
+    let f = fixture_with_base(true, direct.clone());
+    let runtime = &f.runtime;
+    let save = |catalog| runtime.provider_settings_save(catalog, None);
+    let selection = f.base.default.as_ref().unwrap();
+    let accepts = |level| {
+        runtime
+            .validate_selection_with_thinking(selection, Some(level))
+            .is_ok()
+    };
+    let registry = Arc::new(PluginRegistry::new(f._temp.path().join("data")));
+    runtime.configure_plugin_supervisor(PluginSupervisor::new(registry.clone()));
+    runtime.refresh_provider_plugins();
+    let bundle = f._temp.path().join("plugins");
+    let dir = bundle.join("deepseek");
+    std::fs::create_dir_all(&dir).unwrap();
+    let install = |declaration: Value| {
+        let mut manifest: Value =
+            serde_json::from_str(include_str!("../../../plugins/deepseek/plugin.json")).unwrap();
+        manifest["provides"]["providers"][0] = declaration;
+        std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+        let _ = registry.ensure_preset_plugins(Some(&bundle));
+        runtime.refresh_provider_plugins();
+    };
+
+    let mut catalog = direct.clone();
+    catalog.providers.get_mut("alpha").unwrap().plugin = Some("deepseek".into());
+    save(catalog.clone()).await.unwrap_err();
+    assert!(f.settings.as_ref().unwrap().load().unwrap().is_none());
+
+    // Legacy manifests had search, but no explicit thinking or vision fields.
+    install(json!({"id":"deepseek", "protocol":"deep_seek", "supports_web_search":true}));
+    catalog.providers.get_mut("alpha").unwrap().web_search = true;
+    save(catalog.clone()).await.unwrap();
+    assert!(accepts("max"));
+    assert_eq!(runtime.registry().search_provider(), Some("alpha"));
+
+    let captured = runtime.registry();
+    let snapshot = RuntimeSnapshot::default();
+    let toggle = |method| {
+        registry
+            .dispatch_rpc(method, json!({"id":"deepseek"}), &snapshot)
+            .unwrap();
+        runtime.refresh_provider_plugins();
+    };
+    toggle("plugin.disable");
+    let disabled = runtime.provider_settings_get().await.unwrap();
+    assert_eq!(disabled["defaults"]["preset_plugins"], json!([]));
+    assert_eq!(disabled["adapter_capabilities"]["plugins"], json!([]));
+    assert_eq!(runtime.registry().search_provider(), None);
+    assert!(!accepts("max"));
+    catalog.providers.get_mut("alpha").unwrap().name = "Renamed".into();
+    let mut changed = catalog.clone();
+    changed
+        .providers
+        .get_mut("alpha")
+        .unwrap()
+        .models
+        .get_mut("m")
+        .unwrap()
+        .default_thinking_level = Some("max".into());
+    save(changed).await.unwrap_err();
+    let receipt = save(catalog.clone()).await.unwrap();
+    assert_eq!(receipt["catalog"]["providers"]["alpha"]["enabled"], false);
+    assert!(receipt["catalog"]["default"].is_null());
+    assert_eq!(runtime.registry().search_provider(), None);
+    toggle("plugin.enable");
+    assert!(accepts("max"));
+    assert_eq!(runtime.registry().search_provider(), Some("alpha"));
+
+    let model = catalog
+        .providers
+        .get_mut("alpha")
+        .unwrap()
+        .models
+        .get_mut("m")
+        .unwrap();
+    model.default_thinking_level = Some("max".into());
+    model.vision = true;
+    save(catalog).await.unwrap();
+    let previous = runtime.provider_settings_get().await.unwrap();
+    install(json!({
+        "id":"deepseek", "protocol":"deep_seek", "thinking_levels":["high"], "supports_web_search":false
+    }));
+    let view = runtime.provider_settings_get().await.unwrap();
+    assert_eq!(view["revision"], previous["revision"]);
+    assert_eq!(view["catalog"], previous["catalog"]);
+    assert_eq!(view["defaults"]["preset_plugins"], json!(["deepseek"]));
+    let caps = &view["adapter_capabilities"]["plugins"][0];
+    assert_eq!(caps["thinking"]["efforts"], json!(["high"]));
+    assert_eq!(caps["web_search"], false);
+    assert_eq!(runtime.registry().search_provider(), None);
+    assert!(accepts("careful"));
+    assert!(!accepts("max"));
+    assert_eq!(captured.search_provider(), None);
+    let available = runtime.catalog_info();
+    let model = &available["providers"]["alpha"]["models"]["m"];
+    assert_eq!(model["enabled"], false);
+    assert_eq!(model["capabilities"]["thinking_levels"], json!(["careful"]));
+    assert!(model["capabilities"]["default_thinking_level"].is_null());
+    assert!(available["default"].is_null());
+    assert!(runtime.available_team_models().is_empty());
+    let explicit = runtime
+        .registry()
+        .resolve_config(selection, Some("careful"))
+        .unwrap();
+    assert!(!explicit.capabilities.vision);
+    assert_eq!(explicit.capabilities.thinking_levels, ["careful"]);
+    assert!(runtime.validate_selection(selection).is_err());
+
+    // Direct inference keeps the full adapter. Search still uses the plugin.
+    save(direct.clone()).await.unwrap();
+    assert!(accepts("max"));
+    let before = runtime.provider_settings_get().await.unwrap();
+    let mut search = direct.clone();
+    search.providers.get_mut("alpha").unwrap().web_search = true;
+    save(search).await.unwrap_err();
+    let mapped = |effort: &str| {
+        let mut plugin = direct.clone();
+        let alpha = plugin.providers.get_mut("alpha").unwrap();
+        alpha.plugin = Some("deepseek".into());
+        let model = alpha.models.get_mut("m").unwrap();
+        model.thinking_levels = vec!["careful".into()];
+        let mapping = model.thinking_level_map.get_mut("careful").unwrap();
+        mapping.reasoning_effort = Some(effort.into());
+        plugin
+    };
+    save(mapped("max")).await.unwrap_err();
+    assert_eq!(
+        runtime.provider_settings_get().await.unwrap()["revision"],
+        before["revision"]
+    );
+    assert!(accepts("max"));
+    save(mapped("high")).await.unwrap();
+    assert!(accepts("careful"));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn save_persists_then_hot_swaps_the_live_catalog() {
     let fixture = fixture(true);
     let initial = fixture.runtime.catalog_info();

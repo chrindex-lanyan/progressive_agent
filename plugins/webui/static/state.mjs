@@ -245,9 +245,11 @@ export function eligibility(s) {
   // ready model, so the submit guard is unchanged (WDA-007).
   const compose=permitted&&settled;
   const permission=s.permissionUpdates.get(permissionScope(s));
-  const executionClear=!permission?.pending&&permission?.requiredRevision==null;
+  // The composer shows the proposed destination before Core has accepted it.
+  const modelPending=s.busy.has('model')||!!s.modelOptimistic;
+  const executionClear=!permission?.pending&&permission?.requiredRevision==null&&!modelPending;
   return {active,life,settled,manage:writable&&settled&&!(revoked&&life==='active')&&!d.active_run_id,
-    compose,send:compose&&modelReady&&executionClear,
+    compose,modelPending,send:compose&&modelReady&&executionClear,
     retrySubmission:!!s.session?.id&&permitted&&executionClear,
     resume:permitted&&settled&&!d?.active_run_id&&executionClear};
 }

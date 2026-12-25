@@ -23,6 +23,8 @@ use crate::{CLOSED, DENIED, INVALID, Result, address, launch};
 
 const TIMEOUT: &str = "browser_timeout";
 const COMMAND: &str = "browser_command_failed";
+const PREVIEW_LIMIT: usize = pa_plugin_protocol::MAX_FRAME_BYTES - 8192;
+const PREVIEW_QUALITY: u8 = 90;
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 800;
 
@@ -34,16 +36,26 @@ struct Job {
 
 pub(super) struct Page {
     pub origin: Origin,
+    pub bridge: Option<pa_plugin_protocol::workspace::BrowserBridge>,
     pub takeover: bool,
     sender: mpsc::Sender<Job>,
     task: JoinHandle<()>,
 }
 
 impl Page {
-    pub async fn open(dir: &Path, headless: bool, origin: Origin) -> Result<Self> {
+    pub async fn open(
+        dir: &Path,
+        headless: bool,
+        origin: Origin,
+        bridge: Option<pa_plugin_protocol::workspace::BrowserBridge>,
+    ) -> Result<Self> {
+        let forward = match bridge {
+            Some(route) => Some(crate::forward::Forward::open(route, &origin).await?),
+            None => None,
+        };
         let mut tab = timeout(
             Duration::from_secs(12),
-            Tab::launch(dir, headless, origin.clone()),
+            Tab::launch(dir, headless, origin.clone(), forward),
         )
         .await
         .map_err(|_| TIMEOUT)??;
@@ -77,6 +89,7 @@ impl Page {
         });
         Ok(Self {
             origin,
+            bridge,
             takeover: false,
             sender,
             task,
@@ -112,16 +125,23 @@ struct Tab {
     next_id: u64,
     ready: bool,
     loaded: bool,
+    redirected: bool,
     takeover: bool,
     console: VecDeque<Value>,
     network: VecDeque<Value>,
     frame: Option<String>,
+    model_pointer: Option<Value>,
     last_preview: Option<Instant>,
 }
 
 impl Tab {
-    async fn launch(dir: &Path, headless: bool, origin: Origin) -> Result<Self> {
-        let (instance, socket) = launch::launch(dir, headless).await?;
+    async fn launch(
+        dir: &Path,
+        headless: bool,
+        origin: Origin,
+        forward: Option<crate::forward::Forward>,
+    ) -> Result<Self> {
+        let (instance, socket) = launch::launch(dir, headless, forward).await?;
         let mut tab = Tab {
             instance,
             socket,
@@ -132,10 +152,12 @@ impl Tab {
             next_id: 0,
             ready: false,
             loaded: false,
+            redirected: false,
             takeover: false,
             console: VecDeque::new(),
             network: VecDeque::new(),
             frame: None,
+            model_pointer: None,
             last_preview: None,
         };
         let pages = tab.call("Target.getTargets", json!({})).await?;
@@ -251,6 +273,9 @@ impl Tab {
                 .await?;
             }
             "Target.targetDestroyed" if p["targetId"] == self.target => return Err(CLOSED),
+            "Network.requestWillBeSent" if p.get("redirectResponse").is_some() => {
+                self.redirected = true;
+            }
             "Fetch.requestPaused" => {
                 let command = if self.allowed(&p["request"]["url"]) {
                     ("Fetch.continueRequest", json!({"requestId":p["requestId"]}))
@@ -264,6 +289,7 @@ impl Tab {
             }
             "Page.frameNavigated" if p["frame"].get("parentId").is_none() => {
                 self.ready = self.allowed(&p["frame"]["url"]);
+                self.model_pointer = None;
                 self.frame = None;
             }
             "Page.domContentEventFired" => self.loaded = true,
@@ -287,9 +313,9 @@ impl Tab {
                 } else if self.ready
                     && self.last_preview.is_some()
                     && let Value::String(data) = frame["params"]["data"].take()
-                    && data.len() <= 800_000
                 {
-                    self.frame = Some(data);
+                    // Never keep showing an older frame when a detailed image exceeds the RPC limit.
+                    self.frame = (data.len() <= PREVIEW_LIMIT).then_some(data);
                 }
             }
             "Runtime.consoleAPICalled" if self.ready && !self.takeover => {

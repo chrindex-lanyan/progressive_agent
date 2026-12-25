@@ -32,6 +32,7 @@ impl Tab {
                     self.call("Page.bringToFront", json!({})).await?;
                 }
                 self.takeover = op != "release";
+                self.model_pointer = None;
                 return Ok(json!({"ok":true}));
             }
             // A blocked redirect still owns a live tab. The operator must
@@ -43,6 +44,7 @@ impl Tab {
                     if self.ready {
                         return Ok(
                             json!({"active":true,"takeover":self.takeover,"origin":origin,
+                            "desktop":self.instance.headed, "pointer":self.model_pointer,
                             "image_base64":image?,"width":WIDTH,"height":HEIGHT}),
                         );
                     }
@@ -72,8 +74,17 @@ impl Tab {
                 let (x, y) = if human {
                     point(&args)?
                 } else {
-                    self.node_position(&args).await?
+                    let node = self.element(&args).await?;
+                    self.node_position(node).await?
                 };
+                self.call(
+                    "Input.dispatchMouseEvent",
+                    json!({"type":"mouseMoved","x":x,"y":y}),
+                )
+                .await?;
+                if !human {
+                    self.model_pointer = Some(json!({"x":x,"y":y,"action":"click"}));
+                }
                 for kind in ["mousePressed", "mouseReleased"] {
                     self.call(
                         "Input.dispatchMouseEvent",
@@ -99,7 +110,13 @@ impl Tab {
                     .ok_or(INVALID)?;
                 if !human {
                     let node = self.element(&args).await?;
-                    self.call("DOM.focus", node).await?;
+                    self.call("DOM.focus", node.clone()).await?;
+                    // A missing visual box must not prevent typing into an already focused node.
+                    self.model_pointer = self
+                        .node_position(node)
+                        .await
+                        .ok()
+                        .map(|(x, y)| json!({"x":x,"y":y,"action":"type"}));
                 }
                 self.call("Input.insertText", json!({"text":text})).await?;
             }
@@ -137,11 +154,26 @@ impl Tab {
     async fn navigate(&mut self, url: &str) -> Result<()> {
         let previously_ready = self.ready;
         self.loaded = false;
+        self.redirected = false;
         self.ready = false;
+        self.model_pointer = None;
         self.frame = None;
         self.console.clear();
         self.network.clear();
+        if let Some(forward) = &self.instance.forward {
+            forward.begin_navigation();
+        }
         let result = self.call("Page.navigate", json!({"url":url})).await?;
+        // A redirect may already have reached another handler.
+        if !self.redirected && result.get("errorText").is_some() {
+            if let Some(forward) = &self.instance.forward {
+                if let Some(reason) = forward.failure_before_send() {
+                    return Err(reason);
+                }
+            } else if result["errorText"] == "net::ERR_CONNECTION_REFUSED" {
+                return Err("browser_connection_refused");
+            }
+        }
         if result.get("errorText").is_some() || result["isDownload"] == true {
             return Err("browser_navigation_failed");
         }
@@ -180,8 +212,7 @@ impl Tab {
         Ok(node)
     }
 
-    async fn node_position(&mut self, args: &Value) -> Result<(f64, f64)> {
-        let node = self.element(args).await?;
+    async fn node_position(&mut self, node: Value) -> Result<(f64, f64)> {
         self.call("DOM.scrollIntoViewIfNeeded", node.clone())
             .await?;
         let result = self.call("DOM.getBoxModel", node).await?;
@@ -199,13 +230,22 @@ impl Tab {
         if self.last_preview.replace(Instant::now()).is_none() {
             self.call(
                 "Page.startScreencast",
-                json!({"format":"jpeg","quality":65,"maxWidth":960,"maxHeight":600}),
+                json!({"format":"jpeg","quality":PREVIEW_QUALITY,"maxWidth":WIDTH,"maxHeight":HEIGHT}),
             )
             .await?;
         }
         match &self.frame {
             Some(frame) => Ok(frame.clone()),
-            None => self.capture(json!({"format":"jpeg","quality":50})).await,
+            None => {
+                let image = self
+                    .capture(json!({"format":"jpeg","quality":PREVIEW_QUALITY}))
+                    .await?;
+                if image.len() <= PREVIEW_LIMIT {
+                    Ok(image)
+                } else {
+                    self.capture(json!({"format":"jpeg","quality":55})).await
+                }
+            }
         }
     }
 

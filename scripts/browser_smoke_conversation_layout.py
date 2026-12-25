@@ -62,7 +62,7 @@ def _exercise_layout(ui, name, capture):
       const runs=[...panel.querySelectorAll('#runs-list > .run-item')].filter(e=>e.getClientRects().length);
       const runLefts=new Set(runs.map(e=>{const s=style(e),r=rect(e);return Math.round((r.left+parseFloat(s.borderLeftWidth)+parseFloat(s.paddingLeft))*10)/10;}));
       if(runLefts.size>1)return false;
-      if(runs.some(e=>{const s=style(e);return parseFloat(s.paddingLeft)<7||parseFloat(s.paddingRight)<9;}))return false;
+      if(runs.some(e=>{const head=e.querySelector('.run-head');return !head||rect(head).height<40||head.scrollWidth>head.clientWidth+1;}))return false;
       const jobs=[...panel.querySelectorAll('#jobs-list > .job-item')].filter(e=>e.getClientRects().length);
       if(jobs.some(e=>{const s=style(e),r=rect(e);return parseFloat(s.paddingLeft)<8||parseFloat(s.paddingRight)<8||r.left<contentLeft-0.5||r.right>contentRight+0.5;}))return false;
       const embedded=[...document.querySelectorAll('#inspector-session-space :is(.queue-ids,.job-output-details,.approval-raw,.team-member-meta,.settings-team-completion-report,.history-results .card > details)')]

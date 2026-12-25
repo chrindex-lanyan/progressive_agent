@@ -617,7 +617,7 @@ pub fn remote_tool_definitions(handshake: &HandshakeResult) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "job.start",
-                "description": "Start one remote background job inside mandatory Bubblewrap (bwrap) isolation (optional timeout_ms up to 30 minutes for long builds or tests). Supports escalate=\"network\" with justification for one-shot human-approved network access inside the sandbox. Returns a job_id for job.read.",
+                "description": "Start one remote background job in Bubblewrap (bwrap) with private loopback by default. For browser preview, bind the dev server to 127.0.0.1 and request one-time network approval on this job with top-level escalate=\"network\" and a brief justification. SSH forwards the same URL to the remote host but cannot reach private job loopback. Returns a job_id for job.read.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -1337,12 +1337,13 @@ fn rpc_error_effect(err: &RpcError, default_effect: &str) -> String {
 fn outcome_from_rpc_error(err: RpcError, default_effect: &str) -> ToolOutcome {
     let code = rpc_error_code(&err);
     let effect = rpc_error_effect(&err, default_effect);
+    let message = super::remote_recovery_hint(&code).unwrap_or(&err.message);
     ToolOutcome {
         status: "failed".into(),
         effect,
         result: json!({
             "code": code,
-            "message": err.message,
+            "message": message,
             "format_error": false,
         }),
         artifacts: Vec::new(),
@@ -2394,6 +2395,52 @@ mod tests {
         assert!(fs_names.contains(&"file.read"));
         assert!(!fs_names.contains(&"command.execute"));
         assert!(!fs_names.contains(&"job.start"));
+    }
+
+    #[test]
+    fn remote_preview_guidance_matches_the_network_approval_boundary() {
+        let hs = handshake(&["exec", "job", "sandbox"]);
+        let tools = crate::runtime::wire_definitions_with_version(
+            remote_tool_definitions(&hs),
+            crate::runtime::tool_description::Version::OptionalV2,
+        );
+        let job = tools
+            .iter()
+            .find(|d| d["function"]["name"] == "job_start")
+            .unwrap();
+        let guidance = job["function"]["description"].as_str().unwrap();
+        for term in [
+            "browser preview",
+            "127.0.0.1",
+            "private loopback",
+            "escalate=\"network\"",
+            "justification",
+        ] {
+            assert!(guidance.contains(term), "{term}");
+        }
+        let location = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
+        let prepare = |args| {
+            prepare_remote_tool(
+                &hs,
+                &location,
+                Uuid::new_v4(),
+                "job.start",
+                args,
+                PermissionMode::WorkspaceWrite,
+            )
+        };
+        let mut args = json!({"scripts":[{"executor":"bash","args":["-lc","python3 -m http.server 18080 --bind 127.0.0.1"]}]});
+        let isolated = prepare(args.clone()).unwrap();
+        assert_eq!(isolated.command_network_access, vec![false]);
+        args["escalate"] = json!("network");
+        assert_eq!(
+            prepare(args.clone()).unwrap_err().code,
+            "escalation_justification_required"
+        );
+        args["justification"] = json!("Let the browser preview the service on port 18080");
+        let approved = prepare(args).unwrap();
+        assert_eq!(approved.command_network_access, vec![true]);
+        assert_eq!(approved.risk, Risk::Manual);
     }
 
     #[test]

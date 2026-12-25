@@ -3,6 +3,7 @@
 //! Only explicit navigation may start an isolated browser.
 
 mod cdp;
+mod forward;
 mod launch;
 
 use futures_util::StreamExt;
@@ -87,12 +88,30 @@ impl Session {
             _ => return Err(INVALID),
         };
         let webui_port = p["webui_port"].as_u64().and_then(|n| u16::try_from(n).ok());
+        // A distinct internal action makes old browser plugins reject the
+        // request instead of silently opening the same port on the PA host.
+        let mut local_args;
+        let (args, bridge) = if args["action"] == "navigate_ssh" {
+            let route = serde_json::from_value::<pa_plugin_protocol::workspace::BrowserBridge>(
+                p["ssh_bridge"].clone(),
+            )
+            .map_err(|_| INVALID)?;
+            local_args = args.clone();
+            local_args["action"] = json!("navigate");
+            (&local_args, Some(route))
+        } else {
+            (args, None)
+        };
         let op = action(args, human)?;
+        // Follow-up actions use the page's existing route. Its remote port
+        // can also happen to be the PA WebUI port on this machine.
+        let forwarded = bridge.is_some()
+            || (op != "navigate" && self.page.as_ref().is_some_and(|page| page.bridge.is_some()));
         let target = if !human || op == "navigate" {
             Some(address(
                 args["url"].as_str().ok_or(INVALID)?,
-                human,
-                webui_port,
+                human || bridge.is_some(),
+                if forwarded { None } else { webui_port },
             )?)
         } else {
             None
@@ -122,10 +141,11 @@ impl Session {
             if self
                 .page
                 .as_ref()
-                .is_none_or(|page| page.origin != url.origin())
+                .is_none_or(|page| page.origin != url.origin() || page.bridge != bridge)
             {
                 self.close().await;
-                self.page = Some(cdp::Page::open(&self.dir, self.headless, url.origin()).await?);
+                self.page =
+                    Some(cdp::Page::open(&self.dir, self.headless, url.origin(), bridge).await?);
             }
         }
         let Some(page) = &mut self.page else {
@@ -287,7 +307,7 @@ async fn main() -> std::io::Result<()> {
             Queue::start(
                 Session {
                     dir: PathBuf::from(dir),
-                    headless: bootstrap["config"]["headless"] == true,
+                    headless: bootstrap["config"]["headless"] != false,
                     page: None,
                 },
                 output.clone(),

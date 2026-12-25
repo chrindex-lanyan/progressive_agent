@@ -1115,9 +1115,15 @@ impl RuntimeService {
         &self,
         session: Uuid,
         slot: &CallSlot,
-        result: Value,
+        mut result: Value,
         format_error: bool,
     ) -> Result<(), RpcError> {
+        if let Some(hint) = result["code"]
+            .as_str()
+            .and_then(crate::workspace_backend::remote_recovery_hint)
+        {
+            result["hint"] = json!(hint);
+        }
         self.settle(
             session,
             slot,

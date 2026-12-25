@@ -139,6 +139,7 @@ pub(super) fn same_target(provider: &ProviderDefinition, profile: Profile, base_
 pub(super) fn provider_config(provider: &ProviderDefinition) -> ProviderConfig {
     ProviderConfig {
         profile: provider.profile,
+        provider_v2: None,
         base_url: provider.base_url.clone(),
         model: PLACEHOLDER_MODEL.into(),
         api_key_env: String::new(),

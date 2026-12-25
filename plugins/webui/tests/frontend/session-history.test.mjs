@@ -35,12 +35,42 @@ test('zero-hit scan page remains resumable and sends the exact cursor',async t=>
   await f.view.search(true);assert.equal(f.calls[1].params.cursor,'next');assert.match(f.node('history-results').textContent,/needle/);
 });
 
+test('search highlights the exact UTF-8 match in a compact preview and respects the case toggle',async t=>{
+  const prefix='🙂'.repeat(100),text=prefix+'NeeDle'+'文'.repeat(100);
+  const longHit={...hit,text,match_start:400,match_end:406,text_bytes:706,excerpt_end:706};
+  const f=fixture(t,()=>page([longHit]));await f.view.search();
+  const nodes=descendants(f.node('history-results'));
+  assert.equal(nodes.find(node=>node.tagName==='MARK').textContent,'NeeDle');
+  assert.equal(nodes.find(node=>node.className==='history-preview').textContent,'…'+'🙂'.repeat(64)+'NeeDle'+'文'.repeat(64)+'…');
+  assert.equal(f.calls[0].params.case_mode,'ascii_insensitive');
+  f.node('history-case').click();
+  assert.equal(f.node('history-results').children.length,0);
+  await f.view.search();assert.equal(f.calls[1].params.case_mode,'sensitive');
+});
+
+test('history reader only replaces results after a successful read and returns to the same position',async t=>{
+  const pending=deferred(),f=fixture(t,(method,params)=>method==='session.search'?page([hit],params.cursor?null:'next'):pending.promise);
+  const list=f.node('history-results'),reader=f.node('history-reader'),matches=f.node('history-matches');
+  await f.view.search();assert.equal(reader.hidden,true);assert.equal(matches.hidden,false);
+  list.scrollTop=320;const first=list.children[0];
+  const read=f.view.read(hit);assert.equal(reader.hidden,true);
+  pending.resolve(chunk());await read;
+  assert.equal(reader.hidden,false);assert.equal(matches.hidden,true);assert.equal(f.node('history-read-start').hidden,true);
+  f.node('history-back').click();
+  assert.equal(reader.hidden,true);assert.equal(matches.hidden,false);assert.equal(list.scrollTop,320);
+  assert.equal(list.children[0],first);assert.equal(f.calls.length,2);
+  await f.view.search(true);
+  assert.equal(list.children[0],first);assert.equal(list.children.length,2);assert.equal(list.scrollTop,320);
+  f.view.changed();assert.equal(list.scrollTop,0);assert.equal(f.node('history-read-text').textContent,'');
+});
+
 test('read uses the source fingerprint and UTF-8 continuation without accumulating unbounded text',async t=>{
   const replies=[chunk('中文',0,6),chunk(original.slice(2),6,bytes)];const f=fixture(t,()=>replies.shift());
   await f.view.read(hit,0);assert.equal(f.calls[0].method,'session.event.get');assert.equal(f.calls[0].params.expected_text_sha256,ref.text_sha256);
   assert.equal(f.calls[0].params.max_bytes,4096);
   assert.equal(f.node('history-read-text').textContent,'中文');assert.equal(f.node('history-read-more').hidden,false);
   await f.view.read(hit,6);assert.equal(f.calls[1].params.offset,6);assert.equal(f.node('history-read-text').textContent,original.slice(2));
+  assert.equal(f.node('history-read-start').hidden,false);
   assert.equal(f.node('history-read-more').hidden,true);assert.equal(f.errors.length,0);
 });
 

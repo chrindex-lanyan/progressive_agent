@@ -177,9 +177,9 @@ def exercise_message_wake(ui, workspace, fixture, output, count, read_fixture_te
                   && !input.querySelector('img,script,iframe,object,embed');
               }) && [...transcript.querySelectorAll('.msg-assistant')].some(x=>
                      x.getClientRects().length>0 && x.textContent.includes(wanted.final))
-                && document.querySelector('#queue-empty').getClientRects().length>0
+                && document.querySelector('#input-queue').hidden
                 && document.querySelector('#queue-list').children.length===0
-                && document.querySelector('#queue-count').textContent==='待处理 0 · 运行 '+wanted.run_ids.length
+                && document.querySelector('#queue-count').textContent==='待处理 0'
                 && runs.length===wanted.run_ids.length && runs.every((row,i)=>row.getClientRects().length>0
                    && row.querySelector('.run-id')?.textContent==='运行 ID：'+wanted.run_ids.at(-1-i))
                 && document.querySelector('#run-active').textContent==='—';
@@ -303,7 +303,7 @@ def exercise_message_wake(ui, workspace, fixture, output, count, read_fixture_te
         ui.close_inspector()
         ui.click('#stop-immediate-btn')
         base.wait_for('message wake deep leader stopped', lambda: ui.js(
-            "return document.querySelector('#control-chips').textContent.includes('用户停止：是');"))
+            "return document.querySelector('#control-chips').textContent.includes('用户停止');"))
         replay_mark = ui.js('return window.smokeObservations.rpc.length;')
         with fixture.lock:
             replay_counts = (fixture.count, fixture.attempts, fixture.probes)
@@ -311,7 +311,7 @@ def exercise_message_wake(ui, workspace, fixture, output, count, read_fixture_te
         check_completed_wake_surfaces('stopped message replay', [wake_message, second_message],
                                       second_state['runs'], base.MESSAGE_WAKE_MALICIOUS_FINAL, replay_mark)
         ui.check('message wake explicit resend is idempotent and does not wake',
-                 "document.querySelector('#control-chips').textContent.includes('用户停止：是')")
+                 "document.querySelector('#control-chips').textContent.includes('用户停止')")
         with fixture.lock:
             base.require((fixture.count, fixture.attempts, fixture.probes) == replay_counts,
                          'replay attempted a model request or probe')
@@ -330,7 +330,7 @@ def exercise_message_wake(ui, workspace, fixture, output, count, read_fixture_te
                                     '#settings-team-messages > .settings-team-message:first-child > p:not(.hint)',
                                     '#settings-team-messages', text_matches, pane_selector='#inspector')
             open_input_queue()
-            ui.check('fresh wake queue is empty at 438px', "innerWidth===438 && document.querySelector('#queue-empty').checkVisibility()"
+            ui.check('fresh wake queue is empty at 438px', "innerWidth===438 && document.querySelector('#input-queue').hidden"
                      " && !document.querySelector('#queue-list').children.length")
             ui.close_inspector()
             article = '[data-input-origin="team_message"][data-event-id=' + json.dumps(fresh_message['id']) + ']'

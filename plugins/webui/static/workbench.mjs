@@ -1282,7 +1282,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
           :connState==='connecting'?'正在连接…'
           :item.location==='local'?'本地工作区目录不存在或不可访问'
           :needsHelperInstall(branch.remoteState)?(branch.remoteState==='helper_missing'?'远端未安装 pa-helper':'远端 pa-helper 版本不匹配，需升级')
-          :'远端工作区已断连';
+          :'远端工作区已断连，请点击「重新连接」';
         branch.connDot.setAttribute('aria-label',connLabel);
         branch.connDot.title=connTitle;
       }else{
@@ -1347,6 +1347,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       if(nextBtn){menuState.trigger=nextBtn;syncSessionMenu();}else closeSessionMenu();
     }
     branch.sessionButtons=buttons;items.replaceChildren(...list);
+    mark(branch);
     const helperHint=!branch.installingHelper&&branch.item.location==='remote'&&workspaceConnectionState(branch)==='disconnected'&&needsHelperInstall(branch.remoteState)
       ?(branch.remoteState==='helper_missing'?'远端未安装 pa-helper，请点击「安装 helper」':'远端 pa-helper 版本不匹配，请点击「升级 helper」')
       :'';
@@ -1356,6 +1357,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       :helperHint?helperHint
       :branch.needsOpen?'远端工作区尚未连接，点击重新连接或新建会话后查看'
       :branch.error?'无法读取会话：'+note(branch.error)
+      :branch.reconnect && !branch.reconnect.hidden && branch.loaded?'SSH 已断开，请点击「重新连接」'
       :branch.loaded&&!branch.sessions.size?(branch.lifecycle==='archived'?'没有已归档的会话':'没有会话'):'';
     if(notice.dataset)notice.dataset.loading=isLoadingEmpty?'true':'false';
     retry.hidden=!branch.error&&!branch.missingDir;more.hidden=!branch.cursor;more.disabled=branch.loading;filter.disabled=branch.loading;
@@ -1363,7 +1365,6 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     filter.hidden=filterButtonHidden(branch);
     applyBranchFilter(branch);
     syncEmptyState();
-    mark(branch);
     const focusedBtn=focused?branch.sessionButtons.get(focused):null;
     if(focusedBtn&&!branchCollapsed(branch)&&!focusedBtn.entry.hidden)focusedBtn.open.focus();
     tooltip.position();

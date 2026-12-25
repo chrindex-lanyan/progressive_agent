@@ -1,13 +1,15 @@
 //! Shared durable boundary; each protocol owns its carrier and wire validation.
 use super::chat::{Profile, ProviderConfig, ProviderError, fail};
-use super::{anthropic, responses};
+use super::{anthropic, chat::semantic_v2, responses};
 use pa_deepseek_projection::REASONING_FIELD;
 use serde_json::Value;
 
 pub(crate) const FIELD: &str = "provider_continuation";
 
 pub(crate) fn enabled(config: &ProviderConfig) -> bool {
-    responses::continuation::enabled(config) || anthropic::continuation::enabled(config)
+    config.provider_v2.is_some()
+        || responses::continuation::enabled(config)
+        || anthropic::continuation::enabled(config)
 }
 
 /// Errors caused purely by a changed model, thinking level, toolset or system
@@ -82,6 +84,9 @@ fn is_anthropic(message: &Value) -> bool {
 }
 
 pub(crate) fn validate_message(message: &Value) -> Result<(), ProviderError> {
+    if semantic_v2::has_carrier(message) {
+        return semantic_v2::validate_message(message);
+    }
     if is_anthropic(message) {
         anthropic::continuation::validate_message(message)
     } else {
@@ -97,6 +102,9 @@ pub(crate) fn validate_config(
 ) -> Result<(), ProviderError> {
     if message.get(FIELD).is_none() {
         return Ok(());
+    }
+    if semantic_v2::has_carrier(message) || config.provider_v2.is_some() {
+        return semantic_v2::validate_config(message, config);
     }
     if is_anthropic(message) {
         anthropic::continuation::validate_config(message, config)
@@ -128,6 +136,9 @@ pub(crate) fn needs_anthropic_compat_validation(message: &Value, metadata: &Valu
 
 /// Validate metadata against a message already accepted by `validate_message`.
 pub(crate) fn validate_metadata(message: &Value, metadata: &Value) -> Result<(), ProviderError> {
+    if semantic_v2::has_carrier(message) || metadata["provider_version"] == 2 {
+        return semantic_v2::validate_metadata(message, metadata);
+    }
     if is_anthropic(message) {
         if has_responses_compat_warning(metadata) {
             return Err(fail("protocol", "continuation_metadata_compat_warning"));
@@ -151,6 +162,16 @@ pub(crate) fn validate_response(
     config: &ProviderConfig,
     digest: &str,
 ) -> Result<(), ProviderError> {
+    if config.provider_v2.is_some() && message.get(FIELD).is_none() {
+        return Ok(());
+    }
+    if config.provider_v2.is_some() || semantic_v2::has_carrier(message) {
+        semantic_v2::validate_config(message, config)?;
+        if message[FIELD]["request_sha256"] != digest {
+            return Err(fail("protocol", "continuation_request_mismatch"));
+        }
+        return Ok(());
+    }
     if config.profile == Profile::AnthropicMessages {
         if !enabled(config) && message.get(FIELD).is_none() {
             return Ok(());
@@ -289,6 +310,7 @@ mod reset_tests {
             base_url: "https://api.anthropic.com".into(),
             model: model.into(),
             api_key_env: "PA_TEST_KEY".into(),
+            provider_v2: None,
             max_output_tokens: 4096,
             max_output_tokens_declared: true,
             thinking: None,
@@ -311,6 +333,7 @@ mod reset_tests {
             base_url: "https://api.openai.com/v1".into(),
             model: model.into(),
             api_key_env: "PA_TEST_KEY".into(),
+            provider_v2: None,
             max_output_tokens: 4096,
             max_output_tokens_declared: true,
             thinking: None,

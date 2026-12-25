@@ -7,7 +7,7 @@
   "lifecycle": "daemon",
   "autostart": false,
   "restart_policy": "on_failure",
-  "description": "使用专属的 Chrome、Edge 或 Chromium 浏览器，支持单站点操作、截图与人工接管。不会连接已有浏览器。",
+  "description": "在侧栏预览和接管独立浏览器，支持单站点操作与截图。Windows 优先使用 Edge，Linux 优先使用 Chromium。",
   "platform": ["linux", "windows", "macos"],
   "command": "pa-browser",
   "args": [],
@@ -16,7 +16,7 @@
   "config_schema": {
     "type": "object",
     "properties": {
-      "headless": { "type": "boolean", "description": "始终使用无头浏览器。启用后不支持弹出本机窗口。", "default": false }
+      "headless": { "type": "boolean", "description": "仅在侧栏显示。关闭后允许启动独立桌面窗口，下次启动浏览器时生效。", "default": true }
     }
   },
   "provides": {
@@ -33,7 +33,7 @@
           "type": "object",
           "properties": {
             "action": { "type": "string", "enum": ["navigate", "snapshot", "click", "type", "screenshot", "console", "network", "close"] },
-            "url": { "type": "string", "description": "Absolute HTTP(S) URL on the approved origin. Only navigate opens a page." },
+            "url": { "type": "string", "description": "Absolute HTTP(S) URL on the approved origin. Only navigate opens a page. In SSH workspaces localhost, 127.0.0.1 and [::1] refer to the remote workspace host." },
             "node_id": { "type": "integer", "minimum": 1, "description": "Element from the latest snapshot for click or type." },
             "text": { "type": "string", "description": "Non-sensitive text to insert." }
           },

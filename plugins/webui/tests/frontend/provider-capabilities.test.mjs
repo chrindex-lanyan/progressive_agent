@@ -36,3 +36,15 @@ test('unknown missing malformed and duplicate adapter metadata never becomes sup
   for(const value of invalid) assert.equal(adapterCapabilityRows(value,'anthropic_messages'),null);
   assert.equal(adapterCapabilityRows(matrix(),'unknown'),null);
 });
+
+test('checkpoint support and search capabilities follow the actual route', () => {
+  const value=matrix();
+  const profile=value.profiles[0];
+  profile.continuation.compaction='checkpoint';
+  const rows=adapterCapabilityRows(value,profile.profile);
+  assert.match(new Map(rows).get('历史压缩'),/完整轮次/);
+  profile.profile='open_ai';
+  value.plugins=[{...profile,id:'a',web_search:true,web_extract:true},{...profile,id:'b',web_search:false,web_extract:false}];
+  assert.equal(new Map(adapterCapabilityRows(value,'open_ai','a')).get('插件网页提取'),'支持');
+  assert.equal(new Map(adapterCapabilityRows(value,'open_ai','b')).get('插件网页提取'),'未支持');
+});

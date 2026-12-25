@@ -232,3 +232,13 @@ fn matrix_reasoning_modes_match_explicit_configuration_without_inference() {
         );
     }
 }
+
+#[test]
+fn protected_continuations_describe_turn_checkpoints() {
+    for profile in [Profile::OpenAiResponses, Profile::AnthropicMessages] {
+        assert_eq!(
+            describe_profile(profile)["continuation"]["compaction"],
+            "checkpoint"
+        );
+    }
+}

@@ -143,11 +143,10 @@
 <details id="blackboard-panel" hidden><summary>大黑板</summary>
 <div class="blackboard-panel-body"><h3>会话大黑板</h3><div class="actions blackboard-head-actions"><label class="check" for="blackboard-enabled"><input id="blackboard-enabled" class="settings-toggle-input" type="checkbox" role="switch"> 启用大黑板</label><button id="blackboard-edit-btn" type="button" class="secondary" hidden>编辑</button><button id="blackboard-save-btn" type="button" hidden>保存</button><button id="blackboard-cancel-btn" type="button" class="secondary" hidden>取消</button></div><p id="blackboard-status" class="hint" role="status"></p>
 <div id="blackboard-preview" class="markdown blackboard-preview" hidden></div><textarea id="blackboard-editor" class="blackboard-editor" rows="14" aria-label="大黑板内容" placeholder="支持 Markdown（≤ 64 KiB）" hidden></textarea></div></details>
-<details id="usage-panel" open><summary>上下文用量 <span id="usage-summary-badge" class="badge" hidden></span></summary><p id="usage-empty" class="empty" role="status">[空]</p><div id="usage-body" hidden><p id="usage-warning" class="notice usage-warning" role="status" aria-live="polite" hidden></p><p id="usage-inspection" class="hint" role="status" hidden></p>
+<details id="usage-panel" open><summary>上下文用量</summary><p id="usage-empty" class="empty" role="status">[空]</p><div id="usage-body" hidden><p id="usage-warning" class="sr-only" role="status" aria-live="polite" hidden></p><p id="usage-inspection" class="hint" role="status" hidden></p>
 <section class="usage-overview" aria-label="上下文占用">
-<div class="usage-context-head"><strong>上下文</strong><span id="usage-context-source"></span><strong id="usage-context-percent">—</strong></div>
+<div class="usage-context-head"><strong id="usage-context-amount">—</strong><span id="usage-context-source"></span><strong id="usage-context-percent">—</strong></div>
 <div id="usage-context-track" aria-hidden="true" hidden></div>
-<p id="usage-context-amount">—</p>
 <dl class="usage-keys">
 <div class="usage-key"><dt>累计输入</dt><dd id="usage-prompt-total">—</dd></div>
 <div class="usage-key"><dt>累计输出</dt><dd id="usage-completion-total">—</dd></div>
@@ -168,11 +167,14 @@
 <div class="usage-metric"><dt>L2 计划</dt><dd id="usage-compaction-l2">—</dd></div></dl>
 <p id="usage-compaction-summary" class="hint">摘要引用：—</p><p id="usage-compaction-requests" class="hint">摘要请求：—</p><p id="usage-compaction-trigger" class="hint" hidden></p></section>
 <p id="usage-predicted-trigger" class="hint" hidden></p><dl class="usage-grid"><div id="usage-input-limit-card" class="usage-metric" hidden><dt>本地发送上限</dt><dd id="usage-input-limit">—</dd></div>
+<div id="usage-input-remaining-detail-card" class="usage-metric" hidden><dt id="usage-input-remaining-detail-label">本地发送余量</dt><dd id="usage-input-remaining-detail">—</dd></div>
 <div class="usage-metric"><dt id="usage-remaining-label">有效窗口余量</dt><dd id="usage-remaining">—</dd></div>
 <div class="usage-metric"><dt>最近主请求输入</dt><dd id="usage-last-input">—</dd></div>
 <div class="usage-metric"><dt><span id="usage-estimated-input-label">估算输入</span><button id="usage-estimate-help-trigger" type="button" class="field-help-trigger" data-field-help aria-label="说明：输入用量估算" aria-controls="usage-estimate-help" aria-expanded="false">说明</button><span id="usage-estimate-help" class="field-help-panel" role="note" hidden>最近主请求输入取自模型回传。压缩后或缺少回传时，余量按当前输入估算。发送余量按本地发送上限计算，窗口余量按模型窗口和人工上限中较小的一项计算。下一步新增的消息和工具结果会继续占用余量。</span></dt><dd id="usage-estimated-input">—</dd></div>
 <div id="usage-budget-card" class="usage-metric"><dt>有效窗口</dt><dd id="usage-budget">—</dd></div>
 <div class="usage-metric"><dt>模型窗口</dt><dd id="usage-window">—</dd></div>
+<div class="usage-metric"><dt>累计输入</dt><dd id="usage-prompt-total-detail">—</dd></div>
+<div class="usage-metric"><dt>累计输出</dt><dd id="usage-completion-total-detail">—</dd></div>
 <div class="usage-metric"><dt>累计总计</dt><dd id="usage-total">—</dd></div>
 <div class="usage-metric"><dt>缓存命中</dt><dd id="usage-cached">—</dd></div>
 <div id="usage-cache-hit-card" class="usage-metric"><dt>缓存命中（直报）</dt><dd id="usage-cache-hit">—</dd></div>
@@ -186,8 +188,19 @@
 </details>
 </div></details>
 <details id="activity-details"><summary>活动</summary>
-<div id="queue-heading" class="session-activity-heading"><h3>运行活动</h3><span id="activity-state" class="badge status-chip" data-state="unavailable"><span id="activity-status-label" class="activity-status-label">—</span></span><span id="queue-count" class="run-summary"></span></div>
-<div id="activity-content"><div id="control-chips" class="control-strip" hidden></div><h4>输入队列</h4><p id="queue-empty" class="muted">[空]</p><ul id="queue-list"></ul><div class="section-heading activity-subhead"><h4>运行记录 <span id="runs-count" class="badge" hidden></span></h4></div><p id="run-active-line" class="hint" hidden>当前 <span id="run-active">—</span></p><p id="runs-empty" class="muted">[空]</p><ul id="runs-list"></ul><button id="runs-toggle-btn" type="button" class="list-fold-toggle" aria-controls="runs-list" aria-expanded="false" hidden></button><section id="jobs-section" aria-label="后台作业" hidden><div class="section-heading"><h3>后台作业 <span id="jobs-count" class="badge">0</span></h3><button id="jobs-refresh-btn" type="button" data-cap="job.list">刷新</button></div><p id="jobs-refresh-note" class="hint" hidden></p><p id="jobs-status" class="status" role="status" aria-live="polite"></p><p id="jobs-empty" class="empty">[空]</p><ul id="jobs-list" class="cards"></ul><button id="jobs-toggle-btn" type="button" class="list-fold-toggle" aria-controls="jobs-list" aria-expanded="false" hidden></button></section></div>
+<div id="queue-heading" class="session-activity-heading"><h3>运行活动</h3><span id="activity-state" data-state="unavailable"><span id="activity-status-label" class="activity-status-label">—</span></span></div>
+<div id="activity-content"><div id="control-chips" class="control-strip" hidden></div>
+<section id="input-queue" hidden><h4>输入队列 <span id="queue-count" class="run-summary"></span></h4><ul id="queue-list"></ul></section>
+<p id="run-active-line" class="hint" hidden>当前 <span id="run-active">—</span></p>
+<p id="runs-empty" class="muted">暂无运行记录</p>
+<ul id="runs-list" aria-label="运行记录"></ul>
+<p id="runs-count" class="run-summary" hidden></p>
+<button id="runs-toggle-btn" type="button" class="list-fold-toggle" aria-controls="runs-list" aria-expanded="false" hidden></button>
+<section id="jobs-section" aria-label="后台作业" hidden>
+<div class="section-heading"><h3><span id="jobs-empty">暂无</span>后台作业 <span id="jobs-count" hidden></span></h3>
+<button id="jobs-refresh-btn" type="button" class="icon-button" data-cap="job.list" aria-label="刷新后台作业" title="刷新后台作业"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 6A5.75 5.75 0 1 0 13.5 10M13.5 2.5V6H10"/></svg></button></div>
+<p id="jobs-refresh-note" class="hint" hidden></p><p id="jobs-status" class="status" role="status" aria-live="polite"></p>
+<ul id="jobs-list" class="cards"></ul><button id="jobs-toggle-btn" type="button" class="list-fold-toggle" aria-controls="jobs-list" aria-expanded="false" hidden></button></section></div>
 </details>
 <details id="approvals-panel" data-tab-collapsible="true"><summary>审批 <span id="approvals-count" class="badge">0</span></summary><p id="approvals-note" class="hint"></p><ul id="approvals-list" class="cards"></ul></details>
 <details id="session-team-panel" hidden><summary>团队</summary>
@@ -269,7 +282,35 @@
 <button id="session-disk-refresh" type="button" class="icon-button session-management-action" aria-label="刷新统计" title="刷新统计"><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.7-3.9"/><path d="M13.2 3v3.2H10"/></svg></button>
 </details>
 <div class="actions"><button id="archive-btn" class="icon-button session-management-action" data-cap="session.archive" data-tooltip="归档会话" aria-label="归档会话" title="归档会话"><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="3" width="10" height="3" rx="1"/><path d="M4 6v6.5h8V6M6.5 9.2h3"/></svg></button><button id="restore-btn" class="icon-button session-management-action" data-cap="session.restore" data-tooltip="恢复会话" aria-label="恢复会话" title="恢复会话"><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6V4.5h8V6"/><path d="M5 6v6.5h6V6"/><path d="M8 4v4.5M6.2 6.7 8 8.5l1.8-1.8"/></svg></button><button id="delete-btn" class="icon-button session-management-action danger" data-cap="session.delete" data-tooltip="移入回收站" aria-label="移入回收站" title="移入回收站"><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 4.5h9M6 4.5V3h4v1.5"/><path d="M5 6v5.5M8 6v5.5M11 6v5.5"/><path d="M4.5 4.5 5 13h6l.5-8.5"/></svg></button></div><div id="delete-confirm" class="notice" hidden><p>确认将当前会话移入回收站？历史不会物理删除，可显式恢复。</p><button id="delete-confirm-btn" class="danger">确认移入回收站</button><button id="delete-cancel-btn">取消</button></div><p id="management-status" class="status" role="status"></p></details>
-<section id="history-panel" class="panel" aria-label="历史搜索"><h3>历史搜索</h3><label for="history-scope">搜索范围</label><select id="history-scope"><option value="session">当前会话</option><option id="history-workspace-option" value="workspace">当前工作区</option></select><p id="history-unavailable" class="hint">请先选择会话</p><div id="history-controls"><form id="history-form"><label id="history-lifecycle-label" for="history-lifecycle" hidden>会话状态</label><select id="history-lifecycle" hidden><option value="all">活动与已归档</option><option value="active">活动</option><option value="archived">已归档</option></select><label for="history-query">正文关键词</label><input id="history-query" type="search" autocomplete="off" placeholder="查找旧消息或工具结果"><div class="history-actions"><button id="history-search" type="submit" class="icon-button history-search-button" aria-label="搜索正文" title="搜索正文"><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.2"/><path d="m10.2 10.2 3.2 3.2"/></svg></button><label class="check" for="history-case"><input id="history-case" class="settings-toggle-input" type="checkbox" role="switch"> 区分英文字母大小写</label></div></form><p id="history-scope-hint" class="hint"></p><p id="history-status" class="status" role="status"></p><ul id="history-results" class="history-results"></ul><button id="history-more" type="button" hidden>继续搜索</button><h4>事件原文</h4><p id="history-read-reference" class="history-reference"></p><pre id="history-read-text" class="history-excerpt"></pre><p id="history-read-status" class="status" role="status"></p><div class="actions"><button id="history-read-start" type="button" hidden>从头读取</button><button id="history-read-more" type="button" hidden>继续读取</button></div></div></section>
+<section id="history-panel" class="panel" aria-label="历史搜索">
+<div class="history-filters">
+<label class="sr-only" for="history-scope">搜索范围</label><select id="history-scope"><option value="session">当前会话</option><option id="history-workspace-option" value="workspace">当前工作区</option></select>
+<label class="sr-only" id="history-lifecycle-label" for="history-lifecycle" hidden>会话状态</label><select id="history-lifecycle" hidden><option value="all">活动与已归档</option><option value="active">活动</option><option value="archived">已归档</option></select>
+</div>
+<p id="history-unavailable" class="hint">请先选择会话</p>
+<div id="history-controls">
+<form id="history-form">
+<label class="sr-only" for="history-query">正文关键词</label>
+<div class="history-actions">
+<input id="history-query" type="search" autocomplete="off" placeholder="查找消息或工具结果">
+<button id="history-case" class="icon-button" type="button" aria-pressed="false" aria-label="区分英文字母大小写" title="区分英文字母大小写">Aa</button>
+<button id="history-search" type="submit" class="icon-button history-search-button" aria-label="搜索正文" title="搜索正文"><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.2"/><path d="m10.2 10.2 3.2 3.2"/></svg></button>
+</div>
+</form>
+<p id="history-scope-hint" class="hint"></p>
+<div id="history-matches">
+<div class="history-bar"><p id="history-status" class="status" role="status"></p><button id="history-more" type="button" hidden>继续搜索</button></div>
+<ul id="history-results" class="history-results" aria-label="历史搜索结果"></ul>
+</div>
+<div id="history-reader" hidden>
+<div class="history-bar"><button id="history-back" type="button">‹ 返回结果</button><strong>事件原文</strong></div>
+<p id="history-read-reference" class="history-reference"></p>
+<pre id="history-read-text" class="history-excerpt" tabindex="0"></pre>
+<div class="history-bar"><button id="history-read-start" type="button" hidden>从头读取</button><button id="history-read-more" type="button" hidden>继续读取</button></div>
+</div>
+<p id="history-read-status" class="status" role="status"></p>
+</div>
+</section>
 <details id="export-panel"><summary>导出</summary><div class="export-format-row"><label for="export-format">会话导出格式</label><select id="export-format" aria-label="会话导出格式"><option value="json">JSON</option><option value="markdown">Markdown</option></select></div><p class="hint export-format-hint">审计日志固定导出 JSON；格式仅影响会话。</p><div class="export-actions"><button id="audit-export-btn" type="button" disabled title="审计日志固定导出 JSON">导出审计日志</button><button id="export-btn" data-cap="session.export">导出会话</button></div><p id="audit-export-status" class="status" role="status" aria-live="polite"></p><p id="export-status" class="status" role="status"></p></details>
 </div><section id="inspector-files-space" class="inspector-space wf-space" role="tabpanel" aria-labelledby="inspector-space-files" hidden><p id="wf-unavailable" class="hint">请先选择工作区。</p><div id="wf-shell" class="wf-space is-viewer-collapsed" hidden><div class="wf-toolbar">
   <button id="wf-tree-toggle" type="button" class="icon-button wf-pane-toggle" title="折叠文件列表" aria-label="折叠文件列表" aria-controls="wf-tree" aria-expanded="true"><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 10 4-4 4 4"/></svg></button>
@@ -291,32 +332,35 @@
   </form>
 </div><p id="wf-status" class="status" role="status" aria-live="polite"></p><div id="wf-tree" class="wf-tree" aria-label="工作区文件树"></div><section id="wf-viewer" class="wf-viewer is-collapsed" aria-label="文件预览与编辑"><header id="wf-viewer-head" class="wf-viewer-head"><div class="wf-viewer-title-row"><button id="wf-viewer-toggle" type="button" class="icon-button wf-pane-toggle" title="展开预览与编辑" aria-label="展开预览与编辑" aria-controls="wf-viewer-body wf-editor-wrap" aria-expanded="false"><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 10 4-4 4 4"/></svg></button><span id="wf-viewer-path" class="wf-viewer-path is-placeholder">预览与编辑（未选择文件）</span><span id="wf-viewer-dirty" class="badge is-warn" hidden>未保存</span></div><div class="wf-viewer-bar"><span id="wf-viewer-meta" class="wf-viewer-meta"></span><div id="wf-viewer-actions" class="wf-viewer-actions"></div></div></header><p id="wf-viewer-empty" class="hint wf-viewer-empty">选择文件以预览或编辑</p><div id="wf-conflict-banner" class="wf-conflict-banner" role="alert" hidden><span id="wf-conflict-text"></span><button id="wf-conflict-reload" type="button">重读磁盘版本</button></div><div id="wf-viewer-body" class="wf-viewer-body" hidden></div><div id="wf-editor-wrap" class="wf-editor-wrap" hidden><div class="wf-editor-stage"><div id="wf-editor-gutter" class="wf-code-gutter wf-editor-gutter" aria-hidden="true"></div><div class="wf-editor-layers"><pre id="wf-editor-backdrop" class="wf-editor-backdrop syntax-preview" aria-hidden="true"><code id="wf-editor-code"></code></pre><label for="wf-editor" class="sr-only">文件内容编辑器</label><textarea id="wf-editor" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea></div></div><div id="wf-editor-footer" class="wf-editor-footer hint"></div></div></section></div></section><section id="inspector-terminal-space" class="inspector-space term-space" role="tabpanel" aria-labelledby="inspector-space-terminal" hidden><p id="term-unavailable" class="hint">请先选择工作区。</p><div id="term-shell" class="term-shell" hidden><div class="term-bar"><div class="term-state"><span id="term-dot" class="term-dot" data-state="idle" aria-hidden="true"></span><span id="term-status" class="term-status-text" role="status" aria-live="polite">未启动</span></div><div class="term-actions"><button id="term-clear-btn" type="button" class="term-btn" title="清屏" aria-label="清屏">清屏</button><button id="term-restart-btn" type="button" class="term-btn" title="重启终端" aria-label="重启终端">重启</button><button id="term-close-btn" type="button" class="term-btn" title="关闭终端" aria-label="关闭终端">关闭</button></div></div><div id="term-empty" class="term-empty" hidden><p id="term-empty-note" class="hint">终端已关闭</p><button id="term-open-btn" type="button" class="primary">打开终端</button></div><div id="term-stage" class="term-stage"><div id="term-viewport" class="term-viewport" aria-label="交互终端"></div></div></div></section>
 <section id="inspector-browser-space" class="inspector-space" role="tabpanel" aria-labelledby="inspector-space-browser" hidden>
-  <div class="browser-row"><strong id="browser-state" class="badge">未连接</strong><span id="browser-origin" dir="ltr"></span><button id="browser-refresh" type="button">刷新</button></div>
-  <p id="browser-error" class="notice is-error" role="status" hidden></p>
-  <div class="browser-preview">
-    <p id="browser-wait" class="hint">打开会话后可查看浏览器。</p>
-    <canvas id="browser-frame" tabindex="-1" aria-label="浏览器实时画面，接管后可点击和滚动" hidden></canvas>
+  <div id="browser-developer">
+    <button id="browser-refresh" type="button" class="icon-button" aria-label="刷新画面" title="刷新画面"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 6A5.75 5.75 0 1 0 13.5 10M13.5 2.5V6H10"/></svg></button>
+    <input id="browser-url" type="url" placeholder="http://localhost:3000" aria-label="工作区开发地址" title="localhost 指向当前工作区所在机器" spellcheck="false" autocomplete="off" dir="ltr">
+    <button id="browser-open" type="button" class="icon-button" aria-label="打开并接管" title="打开并接管"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12m-5-5 5 5-5 5"/></svg></button>
+    <p id="browser-error" class="status" role="status"></p>
   </div>
   <div class="browser-row" id="browser-actions" hidden>
-    <button id="browser-control" type="button" class="primary">接管交互</button>
-    <button id="browser-show" type="button">在桌面接管</button>
-    <button id="browser-close" type="button">关闭浏览器</button>
-  </div>
-  <div id="browser-inputs" hidden>
-    <p class="hint">先点击网页输入框，再发送文字。关闭面板后仍由你接管。交还前请确认页面上没有需要保密的内容。</p>
+    <strong id="browser-state"></strong><span id="browser-origin" dir="ltr"></span>
     <div class="browser-row">
-      <input id="browser-text" type="password" autocomplete="off" maxlength="4096" placeholder="向页面输入文字" aria-label="发送到网页输入框的文字">
-      <button id="browser-type" type="button">输入</button>
-      <button id="browser-enter" type="button">回车</button>
+      <button id="browser-zoom" type="button" aria-label="按原始尺寸查看" title="原始尺寸" aria-pressed="false" hidden>1:1</button>
+      <button id="browser-control" type="button">接管交互</button>
+      <button id="browser-show" type="button" class="icon-button" aria-label="在桌面接管" title="在桌面接管"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2" width="13" height="9" rx="1.5"/><path d="M8 11v3m-3 0h6"/></svg></button>
+      <button id="browser-close" type="button" class="icon-button" aria-label="关闭浏览器" title="关闭浏览器"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 3 10 10M13 3 3 13"/></svg></button>
     </div>
   </div>
-  <div id="browser-developer">
-    <h3>本地开发预览</h3>
-    <div class="browser-row">
-      <input id="browser-url" type="url" placeholder="http://localhost:3000" aria-label="本地开发地址" spellcheck="false" autocomplete="off" dir="ltr">
-      <button id="browser-open" type="button">打开并接管</button>
+  <div class="browser-preview">
+    <div class="browser-placeholder">
+      <svg class="ui-icon" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><ellipse cx="16" cy="16" rx="6" ry="13"/><path d="M3 16h26M5.6 8.5q10.4 4 20.8 0M5.6 23.5q10.4-4 20.8 0"/></svg>
+      <span id="browser-wait">未打开</span>
     </div>
-    <p class="hint">仅限 PA 所在机器的回环地址，SSH 工作区也一样。其他站点由模型发起访问并按站点审批。</p>
+    <div id="browser-surface" hidden>
+      <canvas id="browser-frame" tabindex="-1" aria-label="浏览器实时画面，接管后可点击、滚动和输入" hidden></canvas>
+      <span id="browser-pointer" aria-hidden="true" hidden><svg viewBox="0 0 24 28"><path d="M2 2L21 15L12 16L8 25Z"/></svg></span>
+    </div>
+  </div>
+  <div id="browser-inputs" class="browser-row" hidden>
+    <input id="browser-text" type="password" autocomplete="off" maxlength="4096" placeholder="向页面输入文字" aria-label="发送到网页输入框的文字" title="先点击网页输入框，再发送文字">
+    <button id="browser-type" type="button">输入</button>
+    <button id="browser-enter" type="button">回车</button>
   </div>
 </section>
 </aside></div>
@@ -390,7 +434,7 @@
   <footer class="actions"><button id="workbench-directory-cancel" type="button">取消</button><button id="workbench-directory-confirm" class="primary" type="button" disabled>选择当前目录</button><button id="workbench-ssh-probe" type="button" hidden>探测</button><button id="workbench-ssh-confirm" class="primary" type="button" hidden>添加并连接</button></footer>
 </dialog>
 <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title"><header class="settings-head"><div><p class="eyebrow">运行与连接设置</p><h2 id="settings-title">设置中心</h2></div><div class="settings-head-actions"><label class="theme-preference" for="theme-preference">外观<select id="theme-preference"><option value="light">浅色</option><option value="dark">深色</option></select></label><button id="settings-collapse-all" class="settings-collapse-all" type="button">收起详情</button><button id="settings-close" class="icon-button" type="button" aria-label="关闭设置中心" title="关闭设置中心"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></div></header>
-<div id="settings-sidebar" class="settings-sidebar"><nav id="settings-tabs" class="settings-tabs" role="tablist" aria-orientation="vertical" aria-label="设置分类" hidden><span id="settings-nav-host" class="settings-nav-group" role="presentation" hidden>通用</span><button id="settings-tab-global" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-global" hidden>通用设置</button><span class="settings-nav-group" role="presentation">连接</span><button id="settings-tab-provider" class="settings-tab" type="button" role="tab" aria-selected="true" aria-controls="settings-panel-provider">服务商与模型</button><button id="settings-tab-ingress" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-ingress" hidden>插件管理</button><button id="settings-tab-mcp" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-mcp" hidden>MCP 服务</button><span class="settings-nav-group" role="presentation">助理行为</span><button id="settings-tab-runtime" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-runtime">运行参数</button><button id="settings-tab-prompts" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-prompts">提示词</button><button id="settings-tab-tools" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-tools">工具</button><span class="settings-nav-group" role="presentation">工作区</span><button id="settings-tab-archive" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-archive" hidden>已归档工作区</button><span class="settings-nav-group" role="presentation">系统与关于</span><button id="settings-tab-system" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-system">系统</button><button id="settings-tab-about" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-about">关于</button></nav><aside id="settings-provider-rail" class="settings-provider-rail" aria-label="服务商目录" hidden><div class="settings-provider-rail-head"><span>服务商目录</span><span id="settings-provider-rail-count" class="settings-provider-rail-count"></span></div><div id="settings-provider-rail-list" class="settings-provider-rail-list"></div></aside></div>
+<div id="settings-sidebar" class="settings-sidebar"><nav id="settings-tabs" class="settings-tabs" role="tablist" aria-orientation="vertical" aria-label="设置分类" hidden><span id="settings-nav-host" class="settings-nav-group" role="presentation" hidden>通用</span><button id="settings-tab-global" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-global" hidden>通用设置</button><span class="settings-nav-group" role="presentation">连接</span><button id="settings-tab-provider" class="settings-tab" type="button" role="tab" aria-selected="true" aria-controls="settings-panel-provider">服务商与模型</button><button id="settings-tab-ingress" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-ingress" hidden>插件管理</button><button id="settings-tab-mcp" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-mcp" hidden>MCP 服务</button><span class="settings-nav-group" role="presentation">助理行为</span><button id="settings-tab-runtime" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-runtime">运行参数</button><button id="settings-tab-prompts" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-prompts">提示词</button><button id="settings-tab-tools" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-tools">工具</button><span class="settings-nav-group" role="presentation">工作区</span><button id="settings-tab-archive" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-archive" hidden>已归档工作区</button><span class="settings-nav-group" role="presentation">系统与关于</span><button id="settings-tab-system" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-system">系统</button><button id="settings-tab-about" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-about">关于</button></nav></div>
 <div class="settings-body"><p id="settings-no-workspace" class="notice" hidden></p>
 <section id="settings-panel-global" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-global" hidden>
   <h3>新会话默认能力</h3>
@@ -409,7 +453,11 @@
   <p id="global-settings-status" class="status" role="status" aria-live="polite"></p>
   <div class="actions"><button id="global-settings-reload" type="button">重新读取</button><button id="global-settings-discard" type="button" hidden>放弃草稿</button><button id="global-settings-save" type="button" class="primary" disabled>保存通用设置</button></div>
 </section>
-<section id="settings-panel-provider" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-provider"><p id="settings-provider-warnings" class="notice" role="status" hidden></p><details class="settings-help"><summary>使用说明</summary><p id="settings-note" class="notice">API 密钥只写、不回显；环境变量或文件来源见高级选项。</p><p id="settings-source" class="hint">—</p></details><section class="settings-default" aria-labelledby="settings-default-title"><h3 id="settings-default-title">默认模型<button id="settings-default-help-trigger" type="button" class="field-help-trigger" data-field-help aria-label="说明：默认模型" aria-controls="settings-default-help" aria-expanded="false">说明</button><span id="settings-default-help" class="field-help-panel" role="note" hidden>仅影响新会话；留空时保存将自动选择首个可用模型。</span></h3><div class="settings-grid"><div><label for="settings-default-provider">默认服务商</label><select id="settings-default-provider"></select></div><div><label for="settings-default-model">默认模型</label><select id="settings-default-model"></select></div></div></section><div class="settings-provider-quickadd"><span class="settings-quickadd-label">快速添加</span><div id="settings-provider-presets" class="settings-preset-chips" role="group" aria-label="常用服务商模板"><button type="button" class="settings-preset-chip" data-provider-preset="deepseek">DeepSeek</button><button type="button" class="settings-preset-chip" data-provider-preset="openai">OpenAI</button><button type="button" class="settings-preset-chip" data-provider-preset="openai_responses">OpenAI Responses</button><button type="button" class="settings-preset-chip" data-provider-preset="anthropic">Anthropic</button><button type="button" class="settings-preset-chip" data-provider-preset="openrouter">OpenRouter</button><button type="button" class="settings-preset-chip" data-provider-preset="ollama">本地 Ollama</button></div><button id="settings-add-provider" type="button">自定义服务商</button></div><div id="settings-provider-undo" class="notice settings-provider-undo" role="status" hidden><span id="settings-provider-undo-text"></span><button id="settings-provider-undo-btn" type="button">撤销移除</button></div><div id="settings-providers" class="settings-providers"></div><p id="settings-provider-template-note" class="hint"></p></section>
+<section id="settings-panel-provider" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-provider"><p id="settings-provider-warnings" class="notice" role="status" hidden></p><details class="settings-help"><summary>使用说明</summary><p id="settings-note" class="notice">API 密钥只写、不回显；环境变量或文件来源见高级选项。</p><p id="settings-source" class="hint">—</p></details><section class="settings-default" aria-labelledby="settings-default-title"><h3 id="settings-default-title">默认模型<button id="settings-default-help-trigger" type="button" class="field-help-trigger" data-field-help aria-label="说明：默认模型" aria-controls="settings-default-help" aria-expanded="false">说明</button><span id="settings-default-help" class="field-help-panel" role="note" hidden>仅影响新会话；留空时保存将自动选择首个可用模型。</span></h3><div class="settings-grid"><div><label for="settings-default-provider">默认服务商</label><select id="settings-default-provider"></select></div><div><label for="settings-default-model">默认模型</label><select id="settings-default-model"></select></div></div></section><div class="settings-provider-quickadd"><span class="settings-quickadd-label">快速添加</span><div id="settings-provider-presets" class="settings-preset-chips" role="group" aria-label="常用服务商模板"><button type="button" class="settings-preset-chip" data-provider-preset="deepseek">DeepSeek</button><button type="button" class="settings-preset-chip" data-provider-preset="openai">OpenAI</button><button type="button" class="settings-preset-chip" data-provider-preset="openai_responses">OpenAI Responses</button><button type="button" class="settings-preset-chip" data-provider-preset="anthropic">Anthropic</button><button type="button" class="settings-preset-chip" data-provider-preset="openrouter">OpenRouter</button><button type="button" class="settings-preset-chip" data-provider-preset="ollama">本地 Ollama</button></div><button id="settings-add-provider" type="button">自定义服务商</button></div><div id="settings-provider-undo" class="notice settings-provider-undo" role="status" hidden><span id="settings-provider-undo-text"></span><button id="settings-provider-undo-btn" type="button">撤销移除</button></div>
+<div class="settings-provider-editor">
+<div id="settings-provider-rail" class="settings-provider-rail" role="group" aria-label="切换编辑的服务商" hidden></div>
+<div id="settings-providers" class="settings-providers"></div>
+</div><p id="settings-provider-template-note" class="hint"></p></section>
 <section id="settings-panel-runtime" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-runtime" hidden>
   <div class="notice settings-runtime-edit">
     <span id="settings-runtime-edit-status" role="status">已锁定</span>

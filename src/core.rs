@@ -1215,6 +1215,10 @@ impl Core {
             return Err(RpcError::new(wire::BUSY, "session management is pending"));
         }
         params["webui_port"] = json!(runtime.webui_port.load(Ordering::Relaxed));
+        if let Some(route) = runtime.browser_route(&params).await? {
+            params["ssh_bridge"] = json!(route);
+            params["action"] = json!("navigate_ssh");
+        }
         supervisor
             .call_tool_daemon_rpc(
                 "browser",

@@ -32,6 +32,47 @@ pub const METHOD_SSH_INSTALL_HELPER: &str = "ssh.install_helper";
 pub const METHOD_SSH_OPEN: &str = "ssh.open";
 pub const METHOD_SSH_CLOSE: &str = "ssh.close";
 pub const METHOD_SSH_STATUS: &str = "ssh.status";
+pub const METHOD_SSH_BROWSER_BRIDGE: &str = "ssh.browser_bridge";
+
+/// Private handoff between the SSH and browser daemons, never a tool argument
+/// or a public RPC result. Each stream starts with the ticket, IP family and
+/// big-endian port. A zero reply means the SSH channel is open.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserBridge {
+    pub port: u16,
+    pub ticket: uuid::Uuid,
+}
+
+/// A nonzero status byte ends the handshake without forwarding any HTTP
+/// data. Older listeners close the stream instead of returning a reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BrowserBridgeFailure {
+    Denied = 1,
+    Unreachable = 2,
+    Disconnected = 3,
+    Unavailable = 4,
+}
+
+impl BrowserBridgeFailure {
+    pub fn from_status(status: u8) -> Self {
+        match status {
+            1 => Self::Denied,
+            2 => Self::Unreachable,
+            3 => Self::Disconnected,
+            _ => Self::Unavailable,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Denied => "browser_forward_denied",
+            Self::Unreachable => "browser_remote_unreachable",
+            Self::Disconnected => "browser_ssh_disconnected",
+            Self::Unavailable => "browser_forward_unavailable",
+        }
+    }
+}
 
 pub const HELPER_METHOD_HANDSHAKE: &str = "helper.handshake";
 pub const HELPER_METHOD_PING: &str = "helper.ping";

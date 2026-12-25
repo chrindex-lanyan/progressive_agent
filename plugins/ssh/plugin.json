@@ -28,6 +28,7 @@
     "ssh.open",
     "ssh.close",
     "ssh.status",
+    "ssh.browser_bridge",
     "fs.list",
     "fs.stat",
     "fs.read",

@@ -31,14 +31,13 @@ fn executable() -> Option<PathBuf> {
         {
             roots.push(parent.join("Program Files (x86)"));
         }
-        for root in roots {
-            for path in [
-                "Google/Chrome/Application/chrome.exe",
-                "Microsoft/Edge/Application/msedge.exe",
-                "Chromium/Application/chrome.exe",
-            ] {
-                candidates.push(root.join(path));
-            }
+        // Prefer the browser across all installation roots, including x86 Edge.
+        for path in [
+            "Microsoft/Edge/Application/msedge.exe",
+            "Chromium/Application/chrome.exe",
+            "Google/Chrome/Application/chrome.exe",
+        ] {
+            candidates.extend(roots.iter().map(|root| root.join(path)));
         }
     }
     #[cfg(target_os = "macos")]
@@ -52,17 +51,18 @@ fn executable() -> Option<PathBuf> {
     #[cfg(unix)]
     {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        for dir in std::env::split_paths(&path).filter(|dir| dir.is_absolute()) {
-            for name in [
-                "google-chrome",
-                "google-chrome-stable",
-                "chromium",
-                "chromium-browser",
-                "microsoft-edge",
-                "microsoft-edge-stable",
-            ] {
-                candidates.push(dir.join(name));
-            }
+        let dirs: Vec<_> = std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .collect();
+        for name in [
+            "chromium",
+            "chromium-browser",
+            "google-chrome",
+            "google-chrome-stable",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+        ] {
+            candidates.extend(dirs.iter().map(|dir| dir.join(name)));
         }
     }
     candidates.into_iter().find(|p| p.is_file())
@@ -72,6 +72,7 @@ pub(super) struct Instance {
     pub child: Child,
     pub headed: bool,
     _profile: TempDir,
+    pub forward: Option<crate::forward::Forward>,
 }
 
 fn endpoint(port_file: &str) -> Option<String> {
@@ -85,7 +86,11 @@ fn endpoint(port_file: &str) -> Option<String> {
     Some(format!("ws://127.0.0.1:{port}/devtools/browser/{id}"))
 }
 
-pub(super) async fn launch(dir: &Path, headless: bool) -> Result<(Instance, Socket)> {
+pub(super) async fn launch(
+    dir: &Path,
+    headless: bool,
+    forward: Option<crate::forward::Forward>,
+) -> Result<(Instance, Socket)> {
     let browser = executable().ok_or("browser_unavailable")?;
     let profile = tempfile::Builder::new()
         .prefix("profile-")
@@ -120,6 +125,9 @@ pub(super) async fn launch(dir: &Path, headless: bool) -> Result<(Instance, Sock
             "--disable-session-crashed-bubble",
             "--window-size=1280,800",
         ]);
+    if let Some(route) = &forward {
+        command.arg("--no-proxy-server").arg(route.resolver_rule());
+    }
     if headed {
         command.arg("--start-minimized");
     } else {
@@ -148,6 +156,7 @@ pub(super) async fn launch(dir: &Path, headless: bool) -> Result<(Instance, Sock
                     child,
                     headed,
                     _profile: profile,
+                    forward,
                 },
                 socket,
             ));

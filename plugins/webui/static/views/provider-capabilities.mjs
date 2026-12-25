@@ -14,7 +14,7 @@ const updates = {reproject: '按当前文本历史规则检查', append: '追加
   explicit_user_boundary: '须另行启用；仅在新的用户输入前变更',
   per_request: '按请求生效；历史仍有效，只影响缓存',
   blocked: '已有思考状态后阻断', unsupported: '尚未接通'};
-const compactions = {text: '按文本历史规则检查', blocked: '保留协议状态，预算不足时阻断'};
+const compactions = {checkpoint: '可按完整轮次生成摘要，保留近期续接状态', text: '按文本历史规则检查', blocked: '保留协议状态，预算不足时阻断'};
 const efforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const known = (map, key) => typeof key === 'string' && Object.hasOwn(map, key);
@@ -23,6 +23,11 @@ const known = (map, key) => typeof key === 'string' && Object.hasOwn(map, key);
 export function adapterPlugins(matrix, profile) {
   if (matrix?.version !== 1 || matrix.scope !== 'adapter_implementation' || !Array.isArray(matrix.plugins)) return null;
   return matrix.plugins.filter(row => row?.profile === profile && typeof row.id === 'string' && row.id);
+}
+
+// DeepSeek search predates the inference selector and works with direct chat.
+export function searchRoutes(routes, profile, plugin) {
+  return routes.filter(row => row.id === plugin || (profile === 'deep_seek' && row.id === 'deepseek'));
 }
 
 export function adapterRoute(matrix, profile, plugin = '') {
@@ -48,7 +53,7 @@ export function adapterCapabilityRows(matrix, profile, plugin = '') {
       || ['instructions', 'tools', 'effort'].some(key => !known(updates, continuation[key]))
       || !known(compactions, continuation.compaction)) return null;
   const supported = (value, advertised) => value ? '支持' : advertised ? '插件已声明，当前未接入' : '未支持';
-  const plugins = adapterPlugins(matrix, profile);
+  const plugins = searchRoutes(adapterPlugins(matrix, profile) ?? [], profile, plugin);
   const webSupport = key => supported(plugins.some(item => item[key] === true), plugins.some(item => item.declared?.[key] === true));
   const omitted = Array.isArray(declared?.thinking_levels)
     ? declared.thinking_levels.filter(level => typeof level === 'string' && !thinking.efforts.includes(level)) : [];

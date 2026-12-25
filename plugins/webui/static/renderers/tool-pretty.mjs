@@ -2,6 +2,8 @@
 // Strictly DOM-safe (textContent only, never HTML parsing) and rendered ONLY
 // inside expanded <details>; collapsed headers stay governed by toolTitle().
 import {el,clipped,boundedPre,codePreview} from './safe.mjs';
+import {browserErrors} from '../browser-errors.mjs';
+import {remoteConnectionErrors} from '../workspace-copy.mjs';
 
 function isObject(value){
   return !!value&&typeof value==='object'&&!Array.isArray(value);
@@ -338,6 +340,11 @@ export function renderToolPretty(doc,{call,args,resultValue,hasResult,callLazy,r
   const key=toolKey(call);
   const activeArgs=call&&!callLazy?parseObject(args):null;
   const env=hasResult&&!resultLazy?unwrapResult(resultValue):{obj:null,payload:null,ok:null,error:null,effect:null};
+  const connectionError=env.ok===false&&remoteConnectionErrors.has(env.payload?.code);
+  if(connectionError){
+    const code=env.payload.code;
+    env.error={code,message:remoteConnectionErrors.get(code)};
+  }
   if(['command_execute','root_command_execute','job_start','job_read','ssh_exec'].includes(key)){
     renderCommand(doc,box,key,activeArgs,env);
   }else if(['file_read','root_file_read','ssh_read'].includes(key)){
@@ -350,6 +357,10 @@ export function renderToolPretty(doc,{call,args,resultValue,hasResult,callLazy,r
     renderListing(doc,box,key,activeArgs,env);
   }else if(['task_plan_set','task_plan_get'].includes(key)){
     renderTaskPlan(doc,box,activeArgs,env);
+  }else if(key==='plugin_browser__browser'&&env.ok===false&&browserErrors.has(env.payload?.message)){
+    const code=env.payload.message;
+    appendErrorCallout(doc,box,{code,message:browserErrors.get(code)},env.obj);
+    if(activeArgs)appendKvTable(doc,box,'参数',activeArgs);
   }else if(key==='web_extract'&&env.ok!==false&&typeof env.payload?.content==='string'){
     const page=env.payload;
     appendKvTable(doc,box,'网页来源',{网址:page.url??activeArgs?.url,服务商:page.provider,标题:page.title||undefined});
@@ -357,7 +368,7 @@ export function renderToolPretty(doc,{call,args,resultValue,hasResult,callLazy,r
     box.append(boundedPre(doc,page.content,'tool-pretty-pre'));
   }else{
     if(env.ok===false)appendErrorCallout(doc,box,env.error,env.obj);
-    renderGenericKv(doc,box,activeArgs,env.ok===false&&!isObject(env.obj?.result)?null:env.payload);
+    renderGenericKv(doc,box,activeArgs,connectionError||(env.ok===false&&!isObject(env.obj?.result))?null:env.payload);
   }
   return box;
 }

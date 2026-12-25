@@ -19,7 +19,7 @@ use std::{
 
 use pa_plugin_protocol::{
     MAX_FRAME_BYTES, NOT_READY, RpcError, request as rpc_request,
-    workspace::{HELPER_METHOD_PING, HostKeyInfo, SshAuthRef, SshTarget},
+    workspace::{BrowserBridgeFailure, HELPER_METHOD_PING, HostKeyInfo, SshAuthRef, SshTarget},
 };
 use russh::{
     ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect,
@@ -373,6 +373,7 @@ impl SshConnection {
             }
         });
         Ok(HelperChannel {
+            browser: tokio::sync::OnceCell::new(),
             connection,
             dead,
             write_half,
@@ -400,6 +401,7 @@ type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>
 /// behind a long-running `proc.exec`. Any framing/EOF error or RPC timeout fails
 /// closed, marks the channel dead, and wakes all pending callers immediately.
 pub struct HelperChannel {
+    browser: tokio::sync::OnceCell<BrowserListener>,
     connection: Arc<SshConnection>,
     dead: Arc<AtomicBool>,
     write_half: Arc<AsyncMutex<ChannelWriteHalf<Msg>>>,
@@ -410,6 +412,16 @@ pub struct HelperChannel {
 }
 
 impl HelperChannel {
+    pub async fn browser_bridge(
+        &self,
+    ) -> Result<pa_plugin_protocol::workspace::BrowserBridge, RpcError> {
+        let listener = self
+            .browser
+            .get_or_try_init(|| BrowserListener::start(self.connection.clone()))
+            .await?;
+        Ok(listener.route)
+    }
+
     pub fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Acquire)
     }
@@ -510,6 +522,9 @@ impl HelperChannel {
     }
 
     pub async fn close(&self) {
+        if let Some(listener) = self.browser.get() {
+            listener.task.abort();
+        }
         self.dead.store(true, Ordering::Release);
         fail_all_pending(&self.pending, "pa-helper channel closed");
         if let Ok(mut task) = self.heartbeat_task.lock()
@@ -523,6 +538,95 @@ impl HelperChannel {
             handle.abort();
         }
         teardown_transport(&self.write_half, &self.connection).await;
+    }
+}
+
+// The SSH transport belongs to the workspace. Only a browser instance holding
+// this workspace's private ticket can request a remote loopback stream.
+struct BrowserListener {
+    route: pa_plugin_protocol::workspace::BrowserBridge,
+    task: JoinHandle<()>,
+}
+
+impl Drop for BrowserListener {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn bridge_failure(error: russh::Error) -> BrowserBridgeFailure {
+    use russh::{ChannelOpenFailure, Error};
+    match error {
+        Error::ChannelOpenFailure(ChannelOpenFailure::AdministrativelyProhibited) => {
+            BrowserBridgeFailure::Denied
+        }
+        Error::ChannelOpenFailure(ChannelOpenFailure::ConnectFailed) => {
+            BrowserBridgeFailure::Unreachable
+        }
+        // russh lost the channel-confirmation sender or the session receiver.
+        Error::Disconnect | Error::SendError => BrowserBridgeFailure::Disconnected,
+        _ => BrowserBridgeFailure::Unavailable,
+    }
+}
+
+impl BrowserListener {
+    async fn start(connection: Arc<SshConnection>) -> Result<Self, RpcError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+        let unavailable = |_| RpcError::new(NOT_READY, "browser_forward_unavailable");
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(unavailable)?;
+        let route = pa_plugin_protocol::workspace::BrowserBridge {
+            port: listener.local_addr().map_err(unavailable)?.port(),
+            ticket: uuid::Uuid::new_v4(),
+        };
+        let task = tokio::spawn(async move {
+            let mut streams = tokio::task::JoinSet::new();
+            while let Ok((mut socket, peer)) = listener.accept().await {
+                while streams.try_join_next().is_some() {}
+                let connection = connection.clone();
+                streams.spawn(async move {
+                    let connect = async {
+                        let mut ticket = [0; 16];
+                        socket.read_exact(&mut ticket).await.ok()?;
+                        if ticket != *route.ticket.as_bytes() {
+                            return None;
+                        }
+                        let host = match socket.read_u8().await.ok()? {
+                            4 => "127.0.0.1",
+                            6 => "::1",
+                            _ => return None,
+                        };
+                        let port = socket.read_u16().await.ok()?;
+                        Some(
+                            connection
+                                .handle
+                                .channel_open_direct_tcpip(
+                                    host,
+                                    u32::from(port),
+                                    "127.0.0.1",
+                                    u32::from(peer.port()),
+                                )
+                                .await,
+                        )
+                    };
+                    let Ok(Some(result)) = timeout(Duration::from_secs(6), connect).await else {
+                        return;
+                    };
+                    let channel = match result {
+                        Ok(channel) => channel,
+                        Err(error) => {
+                            let _ = socket.write_u8(bridge_failure(error) as u8).await;
+                            return;
+                        }
+                    };
+                    if socket.write_u8(0).await.is_ok() {
+                        let _ = copy_bidirectional(&mut socket, &mut channel.into_stream()).await;
+                    }
+                });
+            }
+        });
+        Ok(Self { route, task })
     }
 }
 
@@ -810,6 +914,35 @@ pub fn shell_quote(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_reports_only_confirmed_ssh_failure_reasons() {
+        use russh::{ChannelOpenFailure, Error};
+        for (error, expected) in [
+            (
+                Error::ChannelOpenFailure(ChannelOpenFailure::AdministrativelyProhibited),
+                "browser_forward_denied",
+            ),
+            (
+                Error::ChannelOpenFailure(ChannelOpenFailure::ConnectFailed),
+                "browser_remote_unreachable",
+            ),
+            (
+                Error::ChannelOpenFailure(ChannelOpenFailure::ResourceShortage),
+                "browser_forward_unavailable",
+            ),
+            (
+                Error::ChannelOpenFailure(ChannelOpenFailure::UnknownChannelType),
+                "browser_forward_unavailable",
+            ),
+            (Error::Disconnect, "browser_ssh_disconnected"),
+            (Error::SendError, "browser_ssh_disconnected"),
+        ] {
+            let status = bridge_failure(error) as u8;
+            assert_ne!(status, 0);
+            assert_eq!(BrowserBridgeFailure::from_status(status).code(), expected);
+        }
+    }
 
     #[test]
     fn shell_quote_escapes_single_quotes_and_metacharacters() {

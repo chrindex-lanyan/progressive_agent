@@ -23,6 +23,10 @@ use tokio::sync::mpsc::Sender;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use pa_plugin_protocol::provider::v2;
+#[path = "semantic_v2.rs"]
+pub(crate) mod semantic_v2;
+
 use super::sse::{Decoder, SseError, SseEvent};
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -65,6 +69,8 @@ impl AnthropicThinking {
 #[derive(Clone, Serialize)]
 pub struct ProviderConfig {
     pub profile: Profile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_v2: Option<v2::Route>,
     pub base_url: String,
     pub model: String,
     /// Environment variable name carrying the credential. Empty is a valid
@@ -103,6 +109,7 @@ impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
             profile: Profile::DeepSeek,
+            provider_v2: None,
             base_url: "https://api.deepseek.com".into(),
             model: "deepseek-flash".into(),
             api_key_env: "PA_PROVIDER_API_KEY".into(),
@@ -129,6 +136,7 @@ impl Default for ProviderConfig {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ProviderConfigFields {
+    provider_v2: Option<v2::Route>,
     profile: Profile,
     base_url: String,
     model: String,
@@ -153,6 +161,7 @@ impl Default for ProviderConfigFields {
         let config = ProviderConfig::default();
         Self {
             profile: config.profile,
+            provider_v2: None,
             base_url: config.base_url,
             model: config.model,
             api_key_env: config.api_key_env,
@@ -188,6 +197,7 @@ impl<'de> Deserialize<'de> for ProviderConfig {
         let defaults = Self::default();
         Ok(Self {
             profile: fields.profile,
+            provider_v2: fields.provider_v2,
             base_url: fields.base_url,
             model: fields.model,
             api_key_env: fields.api_key_env,
@@ -255,6 +265,9 @@ impl ProviderConfig {
     /// Pure validation: never reads an environment variable or resolves a host.
     pub fn validate(&self) -> Result<(), ProviderError> {
         self.endpoint()?;
+        if self.provider_v2.is_some() && self.profile != Profile::OpenAi {
+            return Err(fail("configuration", "plugin_profile"));
+        }
         if self.vision_enabled && self.profile == Profile::DeepSeek {
             return Err(fail("unsupported", "chat_vision_configuration"));
         }
@@ -413,6 +426,9 @@ impl ProviderConfig {
             return Err(bad());
         }
         // Shared with the migration matcher; never duplicate this rule here.
+        if self.provider_v2.is_some() {
+            return Ok(url);
+        }
         let path = endpoint_path(self.profile, url.path());
         url.set_path(&path);
         Ok(url)
@@ -1065,7 +1081,7 @@ pub struct ProbeReport {
 pub struct ChatClient {
     // Opaque identity for the materialized transport. Never derived from the secret.
     transport_instance_id: uuid::Uuid,
-    pub(super) preset_deepseek: bool,
+    pub(super) plugin: Option<super::plugin::Route>,
     pub(super) plugin_transport: Value,
     // Visible to the sibling protocol adapters only; never re-exported.
     pub(super) config: ProviderConfig,
@@ -1130,7 +1146,27 @@ pub(crate) fn build_request_for_snapshot(
     let mut stripped;
     let effective_messages = if allow_canonical_fallback {
         stripped = messages.to_vec();
-        super::continuation::strip_carriers(&mut stripped, config);
+        // A checkpoint replaces only its old prefix. Likewise, after a route
+        // change, only history through the last incompatible turn is stale.
+        let reset = if config.provider_v2.is_some() {
+            let changed = messages
+                .iter()
+                .rposition(|m| {
+                    m.get(super::continuation::FIELD).is_some()
+                        && semantic_v2::validate_config(m, config).is_err()
+                })
+                .map_or(0, |i| i + 1);
+            // checkpoint_history counts projected history after the system prompt.
+            let history = responses_options.checkpoint_history;
+            let system = history > 0 && messages.first().is_some_and(|m| m["role"] == "system");
+            history
+                .saturating_add(usize::from(system))
+                .max(changed)
+                .min(messages.len())
+        } else {
+            messages.len()
+        };
+        super::continuation::strip_carriers(&mut stripped[..reset], config);
         stripped.as_slice()
     } else {
         messages
@@ -1142,6 +1178,9 @@ pub(crate) fn build_request_for_snapshot(
         !tools.is_empty(),
         Some(&mut projected),
     )?;
+    if config.provider_v2.is_some() {
+        return semantic_v2::request(config, projected, tools);
+    }
     Ok(Value::Object(chat_envelope(
         config,
         Value::Array(projected),
@@ -1211,7 +1250,11 @@ impl ChatClient {
     {
         config.validate()?;
         let (headers, proxy) = transport.materialize(lookup)?;
-        if api_key.is_empty()
+        let account = config
+            .provider_v2
+            .as_ref()
+            .and_then(|v| v.account_ref.as_ref());
+        if (api_key.is_empty() != account.is_some())
             || api_key.len() > MAX_HEADER_VALUE_BYTES - 7
             || api_key.chars().any(char::is_whitespace)
             || api_key.chars().any(char::is_control)
@@ -1233,9 +1276,14 @@ impl ChatClient {
             None
         };
         let endpoint = config.endpoint()?;
-        let plugin_transport = json!({"api_key":api_key,
+        let mut plugin_transport = json!({
             "headers":headers.iter().map(|(name,value)| (name.as_str().to_owned(),String::from_utf8_lossy(value.as_bytes()).into_owned())).collect::<BTreeMap<_,_>>(),
             "proxy":proxy,"idle_timeout_ms":config.idle_timeout_ms,"connect_timeout_ms":config.connect_timeout_ms});
+        if let Some(alias) = account {
+            plugin_transport["account_ref"] = json!(alias);
+        } else {
+            plugin_transport["api_key"] = api_key.into();
+        }
         let mut builder = reqwest::Client::builder()
             .use_rustls_tls()
             // Never inherit HTTP_PROXY/HTTPS_PROXY/ALL_PROXY from the host.
@@ -1257,7 +1305,7 @@ impl ChatClient {
             .map_err(|_| fail("configuration", "http_client_initialization"))?;
         Ok(Self {
             transport_instance_id: uuid::Uuid::new_v4(),
-            preset_deepseek: false,
+            plugin: None,
             plugin_transport,
             config,
             endpoint,
@@ -1293,7 +1341,8 @@ impl ChatClient {
         config: ProviderConfig,
     ) -> Result<Self, ProviderError> {
         config.validate()?;
-        if config.profile != self.config.profile
+        if config.provider_v2 != self.config.provider_v2
+            || config.profile != self.config.profile
             || config.endpoint()? != self.endpoint
             || config.model != self.config.model
             || config.connect_timeout_ms != self.config.connect_timeout_ms
@@ -1307,7 +1356,7 @@ impl ChatClient {
         }
         Ok(Self {
             transport_instance_id: self.transport_instance_id,
-            preset_deepseek: self.preset_deepseek,
+            plugin: self.plugin.clone(),
             plugin_transport: self.plugin_transport.clone(),
             config,
             endpoint: self.endpoint.clone(),
@@ -1317,14 +1366,23 @@ impl ChatClient {
         })
     }
 
-    pub(crate) fn use_deepseek_plugin(mut self, enabled: bool) -> Result<Self, ProviderError> {
+    #[cfg(test)]
+    pub(crate) fn use_deepseek_plugin(self, enabled: bool) -> Result<Self, ProviderError> {
+        self.use_plugin(enabled.then_some(super::plugin::Route::DeepSeek))
+    }
+
+    pub(super) fn use_plugin(
+        mut self,
+        route: Option<super::plugin::Route>,
+    ) -> Result<Self, ProviderError> {
+        let enabled = matches!(route, Some(super::plugin::Route::DeepSeek));
         if enabled && self.config.profile != Profile::DeepSeek {
             return Err(fail("configuration", "deepseek_plugin_profile"));
         }
-        if enabled {
+        if route.is_some() {
             self.validate_plugin_transport()?;
         }
-        self.preset_deepseek = enabled;
+        self.plugin = route;
         Ok(self)
     }
 
@@ -1341,6 +1399,9 @@ impl ChatClient {
     /// Explicit, single-attempt GET /models. Never invokes inference or tools.
     /// All response/body/parser errors are static diagnostics, never echoed text.
     pub async fn probe(&self, cancel: CancellationToken) -> Result<ProbeReport, ProviderError> {
+        if self.config.provider_v2.is_some() {
+            return Err(fail("unsupported", "plugin_probe_unavailable"));
+        }
         if cancel.is_cancelled() {
             return Err(fail("cancelled", "cancelled"));
         }
@@ -1548,9 +1609,14 @@ impl ChatClient {
             .checked_add(Duration::from_millis(self.config.total_timeout_ms))
             .ok_or_else(|| fail("configuration", "invalid_timeout"))?;
         self.validate_body(&body)?;
-        if self.preset_deepseek {
+        if let Some(v2) = &self.config.provider_v2
+            && !matches!(self.plugin.as_ref(),Some(super::plugin::Route::Installed(p)) if p.id == v2.plugin)
+        {
+            return Err(fail("configuration", "plugin_route_mismatch"));
+        }
+        if let Some(route) = &self.plugin {
             return self
-                .complete_with_plugin(body, cancel, deltas, deadline, admission)
+                .complete_with_plugin(route, body, cancel, deltas, deadline, admission)
                 .await;
         }
         let request = self
@@ -1632,6 +1698,7 @@ impl ChatClient {
 
     async fn complete_with_plugin(
         &self,
+        route: &super::plugin::Route,
         body: Value,
         cancel: CancellationToken,
         deltas: Option<Sender<Value>>,
@@ -1639,15 +1706,24 @@ impl ChatClient {
         admission: Admission<'_>,
     ) -> Result<Completion, ProviderError> {
         let mut params = self.plugin_transport.clone();
-        params["endpoint"] = self.endpoint.as_str().into();
+        let mut ordered = if self.config.provider_v2.is_some() {
+            params["base_url"] = self.config.base_url.clone().into();
+            Some(semantic_v2::Output::new(&body)?)
+        } else {
+            params["endpoint"] = self.endpoint.as_str().into();
+            None
+        };
         let mut collector = Collector::new(self.config.profile);
         let mut decoder = Decoder::new(MAX_EVENT_BYTES);
         let mut total = 0usize;
         let result = super::plugin::call(
-            super::plugin::Operation::Inference {
-                config: &self.config,
-                body,
-            },
+            (
+                route,
+                super::plugin::Operation::Inference {
+                    config: &self.config,
+                    body,
+                },
+            ),
             params,
             Duration::from_millis(self.config.idle_timeout_ms),
             deadline,
@@ -1665,6 +1741,10 @@ impl ChatClient {
                         consume_events(&mut collector, events, deltas.as_ref())?;
                     }
                     Chunk::Semantic(event) => collector.event(event, deltas.as_ref())?,
+                    Chunk::Ordered(event) => ordered
+                        .as_mut()
+                        .ok_or_else(|| fail("protocol", "plugin_event"))?
+                        .event(&mut collector, event, deltas.as_ref())?,
                     Chunk::End => collector.done = true,
                 }
                 Ok(collector.done)
@@ -1689,10 +1769,17 @@ impl ChatClient {
         if Instant::now() >= deadline {
             return Err(collector.attach(fail("timeout", "total_deadline")));
         }
-        collector.complete()
+        let mut completion = collector.complete()?;
+        if let Some(output) = ordered {
+            output.bind(&mut completion)?;
+        }
+        Ok(completion)
     }
 
     fn validate_body(&self, body: &Value) -> Result<(), ProviderError> {
+        if self.config.provider_v2.is_some() {
+            return semantic_v2::validate_body(&self.config, body);
+        }
         if self.config.profile == Profile::OpenAiResponses {
             return super::responses::validate_body(&self.config, body);
         }
@@ -1793,8 +1880,11 @@ fn validate_tools(tools: &[Value]) -> Result<(), ProviderError> {
     Ok(())
 }
 
-fn reject_content_extensions(value: &Map<String, Value>) -> Result<(), ProviderError> {
-    if value.contains_key(super::responses::continuation::FIELD) {
+fn reject_content_extensions(
+    value: &Map<String, Value>,
+    ordered: bool,
+) -> Result<(), ProviderError> {
+    if !ordered && value.contains_key(super::responses::continuation::FIELD) {
         return Err(fail("unsupported", "continuation_configuration_changed"));
     }
     for key in [
@@ -1830,9 +1920,9 @@ fn project_messages(
     let mut image_budget = super::images::ImageBudget::default();
     let projection = config.deepseek_projection();
     let mut canonical = true;
-    for message in messages {
-        let message = object(message)?;
-        reject_content_extensions(message)?;
+    for original in messages {
+        let message = object(original)?;
+        reject_content_extensions(message, config.provider_v2.is_some())?;
         let role = nonempty_string(message.get("role"), "missing_message_role")?;
         if !matches!(role, "system" | "user" | "assistant" | "tool") {
             return Err(fail("unsupported", "message_role"));
@@ -1842,7 +1932,8 @@ fn project_messages(
         }
         let content = message.get("content");
         let images = super::images::project(config, message, &mut image_budget)?;
-        let wire_images = config.profile == Profile::OpenAi
+        let wire_images = config.provider_v2.is_none()
+            && config.profile == Profile::OpenAi
             && config.vision_enabled
             && role == "user"
             && content.is_some_and(Value::is_array);
@@ -1895,7 +1986,8 @@ fn project_messages(
             if calls.is_empty() || calls.len() > MAX_TOOLS {
                 return Err(fail("protocol", "invalid_tool_call_count"));
             }
-            let mut result = projected.is_some().then(|| Vec::with_capacity(calls.len()));
+            let mut result = (projected.is_some() && config.provider_v2.is_none())
+                .then(|| Vec::with_capacity(calls.len()));
             for call in calls {
                 let call = object(call)?;
                 let id = nonempty_string(call.get("id"), "missing_tool_call_id")?;
@@ -1934,6 +2026,10 @@ fn project_messages(
             _ => None,
         };
         if let Some(projected) = projected.as_deref_mut() {
+            if config.provider_v2.is_some() {
+                projected.push(semantic_v2::message(config, original, role, images)?);
+                continue;
+            }
             let content = if images.is_empty() || role == "tool" {
                 content.cloned().unwrap_or(Value::Null)
             } else {
@@ -2255,7 +2351,7 @@ impl Collector {
     }
 
     fn apply_delta(&mut self, delta: &Map<String, Value>) -> Result<(), ProviderError> {
-        reject_content_extensions(delta)?;
+        reject_content_extensions(delta, false)?;
         if self.finish.is_some() {
             // Only usage-only chunks are accepted after the finishing choice.
             return Err(fail("protocol", "choice_after_finish"));

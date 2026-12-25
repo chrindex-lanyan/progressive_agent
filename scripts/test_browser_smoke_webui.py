@@ -9,11 +9,12 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-import uuid
 import unittest
+import uuid
 import warnings
 from collections.abc import Callable
 from contextlib import nullcontext, redirect_stderr
+from importlib.util import find_spec
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,22 +35,22 @@ import browser_smoke_conversation_layout as conversation_layout  # noqa: E402
 import browser_smoke_deep_settings as deep_settings  # noqa: E402
 import browser_smoke_default_journey as default_journey  # noqa: E402
 import browser_smoke_harness_settings as harness_settings  # noqa: E402
-import browser_smoke_input_document_previews as input_previews  # noqa: E402
-import browser_smoke_kb_journey as kb_journey  # noqa: E402
-import browser_smoke_kb_workspace as kb_workspace  # noqa: E402
 import browser_smoke_session_controls as session_controls  # noqa: E402
-import browser_smoke_session_grants as session_grants  # noqa: E402
 import browser_smoke_session_history as session_history  # noqa: E402
 import browser_smoke_session_lifecycle as session_lifecycle  # noqa: E402
 import browser_smoke_session_model as session_model  # noqa: E402
 import browser_smoke_settings_layout as settings_layout  # noqa: E402
 import browser_smoke_skill_selection as skill_selection  # noqa: E402
 import browser_smoke_webui as webui  # noqa: E402
-from browser_smoke_kb_layout import snapshot_kb_438, snapshot_settings_438  # noqa: E402
 from browser_smoke_team_activity import exercise_narrow_team_activity  # noqa: E402
-from browser_smoke_team_queue import exercise_narrow_team_queue  # noqa: E402
 from browser_smoke_usage import capture_history_body  # noqa: E402
-from browser_smoke_viewport import narrow_viewport  # noqa: E402
+from browser_smoke_viewport import capture_viewport_target, narrow_viewport  # noqa: E402
+
+# Retired fixtures must not prevent discovery of unrelated WebUI tests.
+if find_spec("browser_smoke_kb_workspace"):
+    import browser_smoke_kb_workspace as kb_workspace
+if find_spec("browser_smoke_input_document_previews"):
+    import browser_smoke_input_document_previews as input_previews
 
 
 class FocusedJourneyModeTests(unittest.TestCase):
@@ -80,13 +81,13 @@ def assert_isolated():
 
 assert_isolated()
 with (TemporaryDirectory() as temporary,
-      patch.dict(os.environ, {'PA_SMOKE_AUTOMATIONS': '1', 'PA_SMOKE_DEEP': '1'}, clear=True),
+      patch.dict(os.environ, {'PA_SMOKE_MEMBER_OBSERVATION': '1', 'PA_SMOKE_DEEP': '1'}, clear=True),
       patch.object(webui, 'Browser', return_value=Mock()) as browser,
-      patch('browser_smoke_automations.exercise_automations') as automation):
+      patch('browser_smoke_member_observation.exercise_member_observation') as observation):
     browser.return_value.js.return_value = {}
     output, report, fixture = Path(temporary), {}, Mock()
     webui.exercise('driver', 'endpoint', 'token', None, None, None, None, fixture, output, report)
-    automation.assert_called_once_with(browser.return_value, 'endpoint', 'token', fixture, output, report, webui.observe)
+    observation.assert_called_once_with(browser.return_value, 'endpoint', 'token', report, webui.observe, fixture)
 assert_isolated()
 """
         process = subprocess.run([sys.executable, '-B', '-c', program], cwd=ROOT / 'scripts',
@@ -96,19 +97,19 @@ assert_isolated()
     def test_shared_clients_do_not_load_entrypoints(self):
         program = """
 import sys
-import browser_smoke_automations as automation
+import browser_smoke_jobs as jobs
 from browser_smoke_api import Api
 
 for module in ('browser_smoke_workbench', 'browser_smoke_webui', 'browser_smoke_browser'):
     assert module not in sys.modules, module
-assert automation.Api is Api
+assert jobs.Api is Api
 
-import browser_smoke_webui_cross_workspace as cross_workspace
+import browser_smoke_settings_loading as settings_loading
 from browser_smoke_browser import Browser, observe
 
 for module in ('browser_smoke_workbench', 'browser_smoke_webui'):
     assert module not in sys.modules, module
-assert cross_workspace.Api is Api and cross_workspace.Browser is Browser and cross_workspace.observe is observe
+assert settings_loading.Browser is Browser and settings_loading.observe is observe
 
 import browser_smoke_workbench as workbench
 assert 'browser_smoke_webui' not in sys.modules
@@ -196,7 +197,7 @@ assert workbench.Api is Api and workbench.Browser is Browser and workbench.obser
                     events.append('no errors')
 
             fixtures = {name: Mock() for name in (
-                'exercise_current_session_history', 'capture_history_body', 'exercise_session_replay',
+                'exercise_current_session_history', 'capture_history_body', 'exercise_session_replay', 'exercise_tool_card_layout',
                 'exercise_full_export', 'exercise_metadata_export', 'exercise_default_slash_stop',
                 'exercise_default_session_lifecycle', 'exercise_session_model',
             )}
@@ -251,6 +252,7 @@ class WorkspaceKbJourneyModeTests(unittest.TestCase):
         run_kb.assert_called_once_with(browser.return_value, 'endpoint', 'token', fixture, output, report)
         run_default.assert_not_called()
 
+    @unittest.skipUnless(find_spec("browser_smoke_kb_journey"), "browser_smoke_kb_journey fixture not bundled")
     def test_shared_journey_finishes_before_zero_provider_validation(self):
         counters = ('count', 'attempts', 'rejected', 'errors', 'probes', 'probe_rejected')
         for unexpected in (None, *counters):
@@ -265,7 +267,7 @@ class WorkspaceKbJourneyModeTests(unittest.TestCase):
 
             with (self.subTest(unexpected=unexpected), patch.object(webui, 'login_and_create') as login,
                   patch.object(catalog_settings, 'observed_capabilities', return_value=caps) as capabilities,
-                  patch.object(kb_journey, 'exercise_kb_workspace_journey', side_effect=run_workspace) as journey):
+                  patch('browser_smoke_kb_journey.exercise_kb_workspace_journey', side_effect=run_workspace) as journey):
                 args = (ui, 'endpoint', 'token', fixture, output, report)
                 if unexpected:
                     with self.assertRaisesRegex(webui.base.Failure, 'zero model requests or probes'):
@@ -340,7 +342,8 @@ class BrowserSettingsCaptureTests(unittest.TestCase):
         ui = Mock()
         ui.set_narrow_viewport.return_value = False  # Native 438px, no zoom to undo.
         ui.check.return_value = [438, 707]
-        size = snapshot_settings_438(ui, None, 'narrow', 'layout', '#row', '#list', 'true')
+        with narrow_viewport(ui, 438):
+            size = capture_viewport_target(ui, None, 'narrow', 'layout', '#row', '#list', 'true')
         self.assertEqual(size, [438, 707])
         ui.set_narrow_viewport.assert_called_once_with(438)
         ui.navigate_panel.assert_not_called()
@@ -349,10 +352,10 @@ class BrowserSettingsCaptureTests(unittest.TestCase):
         ui.set_page_zoom.assert_not_called()
         ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
 
-    def test_kb_capture_can_keep_generic_viewport_checks_on_the_measured_frame(self):
+    def test_capture_can_keep_generic_viewport_checks_on_the_measured_frame(self):
         ui = Mock()
         ui.check.return_value = [438, 611]
-        size = snapshot_kb_438(ui, None, 'narrow', 'layout', '#download', 'details', 'true', verify=True)
+        size = capture_viewport_target(ui, None, 'narrow', 'layout', '#download', 'details', 'true', verify=True)
         ui.snapshot.assert_called_once_with(None, 'narrow', 438, 900, verify=True,
                                             preserve_scroll=True, expected_size=size)
         self.assertEqual(size, [438, 611])
@@ -360,8 +363,8 @@ class BrowserSettingsCaptureTests(unittest.TestCase):
     def test_viewport_setup_failure_restores_zoom_and_desktop(self) -> None:
         ui = Mock()
         ui.set_narrow_viewport.side_effect = RuntimeError('setup failed')
-        with self.assertRaisesRegex(RuntimeError, 'setup failed'):
-            snapshot_kb_438(ui, None, 'narrow', 'layout', '#info', 'section', 'true')
+        with self.assertRaisesRegex(RuntimeError, 'setup failed'), narrow_viewport(ui, 438):
+            capture_viewport_target(ui, None, 'narrow', 'layout', '#info', 'section', 'true')
         ui.set_page_zoom.assert_called_once_with(1)
         ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
         ui.snapshot.assert_not_called()
@@ -378,8 +381,8 @@ class BrowserSettingsCaptureTests(unittest.TestCase):
             patch.object(ui, 'set_page_zoom') as zoom,
         ):
             output = Path(directory)
-            with self.assertRaisesRegex(webui.base.Failure, 'PNG dimensions differ'):
-                snapshot_kb_438(ui, output, 'narrow', 'layout', '#info', 'section', 'true')
+            with self.assertRaisesRegex(webui.base.Failure, 'PNG dimensions differ'), narrow_viewport(ui, 438):
+                capture_viewport_target(ui, output, 'narrow', 'layout', '#info', 'section', 'true')
             self.assertFalse((output / 'narrow.png').exists())
         self.assertEqual(ui.report['screenshots'], [])
         driver.screenshot.assert_called_once_with(format='base64', full=False)
@@ -446,6 +449,7 @@ class BrowserFullWiringTests(unittest.TestCase):
                     caps.append('session.input.documents.page')
                 self.check({**self.info, 'capabilities': caps}, env={flag: '1'})
 
+    @unittest.skipUnless(find_spec("browser_smoke_input_document_previews"), "input preview fixture not bundled")
     def test_input_preview_requires_pdf_pair_and_negotiated_formats(self) -> None:
         caps = [*self.info['capabilities'], input_previews.PREVIEW]
         info = {**self.info, 'capabilities': caps, 'input_document_preview': {'version': 1, 'formats': ['pdf']}}
@@ -533,7 +537,9 @@ class BrowserSshGrantsTests(unittest.TestCase):
 
 
 class BrowserSkillsFixtureTests(unittest.TestCase):
+    @unittest.skipUnless(find_spec("browser_smoke_session_grants"), "browser_smoke_session_grants fixture not bundled")
     def test_root_image_grant_browser_contract_keeps_explicit_scopes_and_narrow_evidence(self) -> None:
+        import browser_smoke_session_grants as session_grants
         observations = {"checks": [], "clicks": [], "snapshots": [], "viewports": []}
         image = str(uuid.UUID(int=19))
         document = str(uuid.UUID(int=20))
@@ -741,6 +747,7 @@ class BrowserOfficeArtifactFixtureTests(unittest.TestCase):
                     self.assertNotIn("artifact-generated-pptx", calls)
 
 
+@unittest.skipUnless(find_spec("browser_smoke_input_document_previews"), "browser_smoke_input_document_previews fixture not bundled")
 class BrowserInputDocumentPreviewFixtureTests(unittest.TestCase):
     def test_input_preview_capability_accepts_only_closed_negotiated_formats(self):
         method = input_previews.PREVIEW
@@ -1732,7 +1739,9 @@ class TeamViewportTests(unittest.TestCase):
         self.ui.set_page_zoom.assert_called_once_with(1)
         self.ui.driver.set_window_rect.assert_called_once_with(width=1440, height=1000)
 
+    @unittest.skipUnless(find_spec("browser_smoke_team_queue"), "browser_smoke_team_queue fixture not bundled")
     def test_queue_read_failure_restores_desktop(self) -> None:
+        from browser_smoke_team_queue import exercise_narrow_team_queue
         api = Mock()
         api.rpc.return_value = [{'status': 'blocked'}]
         with self.assertRaises(RuntimeError) as raised:
@@ -1749,8 +1758,9 @@ class TeamViewportTests(unittest.TestCase):
         self.assert_desktop_restored()
 
 
+@unittest.skipUnless(find_spec("browser_smoke_kb_workspace"), "browser_smoke_kb_workspace fixture not bundled")
 class KbWorkspaceViewportTests(unittest.TestCase):
-    @patch.object(kb_workspace.time, 'sleep')
+    @patch('browser_smoke_kb_workspace.time.sleep')
     def test_review_hands_narrow_window_to_evidence(self, _sleep: Mock) -> None:
         for zoomed in (False, True):
             with self.subTest(zoomed=zoomed):
@@ -1766,7 +1776,7 @@ class KbWorkspaceViewportTests(unittest.TestCase):
                     ui.driver.set_window_rect.assert_called_once_with(width=window[0], height=window[1])
                     ui.reset_mock()
 
-    @patch.object(kb_workspace.time, 'sleep')
+    @patch('browser_smoke_kb_workspace.time.sleep')
     def test_failures_propagate_after_requesting_the_exit_window(self, _sleep: Mock) -> None:
         for exercise, args, window in (
             (kb_workspace.exercise_kb_workspace_review_layout, (), (438, 900)),

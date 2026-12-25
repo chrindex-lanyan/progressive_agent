@@ -772,7 +772,7 @@ def exercise_chrome_prune(ui, endpoint, token, workspace, downloads, fixture, re
              f" && {writes}[0].result?.verification?.resolution==='acknowledged_unknown'"
              " && document.querySelector('#tool-outcome-notice').hidden && !document.querySelector('#resume-btn').disabled"
              " && !document.querySelector('#reset-budget').checked"
-             " && document.querySelector('#control-chips').textContent.includes('用户停止：是')")
+             " && document.querySelector('#control-chips').textContent.includes('用户停止')")
     assert_model_calls(fixture, 1)
     ui.type('#composer-input', next_prompt)
     ui.click('#send-btn')
@@ -1064,7 +1064,7 @@ def exercise_default_slash_stop(ui: Browser, session_id: str, read_state: Callab
     clicked_at, _ = ui.click_with_rpc_cursor('#send-btn')
     early = writes(observed_from, clicked_at)
     base.require(not early, 'session control or submit request before the native slash stop click')
-    ui.check('slash stop leaves user stopped', "document.querySelector('#control-chips').textContent.includes('用户停止：是')")
+    ui.check('slash stop leaves user stopped', "document.querySelector('#control-chips').textContent.includes('用户停止')")
 
     label = 'slash stop independent of ordinary input'
     ui.report['stage'] = label

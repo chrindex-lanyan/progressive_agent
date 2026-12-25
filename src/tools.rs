@@ -689,9 +689,9 @@ fn definitions_for(s: &ToolSettings) -> Vec<Value> {
         "Run registered executors sequentially. Mode and frozen isolation determine approval. For registered system Bash with exactly -c SCRIPT or -lc SCRIPT in the main local Linux workspace, read-only uses a filtered project view. Workspace-write provides a writable project mount for builds and edits. Use cwd=. for Git branches and commits. If root checks fail, a clean explicit child cwd may be mounted alone without the root .git. Keep service data and credentials outside the project; if no writable scope can be verified this Bash fails without host fallback. The selected root or cwd is mounted at /workspace, with private /tmp and no network. When a command genuinely needs network access or host paths outside the workspace sandbox, set escalate (\"network\" or \"host\") with justification for one-shot human approval (sensitive directory masks stay active). Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths, not /workspace paths. Unknown shell shapes are not auto-approved by workspace rules. Prefer file.read/list/glob/search for inspection. If a main-workspace command is still running after the 10-second foreground wait and job capacity permits, it returns job_accepted with a stable job ID: use job.read, do not rerun. Handoff is not success and does not extend the deadline. On quota rejection it stays in the foreground. A timeout after start does not rule out side effects. Stops on first failure."
     };
     let job_description = if cfg!(windows) {
-        "Start a background job using command.execute policy on the Windows host (timeout_ms up to 30m). Commands execute on the host with no OS sandbox; the process tree is supervised by a Windows Job Object, and cwd and paths are workspace-relative. Returns a job ID for job.read; acceptance is not command completion. On completion or failure Core persists a notification and requests a wake at a safe boundary; a terminal result already read is deduplicated. Track that ID instead of starting the same work again. No PTY or stdin."
+        "Start a background job using command.execute policy on the Windows host (timeout_ms up to 30m). Commands execute on the host with no OS sandbox; the process tree is supervised by a Windows Job Object, and cwd and paths are workspace-relative. For browser preview, bind the dev server to 127.0.0.1. Returns a job ID for job.read; acceptance is not command completion. On completion or failure Core persists a notification and requests a wake at a safe boundary; a terminal result already read is deduplicated. Track that ID instead of starting the same work again. No PTY or stdin."
     } else {
-        "Start a background job using command.execute policy and Bash /workspace cwd rules (timeout_ms up to 30m). Returns a job ID for job.read; acceptance is not command completion. On completion or failure Core persists a notification and requests a wake at a safe boundary; a terminal result already read is deduplicated. Track that ID instead of starting the same work again. No PTY or stdin."
+        "Start a background job using command.execute policy and Bash /workspace cwd rules (timeout_ms up to 30m). Sandboxed jobs have private loopback by default. For browser preview of a sandboxed dev server, bind 127.0.0.1 and request one-time approval with top-level escalate=\"network\" and a brief justification on this job. Returns a job ID for job.read; acceptance is not command completion. On completion or failure Core persists a notification and requests a wake at a safe boundary; a terminal result already read is deduplicated. Track that ID instead of starting the same work again. No PTY or stdin."
     };
     let path = json!({"type":"string","minLength":1,"maxLength":MAX_PATH});
     let mut directory_path = path.clone();
@@ -1291,6 +1291,17 @@ mod preview_head_tail_tests {
             .find(|d| d["function"]["name"] == "command.execute")
             .unwrap();
         let props = &cmd["function"]["parameters"]["properties"];
+        let job = defs
+            .iter()
+            .find(|d| d["function"]["name"] == "job.start")
+            .unwrap();
+        let guidance = job["function"]["description"].as_str().unwrap();
+        assert!(guidance.contains("browser preview") && guidance.contains("127.0.0.1"));
+        assert_eq!(guidance.contains("escalate=\"network\""), !cfg!(windows));
+        assert_eq!(
+            job["function"]["parameters"]["properties"]["escalate"],
+            props["escalate"]
+        );
         if cfg!(windows) {
             assert!(props.get("escalate").is_none());
             assert!(props.get("justification").is_none());

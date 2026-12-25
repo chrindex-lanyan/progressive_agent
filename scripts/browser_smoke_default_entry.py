@@ -120,11 +120,11 @@ def exercise_default_entry(ui: Browser, endpoint: str, token: str,
     ui.click('#session-list .session-item')
     ui.check('first session selected and ready', "!!document.querySelector('#session-list .is-selected')&&!document.querySelector('#composer-input').disabled")
     session_id = ui.js("return document.querySelector('#session-list .is-selected').dataset.sessionId;")
-    ui.check('activity details and composer run menu start folded with a compact normal state', """(() => {
+    ui.check('activity starts idle and composer run menu starts folded', """(() => {
       const menu=document.querySelector('#run-actions-menu'),toggle=document.querySelector('#run-actions-toggle');
-      return document.querySelector('#activity-details').open===false&&document.querySelector('#activity-state').textContent==='空闲'&&menu.hidden&&toggle.getClientRects().length>0&&toggle.getAttribute('aria-expanded')==='false'&&document.querySelector('#control-chips').textContent.includes('用户停止：否');
+      return document.querySelector('#activity-state').textContent==='空闲'&&menu.hidden&&toggle.getClientRects().length>0&&toggle.getAttribute('aria-expanded')==='false'&&document.querySelector('#control-chips').hidden;
     })()""")
     ui.panel('#activity-details')
-    ui.check('expanded activity exposes real queue run state and composer exposes run actions', "document.querySelector('#activity-details').open&&document.querySelector('#queue-count').textContent.includes('待处理 0')&&document.querySelector('#queue-count').textContent.includes('运行 0')&&document.querySelector('#run-actions-toggle').getClientRects().length>0&&document.querySelector('#run-actions-menu').hidden&&document.querySelector('#control-chips').getClientRects().length>0")
-    ui.check('activity input queue visible and empty', "document.querySelector('#queue-empty').getClientRects().length>0&&!document.querySelector('#queue-empty').hidden&&document.querySelector('#queue-list').children.length===0")
+    ui.check('empty activity shows one placeholder and composer exposes run actions', "document.querySelector('#activity-details').open&&document.querySelector('#runs-empty').checkVisibility()&&document.querySelector('#run-actions-toggle').getClientRects().length>0&&document.querySelector('#run-actions-menu').hidden")
+    ui.check('empty input queue stays hidden', "document.querySelector('#input-queue').hidden&&document.querySelector('#queue-list').children.length===0")
     return session_id

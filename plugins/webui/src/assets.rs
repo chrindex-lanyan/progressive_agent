@@ -67,6 +67,11 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/vendor/office/pptx-renderer.browser.mjs"),
     },
     StaticAsset {
+        path: "/static/browser-errors.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/browser-errors.mjs"),
+    },
+    StaticAsset {
         path: "/static/views/browser.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/views/browser.mjs"),

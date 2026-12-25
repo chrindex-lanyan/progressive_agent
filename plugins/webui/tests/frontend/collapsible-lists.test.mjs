@@ -93,16 +93,23 @@ test('runs list defaults to latest 3 items, toggles expand/collapse, and resets 
   view.render();
 
   assert.equal(get('runs-list').children.length, RUNS_INITIAL_LIMIT);
-  assert.equal(get('runs-count').textContent, '7');
-  assert.equal(get('runs-count').hidden, false);
+  assert.equal(get('input-queue').hidden, true);
+  assert.equal(get('runs-count').hidden, true);
   assert.equal(get('runs-toggle-btn').hidden, false);
   assert.equal(get('runs-toggle-btn').getAttribute('aria-expanded'), 'false');
-  assert.match(get('runs-toggle-btn').textContent, /展开其余 4 条（共 7 条）/);
+  assert.equal(get('runs-toggle-btn').textContent, '查看全部 7 条');
   assert.match(get('runs-list').children[0].className, /is-active/);
+  const current = get('runs-list').children[0].children[0];
+  assert.equal(current.tagName,'DETAILS');
+  assert.equal(current.open,false);
+  assert.ok(current.textContent.includes(runs[6].id));
+  assert.ok(!current.children[0].textContent.includes(runs[6].id));
+  current.open=true;
 
   // Expand all 7 runs.
   get('runs-toggle-btn').onclick();
   assert.equal(get('runs-list').children.length, 7);
+  assert.equal(get('runs-list').children[0].children[0].open,true);
   assert.equal(get('runs-toggle-btn').getAttribute('aria-expanded'), 'true');
   assert.equal(get('runs-toggle-btn').textContent, '收起');
 
@@ -120,6 +127,36 @@ test('runs list defaults to latest 3 items, toggles expand/collapse, and resets 
   view.render();
   assert.equal(get('runs-list').children.length, RUNS_INITIAL_LIMIT);
   assert.equal(get('runs-toggle-btn').getAttribute('aria-expanded'), 'false');
+  assert.equal(get('runs-list').children[0].children[0].open,false);
+});
+
+test('activity timeline keeps review diagnostics and pending inputs accessible across updates', t => {
+  const {get}=installFakeDom(t);
+  const state=createState();
+  state.authenticated=true;
+  state.session={id:'s1',lifecycle:'active'};
+  const run={id:'run-review',status:'needs_review',reason:'unknown_effects',steps:31,requests:31,
+    created_at:'2026-12-25T12:19:32Z',finished_at:'2026-12-25T12:25:32Z'};
+  state.data={session:state.session,metadata:{lifecycle:'active'},configuration:{configured:true,ready:true},
+    controls:{},inputs:[],runs:[run],window:{pending_inputs:0,rounds:19}};
+  const view=createWorkspaceView(state,()=>{});
+  view.render();
+  const row=get('runs-list').children[0];
+  assert.match(row.className,/is-warning/);
+  const detail=row.children[0],head=detail.children[0];
+  assert.match(head.textContent,/工具结果待确认/);
+  assert.match(head.textContent,/6 分 · 31 步 · 31 次请求/);
+  assert.doesNotMatch(head.textContent,/unknown_effects|needs_review|run-review/);
+  assert.match(detail.textContent,/诊断码：unknown_effects/);
+  assert.equal(get('runs-count').textContent,'最近 1 条 · 共 19 条');
+  detail.open=true;
+  state.data.inputs=[{id:'q',content:'继续',origin:'user'}];
+  state.data.window.pending_inputs=1;
+  view.render();
+  assert.equal(get('input-queue').hidden,false);
+  assert.equal(get('queue-count').textContent,'待处理 1');
+  assert.match(get('queue-list').textContent,/继续/);
+  assert.equal(get('runs-list').children[0].children[0].open,true);
 });
 
 test('background jobs prioritize active jobs, fold excess finished jobs, and hide disabled actions on finished cards', async t => {
@@ -146,7 +183,13 @@ test('background jobs prioritize active jobs, fold excess finished jobs, and hid
   };
   let rendered = 0;
   const view = createJobsView(state, {rpc, onChange: () => { rendered++; view.render(); }, onError: () => {}});
+  view.render();
+  assert.equal(get('jobs-empty').hidden,false);
+  assert.equal(get('jobs-count').hidden,true);
+  assert.equal(get('jobs-refresh-btn').disabled,false);
   await view.reconcile();
+  assert.equal(get('jobs-empty').hidden,true);
+  assert.equal(get('jobs-count').hidden,false);
   assert.ok(rendered > 0);
 
   // Active job j2 comes first, followed by newest 2 finished jobs (j5, j4) -> 3 total.
@@ -162,7 +205,7 @@ test('background jobs prioritize active jobs, fold excess finished jobs, and hid
   assert.equal(finishedActions.hidden, true);
   // Toggle expands to all 5 and collapses back.
   assert.equal(get('jobs-toggle-btn').hidden, false);
-  assert.match(get('jobs-toggle-btn').textContent, /展开其余 2 项（共 5 项）/);
+  assert.equal(get('jobs-toggle-btn').textContent, '展开其余 2 项');
   get('jobs-toggle-btn').onclick();
   assert.equal(get('jobs-list').children.length, 5);
   assert.equal(get('jobs-toggle-btn').textContent, '收起');

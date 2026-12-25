@@ -89,6 +89,7 @@ mod recall_tests;
 mod session_scenarios;
 #[path = "state_window.rs"]
 mod state_window_tests;
+mod subscription_v2;
 mod team_wake;
 #[path = "title_tools.rs"]
 mod title_tool_tests;

@@ -6,6 +6,24 @@ use serde_json::{Map, Value, json};
 pub const EFFORTS: &[&str] = &["none", "low", "high", "max"];
 pub const REASONING_FIELD: &str = "reasoning_content";
 
+/// Keep the legacy search approval and the actual plugin call on the same path.
+pub fn web_tool_path(models_path: &str, extract: bool) -> String {
+    let base = models_path
+        .trim_end_matches("/models")
+        .trim_end_matches('/');
+    let version = if base.ends_with("/v1") { "" } else { "/v1" };
+    let operation = if extract { "fetch" } else { "search" };
+    format!("{base}{version}/tools/{operation}")
+}
+
+#[cfg(test)]
+#[test]
+fn web_tools_preserve_gateway_prefix_and_version() {
+    assert_eq!(web_tool_path("/models", false), "/v1/tools/search");
+    assert_eq!(web_tool_path("/api/v1/models", true), "/api/v1/tools/fetch");
+    assert_eq!(web_tool_path("/api/models", false), "/api/v1/tools/search");
+}
+
 /// Explicit mappings may omit either the thinking switch or the effort.
 pub type Level<'a> = (Option<bool>, Option<&'a str>);
 

@@ -355,7 +355,7 @@ def exercise_fresh_stopped_message(ui, fixture, previous, messages, stop_revisio
                  'the fresh input did not cause the next resume revision before consumption')
     check_completed_wake_surfaces('fresh stopped wake', [*messages, message], state['runs'], base.MESSAGE_WAKE_STOP_FINAL, mark)
     ui.check('fresh stopped wake clears the user Stop without a resume click',
-             "document.querySelector('#control-chips').textContent.includes('用户停止：否')")
+             "!document.querySelector('#control-chips').textContent.includes('用户停止')")
     with fixture.lock:
         delta = fixture.count - posts
         base.require(delta == fixture.attempts - attempts == 1 and fixture.probes == probes

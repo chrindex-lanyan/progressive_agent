@@ -1,5 +1,5 @@
 use super::*;
-use crate::providers::search::{DeepSeekSearch, SearchProvider, SearchRequest};
+use crate::providers::search::{PluginSearch, SearchProvider, SearchRequest};
 use axum::{Json, Router, extract::State, http::HeaderMap, response::IntoResponse, routing::post};
 use std::sync::{Arc, Mutex};
 
@@ -192,7 +192,7 @@ async fn preset_search_cancel_closes_inflight_socket() {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = DeepSeekSearch::new(plugin(format!(
+    let client = PluginSearch::new(plugin(format!(
         "http://{}/v1",
         listener.local_addr().unwrap()
     )));
@@ -464,7 +464,7 @@ async fn preset_https_proxy_is_rejected_for_both_routes_before_network() {
         make().use_deepseek_plugin(true).err().unwrap().code(),
         "preset_proxy_scheme"
     );
-    let error = DeepSeekSearch::new(make())
+    let error = PluginSearch::new(make())
         .search(
             &SearchRequest::parse(json!({"queries":["evidence"]})).unwrap(),
             CancellationToken::new(),
@@ -475,4 +475,134 @@ async fn preset_https_proxy_is_rejected_for_both_routes_before_network() {
         .unwrap();
     assert_eq!(error.code(), "preset_proxy_scheme");
     assert!(make().use_deepseek_plugin(false).is_ok());
+}
+
+fn installed_semantic_provider() -> (
+    tempfile::TempDir,
+    crate::plugin_registry::PluginRegistry,
+    crate::providers::registry::ProviderRegistry,
+    crate::journal::ModelSelection,
+) {
+    use crate::plugin_registry::{PluginRegistry, RuntimeSnapshot};
+    use crate::providers::{
+        catalog::{ModelDefinition, ProviderCatalog, ProviderDefinition},
+        registry::ProviderRegistry,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("fixture");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("provider.mjs"),
+        include_str!("fixture-provider.mjs"),
+    )
+    .unwrap();
+    let manifest = json!({
+        "id":"fixture", "name":"fixture", "kind":"provider", "version":"1.0.0",
+        "command":"node","args":["provider.mjs"], "lifecycle":"oneshot",
+        "capabilities":["provider.infer","web.search","web.extract"],
+        "provides":{"providers":[{"id":"fixture","protocol":"open_ai",
+            "default_base_url":"https://example.org/api","thinking_levels":["medium"],
+            "supports_web_search":true,"supports_web_extract":true}]}
+    });
+    std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+    let plugins = PluginRegistry::new(tmp.path().join("state"));
+    plugins
+        .dispatch_rpc(
+            "plugin.install",
+            json!({"path":dir,"enabled":true}),
+            &RuntimeSnapshot::default(),
+        )
+        .unwrap();
+    let mut catalog = ProviderCatalog::default();
+    let selection = crate::journal::ModelSelection {
+        provider_id: "alias".into(),
+        model_id: "model".into(),
+    };
+    let model = ModelDefinition {
+        wire_model: "alpha".into(),
+        thinking: true,
+        thinking_levels: vec!["medium".into()],
+        default_thinking_level: Some("medium".into()),
+        ..Default::default()
+    };
+    catalog.providers.insert(
+        "alias".into(),
+        ProviderDefinition {
+            profile: Profile::OpenAi,
+            base_url: "https://example.org/api".into(),
+            plugin: Some("fixture".into()),
+            web_search: true,
+            models: BTreeMap::from([("model".into(), model)]),
+            ..Default::default()
+        },
+    );
+    let registry =
+        ProviderRegistry::with_test_lookup(catalog, Arc::new(|_| Some("test-only".into())))
+            .unwrap();
+    let rows = plugins.enabled_provider_plugins();
+    assert_eq!(rows.len(), 1);
+    registry
+        .validate_plugin_changes(&ProviderCatalog::default(), &rows)
+        .unwrap();
+    registry.set_provider_plugins(&rows);
+    (tmp, plugins, registry, selection)
+}
+
+#[test]
+fn semantic_route_tracks_enabled_manifest_and_does_not_fall_back_to_http() {
+    let (_tmp, plugins, registry, selection) = installed_semantic_provider();
+    let enabled = plugins.enabled_provider_plugins();
+    let client = registry.resolve(&selection).unwrap().client;
+    assert_eq!(client.plugin.as_ref().unwrap().id(), "fixture");
+    assert_eq!(registry.search_provider(), Some("alias"));
+    assert!(registry.extract_available());
+    assert!(registry.search_policy_review().is_none());
+    assert!(
+        registry
+            .resolve_with_thinking(&selection, Some("high"))
+            .is_err()
+    );
+    registry.set_provider_plugins(&[]);
+    assert!(registry.resolve(&selection).is_err());
+    assert!(registry.search_provider().is_none());
+    assert!(!registry.extract_available());
+    registry.set_provider_plugins(&enabled);
+    assert!(registry.resolve(&selection).is_ok());
+}
+
+#[tokio::test]
+#[ignore = "requires Node.js for the independent stdio test provider"]
+async fn installed_provider_roundtrip() {
+    let (_tmp, _plugins, registry, selection) = installed_semantic_provider();
+    let client = registry.resolve(&selection).unwrap().client;
+    let mut messages = vec![json!({"role":"user","content":"read"})];
+    let tools =
+        [json!({"type":"function","function":{"name":"read","parameters":{"type":"object"}}})];
+    let request = client.build_request(&messages, &tools).unwrap();
+    let first = client
+        .complete(request, CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(first.message["tool_calls"][0]["id"], "call1");
+    messages.push(first.message);
+    messages.push(json!({"role":"tool","tool_call_id":"call1","content":"file data"}));
+    let request = client.build_request(&messages, &tools).unwrap();
+    let second = client
+        .complete(request, CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(second.message["content"], "received");
+    let service = registry.resolve_search("alias").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let request = SearchRequest::parse(json!({"queries":["query"],"count":1})).unwrap();
+    let search = service
+        .search(&request, CancellationToken::new(), deadline)
+        .await
+        .unwrap();
+    assert_eq!(json!(search)["provider"], "fixture");
+    let page = service
+        .extract("https://example.org/", CancellationToken::new(), deadline)
+        .await
+        .unwrap();
+    assert_eq!(page["content"], "example");
 }

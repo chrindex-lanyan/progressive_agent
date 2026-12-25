@@ -38,6 +38,45 @@ function allText(node) {
   return (self + ' ' + kids).trim();
 }
 
+test('browser forwarding failures show the original destination and actionable error once', () => {
+  const root = renderToolPretty(makeDoc(), {
+    call:{function:{name:'plugin_browser__browser'}}, args:{action:'navigate',url:'http://127.0.0.1:18080/'}, hasResult:true,
+    resultValue:{status:'failed',effect:'none',result:{code:'plugin_tool_failed',message:'browser_forward_unavailable',plugin_id:'browser',tool:'browser'}},
+  });
+  assert.match(allText(root),/SSH 转发失败.*远端服务.*127\.0\.0\.1:18080/);
+  assert.doesNotMatch(allText(root),/plugin_tool_failed/);
+});
+
+test('remote service, forwarding policy and workspace failures give distinct actions', () => {
+  for(const [code,action] of [
+    ['browser_remote_unreachable', /远端服务不可达.*单次联网授权/],
+    ['browser_forward_denied', /拒绝端口转发/],
+    ['browser_ssh_disconnected', /重新连接/],
+    ['remote_disconnected', /重新连接/],
+    ['remote_helper_version_mismatch', /升级 helper/],
+  ]){
+    const browser=code.startsWith('browser_');
+    const root=renderToolPretty(makeDoc(),{
+      call:{function:{name:browser?'plugin_browser__browser':'job_start'}},args:{},hasResult:true,
+      resultValue:{status:'failed',effect:'none',result:browser
+        ?{code:'plugin_tool_failed',message:code}:{code,hint:'model hint'}},
+    });
+    assert.match(allText(root),action);
+    assert.doesNotMatch(allText(root),/model hint|plugin_tool_failed/);
+  }
+});
+
+test('SSH disconnect preserves output of previously completed commands', () => {
+  const root=renderToolPretty(makeDoc(),{
+    call:{function:{name:'command_execute'}},args:{scripts:[{executor:'bash',args:['-c','echo ok']}]},hasResult:true,
+    resultValue:{status:'failed',effect:'unknown',result:{code:'remote_disconnected',scripts:[
+      {ordinal:0,exit_code:0,stdout:{preview:'previous output',bytes:15,preview_truncated:false}},
+    ]}},
+  });
+  assert.match(allText(root),/previous output/);
+  assert.match(allText(root),/重新连接/);
+});
+
 test('extracted content is inert text with its source and truncation visible', () => {
   const root = renderToolPretty(makeDoc(), {
     call:{function:{name:'web_extract'}}, args:{url:'https://example.org/doc'}, hasResult:true,

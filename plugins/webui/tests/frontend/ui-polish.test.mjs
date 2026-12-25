@@ -88,7 +88,8 @@ test('every boolean switch uses the shared sliding switch, not a native checkbox
   assert.doesNotMatch(styles, /#settings-compaction-l2-enabled[^{]*\{[^}]*appearance:auto/);
   assert.match(styles, /\.settings-toggle-input\[type=checkbox\]\{[^}]*width:32px;height:18px/);
   assert.match(styles, /\.blackboard-head-actions \.check\{[^}]*align-items:center/);
-  assert.match(styles, /#history-form>\.history-actions \.check\{[^}]*align-items:center/);
+  assert.match(html, /id="history-case"[^>]*aria-pressed="false"[^>]*aria-label="区分英文字母大小写"/);
+  assert.match(styles, /#history-form #history-case\[aria-pressed="true"\]\{[^}]*background:var\(--tint\)/);
   const settingsView = read('views/settings.mjs');
   assert.doesNotMatch(settingsView, /confirmation \? '' : 'settings-toggle-input'/);
   assert.match(settingsView, /const input = el\(doc, 'input', 'settings-toggle-input'\);/);
@@ -115,9 +116,9 @@ test('provider settings stay compact, measurable in browser and WebKitGTK, and e
   assert.match(styles, /:root\[data-style="material-design"\] \.settings-nav-group\{[^}]*font-size:13px;[^}]*font-weight:700/);
   assert.match(theme, /\.settings-nav-group \{ color: var\(--text\); \}/);
   assert.match(styles, /\.settings-provider-body\{[^}]*grid-template-columns:minmax\(270px,\.85fr\) minmax\(0,1\.15fr\)/);
-  assert.match(styles, /\.settings-provider-rail-item\{[^}]*min-height:30px/);
+  assert.match(styles, /\.settings-provider-rail-item\{[^}]*min-height:32px/);
   assert.match(styles, /\.settings-providers>\.settings-provider:not\(\.is-active\)\{display:none\}/);
-  assert.match(styles, /@media\(max-width:700px\)\{[\s\S]*?\.settings-providers>\.settings-provider:not\(\.is-active\)\{display:block\}/);
+  assert.doesNotMatch(styles, /\.settings-providers>\.settings-provider:not\(\.is-active\)\{display:block\}/);
   assert.match(styles, /\.settings-model-tabs\{[^}]*display:flex/);
   assert.match(styles, /\.settings-model-pane\[hidden\],\.settings-model-tab\[hidden\]\{display:none!important\}/);
   assert.match(styles, /\.settings-dialog select\{height:auto;padding:6px 28px 6px 10px;line-height:1\.35\}/);
@@ -129,7 +130,7 @@ test('provider settings stay compact, measurable in browser and WebKitGTK, and e
   assert.match(styles, /\.settings-thinking-add-toggle\{[^}]*border-radius:999px/);
   assert.match(styles, /\.settings-thinking-add-panel\{[^}]*border:1px solid var\(--line-soft\)/);
   assert.match(styles, /\.settings-thinking-add-row>select,/);
-  assert.match(html, /<div id="settings-sidebar" class="settings-sidebar">[\s\S]*?<nav id="settings-tabs"[\s\S]*?<aside id="settings-provider-rail"/);
+  assert.match(html, /id="settings-panel-provider"[\s\S]*?id="settings-provider-rail"[^>]*><\/div>\s*<div id="settings-providers"/);
 });
 
 test('WebKitGTK fallbacks normalize native select heights without overlaying field hints', () => {
@@ -529,9 +530,9 @@ test('thinking rows use only the timeline gap even when expanded', () => {
 test('session tool lists align card padding and keep embedded disclosures inline', () => {
   assert.doesNotMatch(styles, /#inspector-session-space \.queue-item,\s*:root\[data-style="material-design"\] #inspector-session-space \.run-item\{/);
   assert.match(styles, /#inspector-session-space \.queue-item\{\s*padding:8px 0;/);
-  assert.match(styles, /#runs-list > \.run-item\{\s*padding:7px 9px;/);
-  assert.match(styles, /#runs-list > \.run-item\.is-active\{[^}]*padding-left:7px;/);
-  assert.match(styles, /#runs-list > \.run-item\.is-failed\{[^}]*padding-left:7px;/);
+  assert.match(styles, /#runs-list \.run-head\{\s*display:grid/);
+  assert.match(styles, /#runs-list > \.is-warning\{--run-color:var\(--warn\)/);
+  assert.match(styles, /#runs-list > \.is-failed\{--run-color:var\(--danger\)/);
   assert.match(styles, /#jobs-list > \.job-item\.is-active\{[^}]*padding-left:8px;/);
   assert.match(styles, /#jobs-list > \.job-item\.is-failed\{[^}]*padding-left:8px;/);
   assert.match(styles, /#task-plan-items > \.task-plan-item\.is-active\{[^}]*padding-left:8px;/);
@@ -740,7 +741,7 @@ test('WebKitGTK font sharpness, list clipping guards, and bundled font notices s
   // List items & badges keep descender headroom, disclosure chevrons stay visible, and footer menus stay unpolluted.
   assert.match(styles, /\.wf-tree-name\{[^}]*line-height:1\.45;\s*padding-block:1px;[^}]*text-overflow:ellipsis;/);
   assert.match(styles, /\.wf-viewer-title-row \.badge\{[^}]*flex:none;\s*white-space:nowrap[;}]/);
-  assert.match(styles, /\.settings-provider-rail-item \.badge\{[^}]*flex:none;\s*white-space:nowrap[;}]/);
+  assert.match(styles, /\.settings-provider-rail-item\{[^}]*text-overflow:ellipsis/);
   assert.match(styles, /\.settings-compaction-range::-webkit-slider-runnable-track\{[^}]*height:24px;/);
   assert.match(styles, /\.composer-thinking-range::-webkit-slider-thumb\{[^}]*margin-top:4px;/);
   assert.match(styles, /\.composer-footer button:not\(\.composer-picker-option\):not\(\.run-action\)\{/);

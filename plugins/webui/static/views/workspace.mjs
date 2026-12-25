@@ -41,7 +41,7 @@ export function selectLiveTailRange(entries,limit=TURN_LIVE_TAIL){
 const THINKING_SET='session.thinking.set';
 const THINKING_LEVEL_LABELS={none:'关闭',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'很高',max:'最高',ultra:'极高'};
 const LIFECYCLE_LABELS={active:'活跃',archived:'已归档',deleted:'已删除'};
-const RUN_STATUS_LABELS={active:'运行中',running:'运行中',waiting_approval:'等待审批',waiting_question:'等待回答',completed:'已完成',stopped:'已停止',failed:'失败',cancelled:'已取消',budget_exhausted:'预算耗尽'};
+const RUN_STATUS_LABELS={active:'运行中',running:'运行中',waiting_approval:'等待审批',waiting_question:'等待回答',completed:'已完成',stopped:'已停止',failed:'失败',cancelled:'已取消',budget_exhausted:'预算耗尽',needs_review:'待核对',orphaned:'已中断'};
 const HEADER_STATUS_ICONS={running:'running',paused:'paused','waiting-approval':'paused','waiting-answer':'paused',waiting_approval:'paused',waiting_question:'paused',budget_exhausted:'paused',stopping:'paused',stopped:'stopped',cancelled:'stopped'};
 const labelFor=(labels,value,fallback)=>Object.hasOwn(labels,value)?labels[value]:fallback;
 const thinkingLevelText=value=>labelFor(THINKING_LEVEL_LABELS,value,clipped(String(value),60));
@@ -403,40 +403,33 @@ export function inputNode(document, input) {
   li.append(details);
   return li;
 }
-function runStatus(status) {
-  return labelFor(RUN_STATUS_LABELS,status,typeof status === 'string' && status ? clipped(status,60) : '状态未知');
-}
 export const RUNS_INITIAL_LIMIT = 3;
-function shortIdentifier(raw) {
-  const text = String(raw ?? '').trim();
-  if (!text) return '—';
-  return text.length > 12 ? text.slice(0, 8) : text;
-}
-function runNode(document, run, active) {
-  const statusKey = run?.status;
-  const failed = statusKey === 'failed';
-  const finished = !active && (statusKey === 'completed' || statusKey === 'stopped' || statusKey === 'cancelled');
-  const li = el(document, 'li', 'run-item' + (active ? ' is-active' : failed ? ' is-failed' : finished ? ' is-finished' : ''));
-  const tone = active ? 'is-warn' : statusKey === 'completed' ? 'is-ok' : failed ? 'is-error' : '';
-  const head = el(document, 'div', 'run-head');
-  const titleWrap = el(document, 'div', 'run-head-main');
-  titleWrap.append(el(document, 'strong', 'run-title' + (tone ? ' ' + tone : ''), runStatus(statusKey)));
-  if (active) titleWrap.append(el(document, 'span', 'badge is-warn', '当前'));
-  head.append(titleWrap, el(document, 'span', 'run-time', formatTimeRange(run?.created_at, run?.finished_at) ?? '—'));
-  li.append(head);
-  const metaRow = el(document, 'div', 'run-meta-row');
-  metaRow.append(el(document, 'span', 'run-meta', '步骤 ' + Number(run?.steps ?? 0) + ' · 请求 ' + Number(run?.requests ?? 0)));
-  const fullId = String(run?.id ?? '—');
-  const idNode = el(document, 'span', 'run-id', shortIdentifier(fullId));
-  idNode.title = '运行 ID：' + fullId;
-  metaRow.append(idNode);
-  li.append(metaRow);
-  if (run?.reason) {
-    const reasonText = clipped(String(run.reason), 160);
-    const reasonNode = el(document, 'p', 'run-reason', reasonText);
-    reasonNode.title = reasonText;
-    li.append(reasonNode);
+function runNode(document, run, active, open) {
+  const status = run.status;
+  const tone = status === 'completed' ? 'finished' : ['failed','orphaned'].includes(status) ? 'failed'
+    : ['needs_review','budget_exhausted','waiting_approval','waiting_question'].includes(status) ? 'warning'
+    : active || status === 'running' ? 'running' : 'stopped';
+  const li = el(document, 'li', 'run-item is-' + tone + (active ? ' is-active' : ''));
+  li.dataset.runId = run.id;
+  const details = el(document, 'details', 'run-details');
+  details.open = open;
+  const summary = el(document, 'summary', 'run-head');
+  const icon = el(document, 'span', 'run-mark', {finished:'✓',failed:'×',warning:'!',running:'●',stopped:'■'}[tone]);
+  icon.setAttribute('aria-hidden','true');
+  const label = run.reason === 'unknown_effects' ? '工具结果待确认' : labelFor(RUN_STATUS_LABELS,status,'状态未知');
+  const start = formatLocalTime(run.created_at);
+  const duration = formatWorkDuration(zonedMillis(run.finished_at) - zonedMillis(run.created_at));
+  const meta = [duration, Number(run.steps ?? 0) + ' 步', Number(run.requests ?? 0) + ' 次请求'].filter(Boolean);
+  summary.append(icon, el(document,'strong','run-title',label),
+    el(document,'span','run-time',start?.slice(5,16) ?? '—'),
+    el(document,'span','run-meta',meta.join(' · ')));
+  details.append(summary,
+    el(document,'p','run-range',formatTimeRange(run.created_at,run.finished_at) ?? '—'),
+    el(document,'p','run-id','运行 ID：' + String(run.id ?? '—')));
+  if (run.reason || !Object.hasOwn(RUN_STATUS_LABELS,status)) {
+    details.append(el(document,'p','run-reason','诊断码：' + clipped(String(run.reason || status || '—'),160)));
   }
+  li.append(details);
   return li;
 }
 // Correlate by run, then explain only structured, safe fields; never display a provider body.
@@ -535,6 +528,7 @@ export function explainRunFailure(run, events) {
     else if (failure.code==='context_window_exceeded') message='模型服务商判定主请求超出上下文窗口。请缩短输入或换用更大的上下文窗口。';
     else if (status===413) message='模型服务商拒绝了主请求的大小。请缩短输入后重试。';
     else if (status===400||status===422) message='模型服务商不接受本次请求。请核对模型协议、输入和模型能力。';
+    else if (failure.code==='plugin_session_expired') message='服务商的远程会话已过期，本地历史已保留。请新建会话或切换模型继续。';
     else if (failure.code==='responses_empty_output') message='Responses 请求已结束，未收到正文或工具调用。请核对输出用量和思考挡位，或切换模型后恢复。';
     else if (failure.code==='continuation_missing_visible_output') message='模型续接缺少完整的正文或工具调用。已保留原会话，请检查网关转发的输出项是否完整。';
     else if (failure.code==='duplicate_input_item_id') message='Responses 会话历史中仍有重复的输出项 ID，本次请求未发送。请保留原会话，可先在新会话中继续。不要重复执行已完成的工具。';
@@ -2581,7 +2575,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if(activityLabel.textContent!==activity.label)activityLabel.textContent=activity.label;
     if(activityNode.dataset.state!==activity.state){
       activityNode.dataset.state=activity.state;
-      activityNode.className='badge status-chip'+(activity.warning?' is-warn':'');
+      activityNode.className=activity.warning?'is-warn':'';
     }
     activityNode.title=activity.label+' · '+activity.title;
     renderConversation(beforeTail);
@@ -2593,22 +2587,25 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       const runsCount=$('runs-count');
       if(runsCount){
         const displayTotal=Math.max(Number(totalRuns??0),runItems.length);
-        runsCount.textContent=String(displayTotal);
-        runsCount.hidden=displayTotal<=0;
+        runsCount.hidden=displayTotal<=runItems.length||(!runsExpanded&&runItems.length>RUNS_INITIAL_LIMIT);
+        runsCount.textContent=runsCount.hidden?'':`最近 ${runItems.length} 条 · 共 ${displayTotal} 条`;
       }
       const ordered=[...runItems].reverse();
       if(ordered.length<=RUNS_INITIAL_LIMIT)runsExpanded=false;
       const visible=runsExpanded?ordered:ordered.slice(0,RUNS_INITIAL_LIMIT);
-      $('runs-list').replaceChildren(...visible.map(x=>runNode(document,x,x.id===currentRunId)));
+      const list=$('runs-list');
+      const openIds=new Set(activitySignature
+        ? Array.from(list.children).filter(row=>row.children[0]?.open).map(row=>row.dataset.runId)
+        : []);
+      list.replaceChildren(...visible.map(x=>runNode(document,x,x.id===currentRunId,openIds.has(x.id))));
       const toggle=$('runs-toggle-btn');
       if(toggle){
-        const hiddenCount=ordered.length-visible.length;
         const canFold=ordered.length>RUNS_INITIAL_LIMIT;
         toggle.hidden=!canFold;
         toggle.setAttribute('aria-expanded',String(runsExpanded));
         toggle.textContent=runsExpanded
           ? '收起'
-          : `展开其余 ${hiddenCount} 条（共 ${ordered.length} 条）`;
+          : `查看${totalRuns>ordered.length?'最近':'全部'} ${ordered.length} 条`;
         toggle.onclick=()=>{
           if(!lastRunsState)return;
           const scroller=activityScroller(), prevScroll=scroller?.scrollTop??0;
@@ -2623,11 +2620,12 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if(nextActivity!==activitySignature){
       const body=activityScroller(), lastScroll=body?.scrollTop??0;
       lastRunsState={activeRun,inputs,runs,pendingCount,runCount};
-      $('queue-list').replaceChildren(...inputs.map(x=>inputNode(document,x)));$('queue-empty').hidden=inputs.length>0;
-      $('queue-count').textContent='待处理 '+pendingCount+' · 运行 '+runCount;
-      $('queue-count').title=[pendingCount>inputs.length?`显示 ${inputs.length} 条待处理输入`:'',runCount>runs.length?`显示最近 ${runs.length} 次运行`:''].filter(Boolean).join('；');
+      $('input-queue').hidden=!inputs.length&&!pendingCount;
+      $('queue-list').replaceChildren(...inputs.map(x=>inputNode(document,x)));
+      $('queue-count').textContent='待处理 '+pendingCount;
+      $('queue-count').title=pendingCount>inputs.length?`显示 ${inputs.length} 条待处理输入`:'';
       $('run-active').textContent=activeRun??'—';
-      const activeLine=$('run-active-line');if(activeLine)activeLine.hidden=!activeRun;
+      const activeLine=$('run-active-line');if(activeLine)activeLine.hidden=!activeRun||runs.some(x=>x.id===activeRun);
       renderRunsSection(runs,activeRun,runCount);
       if(body&&lastScroll)body.scrollTop=lastScroll;
       activitySignature=nextActivity;
@@ -2696,7 +2694,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     $('delete-btn').disabled=!state.capabilities.has('session.delete')||!e.manage||e.life==='deleted'||blocked;
     $('restore-btn').disabled=!state.capabilities.has('session.restore')||!e.manage||e.active||blocked;
     $('export-btn').disabled=$('export-btn').disabled||!session||state.busy.has('export');
-    $('model-probe-btn').disabled=!state.capabilities.has('provider.test')||!binding||state.busy.has('probe');
+    $('model-probe-btn').disabled=!state.capabilities.has('provider.test')||!binding
+      ||bindingProvider?.provider_version===2||state.busy.has('probe');
     sessions(header);
   }
   return {render,renderPreviewFrame,syncRunActions,sessions,search,catalog,models,clearTranscript,focusTitle:()=>titles?.focus()};

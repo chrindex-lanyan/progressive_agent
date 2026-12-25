@@ -12,3 +12,7 @@ pub mod registry;
 pub(crate) mod responses;
 pub(crate) mod search;
 pub mod sse;
+
+#[cfg(test)]
+#[path = "../../tests/unit/providers/subscription_fixture.rs"]
+pub(crate) mod subscription_fixture;

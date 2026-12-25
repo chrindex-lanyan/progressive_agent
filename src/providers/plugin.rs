@@ -189,20 +189,23 @@ async fn next_frame<R: tokio::io::AsyncRead + Unpin>(
 }
 
 fn plugin_error(error: &Value) -> ProviderError {
+    use pa_plugin_protocol::inference_error::InferenceCode;
+
     if let Some(status) = error["data"]["http_status"]
         .as_u64()
         .filter(|v| (100..=599).contains(v))
     {
-        let mut failure = http_error(status as u16);
+        let status = status as u16;
+        let mut failure = http_error(status);
         if failure.is_retryable()
             && let Some(ms) = error["data"]["retry_after_ms"].as_u64()
         {
             failure = failure.with_retry_after(Duration::from_millis(ms));
         }
-        return super::chat::refine_inference_error(
-            failure,
-            error["data"]["inference_code"].as_str(),
-        );
+        let code = error["data"]["inference_code"]
+            .as_str()
+            .and_then(|id| InferenceCode::for_status(status, id));
+        return super::chat::refine_inference_error(failure, code);
     }
     match error["data"]["code"].as_str() {
         Some("unsupported_proxy_scheme") => fail("unsupported", "preset_proxy_scheme"),

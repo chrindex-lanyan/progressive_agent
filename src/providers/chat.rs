@@ -10,6 +10,11 @@ use std::fmt;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+pub(super) use pa_plugin_protocol::inference_error::provider_error_code;
+use pa_plugin_protocol::inference_error::{
+    InferenceCode, InferenceErrorBody, MAX_RETRY_AFTER, StreamError, error_body_timeout,
+    retry_after, stream_error,
+};
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -423,10 +428,6 @@ pub(crate) enum RetryPolicy {
     Once,
 }
 
-/// Cap server-supplied `Retry-After` hints so a broken upstream cannot stall a
-/// turn indefinitely.
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
-
 /// Deliberately has no derived Debug: neither credentials nor audit data may leak.
 /// Display/Debug contain ONLY static codes and an optional numeric HTTP status.
 pub struct ProviderError {
@@ -574,79 +575,17 @@ pub(super) fn tool_call_protocol_error(code: &'static str) -> ProviderError {
     fail("protocol", code).retry_once()
 }
 
-/// Only structured identifiers can affect retry; free-form messages never do.
-pub(super) fn provider_error_code(error: &Value) -> Option<&str> {
-    error
-        .get("code")
-        .and_then(Value::as_str)
-        .or_else(|| error.get("type").and_then(Value::as_str))
-}
-
-fn is_quota_exhaustion(code: &str) -> bool {
-    matches!(code, "insufficient_quota" | "quota_exceeded")
-}
-
-fn is_context_window_exceeded(code: &str) -> bool {
-    matches!(
-        code,
-        "context_length_exceeded" | "model_context_window_exceeded"
-    )
-}
-
 pub(super) fn classify_provider_error(code: Option<&str>, fallback: &'static str) -> ProviderError {
-    match code {
-        Some(code) if is_context_window_exceeded(code) => {
-            fail("context", "context_window_exceeded").without_retry()
-        }
-        Some(code) if is_quota_exhaustion(code) => {
-            fail("rate_limit", "provider_rate_limit").without_retry()
-        }
-        Some(
-            "rate_limit_exceeded"
-            | "rate_limit_error"
-            | "rate_limit"
-            | "rate_limited"
-            | "upstream_rate_limit"
-            | "too_many_requests"
-            | "throttled"
-            | "throttling"
-            | "concurrency_limit_exceeded"
-            | "too_many_concurrent_requests"
-            | "requests_limit_exceeded"
-            | "429",
-        ) => fail("rate_limit", "provider_rate_limit"),
-        Some(
-            "server_error"
-            | "internal_error"
-            | "internal_server_error"
-            | "service_unavailable"
-            | "service_unavailable_error"
-            | "overloaded"
-            | "overloaded_error"
-            | "server_overloaded"
-            | "model_overloaded"
-            | "engine_overloaded"
-            | "server_busy"
-            | "api_error"
-            | "model_error"
-            | "timeout"
-            | "timeout_error"
-            | "gateway_timeout"
-            | "upstream_error"
-            | "upstream_server_error"
-            | "upstream_timeout"
-            | "bad_gateway"
-            | "gateway_error"
-            | "connection_error"
-            | "capacity_exceeded"
-            | "insufficient_capacity"
-            | "temporarily_unavailable"
-            | "500"
-            | "502"
-            | "503"
-            | "504",
-        ) => fail("server", "provider_server_error"),
-        _ => fail("protocol", fallback),
+    classify_stream_error(StreamError::from_code(code), fallback)
+}
+
+pub(super) fn classify_stream_error(kind: StreamError, fallback: &'static str) -> ProviderError {
+    match kind {
+        StreamError::Context => fail("context", "context_window_exceeded").without_retry(),
+        StreamError::Quota => fail("rate_limit", "provider_rate_limit").without_retry(),
+        StreamError::RateLimit => fail("rate_limit", "provider_rate_limit"),
+        StreamError::Server => fail("server", "provider_server_error"),
+        StreamError::Unknown => fail("protocol", fallback),
     }
 }
 
@@ -702,23 +641,7 @@ pub(super) fn http_error(status: u16) -> ProviderError {
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let raw = headers
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if let Ok(seconds) = raw.parse::<u64>() {
-        return Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER));
-    }
-    if let Ok(target) = chrono::DateTime::parse_from_rfc2822(raw) {
-        let delta = target.signed_duration_since(chrono::Utc::now());
-        let millis = delta.num_milliseconds().max(0) as u64;
-        return Some(Duration::from_millis(millis).min(MAX_RETRY_AFTER));
-    }
-    None
+    retry_after(headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?)
 }
 
 /// Only complete, small 429/400/413 JSON bodies with structured error codes can
@@ -732,29 +655,18 @@ pub(super) async fn inference_http_error(
     deadline: Instant,
     idle: Duration,
 ) -> ProviderError {
-    const MAX_ERROR_BYTES: usize = 4096;
-    let status = response.status();
-    let mut fallback = http_error(status.as_u16());
+    let status = response.status().as_u16();
+    let mut fallback = http_error(status);
     if fallback.is_retryable()
         && let Some(delay) = parse_retry_after(response.headers())
     {
         fallback = fallback.with_retry_after(delay);
     }
-    let probe_body = matches!(
-        status,
-        reqwest::StatusCode::TOO_MANY_REQUESTS
-            | reqwest::StatusCode::BAD_REQUEST
-            | reqwest::StatusCode::PAYLOAD_TOO_LARGE
-    );
-    if !probe_body
-        || response
-            .content_length()
-            .is_some_and(|n| n > MAX_ERROR_BYTES as u64)
-    {
+    let Some(mut body) = InferenceErrorBody::new(status, response.content_length()) else {
         return fallback;
-    }
+    };
 
-    let mut bytes = Vec::with_capacity(MAX_ERROR_BYTES);
+    let deadline = deadline.min(Instant::now() + error_body_timeout(idle));
     loop {
         let chunk = tokio::select! {
             biased;
@@ -762,35 +674,30 @@ pub(super) async fn inference_http_error(
             // The status already arrived within the attempt. A timed-out probe
             // cannot override it, and must not extend that attempt's deadline.
             _ = tokio::time::sleep_until(deadline) => return fallback,
-            result = tokio::time::timeout(idle, response.chunk()) => result,
+            result = response.chunk() => result,
         };
         match chunk {
-            Ok(Ok(Some(chunk))) if chunk.len() <= MAX_ERROR_BYTES - bytes.len() => {
-                bytes.extend_from_slice(&chunk);
-            }
-            Ok(Ok(None)) => break,
+            Ok(Some(chunk)) if body.push(&chunk) => {}
+            Ok(None) => break,
             _ => return fallback,
         }
     }
-    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-        return fallback;
-    };
-    let code = provider_error_code(value.get("error").unwrap_or(&value));
-    refine_inference_error(fallback, code)
+    refine_inference_error(fallback, body.finish())
 }
 
-pub(super) fn refine_inference_error(fallback: ProviderError, code: Option<&str>) -> ProviderError {
-    if fallback.status == Some(429) && code.is_some_and(is_quota_exhaustion) {
-        return fallback.without_retry();
-    }
-    if matches!(fallback.status, Some(400 | 413)) && code.is_some_and(is_context_window_exceeded) {
-        return ProviderError {
+pub(super) fn refine_inference_error(
+    fallback: ProviderError,
+    code: Option<InferenceCode>,
+) -> ProviderError {
+    match code {
+        Some(InferenceCode::InsufficientQuota) => fallback.without_retry(),
+        Some(InferenceCode::ContextLengthExceeded) => ProviderError {
             status: fallback.status,
             retry: RetryPolicy::Never,
             ..fail("context", "context_window_exceeded")
-        };
+        },
+        None => fallback,
     }
-    fallback
 }
 
 pub(super) fn transport_error(error: reqwest::Error) -> ProviderError {
@@ -1741,7 +1648,14 @@ impl ChatClient {
             },
         )
         .await;
-        result.map_err(|error| collector.attach(error))?;
+        // HTTP failures precede the stream and carry no audit partial.
+        result.map_err(|error| {
+            if error.http_status().is_some() {
+                error
+            } else {
+                collector.attach(error)
+            }
+        })?;
         let tail = decoder
             .finish()
             .map_err(|error| collector.attach(sse_error(error)))?;
@@ -2447,11 +2361,7 @@ pub(super) fn sse_error(error: SseError) -> ProviderError {
 }
 
 fn chat_error_event(root: &Value) -> ProviderError {
-    let code = root
-        .get("error")
-        .and_then(provider_error_code)
-        .or_else(|| provider_error_code(root));
-    classify_provider_error(code, "provider_error_event")
+    classify_stream_error(stream_error(root), "provider_error_event")
 }
 
 fn consume_events(

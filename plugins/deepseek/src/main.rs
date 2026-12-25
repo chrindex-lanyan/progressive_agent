@@ -13,6 +13,9 @@ use std::time::Duration;
 
 use base64::Engine;
 use futures_util::StreamExt;
+use pa_plugin_protocol::inference_error::{
+    InferenceCode, InferenceErrorBody, error_body_timeout, retry_after,
+};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -39,7 +42,7 @@ struct PluginError {
     code: &'static str,
     http_status: Option<u16>,
     retry_after_ms: Option<u64>,
-    inference_code: Option<&'static str>,
+    inference_code: Option<InferenceCode>,
 }
 
 impl PluginError {
@@ -416,55 +419,25 @@ async fn inference_error(
     mut response: reqwest::Response,
     deadline: tokio::time::Instant,
 ) -> PluginError {
-    const MAX_BYTES: usize = 4096;
     let status = response.status().as_u16();
     let mut error = PluginError::http_status(status);
-    if let Some(raw) = response
+    error.retry_after_ms = response
         .headers()
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-    {
-        let delay = raw
-            .parse::<u64>()
-            .ok()
-            .map(Duration::from_secs)
-            .or_else(|| {
-                httpdate::parse_http_date(raw).ok().map(|date| {
-                    date.duration_since(std::time::SystemTime::now())
-                        .unwrap_or_default()
-                })
-            });
-        error.retry_after_ms = delay.map(|d| d.as_millis().min(60_000) as u64);
-    }
-    if !matches!(status, 400 | 413 | 429)
-        || response
-            .content_length()
-            .is_some_and(|len| len > MAX_BYTES as u64)
-    {
+        .and_then(retry_after)
+        .map(|delay| delay.as_millis() as u64);
+    let Some(mut body) = InferenceErrorBody::new(status, response.content_length()) else {
         return error;
-    }
-    let mut bytes = Vec::new();
+    };
     loop {
         match tokio::time::timeout_at(deadline, response.chunk()).await {
-            Ok(Ok(Some(chunk))) if chunk.len() <= MAX_BYTES - bytes.len() => {
-                bytes.extend_from_slice(&chunk)
-            }
+            Ok(Ok(Some(chunk))) if body.push(&chunk) => {}
             Ok(Ok(None)) => break,
             _ => return error,
         }
     }
-    if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
-        let detail = body.get("error").unwrap_or(&body);
-        let code = detail["code"].as_str().or_else(|| detail["type"].as_str());
-        error.inference_code = match (status, code) {
-            (429, Some("quota_exceeded" | "insufficient_quota")) => Some("insufficient_quota"),
-            (400 | 413, Some("context_length_exceeded" | "model_context_window_exceeded")) => {
-                Some("context_length_exceeded")
-            }
-            _ => None,
-        };
-    }
+    error.inference_code = body.finish();
     error
 }
 
@@ -484,8 +457,7 @@ async fn complete<W: AsyncWrite + Unpin>(
     let encoded = serde_json::to_vec(body).map_err(|_| PluginError::code("invalid_request"))?;
     // Optional error classification must not consume the Core's first-frame
     // timeout: a slow error body must not turn a known 400 into a retry.
-    let deadline =
-        tokio::time::Instant::now() + (transport.idle_timeout / 2).min(Duration::from_secs(1));
+    let deadline = tokio::time::Instant::now() + error_body_timeout(transport.idle_timeout);
     let response = send_post(&transport, encoded).await?;
     if response.status() != reqwest::StatusCode::OK {
         return Err(inference_error(response, deadline).await);

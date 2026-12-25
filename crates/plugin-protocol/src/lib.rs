@@ -1,5 +1,6 @@
-//! JSON-RPC envelopes shared by the core and trusted ingress plugins.
+//! JSON-RPC envelopes shared by the core and trusted plugins.
 //! Authentication secrets are deliberately absent from core message types.
+pub mod inference_error;
 #[cfg(feature = "loopback")]
 pub mod loopback;
 pub mod workspace;

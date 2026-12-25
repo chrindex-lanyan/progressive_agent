@@ -2557,6 +2557,9 @@ impl Core {
                 }
                 if self.plugin_supervisor.get().is_some() {
                     capabilities.extend(crate::plugin_registry::SUPERVISOR_CAPABILITIES);
+                    if operator {
+                        capabilities.push("plugin.check");
+                    }
                 }
                 if self.mcp_manager.get().is_some() {
                     capabilities.extend(crate::mcp::MCP_CAPABILITIES);
@@ -2688,6 +2691,9 @@ impl Core {
             "plugin.config.set" => {
                 self.dispatch_plugin_registry("plugin.config.set", params)
                     .await
+            }
+            "plugin.check" if operator => {
+                self.dispatch_plugin_registry("plugin.check", params).await
             }
             "plugin.start" => self.dispatch_plugin_registry("plugin.start", params).await,
             "plugin.stop" => self.dispatch_plugin_registry("plugin.stop", params).await,

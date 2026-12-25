@@ -244,11 +244,19 @@ fn use_host_tool_paths(command: &mut Command, env: impl Fn(&str) -> Option<std::
 
 impl CoreProcess {
     pub fn spawn(spec: CoreSpec<'_>) -> Result<Self> {
+        Self::spawn_with_browser(spec, None)
+    }
+
+    pub fn spawn_with_browser(spec: CoreSpec<'_>, browser: Option<&str>) -> Result<Self> {
         ensure_private_dir(&spec.data_dir)?;
         let stdout = core_log(&spec.data_dir, "core.stdout.log")?;
         let stderr = core_log(&spec.data_dir, "core.stderr.log")?;
         let ingress = build_ingress_json(spec.port, spec.idle_timeout_seconds);
         let mut command = Command::new(&spec.executable);
+        command.env_remove("PA_DESKTOP_BROWSER_TOKEN");
+        if let Some(token) = browser {
+            command.env("PA_DESKTOP_BROWSER_TOKEN", token);
+        }
         #[cfg(target_os = "linux")]
         use_host_tool_paths(&mut command, |name| std::env::var_os(name));
         command

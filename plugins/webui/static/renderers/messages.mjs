@@ -483,6 +483,30 @@ export function toolTitle(call,args=callArguments(call)) {
   const subject=key==='file_glob'?titlePart(args?.pattern):key.startsWith('file_')?titlePart(args?.path):'';
   return subject?label+'：'+subject:label;
 }
+export const TURN_LIVE_TAIL=3;
+function isPendingToolEntry(entry){
+  return !!entry?.row?.call&&!entry?.row?.result;
+}
+export function selectLiveTailRange(entries,limit=TURN_LIVE_TAIL){
+  const total=Array.isArray(entries)?entries.length:0;
+  if(limit<=0||total===0)return {start:total,end:total};
+  if(total<=limit)return {start:0,end:total};
+  // Track the active execution frontier: the latest non-pending entry (model
+  // response, notice, or completed tool result) plus at most one immediately
+  // following pending tool call so multi-tool batches show executing/completed
+  // steps rather than unstarted calls at the end of the batch.
+  let lastActive=-1;
+  for(let i=total-1;i>=0;i--){
+    if(!isPendingToolEntry(entries[i])){lastActive=i;break;}
+  }
+  let end;
+  if(lastActive<0)end=Math.min(total,limit);
+  else if(lastActive<total-1&&isPendingToolEntry(entries[lastActive+1]))end=Math.max(limit,lastActive+2);
+  else end=total;
+  end=Math.min(total,end);
+  return {start:Math.max(0,end-limit),end};
+}
+
 // Keep each result with its matching invocation. IDs only correlate within
 // the transcript and a result never supplies the heading for another call.
 export function transcriptRows(records) {
@@ -617,13 +641,12 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
   const summaryMeta=result
     ?durationBadge(doc,result.duration_ms,'执行耗时（tool.started 至 tool.result）')
     :el(doc,'span','card-duration is-pending','等待结果');
-  patchChildren(header,summaryMeta?[label,summaryMeta]:[label]);
   node.dataset.eventId=result?.event_id??source?.event_id;
   const expand=options?.expandTranscript;
   const callParams=expand&&call?.arguments_truncated===true&&source
     ?{event_id:source.event_id,section:'tool_arguments',tool_call_index:index}:null;
   const resultParams=expand&&result?.body_truncated===true?{event_id:result.event_id,section:'body'}:null;
-  let resultValue,unknown=null;
+  let resultValue,unknown=null,outcomeLabel=null;
   if(result){
     const raw=result.display_content??result.message?.content;
     const parsed=jsonOrText(raw);
@@ -636,8 +659,16 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
       const reason=code==='timeout'?'执行超时':code==='outcome_unknown'?'未取得最终结果'
         :typeof code==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(code)?code:'';
       unknown='结果未确认'+(reason?' · '+reason:'');
+      outcomeLabel=code==='timeout'?'超时 · 结果未确认'
+        :code==='cancelled'?'取消 · 结果未确认'
+        :['plugin_disconnected','remote_disconnected','remote_effect_unknown'].includes(code)?'断连 · 结果未确认'
+        :'结果未确认';
     }
   }
+  const heading=[label];
+  if(outcomeLabel)heading.push(el(doc,'span','badge is-warn tool-outcome',outcomeLabel));
+  if(summaryMeta)heading.push(summaryMeta);
+  patchChildren(header,heading);
   // One disclosure per card. A present result is the stable identity anchor:
   // a late invocation or late outcome metadata updates the same card instead
   // of replacing its result viewport, open state, scroll offset or focus.

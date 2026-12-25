@@ -5,6 +5,10 @@
 //! crash restarts, download save dialogs and copyable error UX. The UI remains
 //! the existing WebUI; the shell exposes no Tauri IPC to the page.
 
+#[cfg(windows)]
+mod browser_host;
+#[cfg(windows)]
+mod browser_view;
 mod dialog;
 
 use std::ffi::OsString;
@@ -398,6 +402,8 @@ pub fn run(launch: LaunchOptions) {
                     })
                     .on_page_load(move |window, payload| {
                         if payload.event() != PageLoadEvent::Finished {
+                            #[cfg(windows)]
+                            browser_host::hide_all();
                             return;
                         }
                         let url = payload.url();
@@ -542,6 +548,8 @@ pub fn run(launch: LaunchOptions) {
                 _ => true,
             });
             let main_window = builder.build()?;
+            #[cfg(windows)]
+            browser_host::start(&main_window);
             #[cfg(target_os = "linux")]
             attach_linux_download_handler(&main_window, dl_state, dl_handle);
             #[cfg(windows)]
@@ -709,7 +717,7 @@ const WINDOWS_ACTIVATE_TITLEBAR_SCRIPT: &str = "window.__PA_DESKTOP_WINDOW__ = t
 
 /// Minimal fixed-action window controls bridge for the frameless Windows WebView2 shell.
 ///
-/// Registers a multicast WebView2 `WebMessageReceived` handler that only recognizes
+/// Registers a multicast WebView2 `WebMessageReceived` handler for browser layout and
 /// four exact `paDesktopWindow:*` commands and injects `window.__PA_DESKTOP_WINDOW__ = true`
 /// at document creation once registered (plus activates any already-loaded splash document).
 /// No Tauri IPC is exposed to the page.
@@ -720,7 +728,11 @@ fn attach_windows_window_controls(window: &tauri::WebviewWindow, state: Arc<Shel
     };
     use windows_core::{HSTRING, PWSTR};
 
-    const SCRIPT: &str = "window.__PA_DESKTOP_WINDOW__ = true;";
+    let script_source = if browser_host::token().is_some() {
+        "window.__PA_DESKTOP_WINDOW__ = true; window.__PA_DESKTOP_BROWSER__ = true;"
+    } else {
+        "window.__PA_DESKTOP_WINDOW__ = true;"
+    };
     let control_window = window.clone();
     let fallback_window = window.clone();
     if let Err(error) = window.with_webview(move |platform| {
@@ -757,6 +769,10 @@ fn attach_windows_window_controls(window: &tauri::WebviewWindow, state: Arc<Shel
                 // pointer when the web message is a string; `take_pwstr` converts and frees it.
                 if unsafe { args.TryGetWebMessageAsString(&mut raw) }.is_ok() && !raw.is_null() {
                     let text = webview2_com::take_pwstr(raw);
+                    if let Some(layout) = text.strip_prefix("paBrowser:") {
+                        browser_host::layout(layout);
+                        return Ok(());
+                    }
                     match text.as_str() {
                         "paDesktopWindow:minimize" => {
                             let _ = action_window.minimize();
@@ -789,7 +805,7 @@ fn attach_windows_window_controls(window: &tauri::WebviewWindow, state: Arc<Shel
             let _ = control_window.set_decorations(true);
             return;
         }
-        let script = HSTRING::from(SCRIPT);
+        let script = HSTRING::from(script_source);
         let script_window = control_window.clone();
         let script_state = state.clone();
         let completed = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
@@ -1669,7 +1685,11 @@ fn start_once(
             "starting Core on 127.0.0.1:{port} (ingress access, idle timeout {DEFAULT_IDLE_TIMEOUT_SECONDS}s)"
         ),
     );
-    let process = CoreProcess::spawn(spec)
+    #[cfg(windows)]
+    let browser = browser_host::token();
+    #[cfg(not(windows))]
+    let browser = None;
+    let process = CoreProcess::spawn_with_browser(spec, browser)
         .map_err(|error| StartupError::Retry(format!("cannot start Core: {error}")))?;
     state.set_process(process);
     if state.shutting_down() {

@@ -2,6 +2,9 @@
 //! while waiting for command replies. In particular Fetch and screencast
 //! acknowledgements must not wait for the next RPC.
 mod actions;
+mod connection;
+#[cfg(windows)]
+pub(super) static DESKTOP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 use std::{
     collections::VecDeque,
@@ -53,12 +56,18 @@ impl Page {
             Some(route) => Some(crate::forward::Forward::open(route, &origin).await?),
             None => None,
         };
-        let mut tab = timeout(
+        // No destination request has been sent during CDP setup. Keep
+        // initialization failures distinct from an interrupted navigation.
+        let mut tab = match timeout(
             Duration::from_secs(12),
             Tab::launch(dir, headless, origin.clone(), forward),
         )
         .await
-        .map_err(|_| TIMEOUT)??;
+        {
+            Ok(Ok(tab)) => tab,
+            Ok(Err("browser_unavailable")) => return Err("browser_unavailable"),
+            _ => return Err("browser_launch_failed"),
+        };
         let (sender, mut jobs) = mpsc::channel::<Job>(1);
         let task = tokio::spawn(async move {
             loop {
@@ -79,13 +88,10 @@ impl Page {
                     }
                 }
             }
-            let _ = tab.send("Browser.close", json!({})).await;
-            if timeout(Duration::from_secs(2), tab.instance.child.wait())
-                .await
-                .is_err()
-            {
-                let _ = tab.instance.child.kill().await;
+            if tab.socket.native_id().is_none() {
+                let _ = tab.send("Browser.close", json!({})).await;
             }
+            tab.socket.close().await;
         });
         Ok(Self {
             origin,
@@ -116,8 +122,7 @@ impl Page {
 }
 
 struct Tab {
-    socket: launch::Socket,
-    instance: launch::Instance,
+    socket: connection::Connection,
     dir: PathBuf,
     origin: Origin,
     target: String,
@@ -129,9 +134,26 @@ struct Tab {
     takeover: bool,
     console: VecDeque<Value>,
     network: VecDeque<Value>,
-    frame: Option<String>,
+    frame: Option<Preview>,
+    // While a native menu is open, streamed frames omit the menu. Only
+    // accept composite snapshots until the next input or timed recheck.
+    popup_refresh: Option<Instant>,
     model_pointer: Option<Value>,
     last_preview: Option<Instant>,
+}
+
+struct Preview {
+    id: String,
+    jpeg: String,
+}
+
+impl Preview {
+    fn new(jpeg: String) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            jpeg,
+        }
+    }
 }
 
 impl Tab {
@@ -141,9 +163,8 @@ impl Tab {
         origin: Origin,
         forward: Option<crate::forward::Forward>,
     ) -> Result<Self> {
-        let (instance, socket) = launch::launch(dir, headless, forward).await?;
+        let socket = connection::Connection::open(dir, headless, forward).await?;
         let mut tab = Tab {
-            instance,
             socket,
             dir: dir.to_owned(),
             origin,
@@ -157,50 +178,55 @@ impl Tab {
             console: VecDeque::new(),
             network: VecDeque::new(),
             frame: None,
+            popup_refresh: None,
             model_pointer: None,
             last_preview: None,
         };
-        let pages = tab.call("Target.getTargets", json!({})).await?;
-        let id = pages["targetInfos"]
-            .as_array()
-            .and_then(|rows| {
-                rows.iter()
-                    .find(|row| row["type"] == "page" && row["url"] == "about:blank")
-            })
-            .and_then(|item| item["targetId"].as_str());
-        tab.target = match id {
-            Some(id) => id.to_owned(),
-            None => tab
-                .call("Target.createTarget", json!({"url":"about:blank"}))
-                .await?["targetId"]
+        if tab.socket.native_id().is_none() {
+            let pages = tab.call("Target.getTargets", json!({})).await?;
+            let id = pages["targetInfos"]
+                .as_array()
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row["type"] == "page" && row["url"] == "about:blank")
+                })
+                .and_then(|item| item["targetId"].as_str());
+            tab.target = match id {
+                Some(id) => id.to_owned(),
+                None => tab
+                    .call("Target.createTarget", json!({"url":"about:blank"}))
+                    .await?["targetId"]
+                    .as_str()
+                    .ok_or(COMMAND)?
+                    .to_owned(),
+            };
+            tab.session = tab
+                .call(
+                    "Target.attachToTarget",
+                    json!({"targetId":tab.target,"flatten":true}),
+                )
+                .await?["sessionId"]
                 .as_str()
                 .ok_or(COMMAND)?
-                .to_owned(),
-        };
-        tab.session = tab
-            .call(
-                "Target.attachToTarget",
-                json!({"targetId":tab.target,"flatten":true}),
-            )
-            .await?["sessionId"]
-            .as_str()
-            .ok_or(COMMAND)?
-            .to_owned();
-        tab.call("Target.setDiscoverTargets", json!({"discover":true}))
-            .await?;
-        tab.call("Browser.setDownloadBehavior", json!({"behavior":"deny"}))
-            .await?;
+                .to_owned();
+            tab.call("Target.setDiscoverTargets", json!({"discover":true}))
+                .await?;
+            tab.call("Browser.setDownloadBehavior", json!({"behavior":"deny"}))
+                .await?;
+        }
         tab.call("Page.enable", json!({})).await?;
         tab.call(
             "Page.setInterceptFileChooserDialog",
             json!({"enabled":true}),
         )
         .await?;
-        tab.call(
-            "Emulation.setDeviceMetricsOverride",
-            json!({"width":WIDTH,"height":HEIGHT,"deviceScaleFactor":1,"mobile":false}),
-        )
-        .await?;
+        if tab.socket.native_id().is_none() {
+            tab.call(
+                "Emulation.setDeviceMetricsOverride",
+                json!({"width":WIDTH,"height":HEIGHT,"deviceScaleFactor":1,"mobile":false}),
+            )
+            .await?;
+        }
         tab.call("Network.enable", json!({})).await?;
         tab.call("Network.setBypassServiceWorker", json!({"bypass":true}))
             .await?;
@@ -208,19 +234,25 @@ impl Tab {
             .await?;
         tab.call("Runtime.enable", json!({})).await?;
         tab.call("Accessibility.enable", json!({})).await?;
+        if tab.socket.native_id().is_some() {
+            // The native surface is above the WebUI canvas. Use Chromium's
+            // own highlight layer without touching the page or its DOM.
+            tab.send("DOM.enable", json!({})).await?;
+            tab.send("Overlay.enable", json!({})).await?;
+        }
         Ok(tab)
     }
 
     async fn send(&mut self, method: &str, params: Value) -> Result<u64> {
         self.next_id += 1;
         let mut frame = json!({"id":self.next_id,"method":method,"params":params});
-        if !method.starts_with("Browser.") && !method.starts_with("Target.") {
+        if !self.session.is_empty()
+            && !method.starts_with("Browser.")
+            && !method.starts_with("Target.")
+        {
             frame["sessionId"] = json!(self.session);
         }
-        self.socket
-            .send(Message::Text(frame.to_string().into()))
-            .await
-            .map_err(|_| CLOSED)?;
+        self.socket.send(frame).await?;
         Ok(self.next_id)
     }
 
@@ -245,11 +277,8 @@ impl Tab {
             .is_some_and(|u| u.origin() == self.origin)
     }
 
-    async fn message(
-        &mut self,
-        packet: Option<tokio_tungstenite::tungstenite::Result<Message>>,
-    ) -> Result<Option<Value>> {
-        let packet = packet.ok_or(CLOSED)?.map_err(|_| CLOSED)?;
+    async fn message(&mut self, packet: Result<Message>) -> Result<Option<Value>> {
+        let packet = packet?;
         let Message::Text(text) = packet else {
             if packet.is_close() {
                 return Err(CLOSED);
@@ -289,8 +318,12 @@ impl Tab {
             }
             "Page.frameNavigated" if p["frame"].get("parentId").is_none() => {
                 self.ready = self.allowed(&p["frame"]["url"]);
+                if self.socket.native_id().is_some() && self.model_pointer.is_some() {
+                    self.send("Overlay.hideHighlight", json!({})).await?;
+                }
                 self.model_pointer = None;
                 self.frame = None;
+                self.popup_refresh = None;
             }
             "Page.domContentEventFired" => self.loaded = true,
             "Page.javascriptDialogOpening" => {
@@ -312,10 +345,15 @@ impl Tab {
                     self.send("Page.stopScreencast", json!({})).await?;
                 } else if self.ready
                     && self.last_preview.is_some()
+                    && self.popup_refresh.is_none()
                     && let Value::String(data) = frame["params"]["data"].take()
                 {
                     // Never keep showing an older frame when a detailed image exceeds the RPC limit.
-                    self.frame = (data.len() <= PREVIEW_LIMIT).then_some(data);
+                    if data.len() > PREVIEW_LIMIT {
+                        self.frame = None;
+                    } else if self.frame.as_ref().is_none_or(|old| old.jpeg != data) {
+                        self.frame = Some(Preview::new(data));
+                    }
                 }
             }
             "Runtime.consoleAPICalled" if self.ready && !self.takeover => {

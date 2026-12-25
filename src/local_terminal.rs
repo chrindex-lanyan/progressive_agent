@@ -1066,6 +1066,9 @@ mod windows_pty {
     fn build_unicode_env_block() -> Vec<u16> {
         let mut merged: BTreeMap<Vec<u16>, (Vec<u16>, Vec<u16>)> = BTreeMap::new();
         for (k, v) in env::vars_os() {
+            if k.eq_ignore_ascii_case("PA_DESKTOP_BROWSER_TOKEN") {
+                continue;
+            }
             let kw: Vec<u16> = k.encode_wide().collect();
             let vw: Vec<u16> = v.encode_wide().collect();
             if kw.is_empty() || kw.contains(&(b'=' as u16)) || kw.contains(&0) || vw.contains(&0) {

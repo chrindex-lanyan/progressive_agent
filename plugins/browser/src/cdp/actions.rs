@@ -9,13 +9,13 @@ impl Tab {
         let origin = self.origin.ascii_serialization();
         match op {
             "navigate" => {
-                self.takeover = human;
+                self.set_control(human).await?;
                 self.navigate(args["url"].as_str().ok_or(INVALID)?).await?;
                 return Ok(json!({"ok":true,"origin":origin}));
             }
             "takeover" | "release" | "show" => {
                 if op == "show" {
-                    if !self.instance.headed {
+                    if !self.socket.headed() {
                         return Err("browser_desktop_unavailable");
                     }
                     let window = self
@@ -31,7 +31,7 @@ impl Tab {
                     .await?;
                     self.call("Page.bringToFront", json!({})).await?;
                 }
-                self.takeover = op != "release";
+                self.set_control(op != "release").await?;
                 self.model_pointer = None;
                 return Ok(json!({"ok":true}));
             }
@@ -39,14 +39,26 @@ impl Tab {
             // be able to release or close it without seeing its contents.
             "frame" => {
                 if self.ready {
-                    let image = self.preview().await;
+                    if args["native"] == true
+                        && let Some(view) = self.socket.native_id()
+                    {
+                        return Ok(
+                            json!({"active":true,"native_view":view,"takeover":self.takeover,"origin":origin}),
+                        );
+                    }
+                    let (width, height) = self.viewport().await?;
+                    let image = self.preview(&args).await;
                     // A Page.frameNavigated event can arrive while capturing.
                     if self.ready {
-                        return Ok(
-                            json!({"active":true,"takeover":self.takeover,"origin":origin,
-                            "desktop":self.instance.headed, "pointer":self.model_pointer,
-                            "image_base64":image?,"width":WIDTH,"height":HEIGHT}),
-                        );
+                        let (id, data, format) = image?;
+                        let mut response = json!({"active":true,"takeover":self.takeover,"origin":origin,
+                            "desktop":self.socket.headed(), "pointer":self.model_pointer,
+                            "frame_id":id,"width":width,"height":height});
+                        if let Some(data) = data {
+                            response["image_base64"] = data.into();
+                            response["image_format"] = format.into();
+                        }
+                        return Ok(response);
                     }
                 }
                 return Ok(
@@ -72,7 +84,7 @@ impl Tab {
             "screenshot" => return self.screenshot().await,
             "click" => {
                 let (x, y) = if human {
-                    point(&args)?
+                    point(&args, self.viewport().await?)?
                 } else {
                     let node = self.element(&args).await?;
                     self.node_position(node).await?
@@ -94,7 +106,7 @@ impl Tab {
                 }
             }
             "scroll" => {
-                let (x, y) = point(&args)?;
+                let (x, y) = point(&args, self.viewport().await?)?;
                 let delta_y = args["delta_y"].as_f64().ok_or(INVALID)?;
                 let delta_x = args["delta_x"].as_f64().unwrap_or(0.0);
                 self.call(
@@ -148,7 +160,56 @@ impl Tab {
             }
             _ => return Err(INVALID),
         }
+        // Defer the composite capture to the next image request. A native
+        // WebView or an inactive sidebar needs no additional CDP traffic.
+        if matches!(op, "click" | "key") || self.popup_refresh.is_some() {
+            self.popup_refresh = Some(Instant::now());
+        }
+        if !human && matches!(op, "click" | "type") && self.socket.native_id().is_some() {
+            self.highlight_pointer().await?;
+        }
         Ok(json!({"ok":true}))
+    }
+
+    // A regular WebUI can view a desktop page through the image fallback.
+    // CDP input uses CSS pixels, independent of the PNG or JPEG resolution.
+    async fn viewport(&mut self) -> Result<(f64, f64)> {
+        if self.socket.native_id().is_none() {
+            return Ok((WIDTH.into(), HEIGHT.into()));
+        }
+        let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
+        let viewport = &metrics["cssVisualViewport"];
+        Ok((
+            viewport["clientWidth"].as_f64().ok_or(COMMAND)?,
+            viewport["clientHeight"].as_f64().ok_or(COMMAND)?,
+        ))
+    }
+
+    async fn highlight_pointer(&mut self) -> Result<()> {
+        if let Some(point) = &self.model_pointer {
+            let x = point["x"].as_f64().unwrap_or_default().round() as i32;
+            let y = point["y"].as_f64().unwrap_or_default().round() as i32;
+            self.send(
+                "Overlay.highlightRect",
+                json!({"x":x.saturating_sub(8),"y":y.saturating_sub(8),
+                "width":16,"height":16,"color":{"r":0,"g":130,"b":240,"a":0.45},
+                "outlineColor":{"r":0,"g":90,"b":200,"a":0.95}}),
+            )
+            .await?;
+        } else {
+            self.send("Overlay.hideHighlight", json!({})).await?;
+        }
+        Ok(())
+    }
+
+    async fn set_control(&mut self, interactive: bool) -> Result<()> {
+        if self.socket.native_id().is_some() {
+            self.send("Overlay.hideHighlight", json!({})).await?;
+            self.call("PA.control", json!({"interactive":interactive}))
+                .await?;
+        }
+        self.takeover = interactive;
+        Ok(())
     }
 
     async fn navigate(&mut self, url: &str) -> Result<()> {
@@ -158,15 +219,16 @@ impl Tab {
         self.ready = false;
         self.model_pointer = None;
         self.frame = None;
+        self.popup_refresh = None;
         self.console.clear();
         self.network.clear();
-        if let Some(forward) = &self.instance.forward {
+        if let Some(forward) = self.socket.forward() {
             forward.begin_navigation();
         }
         let result = self.call("Page.navigate", json!({"url":url})).await?;
         // A redirect may already have reached another handler.
         if !self.redirected && result.get("errorText").is_some() {
-            if let Some(forward) = &self.instance.forward {
+            if let Some(forward) = self.socket.forward() {
                 if let Some(reason) = forward.failure_before_send() {
                     return Err(reason);
                 }
@@ -226,7 +288,35 @@ impl Tab {
         Ok((center(0)?, center(1)?))
     }
 
-    async fn preview(&mut self) -> Result<String> {
+    async fn select_open(&mut self) -> Result<bool> {
+        let doc = self.call("DOM.getDocument", json!({"depth":0})).await?;
+        let result = self
+            .call(
+                "DOM.querySelector",
+                json!({
+                    "nodeId":doc["root"]["nodeId"],"selector":"select:open"
+                }),
+            )
+            .await;
+        // getDocument implicitly enables DOM events. WebView2 already
+        // subscribes to them for the model pointer overlay.
+        if self.socket.native_id().is_none() {
+            self.send("DOM.disable", json!({})).await?;
+        }
+        Ok(result?["nodeId"].as_u64().is_some_and(|n| n != 0))
+    }
+
+    async fn capture_preview(&mut self) -> Result<String> {
+        let image = self
+            .capture(json!({"format":"jpeg","quality":PREVIEW_QUALITY}))
+            .await?;
+        if image.len() > PREVIEW_LIMIT {
+            return self.capture(json!({"format":"jpeg","quality":55})).await;
+        }
+        Ok(image)
+    }
+
+    async fn preview(&mut self, args: &Value) -> Result<(String, Option<String>, &'static str)> {
         if self.last_preview.replace(Instant::now()).is_none() {
             self.call(
                 "Page.startScreencast",
@@ -234,18 +324,53 @@ impl Tab {
             )
             .await?;
         }
-        match &self.frame {
-            Some(frame) => Ok(frame.clone()),
-            None => {
-                let image = self
-                    .capture(json!({"format":"jpeg","quality":PREVIEW_QUALITY}))
-                    .await?;
-                if image.len() <= PREVIEW_LIMIT {
-                    Ok(image)
-                } else {
-                    self.capture(json!({"format":"jpeg","quality":55})).await
+        let previous = args["if_frame_id"].as_str();
+        if self.popup_refresh.is_some_and(|due| Instant::now() >= due) {
+            let open = match self.select_open().await {
+                Ok(open) => open,
+                // Older engines may not support :open. Still capture the input once.
+                Err(COMMAND) if self.ready => false,
+                Err(error) => return Err(error),
+            };
+            let image = self.capture_preview().await?;
+            // A navigation while awaiting CDP clears the pending capture.
+            if self.popup_refresh.is_some() {
+                if self.frame.as_ref().is_none_or(|old| old.jpeg != image) {
+                    self.frame = Some(Preview::new(image));
                 }
+                self.popup_refresh = open.then(|| Instant::now() + Duration::from_millis(250));
             }
+        }
+        // A stationary viewport can be sharpened without encoding PNG during
+        // scroll. Keep JPEG if a new frame arrives or PNG exceeds the RPC limit.
+        let png = if args["lossless"] == true
+            && self
+                .frame
+                .as_ref()
+                .is_some_and(|f| Some(f.id.as_str()) == previous)
+        {
+            match self
+                .capture(json!({"format":"png","captureBeyondViewport":false}))
+                .await
+            {
+                Ok(data) if data.len() <= PREVIEW_LIMIT => Some(data),
+                Ok(_) => None,
+                Err(COMMAND) if self.ready => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        if self.frame.is_none() {
+            let image = self.capture_preview().await?;
+            // A screencast update may have arrived while capturing.
+            self.frame.get_or_insert_with(|| Preview::new(image));
+        }
+        let frame = self.frame.as_ref().ok_or(COMMAND)?;
+        if Some(frame.id.as_str()) == previous {
+            Ok((frame.id.clone(), png, "png"))
+        } else {
+            Ok((frame.id.clone(), Some(frame.jpeg.clone()), "jpeg"))
         }
     }
 
@@ -258,13 +383,27 @@ impl Tab {
     }
 
     async fn screenshot(&mut self) -> Result<Value> {
+        let highlighted = self.socket.native_id().is_some() && self.model_pointer.is_some();
+        if highlighted {
+            self.send("Overlay.hideHighlight", json!({})).await?;
+        }
         let data = self
             .capture(json!({"format":"png","captureBeyondViewport":false}))
-            .await?;
+            .await;
+        if highlighted {
+            self.highlight_pointer().await?;
+        }
+        let data = data?;
         let bytes = STANDARD.decode(data).map_err(|_| COMMAND)?;
         if bytes.len() > 4 * 1024 * 1024 {
             return Err("browser_screenshot_too_large");
         }
+        // PNG IHDR records the actual pixel size, including desktop DPI.
+        let dimension = |offset: usize| -> Result<u32> {
+            let word = bytes.get(offset..offset + 4).ok_or(COMMAND)?;
+            Ok(u32::from_be_bytes(word.try_into().map_err(|_| COMMAND)?))
+        };
+        let (width, height) = (dimension(16)?, dimension(20)?);
         let root = self.dir.join("artifacts");
         fs::create_dir_all(&root).await.map_err(|_| COMMAND)?;
         if !fs::symlink_metadata(&root).await.is_ok_and(|m| m.is_dir()) {
@@ -276,18 +415,18 @@ impl Tab {
             .map_err(|_| COMMAND)?;
         file.write_all(&bytes).await.map_err(|_| COMMAND)?;
         file.flush().await.map_err(|_| COMMAND)?;
-        Ok(json!({"pa_image_artifacts":[name],"width":WIDTH,"height":HEIGHT}))
+        Ok(json!({"pa_image_artifacts":[name],"width":width,"height":height}))
     }
 }
 
-fn point(args: &Value) -> Result<(f64, f64)> {
+fn point(args: &Value, (width, height): (f64, f64)) -> Result<(f64, f64)> {
     let x = args["x"]
         .as_f64()
-        .filter(|n| (0.0..f64::from(WIDTH)).contains(n))
+        .filter(|n| (0.0..width).contains(n))
         .ok_or(INVALID)?;
     let y = args["y"]
         .as_f64()
-        .filter(|n| (0.0..f64::from(HEIGHT)).contains(n))
+        .filter(|n| (0.0..height).contains(n))
         .ok_or(INVALID)?;
     Ok((x, y))
 }

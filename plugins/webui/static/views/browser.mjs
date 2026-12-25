@@ -11,21 +11,67 @@ export function previewUrl(value) {
   } catch { return null; }
 }
 
-async function decodeFrame(jpeg) {
+async function decodeFrame(data, format) {
   const image = new Image();
-  image.src = 'data:image/jpeg;base64,' + jpeg;
+  image.src = (format === 'png' ? 'data:image/png;base64,' : 'data:image/jpeg;base64,') + data;
   await image.decode();
   return image;
+}
+
+// The child WebView sits above the DOM. Never leave it covering a dialog,
+// another session or the surrounding toolbar when the slot is clipped.
+function desktopViewport(win, doc, slot) {
+  if (!win?.__PA_DESKTOP_BROWSER__ || !win.chrome?.webview) return null;
+  let view = null, last = null;
+  function post(rect) {
+    const message = 'paBrowser:' + JSON.stringify({view,rect});
+    if (message === last) return;
+    win.chrome.webview.postMessage(message);
+    last = message;
+  }
+  function layout() {
+    if (!view) return;
+    if (doc.hidden || doc.querySelector('dialog:modal')) return post(null);
+    const {left,top,width,height} = slot.getBoundingClientRect();
+    const right = left + width, bottom = top + height;
+    if (width < 8 || height < 8 || left < 0 || top < 0 || right > win.innerWidth || bottom > win.innerHeight) return post(null);
+    const visible = [[left+3,top+3],[right-3,top+3],[left+width/2,top+height/2],[left+3,bottom-3],[right-3,bottom-3]]
+      .every(([x,y]) => doc.elementFromPoint(x,y) === slot);
+    post(visible ? [left,top,width,height].map(n => Math.round(n * win.devicePixelRatio)) : null);
+  }
+  const resize = new win.ResizeObserver(layout);
+  const dialogs = new win.MutationObserver(layout);
+  function show(id) {
+    if (id !== view) {
+      if (view) post(null);
+      view = id;
+      slot.hidden = !view;
+      if (view) {
+        resize.observe(slot);
+        dialogs.observe(doc.documentElement,{subtree:true,attributes:true,attributeFilter:['open']});
+        win.addEventListener('scroll',layout,true);
+        win.addEventListener('resize',layout);
+      } else {
+        resize.disconnect();
+        dialogs.disconnect();
+        win.removeEventListener('scroll',layout,true);
+        win.removeEventListener('resize',layout);
+      }
+    }
+    layout();
+  }
+  return {show,get view() {return view;}};
 }
 
 // Frames stay in the active pane. Switching away stops polling and discards
 // pending input without implicitly handing control back to the model.
 export function createBrowserView(state, {rpc, document: doc = document, clock = globalThis,
-  decode = decodeFrame, onUnauthorized = () => {}}) {
+  window: win = doc.defaultView, decode = decodeFrame, onUnauthorized = () => {}}) {
   const tab = doc.getElementById('inspector-space-browser');
   const node = id => doc.getElementById('browser-' + id);
-  const canvas = node('frame'), text = node('text'), address = node('url');
+  const canvas = node('frame'), text = node('text'), address = node('url'), ime = node('ime');
   const surface = node('surface'), pointer = node('pointer'), zoom = node('zoom');
+  const desktop = desktopViewport(win,doc,node('native'));
   const commands = ['control', 'show', 'close', 'open', 'type', 'enter', 'refresh'].map(node);
   let pane = null;
   let capabilityRequest = 0;
@@ -64,6 +110,7 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
     const busy = !pane || pane.busy;
     for (const button of commands) button.disabled = busy;
     const interactive = pane?.takeover && !canvas.hidden;
+    ime.disabled = !interactive;
     text.disabled = node('type').disabled = node('enter').disabled = busy || !interactive;
     address.disabled = busy;
     node('actions').hidden = !pane?.active;
@@ -93,9 +140,13 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
     pointer.dataset.action = p.action;
   }
   function clearPreview(hint) {
-    if (pane) pane.lastImage = null;
+    desktop?.show(null);
+    if (pane) {
+      pane.lastImage = pane.frameId = pane.sharpened = pane.compositionOrigin = null;
+      pane.still = 0;
+    }
     surface.hidden = pointer.hidden = true;
-    text.value = '';
+    text.value = ime.value = '';
     canvas.hidden = true;
     canvas.width = 0;
     node('origin').textContent = '';
@@ -120,29 +171,45 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
   }
 
   async function poll(owner) {
-    if (!live(owner) || owner.busy || owner.polling) return;
+    if (!live(owner) || (owner.busy && !owner.pending) || owner.polling) return;
     owner.polling = true;
     const version = owner.version;
     let refresh = true;
     try {
-      const frame = await request(owner, 'frame');
+      const params = owner.frameId ? {if_frame_id:owner.frameId} : {};
+      if (desktop) params.native = true;
+      if (owner.frameId && owner.still === 4 && owner.sharpened !== owner.frameId) params.lossless = true;
+      const frame = await request(owner, 'frame', params);
       if (!live(owner) || owner.version !== version) return;
-      const hasImage = frame.active && !frame.blocked && frame.image_base64 && frame.width > 0 && frame.height > 0;
-      const image = hasImage && owner.lastImage !== frame.image_base64 ? await decode(frame.image_base64) : null;
+      const native = desktop && frame.active && !frame.blocked ? frame.native_view || null : null;
+      if (desktop && desktop.view !== native) clearPreview('');
+      const unchanged = owner.frameId && owner.frameId === frame.frame_id && owner.origin === frame.origin;
+      const hasImage = !native && frame.active && !frame.blocked && (unchanged || frame.image_base64) && frame.width > 0 && frame.height > 0;
+      const image = hasImage && frame.image_base64 && owner.lastImage !== frame.image_base64
+        ? await decode(frame.image_base64, frame.image_format) : null;
       if (!live(owner) || owner.version !== version) return;
       owner.active = frame.active === true;
       owner.desktop = frame.desktop === true;
       owner.takeover = owner.active && frame.takeover === true;
-      if (!owner.takeover || frame.origin !== owner.origin) text.value = '';
+      if (!owner.takeover || frame.origin !== owner.origin) {
+        owner.compositionOrigin = null;
+        text.value = ime.value = '';
+      }
       owner.origin = frame.origin;
       node('state').textContent = owner.takeover ? '已接管' : owner.active ? '实时预览' : '未打开';
-      if (hasImage) {
+      if (native) {
+        node('origin').textContent = frame.origin ?? '';
+      } else if (hasImage) {
         if (image) {
           if (canvas.width !== image.naturalWidth) canvas.width = image.naturalWidth;
           if (canvas.height !== image.naturalHeight) canvas.height = image.naturalHeight;
           canvas.getContext('2d').drawImage(image, 0, 0);
-          owner.lastImage = frame.image_base64;
+          // Older plugins always return JPEG and have no frame ID.
+          owner.lastImage = frame.frame_id ? null : frame.image_base64;
         }
+        if (params.lossless && unchanged) owner.sharpened = frame.frame_id;
+        owner.still = unchanged ? owner.still + 1 : 0;
+        owner.frameId = frame.frame_id;
         owner.width = frame.width;
         owner.height = frame.height;
         canvas.hidden = surface.hidden = false;
@@ -156,6 +223,7 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
         clearPreview(owner.active ? '正在获取画面…' : '未打开');
       }
       controls();
+      desktop?.show(native);
     } catch (error) {
       if (!live(owner) || owner.version !== version) return;
       refresh = false;
@@ -167,8 +235,12 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
       showError(error);
     } finally {
       owner.polling = false;
-      if (live(owner) && refresh && !owner.busy) {
-        owner.timer = clock.setTimeout(() => void poll(owner), owner.version !== version ? 0 : owner.active ? 180 : 1800);
+      if (live(owner) && refresh && (!owner.busy || owner.pending)) {
+        // Follow motion closely. Back off when stationary, and retain the
+        // previous cadence for plugins without conditional frame delivery.
+        const delay = owner.version !== version ? 0 : !owner.active ? 1200 : desktop?.view ? 350 : !owner.frameId ? 180
+          : owner.pending || owner.still < 3 ? 40 : owner.still < 5 ? 100 : 240;
+        owner.timer = clock.setTimeout(() => void poll(owner), delay);
       }
     }
   }
@@ -191,17 +263,23 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
       return;
     }
     owner.busy = true;
-    if (input) owner.pending = [];
-    owner.version++;
     clock.clearTimeout(owner.timer);
+    if (input) {
+      owner.pending = [];
+      owner.still = 0;
+      // A continuous wheel gesture may keep the input queue nonempty.
+      // Do not wait for that queue to drain before showing the result.
+      if (!owner.polling) owner.timer = clock.setTimeout(() => void poll(owner), 40);
+    } else owner.version++;
     message('');
     controls();
     try {
       if (input) {
         // Serialize quick keystrokes and wheel events behind the active input.
         let next = {action,params};
-        while (live(owner) && next) {
-          await request(owner, next.action, {origin:owner.origin, ...next.params});
+        const origin = owner.origin;
+        while (live(owner) && next && owner.takeover && !canvas.hidden && owner.origin === origin) {
+          await request(owner, next.action, {origin, ...next.params});
           next = owner.pending.shift();
         }
       } else if (action !== 'frame') await request(owner, action, params);
@@ -210,7 +288,7 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
         owner.takeover = owner.active && action !== 'release';
         if (owner.takeover) pointer.hidden = true;
       }
-      if (live(owner) && ['release', 'navigate', 'close'].includes(action)) {
+      if (live(owner) && (action === 'navigate' || action === 'close' || (action === 'release' && !desktop?.view))) {
         clearPreview('正在获取画面…');
       }
     } catch (error) {
@@ -219,6 +297,7 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
       if (live(owner)) {
         owner.pending = null;
         owner.busy = false;
+        clock.clearTimeout(owner.timer);
         controls();
         await poll(owner);
       }
@@ -233,7 +312,7 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
     }
     if (live(pane)) return;
     reset();
-    pane = {ctx:context(state), workspace:state.workspaceId, controller:new AbortController(), version:0, busy:false};
+    pane = {ctx:context(state), workspace:state.workspaceId, controller:new AbortController(), version:0, busy:false, still:0};
     controls();
     void poll(pane);
   }
@@ -268,9 +347,12 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
     return {x:scale(event.clientX - rect.left, rect.width, pane.width), y:scale(event.clientY - rect.top, rect.height, pane.height)};
   }
   canvas.onclick = event => {
-    if (!pane?.takeover) return;
-    canvas.focus();
-    return send('click', mapPoint(event));
+    if (!pane?.takeover || canvas.hidden) return;
+    const point = mapPoint(event);
+    ime.style.left = (100 * point.x / pane.width) + '%';
+    ime.style.top = (100 * point.y / pane.height) + '%';
+    ime.focus({preventScroll:true});
+    return send('click', point);
   };
   canvas.addEventListener('wheel', event => {
     if (!pane?.takeover || event.ctrlKey) return;
@@ -278,9 +360,28 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
     const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? pane.height : 1;
     void send('scroll', {...mapPoint(event), delta_x:Math.round(event.deltaX * unit), delta_y:Math.round(event.deltaY * unit)});
   }, {passive:false});
-  canvas.onkeydown = event => {
-    if (!pane?.takeover || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
+  // Keep the composition local until the OS input method commits the text.
+  ime.oncompositionstart = () => {
+    if (pane && !ime.disabled) pane.compositionOrigin = pane.origin;
+  };
+  ime.oncompositionend = event => {
+    ime.value = '';
+    if (!pane?.compositionOrigin || pane.compositionOrigin !== pane.origin) return;
+    pane.compositionOrigin = null;
+    if (event.data && !ime.disabled) return send('type', {text:event.data});
+  };
+  ime.oninput = event => {
+    if (event.isComposing) return;
+    const value = ime.value;
+    ime.value = '';
+    if (value && !ime.disabled && !['insertCompositionText','insertFromComposition'].includes(event.inputType)) {
+      return send('type', {text:value});
+    }
+  };
+  canvas.onkeydown = ime.onkeydown = event => {
+    if (!pane?.takeover || event.ctrlKey || event.altKey || event.metaKey || event.isComposing || event.keyCode === 229) return;
     if (event.key?.length === 1) {
+      if (event.target === ime) return;
       event.preventDefault();
       return send('type', {text:event.key});
     }

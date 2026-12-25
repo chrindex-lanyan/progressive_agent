@@ -11,7 +11,7 @@ const roster = [{id:'leader',name:'Leader',role:'leader'}, {id:'a',name:'Alpha',
 const message = (id, content, truncated = false) => ({id,content,truncated,role:'assistant',created_at:'2026-11-24T04:00:00Z'});
 const dto = ({member='a',session='parent',messages=[],next=null,runs=[],tools=[]}={}) => ({session_id:session,
   member:{id:member,name:roster.find(item=>item.id===member)?.name,status:'active'}, history:{messages,before_message_id:next},runs,tools});
-const ids = ['title','state','member','status','freshness','history','runs','tools','older','newer','latest','refresh','close','back','steps'];
+const ids = ['activity','activity-icon','activity-label','title','state','member','status','freshness','history','runs','tools','older','newer','latest','refresh','close','back','steps'];
 function fakeClock() {
   let now = 0, id = 0;
   const tasks = new Map();
@@ -512,6 +512,75 @@ test('team cards show member model/thinking, drop legacy task queue UI, and sett
   assert.doesNotMatch(html,/id="settings-team-tasks"/);
   assert.match(hsJs,/runtime\.max_team_members/);
   assert.match(teamJs,/settings-team-member-model/);
+});
+
+test('member activity keeps three recent rows, preserves expansion on refresh and stops on stale reads',async()=>{
+  const f=fixture(); await f.team.load(); f.entry('a').onclick();
+  const run={run_id:'r',status:'running',truncated:false,steps:[]};
+  const add=index=>run.steps.push({index,status:'responded',created_at:'2026-11-24T04:00:01Z',
+    completed_at:null,finish_reason:null,content:'work-'+index,reasoning_content:null,
+    content_truncated:false,reasoning_truncated:false,truncated:false,tools:[]});
+  for(let i=1;i<=6;i++)add(i);
+  const page=()=>dto({runs:[{run_id:'r',status:'running'}],messages:[{...message('u','check'),role:'user',run}]});
+  const find=cls=>descendants(f.get('history')).find(n=>n.className===cls);
+  f.reads[0].resolve(page()); await settle();
+  const tail=find('team-observer-run-steps-timeline'),details=find('turn-work-details');
+  assert.equal(details.open,false);
+  assert.equal(tail.children.length,3);
+  assert.match(tail.textContent,/work-4.*work-6/);
+  assert.doesNotMatch(tail.textContent,/work-3/);
+  assert.equal(f.get('activity').hidden,false);
+  assert.equal(f.get('activity-label').textContent,'正在运行…');
+  const sweep=f.get('activity-icon').children[0];
+  details.open=true;details.ontoggle();
+  assert.equal(find('turn-work-body').children.length,6);
+  add(7);f.clock.tick(14000);f.reads[1].resolve(page());await settle();
+  assert.equal(find('turn-work-details').open,true);
+  assert.equal(find('turn-work-body').children.length,7);
+  assert.equal(f.get('activity-icon').children[0],sweep);
+  f.clock.tick(14000);f.reads[2].reject(new Error('offline'));await settle();
+  assert.equal(f.get('activity').hidden,true);
+});
+
+test('tool-only member steps count visible cards and keep the execution frontier in view',async()=>{
+  const f=fixture();await f.team.load();f.entry('a').onclick();
+  const time='2026-11-24T04:00:01Z';
+  const tools=Array.from({length:6},(_,i)=>({
+    provider_tool_id:'call-'+i,name:'file_read',arguments:JSON.stringify({path:'note-'+i+'.txt'}),
+    result:i<3?'done':null,status:i<3?'completed':'pending',effect:null,created_at:time,
+    started_at:null,finished_at:null,arguments_truncated:false,result_truncated:false,
+  }));
+  const run={run_id:'jobs',status:'running',truncated:false,steps:[{
+    index:1,status:'responded',created_at:time,completed_at:time,finish_reason:'tool_calls',
+    content:'',reasoning_content:null,content_truncated:false,reasoning_truncated:false,truncated:false,tools,
+  }]};
+  f.reads[0].resolve(dto({messages:[{...message('u','inspect'),role:'user',run}]}));await settle();
+  const rows=descendants(f.get('history'));
+  assert.match(rows.find(n=>n.className==='turn-work-label').textContent,/共 6 步/);
+  const tail=rows.find(n=>n.className==='team-observer-run-steps-timeline');
+  assert.equal(tail.children.length,3);
+  tail.children.forEach((node,i)=>assert.ok(node.textContent.includes('note-'+(i+1)+'.txt')));
+  assert.doesNotMatch(tail.textContent,/note-4|note-5/);
+});
+
+test('failure without a step remains with its run, isolated from the next turn and model messages',async()=>{
+  const f=fixture();await f.team.load();f.entry('a').onclick();
+  const failure={record_id:'e',kind:'http',code:'http_status',http_status:429};
+  const run={run_id:'r',status:'failed',failure,steps:[],truncated:false};
+  const messages=[{...message('u','job'),role:'user',run},message('a','next answer')];
+  const data=dto({messages,runs:[{run_id:'r',status:'failed'}]});
+  const original=JSON.stringify(data);
+  f.reads[0].resolve(data);await settle();
+  const history=f.get('history');
+  assert.match(history.textContent,/job.*本轮运行失败.*HTTP 429.*next answer/);
+  assert.equal(descendants(history).filter(n=>n.className==='run-notice is-error').length,1);
+  assert.equal(f.get('activity').hidden,true);
+  assert.equal(f.state.messages.size,0);
+  assert.equal(JSON.stringify(data),original);
+  run.failure={record_id:'e',kind:'cancelled',code:'member_stopped'};
+  f.clock.tick(14000);f.reads[1].resolve(data);await settle();
+  assert.match(history.textContent,/运行已停止/);
+  assert.doesNotMatch(history.textContent,/本轮运行失败/);
 });
 
 test('member history renders durable run steps with the main reasoning and tool card components', async()=>{

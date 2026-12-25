@@ -2,7 +2,7 @@
  * Layout, spacing, typography and responsive rules live in styles.css. */
 :root {
   color-scheme: light;
-  /* Crisp warm-white alabaster planes paired with the light-blue PA brand mark. */
+  /* Crisp warm-white alabaster planes paired with the ink-blue PA brand mark. */
   --canvas: #f3f2f0;
   --paper: #fdfdfc;
   --soft: #f6f5f3;
@@ -17,6 +17,8 @@
   --tray-bg: #f8f7f5;
   --glass-surface: rgba(255, 255, 254, 0.92);
   --shimmer-highlight: rgba(255, 255, 255, 0.86);
+  --brand-sweep: linear-gradient(135deg, transparent 34%, #006bea52 40%, #008cf1d9 46%,
+    #13baff 50%, #008ef6d9 54%, #0063da42 60%, transparent 66%);
   --ambient-glow: radial-gradient(960px 420px at 50% -120px, rgba(250, 249, 247, 0.52), transparent 70%);
 
   /* Clean warm-neutral charcoal ink (deepened for crisp WebKitGTK Skia legibility). */

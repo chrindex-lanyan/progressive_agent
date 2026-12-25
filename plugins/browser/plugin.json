@@ -2,21 +2,21 @@
   "id": "browser",
   "name": "browser",
   "title": "浏览器",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "kind": "tool",
   "lifecycle": "daemon",
   "autostart": false,
   "restart_policy": "on_failure",
-  "description": "在侧栏预览和接管独立浏览器，支持单站点操作与截图。Windows 优先使用 Edge，Linux 优先使用 Chromium。",
+  "description": "在侧栏预览和接管独立浏览器，支持单站点操作与截图。Windows 桌面默认嵌入 WebView2。Linux 优先使用 PA 主机上的 Chromium。",
   "platform": ["linux", "windows", "macos"],
   "command": "pa-browser",
   "args": [],
   "env_allowlist": ["PATH", "HOME", "USERPROFILE", "LOCALAPPDATA", "ProgramFiles", "SystemDrive", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XAUTHORITY", "LANG", "TMP", "TEMP"],
-  "capabilities": ["tool.invoke", "browser.control"],
+  "capabilities": ["tool.invoke", "browser.control", "browser.check"],
   "config_schema": {
     "type": "object",
     "properties": {
-      "headless": { "type": "boolean", "description": "仅在侧栏显示。关闭后允许启动独立桌面窗口，下次启动浏览器时生效。", "default": true }
+      "headless": { "type": "boolean", "description": "仅在侧栏显示。关闭后改用外部浏览器，有桌面环境时可打开独立窗口。下次启动浏览器时生效。", "default": true }
     }
   },
   "provides": {

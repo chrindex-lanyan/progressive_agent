@@ -76,6 +76,8 @@ fn resolve_version(manifest_dir: &Path) -> String {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=PA_BUILD_VERSION");
+    // Tauri compiles the Windows icon into the executable's resource table.
+    println!("cargo:rerun-if-changed=icons");
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));

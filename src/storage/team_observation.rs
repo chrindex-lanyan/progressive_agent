@@ -207,6 +207,8 @@ struct Message {
 struct MessageRun {
     run_id: Uuid,
     status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<Failure>,
     steps: Vec<MessageStep>,
     truncated: bool,
 }
@@ -591,7 +593,8 @@ impl Storage {
             let mut stmt = self
                 .db
                 .prepare(&format!(
-                    "SELECT id,status,COALESCE(assistant_message_id,user_message_id)
+                    "SELECT id,status,COALESCE(assistant_message_id,user_message_id),
+                            error_kind,error_code,http_status
                      FROM team_member_runs
                      WHERE team_id=?1 AND member_id=?2
                        AND COALESCE(assistant_message_id,user_message_id) IN ({placeholders})
@@ -602,16 +605,18 @@ impl Storage {
             values.extend(messages.iter().map(|message| message.id.to_string()));
             let rows = stmt
                 .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                    let run_id = uuid_column(row, 0)?;
                     Ok((
-                        uuid_column(row, 0)?,
+                        run_id,
                         row.get::<_, String>(1)?,
                         uuid_column(row, 2)?,
+                        observed_failure(row, 3, run_id)?,
                     ))
                 })
                 .map_err(storage_error)?;
             for row in rows {
-                let (run_id, status, message_id) = row.map_err(storage_error)?;
-                linked.insert(message_id, (run_id, status));
+                let (run_id, status, message_id, failure) = row.map_err(storage_error)?;
+                linked.insert(message_id, (run_id, status, failure));
             }
         }
         if linked.is_empty() {
@@ -622,37 +627,30 @@ impl Storage {
         // same page fall back to the plain text projection.
         for index in (0..messages.len()).rev() {
             let message_id = messages[index].id;
-            let Some((run_id, status)) = linked.get(&message_id) else {
+            let Some((run_id, status, failure)) = linked.remove(&message_id) else {
                 continue;
             };
             let Some(mut detail) =
-                self.observed_message_run(team_id, member_id, *run_id, status)?
+                self.observed_message_run(team_id, member_id, run_id, status, failure)?
             else {
                 continue;
             };
             let mut encoded = serde_json::to_vec(&detail).map_err(storage_error)?;
-            // Pop only the trailing steps that push the full envelope over the
-            // per-run cap instead of discarding steps 2..N at once.
+            // Keep the latest activity when the envelope itself crosses the cap.
             while encoded.len() > MESSAGE_RUN_RUN_BYTES && !detail.steps.is_empty() {
-                detail.steps.pop();
+                detail.steps.remove(0);
                 detail.truncated = true;
                 encoded = serde_json::to_vec(&detail).map_err(storage_error)?;
             }
             if encoded.len() > budget {
-                let marker = MessageRun {
-                    run_id: *run_id,
-                    status: status.clone(),
-                    steps: Vec::new(),
-                    truncated: true,
-                };
-                encoded = serde_json::to_vec(&marker).map_err(storage_error)?;
+                detail.steps.clear();
+                detail.truncated = true;
+                encoded = serde_json::to_vec(&detail).map_err(storage_error)?;
                 if encoded.len() > budget {
                     break;
                 }
-                messages[index].run = Some(marker);
-            } else {
-                messages[index].run = Some(detail);
             }
+            messages[index].run = Some(detail);
             budget = budget.saturating_sub(encoded.len());
         }
         Ok(())
@@ -663,7 +661,8 @@ impl Storage {
         team_id: &str,
         member_id: &str,
         run_id: Uuid,
-        status: &str,
+        status: String,
+        failure: Option<Failure>,
     ) -> Result<Option<MessageRun>, RpcError> {
         let run_id_text = run_id.to_string();
         let max_bytes = i64::try_from(MESSAGE_RUN_TEXT_BYTES + 1).unwrap_or(i64::MAX);
@@ -685,7 +684,7 @@ impl Storage {
                     response_json IS NOT NULL
                  FROM team_member_steps
                  WHERE team_id=?1 AND member_id=?2 AND run_id=?3
-                 ORDER BY step_index LIMIT ?5",
+                 ORDER BY step_index DESC LIMIT ?5",
             )
             .map_err(storage_error)?;
         let rows = stmt
@@ -772,12 +771,14 @@ impl Storage {
             }
             steps.push(step);
         }
-        if steps.is_empty() && !truncated {
+        if steps.is_empty() && !truncated && !matches!(status.as_str(), "failed" | "orphaned") {
             return Ok(None);
         }
+        steps.reverse();
         Ok(Some(MessageRun {
             run_id,
-            status: status.to_owned(),
+            status,
+            failure,
             steps,
             truncated,
         }))

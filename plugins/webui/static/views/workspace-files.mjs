@@ -231,6 +231,7 @@ export function createWorkspaceFilesView(state, {
   let openToken = 0;
   let inspectToken = 0;
   let currentFile = null; // {path, bytes, sha256, encoding, content, binary, truncated, has_more, next_offset, writable, media}
+  let readFailure = null;
   let editing = false;
   let markdownRaw = false;
   let svgRaw = false;
@@ -449,7 +450,7 @@ export function createWorkspaceFilesView(state, {
         btn.dataset.path = entry.path;
         btn.dataset.kind = entry.kind;
         btn.style.paddingLeft = `${8 + depth * 14}px`;
-        if (!isDir && currentFile?.path === entry.path) {
+        if (!isDir && (currentFile ?? readFailure)?.path === entry.path) {
           btn.classList.add('is-selected');
           btn.setAttribute('aria-current', 'true');
         }
@@ -680,7 +681,7 @@ export function createWorkspaceFilesView(state, {
     }
   }
 
-  async function openEntry(path, {force = false, startEdit = false, externalFallback = false} = {}) {
+  async function openEntry(path, {force = false, startEdit = false} = {}) {
     const reason = path === currentFile?.path ? '重读磁盘版本' : '切换文件';
     if (!force && !guardDirty(reason)) return false;
     if (!syncCapabilityDom()) return false;
@@ -709,6 +710,7 @@ export function createWorkspaceFilesView(state, {
       docBinaryBytes = null;
       docRichFallback = false;
       revokeImageUrl();
+      readFailure = null;
       currentFile = res;
       resetDraft(res?.encoding === 'utf8' ? String(res.content ?? '') : '');
       editing = !!(startEdit && res?.writable && res?.encoding === 'utf8');
@@ -718,7 +720,6 @@ export function createWorkspaceFilesView(state, {
       const isSheetOffice = res?.encoding !== 'utf8'
         && SHEET_PREVIEW_EXTS.has(ext)
         && state?.capabilities?.has?.('workspace.files.inspect_document') === true;
-      const isOffice = isRichOffice || isSheetOffice;
       if (ext === 'svg' && res?.encoding === 'utf8') {
         const built = textToSvgBlobUrl(String(res.content ?? ''), urlApi);
         if (built.revoke) activeObjectUrl = built.url;
@@ -731,12 +732,6 @@ export function createWorkspaceFilesView(state, {
       setStatus('');
       renderTree();
       renderViewer();
-
-      // A transcript click should still do something useful when the file has
-      // no in-page viewer. The Core RPC performs the same workspace confinement
-      // before handing the absolute path to the host's default application.
-      const unsupported = res?.encoding !== 'utf8' && !IMAGE_INLINE_EXTS.has(ext) && !isPdf && !isOffice;
-      if (externalFallback && unsupported) await openExternal(path);
 
       const canonicalPath = res?.path || path;
       if (res?.encoding === 'omitted' && IMAGE_INLINE_EXTS.has(ext) && Number(res.bytes) <= IMAGE_MAX_BYTES) {
@@ -792,7 +787,22 @@ export function createWorkspaceFilesView(state, {
       if (editing) refs.editor?.focus?.();
       return true;
     } catch (error) {
-      if (myEpoch === epoch && myReadToken === readToken) handleError(error, '读取文件失败');
+      if (myEpoch !== epoch || myReadToken !== readToken) return false;
+      // A failed navigation must not replace an open editor or discard its draft.
+      if (editing || error?.status === 401 || error?.data?.code === 'aborted') {
+        handleError(error, '读取文件失败');
+        return false;
+      }
+      openToken++;
+      inspectToken++;
+      revokeImageUrl();
+      currentFile = null;
+      readFailure = {path, message: humanizeError(error)};
+      viewerCollapsed = false;
+      applyPaneLayout();
+      setStatus('');
+      renderTree();
+      renderViewer();
       return false;
     }
   }
@@ -1076,7 +1086,7 @@ export function createWorkspaceFilesView(state, {
     const hasFile = !!currentFile;
     if (refs.downloadBtn) refs.downloadBtn.disabled = !hasFile;
     if (refs.copyBtn) refs.copyBtn.disabled = !hasFile || currentFile?.encoding !== 'utf8';
-    if (refs.viewerEmpty) refs.viewerEmpty.hidden = hasFile;
+    if (refs.viewerEmpty) refs.viewerEmpty.hidden = hasFile || !!readFailure;
     if (refs.viewerHead) refs.viewerHead.hidden = false;
     if (refs.conflictBanner) {
       refs.conflictBanner.hidden = !hasFile || !conflictActive;
@@ -1086,17 +1096,18 @@ export function createWorkspaceFilesView(state, {
     }
     if (!hasFile) {
       if (refs.viewerPath) {
-        refs.viewerPath.textContent = '预览与编辑（未选择文件）';
-        refs.viewerPath.title = '';
-        refs.viewerPath.classList?.toggle?.('is-placeholder', true);
+        refs.viewerPath.textContent = readFailure?.path ?? '预览与编辑（未选择文件）';
+        refs.viewerPath.title = readFailure?.path ?? '';
+        refs.viewerPath.classList?.toggle?.('is-placeholder', !readFailure);
       }
       if (refs.viewerMeta) refs.viewerMeta.textContent = '';
       if (refs.viewerDirty) refs.viewerDirty.hidden = true;
       if (refs.viewerActions) refs.viewerActions.replaceChildren();
       if (refs.viewerBody) {
-        refs.viewerBody.hidden = true;
+        refs.viewerBody.hidden = !readFailure;
         refs.viewerBody.classList?.remove?.('is-code-surface', 'is-image-surface', 'is-doc-surface');
         refs.viewerBody.replaceChildren();
+        if (readFailure) refs.viewerBody.append(el(doc, 'p', 'hint wf-pad-note', readFailure.message));
       }
       if (refs.editorWrap) refs.editorWrap.hidden = true;
       return;
@@ -1134,10 +1145,8 @@ export function createWorkspaceFilesView(state, {
       } else if (isRasterImage) {
         parts.push(ext.toUpperCase());
         if (imageDimensions) parts.push(`${imageDimensions.width} × ${imageDimensions.height} px`);
-      } else if (showingDoc) {
+      } else if (ext) {
         parts.push(ext.toUpperCase());
-      } else if (currentFile.media?.mime) {
-        parts.push(currentFile.media.mime);
       }
       parts.push(formatFileBytes(currentFile.bytes));
       if (isSvg && imageDimensions && !svgRaw) parts.push(`${imageDimensions.width} × ${imageDimensions.height} px`);
@@ -1214,8 +1223,9 @@ export function createWorkspaceFilesView(state, {
           btns.push(wrapBtn);
         }
         if (!showingImage && currentFile.encoding !== 'utf8' && state?.capabilities?.has?.('workspace.files.open_external') === true) {
-          const systemBtn = el(doc, 'button', '', '用系统默认程序打开');
+          const systemBtn = el(doc, 'button', '', '外部打开');
           systemBtn.type = 'button';
+          systemBtn.title = '用系统默认程序打开 ' + currentFile.path;
           systemBtn.onclick = () => void openExternal(currentFile.path);
           btns.push(systemBtn);
         }
@@ -1381,7 +1391,8 @@ export function createWorkspaceFilesView(state, {
         nodes.push(more);
       }
     } else {
-      nodes.push(el(doc, 'p', 'hint wf-pad-note', `二进制或非 UTF-8 文件（${formatFileBytes(currentFile.bytes)}），暂不支持页内文本编辑。`));
+      nodes.push(el(doc, 'p', 'hint wf-pad-note', currentFile.binary
+        ? '二进制文件，暂不支持预览。' : '暂不支持预览此文件格式或编码。'));
     }
     refs.viewerBody.replaceChildren(...nodes);
   }
@@ -1513,6 +1524,7 @@ export function createWorkspaceFilesView(state, {
     openToken++;
     inspectToken++;
     currentFile = null;
+    readFailure = null;
     editing = false;
     markdownRaw = false;
     svgRaw = false;

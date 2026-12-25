@@ -38,19 +38,24 @@ test('same-origin parser-blocking bootstrap and both styles precede the app', ()
   assert.match(head, /<script src="\/static\/theme\.js"><\/script><link rel="stylesheet" href="\/static\/styles\.css"><link rel="stylesheet" href="\/static\/theme\.css"><script type="module" src="\/static\/app\.mjs">/);
 });
 
+test('desktop, tray and WebUI use the same PA artwork', () => {
+  const desktop = name => readFileSync(new URL('../../../../desktop/src-tauri/icons/' + name, import.meta.url));
+  const svg = asset('icon.svg');
+  assert.equal(desktop('icon.svg').toString('utf8'), svg);
+  assert.match(svg, /<title id="pa-icon-title">PA — Progressive Agent<\/title>/);
+  const png = desktop('128x128.png');
+  assert.ok(svg.includes('data:image/png;base64,' + png.toString('base64')));
+  const ico = desktop('icon.ico');
+  assert.ok(ico.includes(png), 'Windows launcher uses the same 128px PNG');
+  assert.ok(ico.includes(desktop('32x32.png')), 'Windows and tray share the 32px PNG');
+});
+
 test('favicon, login and topbar share the same SVG brand mark with zero hardcoded hex in styles.css', () => {
   const html = asset('index.html');
   const head = html.split('</head>')[0];
   const styles = asset('styles.css');
   const theme = asset('theme.css');
-  const icon = asset('icon.svg');
   assert.match(head, /<\/title><link rel="icon" type="image\/svg\+xml" href="\/static\/icon\.svg"><script src="\/static\/theme\.js"><\/script>/);
-  assert.match(icon, /<title id="pa-icon-title">PA — Progressive Agent<\/title>/);
-  assert.match(icon, /id="pa-metal-base"/);
-  assert.match(icon, /id="pa-glint-glow"/);
-  assert.match(icon, /<path d="M96 142 H142 V370 H96 Z"\/>/);
-  assert.match(icon, /<polygon points="318,334 356,334 337,282"/);
-  assert.equal(readFileSync(new URL('../../../../desktop/src-tauri/icons/icon.svg', import.meta.url), 'utf8'), icon);
   assert.match(html, /<img class="brand-mark" src="\/static\/icon\.svg" alt="" aria-hidden="true" width="42" height="42">/);
   assert.match(html, /<img class="brand-mark small" src="\/static\/icon\.svg" alt="" aria-hidden="true" width="26" height="26">/);
   assert.doesNotMatch(html, /class="brand-mark[^"]*"[^>]*>\s*P/);

@@ -901,6 +901,9 @@ fn is_ingress_transport_env(name: &str) -> bool {
 
 #[cfg(windows)]
 fn is_ingress_transport_env(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("PA_DESKTOP_BROWSER_TOKEN") {
+        return true;
+    }
     // Match the ordinal, case-insensitive environment-key comparison on Windows,
     // including non-ASCII names accepted by the opaque token_env field.
     #[link(name = "kernel32")]

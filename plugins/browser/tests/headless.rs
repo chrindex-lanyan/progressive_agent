@@ -1,5 +1,7 @@
 //! Live acceptance test. Only a disposable headless profile and a loopback
 //! fixture are used. No saved sessions, real accounts or external pages.
+use base64::{Engine, engine::general_purpose::STANDARD};
+use image::GenericImageView;
 use serde_json::{Value, json};
 use std::{process::Stdio, time::Duration};
 use tokio::{
@@ -9,6 +11,22 @@ use tokio::{
     time::timeout,
 };
 use uuid::Uuid;
+
+// The native popup covers the lime strip directly below the select.
+// Checking the preview pixels avoids depending on platform menu colors,
+// font rendering, or the DOM's open state (which also works with a stale image).
+fn menu_visible(frame: &Value) -> bool {
+    let bytes = STANDARD
+        .decode(frame["image_base64"].as_str().unwrap())
+        .unwrap();
+    let image = image::load_from_memory(&bytes).unwrap();
+    let strip = image.view(470, 195, 180, 20);
+    let green = strip
+        .pixels()
+        .filter(|(_, _, p)| p[0] < 80 && p[1] > 190 && p[2] < 80)
+        .count();
+    green < 180 * 20 / 2
+}
 
 #[tokio::test]
 #[ignore = "requires Chrome, Chromium or Edge installed on the host"]
@@ -24,7 +42,17 @@ async fn isolated_loopback_browser() {
         <p id="result"></p><script>console.log('local fixture');</script>
         <img src="{other}/cross-origin.png">
         <button style="position:absolute;left:10px;top:80px;width:150px;height:40px"
-                onclick="location.href='{other}/blocked'">Cross origin</button>"#
+                onclick="location.href='{other}/blocked'">Cross origin</button>
+        <style>
+            select {{position:absolute;left:450px;top:150px;width:240px;height:40px;font-size:20px}}
+            select:focus + div {{animation:slide 4s infinite linear}}
+            @keyframes slide {{from {{width:10px}} to {{width:300px}}}}
+        </style>
+        <select onchange="document.getElementById('result').textContent='selected '+this.value">
+            <option>Apple</option><option>Banana</option><option>Cherry</option>
+        </select>
+        <div style="position:absolute;top:400px;height:10px;background:coral"></div>
+        <div style="position:absolute;left:450px;top:190px;width:240px;height:30px;background:lime"></div>"#
     );
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = fixture.accept().await {
@@ -104,6 +132,8 @@ async fn isolated_loopback_browser() {
     let ready =
         rpc!(json!({"type":"plugin.bootstrap","id":"browser","data_dir":dir.path(),"config":{}}));
     assert_eq!(ready["type"], "plugin.ready");
+    let checked = ok!(json!({"jsonrpc":"2.0","id":9,"method":"browser.check","params":{}}));
+    assert_eq!(checked["verified"], true, "{checked}");
     assert_eq!(ok!(ui("frame"))["active"], false);
     ok!(tool(json!({"action":"navigate","url":origin})));
     let snapshot = ok!(tool(json!({"action":"snapshot","url":origin})));
@@ -154,6 +184,78 @@ async fn isolated_loopback_browser() {
     assert!(view["pointer"].is_null());
     assert!(view["image_base64"].as_str().unwrap().starts_with("/9j/"));
     assert_eq!(view["origin"], origin);
+    // Static frames still carry up-to-date ownership without resending bytes.
+    let mut conditional = ui("frame");
+    conditional["params"]["if_frame_id"] = view["frame_id"].clone();
+    for _ in 0..10 {
+        let unchanged = ok!(conditional);
+        if unchanged.get("image_base64").is_none() {
+            assert_eq!(unchanged["takeover"], true);
+            break;
+        }
+        conditional["params"]["if_frame_id"] = unchanged["frame_id"].clone();
+    }
+    let unchanged = ok!(conditional);
+    assert!(unchanged.get("image_base64").is_none());
+    conditional["params"]["lossless"] = json!(true);
+    let sharp = ok!(conditional);
+    assert_eq!(sharp["frame_id"], unchanged["frame_id"]);
+    assert_eq!(sharp["image_format"], "png");
+    assert!(
+        sharp["image_base64"]
+            .as_str()
+            .unwrap()
+            .starts_with("iVBORw0KGgo")
+    );
+    // A live animation keeps screencast frames coming while the native popup
+    // is open. Check the same conditional frames used by the sidebar.
+    assert!(!menu_visible(&sharp));
+    conditional["params"]["lossless"] = json!(false);
+    macro_rules! check_menu {
+        ($visible:expr) => {{
+            // A frozen first screenshot would also show the menu. Require
+            // a new frame after the recheck interval while the bar animates.
+            let mut updates = 0;
+            for delay in [60, 100, 300] {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let preview = ok!(conditional);
+                if preview.get("image_base64").is_some() {
+                    assert_ne!(preview["frame_id"], conditional["params"]["if_frame_id"]);
+                    assert_eq!(menu_visible(&preview), $visible);
+                    updates += 1;
+                }
+                conditional["params"]["if_frame_id"] = preview["frame_id"].clone();
+            }
+            assert!(updates >= 2, "animation stalled after select interaction");
+        }};
+    }
+    ok!(ui("release"));
+    ok!(tool(
+        json!({"action":"click","url":origin,"node_id":node("combobox")})
+    ));
+    check_menu!(true);
+    ok!(ui("takeover"));
+    let mut key = ui("key");
+    key["params"]["key"] = json!("Escape");
+    ok!(key);
+    check_menu!(false);
+    let mut select = ui("click");
+    select["params"]["x"] = json!(500);
+    select["params"]["y"] = json!(170);
+    ok!(select);
+    check_menu!(true);
+    for code in ["ArrowDown", "Enter"] {
+        key["params"]["key"] = json!(code);
+        ok!(key);
+    }
+    check_menu!(false);
+    ok!(ui("release"));
+    let selected = ok!(tool(json!({"action":"snapshot","url":origin})));
+    assert!(
+        selected.to_string().contains("selected Banana"),
+        "{selected}"
+    );
+    ok!(ui("takeover"));
     let mut click = ui("click");
     click["params"]["origin"] = json!(other);
     click["params"]["x"] = json!(12);
@@ -172,18 +274,21 @@ async fn isolated_loopback_browser() {
         tool(json!({"action":"navigate","url":format!("http://{}",stalled.local_addr().unwrap())}));
     navigation["params"]["session_id"] = json!(other_session);
     send!(navigation);
-    let (mut pending, _) = timeout(Duration::from_secs(15), stalled.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    let mut buf = [0; 8192];
-    assert!(
-        timeout(Duration::from_secs(5), pending.read(&mut buf))
-            .await
-            .unwrap()
-            .unwrap()
-            > 0
-    );
+    // Chromium may close a speculative connection without sending a request.
+    // Hold the actual navigation open until cancellation.
+    let _pending = timeout(Duration::from_secs(15), async {
+        loop {
+            let (mut stream, _) = stalled.accept().await.unwrap();
+            match stream.read(&mut [0; 8192]).await {
+                Ok(0) => continue,
+                Ok(_) => break stream,
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                Err(err) => panic!("navigation request failed: {err}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
     let mut cancel = ui("close");
     cancel["params"]["cancel_tool"] = json!(true);
     ok!(cancel);
@@ -302,4 +407,37 @@ async fn isolated_loopback_browser() {
             .flatten()
             .any(|row| row.file_name().to_string_lossy().starts_with("profile-"))
     );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn missing_desktop_host_fails_before_navigation() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pa-browser"))
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let token = Uuid::new_v4().simple().to_string().repeat(2);
+    let bootstrap = json!({"type":"plugin.bootstrap","id":"browser","desktop_browser":token,
+        "data_dir":temp.path(),"config":{}});
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tool.invoke","params":{
+        "tool":"browser","session_id":Uuid::new_v4(),"arguments":{"action":"navigate","url":"http://127.0.0.1:8080"}}});
+    input
+        .write_all(format!("{bootstrap}\n{request}\n").as_bytes())
+        .await
+        .unwrap();
+    lines.next_line().await.unwrap().unwrap();
+    let line = timeout(Duration::from_secs(4), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["error"]["message"], "browser_launch_failed");
+    drop(input);
+    assert!(child.wait().await.unwrap().success());
 }

@@ -179,6 +179,16 @@ test('V2 deterministic titles show file paths but hide sensitive queries and lab
   assert.equal(toolTitle(call('old','command_execute',{description:'旧用途'})),'运行命令：旧用途');
 });
 
+test('Windows inline references preserve their spelling but open as relative workspace paths',()=>{
+  const row=message('refs','assistant',{content:'`build\\parse_http.exe` `.\\src\\main.c:13` `C:\\tmp\\x.exe` `..\\other.txt` `\\\\host\\file.txt`'});
+  const opened=[];
+  const card=messageNode(doc,row,{fileLink:path=>opened.push(path)});
+  const buttons=descendants(card).filter(node=>node.className==='file-reference');
+  assert.deepEqual(buttons.map(b=>b.textContent),['build\\parse_http.exe','.\\src\\main.c:13']);
+  buttons.forEach(b=>b.onclick());
+  assert.deepEqual(opened,['build/parse_http.exe','./src/main.c']);
+});
+
 test('inline file references become accessible workspace-open actions',()=>{
   const row=message('refs','assistant',{content:'查看 `docs/功能迭代/第一次功能迭代.md` 与 `src/main.rs:12`，命令 `cargo test` 不是文件。'});
   const opened=[];
@@ -209,7 +219,17 @@ test('a clipped tool result uses its own durable effect, without guessing from p
   assert.equal(outcome(toolCard(doc,row,{toolEffect:id=>id==='truncated'?'unknown':undefined})),'结果未确认');
   assert.equal(outcome(toolCard(doc,row,{toolEffect:()=> 'none'})),undefined);
   const timeout = {...result,truncated:false,message:{content:'{"effect":"unknown","result":{"code":"timeout"}}'}};
-  assert.equal(outcome(toolCard(doc,{result:timeout})),'结果未确认 · 执行超时');
+  const card=toolCard(doc,{result:timeout});
+  assert.equal(outcome(card),'结果未确认 · 执行超时');
+  const headerOutcome=()=>descendants(card.children[0]).find(node=>node.className?.includes('tool-outcome'))?.textContent;
+  assert.equal(headerOutcome(),'超时 · 结果未确认');
+  toolCard(doc,{result:timeout},{toolEffect:()=> 'none'},card);
+  assert.equal(headerOutcome(),undefined);
+  toolCard(doc,row,{toolEffect:()=> 'unknown'},card);
+  assert.equal(headerOutcome(),'结果未确认');
+  const disconnected={...timeout,message:{content:'{"effect":"unknown","result":{"code":"remote_effect_unknown"}}'}};
+  toolCard(doc,{result:disconnected},{},card);
+  assert.equal(headerOutcome(),'断连 · 结果未确认');
 });
 
 test('formatDuration handles exact boundaries and rejects invalid values',()=>{

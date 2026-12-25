@@ -1,7 +1,34 @@
+import {el} from '../renderers/safe.mjs';
 import {decimal} from '../state.mjs';
 import {compactionReason,compactionSize,modelFailureTags} from './usage.mjs';
 
 export {modelFailureTags};
+
+export function runNoticeNode(doc,item) {
+  const node=el(doc,'p','run-notice'+(item.tone?' is-'+item.tone:''),item.text);
+  if(item.tone==='pending')node.setAttribute('role','status');
+  return node;
+}
+
+// Keep the sweep and glyphs mounted across elapsed-time ticks and observer polls.
+export function renderActivitySignal(icon,label,title,animated,detail='') {
+  if(label.textContent===title+detail)return;
+  if(!animated){
+    icon.className='chat-status-icon';
+    icon.replaceChildren();
+    label.textContent=title;
+    return;
+  }
+  icon.className='run-activity-logo';
+  icon.replaceChildren(el(document,'span','run-activity-sweep'));
+  label.textContent='';
+  label.append(...Array.from(title,(char,index)=>{
+    const glyph=el(document,'span','',char);
+    glyph.setAttribute('style','--glyph-index:'+index);
+    return glyph;
+  }));
+  if(detail)label.append(document.createTextNode(detail));
+}
 
 // Only the display layer merges these rows. Their sequence numbers come from
 // the journal, but they never participate in transcript paging or model input.
@@ -61,13 +88,14 @@ export function runNotices(state) {
       add(event.event_id,event.seq,['本轮运行失败',count,detail].filter(Boolean).join(' · '),'error',p.run_id);
     }
   }
-  for(const [id,{seq,payload:p}] of retries){
+  let retry=null;
+  for(const {payload:p} of retries.values()){
     if(finished||p.run_id!==active||state.data.controls?.user_stopped)continue;
     // Core counts attempts from zero. The first failed attempt schedules retry 1.
     const count=Number.isSafeInteger(p.attempt)&&Number.isSafeInteger(p.max_attempts)&&p.attempt>=0&&p.attempt+1<p.max_attempts
       ?'（'+(p.attempt+1)+'/'+(p.max_attempts-1)+'）':'';
     const detail=modelFailureTags(p);
-    add(id,seq,'正在重试'+count+'…'+(detail?' · '+detail:''),'pending',active);
+    retry={runId:active,detail:count+'…'+(detail?' · '+detail:'')};
   }
   for(const row of history){
     // Passive reuse and per-step tool previews would repeat on every request.
@@ -87,9 +115,6 @@ export function runNotices(state) {
     const detail=applied?compactionSize(row):compactionReason(row);
     add('compact:'+row.seq,row.seq,label+(detail?' · '+detail:''),failed?'error':'');
   }
-  if(!finished&&(compaction?.manual_running||(summary&&!state.data.controls?.user_stopped))){
-    const tail=decimal(state.eventCursor)>decimal(state.transcriptCursor)?state.eventCursor:state.transcriptCursor;
-    add('compacting',summary?.seq??tail,'正在压缩上下文…','pending',active);
-  }
-  return notices;
+  // Pending summaries belong to the live activity row, not the history.
+  return {notices,retry,summaryRunId:summary&&!finished?active:null};
 }

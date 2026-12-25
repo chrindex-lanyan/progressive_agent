@@ -50,14 +50,17 @@ test('one visible retry row follows a frozen request without changing transcript
   const f=noticeFixture(t);
   const failed={purpose:'main',snapshot_event_id:'s',retryable:true,max_attempts:4,http_status:503,code:'<private>',body:'private'};
   f.emit(2,'model.failed',{...failed,attempt:0});
-  assert.deepEqual(f.notices(),['正在重试（1/3）… · HTTP 503']);
+  assert.deepEqual(f.notices(),[]);
+  assert.equal(f.node('run-activity-label').textContent,'正在重试（1/3）… · HTTP 503');
   f.emit(3,'model.failed',{...failed,attempt:1});
-  assert.deepEqual(f.notices(),['正在重试（2/3）… · HTTP 503']);
+  assert.deepEqual(f.notices(),[]);
+  assert.equal(f.node('run-activity-label').textContent,'正在重试（2/3）… · HTTP 503');
   assert.deepEqual([...f.state.messages.keys()],['u']);
   assert.match(f.node('transcript-status').textContent,/1 条/);
   f.emit(4,'model.response',{purpose:'main',snapshot_event_id:'s'});
   f.set('e4','model.response',4,{run_id:'r',message:{role:'assistant',content:'检查完成'}});
   assert.deepEqual(f.notices(),['重试成功（第 2 次）']);
+  assert.equal(f.node('run-activity-label').textContent,'正在处理请求…');
   assert.ok(f.render().textContent.indexOf('重试成功')<f.render().textContent.indexOf('检查完成'));
   assert.equal(f.state.messages.size,2);
 });
@@ -65,7 +68,8 @@ test('one visible retry row follows a frozen request without changing transcript
 test('run failure stays at its original turn with only the linked error tags',t=>{
   const f=noticeFixture(t);
   f.emit(2,'model.failed',{purpose:'main',snapshot_event_id:'s',attempt_id:'a',retryable:true});
-  assert.deepEqual(f.notices(),['正在重试…']);
+  assert.deepEqual(f.notices(),[]);
+  assert.equal(f.node('run-activity-label').textContent,'正在重试…');
   f.emit(3,'model.failed',{purpose:'main',snapshot_event_id:'s',attempt_id:'b',attempt:1,retryable:false,kind:'protocol',code:'missing_terminal',body:'private'});
   f.emit(4,'model.failed',{purpose:'context_summary',attempt_id:'c',kind:'transport',http_status:403});
   f.emit(5,'run.finished',{status:'failed',model_failure_attempt_id:'b',reason:'runtime_step_failed'});
@@ -123,17 +127,20 @@ test('manual compaction on a stopped session and automatic summaries settle in t
   f.state.data.controls.user_stopped=true;
   f.state.data.usage={compaction:c};
   f.state.eventCursor='2';
-  assert.deepEqual(f.notices(),['正在压缩上下文…']);
+  assert.deepEqual(f.notices(),[]);
+  assert.equal(f.node('run-activity-label').textContent,'正在压缩上下文…');
   c.manual_running=false;
   c.history.push({mode:'manual',outcome:'skipped',reason:'l2_no_new_history',seq:'3'});
   assert.match(f.notices()[0],/已跳过压缩.*没有新增/);
   f.state.data.controls.user_stopped=false;
   f.emit(4,'request.snapshot',{purpose:'context_summary'});
-  assert.equal(f.notices().at(-1),'正在压缩上下文…');
+  assert.equal(f.notices().length,1,'no duplicate pending compression in history');
+  assert.equal(f.node('run-activity-label').textContent,'正在压缩上下文…');
   f.emit(5,'request.snapshot',{purpose:'main'});
   c.history.unshift({seq:'5',mode:'automatic',projection_version:4,outcome:'applied',unit:'tokens',before_bytes:800,after_bytes:200});
   assert.equal(f.notices().length,2);
   assert.match(f.notices().at(-1),/上下文已压缩.*800.*200/);
+  assert.equal(f.node('run-activity-label').textContent,'正在处理请求…');
   assert.equal(f.state.messages.size,1);
 });
 

@@ -11,6 +11,7 @@ export const WORKSPACE_OPEN_FAILED = '无法打开工作区：';
 const reconnect = 'SSH 工作区已断开。请在左栏点击「重新连接」，再检查远端服务是否仍在运行。';
 export const remoteConnectionErrors = new Map([
   ['remote_disconnected', reconnect],
+  ['remote_effect_unknown', 'SSH 连接中断。请重新连接并核对远端操作结果，避免重复执行。'],
   ['remote_session_not_open', reconnect],
   ['browser_ssh_disconnected', reconnect],
   ['remote_connecting', 'SSH 工作区正在连接，请等待连接完成。'],

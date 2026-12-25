@@ -7,7 +7,7 @@ import {installFakeDocument} from './fake-document.mjs';
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-function setup(t, frame = {active:false}) {
+function setup(t, frame = {active:false}, desktop = null) {
   const byId = installFakeDocument(t);
   const node = key => byId('browser-' + key);
   const state = createState();
@@ -37,12 +37,122 @@ function setup(t, frame = {active:false}) {
   }};
   const decode = async jpeg => ({jpeg,naturalWidth:640,naturalHeight:360});
   node('pointer').style = {};
+  node('ime').style = {};
   node('frame').getContext = () => ({drawImage:image=>drawn.push(image.jpeg)});
   node('frame').getBoundingClientRect = () => ({left:32,top:20,width:320,height:180});
-  const view = createBrowserView(state,{rpc,clock,decode});
+  const view = createBrowserView(state,{rpc,clock,decode,...desktop?.(node,byId)});
   t.after(view.reset);
   return {state,view,byId,node,calls,drawn,timers,tick,rpc};
 }
+
+function nativeHost() {
+  const messages=[], listeners=new Map();
+  const observer=key=>class {
+    constructor(callback) { this.callback=callback; }
+    observe() { listeners.set(key,this.callback); }
+    disconnect() { listeners.delete(key); }
+  };
+  const win={
+    __PA_DESKTOP_BROWSER__:true, innerWidth:900, innerHeight:600, devicePixelRatio:1.25,
+    chrome:{webview:{postMessage(value){
+      assert.ok(value.startsWith('paBrowser:'));
+      messages.push(JSON.parse(value.slice('paBrowser:'.length)));
+    }}},
+    ResizeObserver:observer('slot'), MutationObserver:observer('dialog'),
+    addEventListener:(key,callback)=>listeners.set(key,callback),
+    removeEventListener:key=>listeners.delete(key),
+  };
+  const box={left:240,top:60,width:480,height:320};
+  function attach(node,byId) {
+    const slot=node('native');
+    slot.getBoundingClientRect=()=>box;
+    return {window:win,document:{getElementById:byId,
+      querySelector:()=>box.modal,elementFromPoint:()=>box.covered?null:slot}};
+  }
+  return {attach,box,win,messages,listeners};
+}
+
+test('desktop positions the child view in physical pixels and yields to overlays and clipping',async t=>{
+  const host=nativeHost();
+  const frame={active:true,takeover:true,origin:'http://localhost',native_view:'a'};
+  const {view,node,calls,tick,drawn}=setup(t,frame,host.attach);
+  const {box,win,messages,listeners}=host;
+  view.sync(true); await settle();
+  assert.equal(calls[0].params.native,true);
+  assert.deepEqual(messages,[{view:'a',rect:[300,75,600,400]}]);
+  assert.equal(node('frame').hidden,true);
+  assert.equal(node('native').hidden,false);
+  assert.equal(node('inputs').hidden,true);
+  assert.equal(node('ime').disabled,true);
+  assert.equal(node('zoom').hidden,true);
+  assert.equal(node('origin').textContent,frame.origin);
+  assert.deepEqual(drawn,[]);
+  tick(); await settle();
+  assert.equal(messages.length,1);
+  box.width=400;
+  listeners.get('slot')();
+  assert.deepEqual(messages.at(-1).rect,[300,75,500,400]);
+  win.devicePixelRatio=1.5;
+  listeners.get('resize')();
+  assert.deepEqual(messages.at(-1).rect,[360,90,600,480]);
+  for(const key of ['covered','modal']) {
+    box[key]=true;
+    listeners.get(key==='covered'?'scroll':'dialog')();
+    assert.deepEqual(messages.at(-1),{view:'a',rect:null});
+    box[key]=false;
+    listeners.get('dialog')();
+    assert.ok(messages.at(-1).rect);
+  }
+  box.top=-10;
+  listeners.get('scroll')();
+  assert.equal(messages.at(-1).rect,null);
+  box.top=10;
+  listeners.get('scroll')();
+  assert.deepEqual(messages.at(-1).rect,[360,15,600,480]);
+  await node('control').onclick();
+  assert.equal(calls.at(-2).params.action,'release');
+  assert.equal(node('control').textContent,'接管交互');
+  view.sync(false);
+  assert.deepEqual(messages.at(-1),{view:'a',rect:null});
+  assert.equal(listeners.size,0);
+  assert.equal(node('native').hidden,true);
+});
+
+test('desktop detaches on session switch, blocked navigation, image fallback and frame error',async t=>{
+  const host=nativeHost();
+  const frame={active:true,takeover:true,origin:'http://localhost',native_view:'first'};
+  const {view,state,node,tick,rpc,drawn}=setup(t,frame,host.attach);
+  const {messages}=host;
+  view.sync(true); await settle();
+  selectSession(state,{id:'session-b'});
+  state.data={metadata:{lifecycle:'active'}};
+  frame.native_view='second';
+  view.sync(true);
+  assert.deepEqual(messages.at(-1),{view:'first',rect:null});
+  await settle();
+  assert.equal(messages.at(-1).view,'second');
+  frame.blocked=true;
+  tick(); await settle();
+  assert.deepEqual(messages.at(-1),{view:'second',rect:null});
+  assert.equal(node('native').hidden,true);
+  frame.blocked=false;
+  tick(); await settle();
+  assert.ok(messages.at(-1).rect);
+  delete frame.native_view;
+  Object.assign(frame,{width:1280,height:800,image_base64:'jpeg'});
+  tick(); await settle();
+  assert.equal(messages.at(-1).rect,null);
+  assert.deepEqual(drawn,['jpeg']);
+  frame.native_view='third';
+  tick(); await settle();
+  assert.equal(messages.at(-1).view,'third');
+  assert.equal(node('frame').hidden,true);
+  rpc.call=async()=>{throw new Error('lost');};
+  tick(); await settle();
+  assert.deepEqual(messages.at(-1),{view:'third',rect:null});
+  assert.equal(node('native').hidden,true);
+  assert.equal(host.listeners.size,0);
+});
 
 test('browser tab follows workspace capability and keyboard navigation', t => {
   const {state, view, byId, calls} = setup(t);
@@ -313,6 +423,80 @@ test('concurrent input keeps ordering, coalesces wheel events and drops pending 
   resume();
   await second;
   assert.equal(calls.at(-1).params.action,'click');
+});
+
+test('unchanged frames update controls without drawing and request lossless once when still', async t => {
+  const frame={active:true,takeover:false,origin:'https://example.org',width:1280,height:800,
+    frame_id:'one',image_base64:'jpeg'};
+  const {view,node,calls,tick,timers,drawn}=setup(t,frame);
+  view.sync(true); await settle();
+  const motionDelay=[...timers][0].delay;
+  delete frame.image_base64;
+  frame.takeover=true;
+  for(let i=0;i<4;i++) {
+    tick(); await settle();
+    assert.equal(calls.at(-1).params.if_frame_id,'one');
+    assert.equal(calls.at(-1).params.lossless,undefined);
+  }
+  assert.equal(node('inputs').hidden,false);
+  assert.deepEqual(drawn,['jpeg']);
+  frame.image_base64='png';
+  frame.image_format='png';
+  tick(); await settle();
+  assert.equal(calls.at(-1).params.lossless,true);
+  assert.ok([...timers][0].delay>motionDelay);
+  delete frame.image_base64;
+  await node('frame').onclick({clientX:192,clientY:110});
+  for(let i=0;i<6;i++) {tick(); await settle();}
+  assert.equal(calls.filter(c=>c.params.lossless).length,1);
+  assert.deepEqual(drawn,['jpeg','png']);
+  frame.frame_id='two';
+  frame.image_base64='next';
+  tick(); await settle();
+  assert.equal([...timers][0].delay,motionDelay);
+  assert.deepEqual(drawn,['jpeg','png','next']);
+});
+
+test('takeover handles committed text and paste, cancelling composition on origin change', async t => {
+  const frame={active:true,takeover:true,origin:'https://example.org',width:1280,height:800,image_base64:'jpeg'};
+  const {view,node,calls,tick}=setup(t,frame);
+  view.sync(true); await settle();
+  await node('frame').onclick({clientX:192,clientY:110});
+  const ime=node('ime');
+  assert.equal(ime.focused,true);
+  assert.equal(ime.style.left,'50%');
+  ime.oncompositionstart();
+  ime.onkeydown({key:'Enter',isComposing:true});
+  ime.value='zhong';
+  ime.oninput({isComposing:true});
+  await ime.oncompositionend({data:'中文'});
+  ime.value='中文';
+  await ime.oninput({inputType:'insertFromComposition'});
+  ime.value='粘贴';
+  await ime.oninput({inputType:'insertFromPaste'});
+  ime.oncompositionstart();
+  frame.origin='https://next.example.org';
+  tick(); await settle();
+  await ime.oncompositionend({data:'旧页面输入'});
+  assert.deepEqual(calls.filter(c=>c.params.action==='type').map(c=>c.params.text),['中文','粘贴']);
+  assert.equal(ime.value,'');
+});
+
+test('frame updates continue during input and stop queued keys on ownership change',async t=>{
+  const frame={active:true,takeover:true,origin:'https://example.org',width:1280,height:800,image_base64:'first'};
+  const {view,node,rpc,calls,tick,drawn}=setup(t,frame);
+  view.sync(true); await settle();
+  const original=rpc.call;
+  let resume;
+  rpc.call=(...args)=>args[1].action==='click'?new Promise(resolve=>{resume=resolve;}):original(...args);
+  const click=node('frame').onclick({clientX:192,clientY:110});
+  node('frame').onkeydown({key:'x',preventDefault(){}});
+  frame.image_base64='second';
+  frame.takeover=false;
+  tick(); await settle();
+  assert.deepEqual(drawn,['first','second']);
+  resume(); await click;
+  assert.equal(calls.some(c=>c.params.action==='type'),false);
 });
 
 test('loss of preview during takeover leaves release and close usable without blind input', async t => {

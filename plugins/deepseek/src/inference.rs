@@ -1,5 +1,6 @@
 //! DeepSeek Chat Completions projection for the negotiated inference interface.
 
+use pa_deepseek_projection::Projection;
 use pa_plugin_protocol::inference_error::stream_error;
 use pa_plugin_protocol::provider::{Event, InferenceRequest, MAX_EVENT_BYTES};
 use pa_plugin_protocol::sse::{Decoder, SseError, SseEvent};
@@ -15,24 +16,14 @@ pub fn encode_request(params: &Map<String, Value>) -> Result<Vec<u8>, PluginErro
         .ok_or_else(|| PluginError::code("invalid_request"))?;
     let request =
         InferenceRequest::deserialize(request).map_err(|_| PluginError::code("invalid_request"))?;
-    let mut body = json!({
-        "model": request.model,
-        "stream": true,
-        "n": 1,
-        "stream_options": {"include_usage": true},
-        "max_tokens": request.max_output_tokens,
-    });
-    body["messages"] = request.messages.into();
-    if !request.tools.is_empty() {
-        body["tools"] = request.tools.into();
-        body["tool_choice"] = "auto".into();
+    let body = Projection {
+        model: &request.model,
+        max_output_tokens: request.max_output_tokens,
+        thinking: request.thinking,
+        reasoning_effort: request.reasoning_effort.as_deref(),
     }
-    if let Some(enabled) = request.thinking {
-        body["thinking"] = json!({"type": if enabled { "enabled" } else { "disabled" }});
-    }
-    if let Some(effort) = request.reasoning_effort {
-        body["reasoning_effort"] = effort.into();
-    }
+    .request(request.messages, request.tools)
+    .map_err(PluginError::code)?;
     serde_json::to_vec(&body).map_err(|_| PluginError::code("invalid_request"))
 }
 

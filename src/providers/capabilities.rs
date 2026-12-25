@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 use super::chat::Profile;
 
 // Wire values accepted by the adapters, not assertions about a given model.
-pub(super) const DEEPSEEK_EFFORTS: &[&str] = &["none", "low", "high", "max"];
 pub(super) const RESPONSES_EFFORTS: &[&str] =
     &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 pub(super) const OPENAI_CHAT_EFFORTS: &[&str] = RESPONSES_EFFORTS;
@@ -53,8 +52,8 @@ fn describe_profile(profile: Profile) -> Value {
             "text",
         ),
         Profile::DeepSeek => (
-            DEEPSEEK_EFFORTS,
-            "reasoning_content",
+            pa_deepseek_projection::EFFORTS,
+            pa_deepseek_projection::REASONING_FIELD,
             "reproject",
             "reproject",
             "reproject",

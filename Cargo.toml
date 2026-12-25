@@ -7,8 +7,8 @@ license = "MIT"
 default-run = "progressive-agent"
 
 [workspace]
-members = ["crates/plugin-protocol", "crates/pa-remote-helper", "plugins/webui", "plugins/ssh", "plugins/deepseek"]
-default-members = [".", "crates/plugin-protocol", "crates/pa-remote-helper", "plugins/webui", "plugins/ssh", "plugins/deepseek"]
+members = ["crates/plugin-protocol", "crates/pa-remote-helper", "plugins/webui", "plugins/ssh", "plugins/deepseek", "plugins/deepseek/projection"]
+default-members = [".", "crates/plugin-protocol", "crates/pa-remote-helper", "plugins/webui", "plugins/ssh", "plugins/deepseek", "plugins/deepseek/projection"]
 resolver = "3"
 
 [[bin]]
@@ -16,6 +16,7 @@ name = "progressive-agent"
 path = "src/main.rs"
 
 [dependencies]
+pa-deepseek-projection = { path = "plugins/deepseek/projection" }
 pa-plugin-protocol = { path = "crates/plugin-protocol" }
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }

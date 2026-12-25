@@ -1,6 +1,7 @@
 //! Shared durable boundary; each protocol owns its carrier and wire validation.
 use super::chat::{Profile, ProviderConfig, ProviderError, fail};
 use super::{anthropic, responses};
+use pa_deepseek_projection::REASONING_FIELD;
 use serde_json::Value;
 
 pub(crate) const FIELD: &str = "provider_continuation";
@@ -25,7 +26,7 @@ pub(crate) fn is_resettable_error(error: &ProviderError) -> bool {
 /// DeepSeek `reasoning_content`) so canonical message history can be projected
 /// cleanly after a mid-session model, thinking, team or blackboard change.
 pub(crate) fn strip_carriers(messages: &mut [Value], config: &ProviderConfig) {
-    let deepseek_thinking = config.profile == Profile::DeepSeek && config.thinking_enabled();
+    let deepseek = config.deepseek_projection();
     for message in messages {
         let Some(object) = message.as_object_mut() else {
             continue;
@@ -34,16 +35,46 @@ pub(crate) fn strip_carriers(messages: &mut [Value], config: &ProviderConfig) {
             continue;
         }
         object.remove(FIELD);
-        if config.profile != Profile::DeepSeek {
-            object.remove("reasoning_content");
-        } else if deepseek_thinking
-            && object
-                .get("reasoning_content")
-                .is_none_or(|value| !value.is_string())
-        {
-            object.insert("reasoning_content".into(), Value::String(String::new()));
+        if let Some(projection) = &deepseek {
+            projection.reset_assistant(object);
+        } else {
+            object.remove(REASONING_FIELD);
         }
     }
+}
+
+/// A member waking with persisted text may lack the reasoning carried by
+/// normal assistant turns. Keep the selected mode whenever it can replay.
+pub(crate) fn plain_history_fallback(
+    config: &ProviderConfig,
+    messages: &[Value],
+    has_tools: bool,
+) -> Option<ProviderConfig> {
+    let deepseek = config.deepseek_projection();
+    if !responses::continuation::enabled(config)
+        && !deepseek
+            .as_ref()
+            .is_some_and(|p| p.requires_reasoning(has_tools))
+    {
+        return None;
+    }
+    if !messages.iter().any(|message| {
+        message["role"] == "assistant"
+            && message.get(FIELD).is_none()
+            && !message.get(REASONING_FIELD).is_some_and(Value::is_string)
+    }) {
+        return None;
+    }
+    let mut fallback = config.clone();
+    fallback.reasoning_effort = None;
+    if deepseek.is_some() {
+        // Omitting the switch can re-enable thinking by default.
+        fallback.thinking = Some(false);
+    } else {
+        fallback.responses_dynamic_tools = false;
+        fallback.responses_configuration_updates = false;
+    }
+    Some(fallback)
 }
 
 fn is_anthropic(message: &Value) -> bool {
@@ -294,6 +325,35 @@ mod reset_tests {
             idle_timeout_ms: 5000,
             total_timeout_ms: 30000,
         }
+    }
+
+    #[test]
+    fn deepseek_reset_preserves_reasoning_when_switching_back() {
+        let history = [
+            json!({"role":"assistant","content":"earlier","reasoning_content":" \noriginal\t "}),
+            json!({"role":"assistant","content":"other model","provider_continuation":{}}),
+        ];
+        let mut messages = history.clone();
+        strip_carriers(&mut messages, &ProviderConfig::default());
+        assert_eq!(messages[0], history[0]);
+        assert_eq!(
+            messages[1],
+            json!({"role":"assistant","content":"other model","reasoning_content":""})
+        );
+
+        let mut messages = history.clone();
+        strip_carriers(
+            &mut messages,
+            &ProviderConfig {
+                thinking: Some(false),
+                ..ProviderConfig::default()
+            },
+        );
+        assert_eq!(messages[0], history[0]);
+        assert_eq!(
+            messages[1],
+            json!({"role":"assistant","content":"other model"})
+        );
     }
 
     #[test]

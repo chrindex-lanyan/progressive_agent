@@ -340,7 +340,7 @@ impl ProviderConfig {
                 if self
                     .reasoning_effort
                     .as_deref()
-                    .is_some_and(|v| !super::capabilities::DEEPSEEK_EFFORTS.contains(&v)) =>
+                    .is_some_and(|v| !pa_deepseek_projection::EFFORTS.contains(&v)) =>
             {
                 return Err(fail("configuration", "invalid_deepseek_reasoning_effort"));
             }
@@ -381,11 +381,14 @@ impl ProviderConfig {
         Ok(())
     }
 
-    pub(crate) fn thinking_enabled(&self) -> bool {
-        self.profile == Profile::DeepSeek
-            && self
-                .thinking
-                .unwrap_or(self.reasoning_effort.as_deref() != Some("none"))
+    // The same offline projection produces the frozen digest for either route.
+    pub(crate) fn deepseek_projection(&self) -> Option<pa_deepseek_projection::Projection<'_>> {
+        (self.profile == Profile::DeepSeek).then_some(pa_deepseek_projection::Projection {
+            model: &self.model,
+            max_output_tokens: self.max_output_tokens,
+            thinking: self.thinking,
+            reasoning_effort: self.reasoning_effort.as_deref(),
+        })
     }
 
     pub(super) fn endpoint(&self) -> Result<reqwest::Url, ProviderError> {
@@ -1127,12 +1130,11 @@ pub(crate) fn build_request_for_snapshot(
         !tools.is_empty(),
         Some(&mut projected),
     )?;
-    chat_envelope(
+    Ok(Value::Object(chat_envelope(
         config,
         Value::Array(projected),
         (!tools.is_empty()).then_some(Value::Array(tools)),
-    )
-    .map(Value::Object)
+    )))
 }
 
 // Only the bounded settings and container keys are needed to check an existing
@@ -1141,41 +1143,23 @@ fn chat_envelope(
     config: &ProviderConfig,
     messages: Value,
     tools: Option<Value>,
-) -> Result<Map<String, Value>, ProviderError> {
+) -> Map<String, Value> {
+    if let Some(projection) = config.deepseek_projection() {
+        return projection.envelope(messages, tools);
+    }
+    // The other adapters dispatch before the Chat projection.
+    debug_assert_eq!(config.profile, Profile::OpenAi);
     let mut body = Map::from_iter([
         ("model".into(), config.model.clone().into()),
         ("messages".into(), messages),
         ("stream".into(), true.into()),
         ("n".into(), 1.into()),
         ("stream_options".into(), json!({"include_usage":true})),
+        (
+            "max_completion_tokens".into(),
+            config.max_output_tokens.into(),
+        ),
     ]);
-    match config.profile {
-        Profile::OpenAi => {
-            body.insert(
-                "max_completion_tokens".into(),
-                config.max_output_tokens.into(),
-            );
-        }
-        Profile::DeepSeek => {
-            body.insert("max_tokens".into(), config.max_output_tokens.into());
-            if let Some(enabled) = config.thinking {
-                body.insert(
-                    "thinking".into(),
-                    json!({ "type": if enabled { "enabled" } else { "disabled" } }),
-                );
-            }
-        }
-        // Responses bodies are built by the responses adapter before this
-        // function reaches the Chat projection.
-        Profile::OpenAiResponses => {
-            return Err(fail("unsupported", "responses_request_projection"));
-        }
-        // Anthropic bodies are built by the anthropic adapter before this
-        // function reaches the Chat projection.
-        Profile::AnthropicMessages => {
-            return Err(fail("unsupported", "anthropic_messages_request_projection"));
-        }
-    }
     if let Some(effort) = &config.reasoning_effort {
         body.insert("reasoning_effort".into(), effort.clone().into());
     }
@@ -1183,7 +1167,7 @@ fn chat_envelope(
         body.insert("tools".into(), tools);
         body.insert("tool_choice".into(), "auto".into());
     }
-    Ok(body)
+    body
 }
 
 impl ChatClient {
@@ -1701,7 +1685,7 @@ impl ChatClient {
         validate_tools(tools)?;
         let has_tools = !tools.is_empty();
         project_messages(messages, &self.config, has_tools, None)?;
-        let envelope = chat_envelope(&self.config, Value::Null, has_tools.then_some(Value::Null))?;
+        let envelope = chat_envelope(&self.config, Value::Null, has_tools.then_some(Value::Null));
         if object.len() != envelope.len()
             || envelope.iter().any(|(key, value)| {
                 !matches!(key.as_str(), "messages" | "tools") && object.get(key) != Some(value)
@@ -1814,6 +1798,7 @@ fn project_messages(
     let mut pending = HashSet::<&str>::new();
     let mut pending_tool_images: Vec<crate::images::InlineImage> = Vec::new();
     let mut image_budget = super::images::ImageBudget::default();
+    let projection = config.deepseek_projection();
     let mut canonical = true;
     for message in messages {
         let message = object(message)?;
@@ -1912,20 +1897,11 @@ fn project_messages(
             }
             projected_calls = result;
         }
-        let reasoning = if role == "assistant" && config.profile == Profile::DeepSeek {
-            let reasoning = message.get("reasoning_content").filter(|v| !v.is_null());
-            if config.thinking_enabled() && has_tools && !reasoning.is_some_and(Value::is_string) {
-                return Err(fail(
-                    "unsupported",
-                    "incompatible_history_missing_reasoning",
-                ));
-            }
-            if reasoning.is_some_and(|v| !v.is_string()) {
-                return Err(fail("unsupported", "reasoning_content_type"));
-            }
-            reasoning
-        } else {
-            None
+        let reasoning = match (&projection, role) {
+            (Some(dialect), "assistant") => dialect
+                .assistant_reasoning(message, has_tools)
+                .map_err(|code| fail("unsupported", code))?,
+            _ => None,
         };
         if let Some(projected) = projected.as_deref_mut() {
             let content = if images.is_empty() || role == "tool" {
@@ -1944,7 +1920,10 @@ fn project_messages(
                 output.insert("tool_calls".into(), Value::Array(calls));
             }
             if let Some(reasoning) = reasoning {
-                output.insert("reasoning_content".into(), reasoning.clone());
+                output.insert(
+                    pa_deepseek_projection::REASONING_FIELD.into(),
+                    reasoning.clone(),
+                );
             }
             projected.push(Value::Object(output));
             if role == "tool" && !images.is_empty() {

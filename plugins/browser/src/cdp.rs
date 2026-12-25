@@ -34,16 +34,26 @@ struct Job {
 
 pub(super) struct Page {
     pub origin: Origin,
+    pub bridge: Option<pa_plugin_protocol::workspace::BrowserBridge>,
     pub takeover: bool,
     sender: mpsc::Sender<Job>,
     task: JoinHandle<()>,
 }
 
 impl Page {
-    pub async fn open(dir: &Path, headless: bool, origin: Origin) -> Result<Self> {
+    pub async fn open(
+        dir: &Path,
+        headless: bool,
+        origin: Origin,
+        bridge: Option<pa_plugin_protocol::workspace::BrowserBridge>,
+    ) -> Result<Self> {
+        let forward = match bridge {
+            Some(route) => Some(crate::forward::Forward::open(route, &origin).await?),
+            None => None,
+        };
         let mut tab = timeout(
             Duration::from_secs(12),
-            Tab::launch(dir, headless, origin.clone()),
+            Tab::launch(dir, headless, origin.clone(), forward),
         )
         .await
         .map_err(|_| TIMEOUT)??;
@@ -77,6 +87,7 @@ impl Page {
         });
         Ok(Self {
             origin,
+            bridge,
             takeover: false,
             sender,
             task,
@@ -112,6 +123,7 @@ struct Tab {
     next_id: u64,
     ready: bool,
     loaded: bool,
+    redirected: bool,
     takeover: bool,
     console: VecDeque<Value>,
     network: VecDeque<Value>,
@@ -120,8 +132,13 @@ struct Tab {
 }
 
 impl Tab {
-    async fn launch(dir: &Path, headless: bool, origin: Origin) -> Result<Self> {
-        let (instance, socket) = launch::launch(dir, headless).await?;
+    async fn launch(
+        dir: &Path,
+        headless: bool,
+        origin: Origin,
+        forward: Option<crate::forward::Forward>,
+    ) -> Result<Self> {
+        let (instance, socket) = launch::launch(dir, headless, forward).await?;
         let mut tab = Tab {
             instance,
             socket,
@@ -132,6 +149,7 @@ impl Tab {
             next_id: 0,
             ready: false,
             loaded: false,
+            redirected: false,
             takeover: false,
             console: VecDeque::new(),
             network: VecDeque::new(),
@@ -251,6 +269,9 @@ impl Tab {
                 .await?;
             }
             "Target.targetDestroyed" if p["targetId"] == self.target => return Err(CLOSED),
+            "Network.requestWillBeSent" if p.get("redirectResponse").is_some() => {
+                self.redirected = true;
+            }
             "Fetch.requestPaused" => {
                 let command = if self.allowed(&p["request"]["url"]) {
                     ("Fetch.continueRequest", json!({"requestId":p["requestId"]}))

@@ -33,7 +33,7 @@
           "type": "object",
           "properties": {
             "action": { "type": "string", "enum": ["navigate", "snapshot", "click", "type", "screenshot", "console", "network", "close"] },
-            "url": { "type": "string", "description": "Absolute HTTP(S) URL on the approved origin. Only navigate opens a page." },
+            "url": { "type": "string", "description": "Absolute HTTP(S) URL on the approved origin. Only navigate opens a page. In SSH workspaces localhost, 127.0.0.1 and [::1] refer to the remote workspace host." },
             "node_id": { "type": "integer", "minimum": 1, "description": "Element from the latest snapshot for click or type." },
             "text": { "type": "string", "description": "Non-sensitive text to insert." }
           },

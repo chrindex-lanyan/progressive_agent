@@ -332,32 +332,31 @@
   </form>
 </div><p id="wf-status" class="status" role="status" aria-live="polite"></p><div id="wf-tree" class="wf-tree" aria-label="工作区文件树"></div><section id="wf-viewer" class="wf-viewer is-collapsed" aria-label="文件预览与编辑"><header id="wf-viewer-head" class="wf-viewer-head"><div class="wf-viewer-title-row"><button id="wf-viewer-toggle" type="button" class="icon-button wf-pane-toggle" title="展开预览与编辑" aria-label="展开预览与编辑" aria-controls="wf-viewer-body wf-editor-wrap" aria-expanded="false"><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 10 4-4 4 4"/></svg></button><span id="wf-viewer-path" class="wf-viewer-path is-placeholder">预览与编辑（未选择文件）</span><span id="wf-viewer-dirty" class="badge is-warn" hidden>未保存</span></div><div class="wf-viewer-bar"><span id="wf-viewer-meta" class="wf-viewer-meta"></span><div id="wf-viewer-actions" class="wf-viewer-actions"></div></div></header><p id="wf-viewer-empty" class="hint wf-viewer-empty">选择文件以预览或编辑</p><div id="wf-conflict-banner" class="wf-conflict-banner" role="alert" hidden><span id="wf-conflict-text"></span><button id="wf-conflict-reload" type="button">重读磁盘版本</button></div><div id="wf-viewer-body" class="wf-viewer-body" hidden></div><div id="wf-editor-wrap" class="wf-editor-wrap" hidden><div class="wf-editor-stage"><div id="wf-editor-gutter" class="wf-code-gutter wf-editor-gutter" aria-hidden="true"></div><div class="wf-editor-layers"><pre id="wf-editor-backdrop" class="wf-editor-backdrop syntax-preview" aria-hidden="true"><code id="wf-editor-code"></code></pre><label for="wf-editor" class="sr-only">文件内容编辑器</label><textarea id="wf-editor" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea></div></div><div id="wf-editor-footer" class="wf-editor-footer hint"></div></div></section></div></section><section id="inspector-terminal-space" class="inspector-space term-space" role="tabpanel" aria-labelledby="inspector-space-terminal" hidden><p id="term-unavailable" class="hint">请先选择工作区。</p><div id="term-shell" class="term-shell" hidden><div class="term-bar"><div class="term-state"><span id="term-dot" class="term-dot" data-state="idle" aria-hidden="true"></span><span id="term-status" class="term-status-text" role="status" aria-live="polite">未启动</span></div><div class="term-actions"><button id="term-clear-btn" type="button" class="term-btn" title="清屏" aria-label="清屏">清屏</button><button id="term-restart-btn" type="button" class="term-btn" title="重启终端" aria-label="重启终端">重启</button><button id="term-close-btn" type="button" class="term-btn" title="关闭终端" aria-label="关闭终端">关闭</button></div></div><div id="term-empty" class="term-empty" hidden><p id="term-empty-note" class="hint">终端已关闭</p><button id="term-open-btn" type="button" class="primary">打开终端</button></div><div id="term-stage" class="term-stage"><div id="term-viewport" class="term-viewport" aria-label="交互终端"></div></div></div></section>
 <section id="inspector-browser-space" class="inspector-space" role="tabpanel" aria-labelledby="inspector-space-browser" hidden>
-  <div class="browser-row"><strong id="browser-state" class="badge">未连接</strong><span id="browser-origin" dir="ltr"></span><button id="browser-refresh" type="button">刷新</button></div>
-  <p id="browser-error" class="notice is-error" role="status" hidden></p>
-  <div class="browser-preview">
-    <p id="browser-wait" class="hint">打开会话后可查看浏览器。</p>
-    <canvas id="browser-frame" tabindex="-1" aria-label="浏览器实时画面，接管后可点击和滚动" hidden></canvas>
+  <div id="browser-developer">
+    <button id="browser-refresh" type="button" class="icon-button" aria-label="刷新画面" title="刷新画面"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 6A5.75 5.75 0 1 0 13.5 10M13.5 2.5V6H10"/></svg></button>
+    <input id="browser-url" type="url" placeholder="http://localhost:3000" aria-label="工作区开发地址" title="localhost 指向当前工作区所在机器" spellcheck="false" autocomplete="off" dir="ltr">
+    <button id="browser-open" type="button" class="icon-button" aria-label="打开并接管" title="打开并接管"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12m-5-5 5 5-5 5"/></svg></button>
+    <p id="browser-error" class="status" role="status"></p>
   </div>
   <div class="browser-row" id="browser-actions" hidden>
-    <button id="browser-control" type="button" class="primary">接管交互</button>
-    <button id="browser-show" type="button">在桌面接管</button>
-    <button id="browser-close" type="button">关闭浏览器</button>
-  </div>
-  <div id="browser-inputs" hidden>
-    <p class="hint">先点击网页输入框，再发送文字。关闭面板后仍由你接管。交还前请确认页面上没有需要保密的内容。</p>
+    <strong id="browser-state"></strong><span id="browser-origin" dir="ltr"></span>
     <div class="browser-row">
-      <input id="browser-text" type="password" autocomplete="off" maxlength="4096" placeholder="向页面输入文字" aria-label="发送到网页输入框的文字">
-      <button id="browser-type" type="button">输入</button>
-      <button id="browser-enter" type="button">回车</button>
+      <button id="browser-control" type="button">接管交互</button>
+      <button id="browser-show" type="button" class="icon-button" aria-label="在桌面接管" title="在桌面接管"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2" width="13" height="9" rx="1.5"/><path d="M8 11v3m-3 0h6"/></svg></button>
+      <button id="browser-close" type="button" class="icon-button" aria-label="关闭浏览器" title="关闭浏览器"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 3 10 10M13 3 3 13"/></svg></button>
     </div>
   </div>
-  <div id="browser-developer">
-    <h3>本地开发预览</h3>
-    <div class="browser-row">
-      <input id="browser-url" type="url" placeholder="http://localhost:3000" aria-label="本地开发地址" spellcheck="false" autocomplete="off" dir="ltr">
-      <button id="browser-open" type="button">打开并接管</button>
+  <div class="browser-preview">
+    <div class="browser-placeholder">
+      <svg class="ui-icon" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><ellipse cx="16" cy="16" rx="6" ry="13"/><path d="M3 16h26M5.6 8.5q10.4 4 20.8 0M5.6 23.5q10.4-4 20.8 0"/></svg>
+      <span id="browser-wait">未打开</span>
     </div>
-    <p class="hint">仅限 PA 所在机器的回环地址，SSH 工作区也一样。其他站点由模型发起访问并按站点审批。</p>
+    <canvas id="browser-frame" tabindex="-1" aria-label="浏览器实时画面，接管后可点击和滚动" hidden></canvas>
+  </div>
+  <div id="browser-inputs" class="browser-row" hidden>
+    <input id="browser-text" type="password" autocomplete="off" maxlength="4096" placeholder="向页面输入文字" aria-label="发送到网页输入框的文字" title="先点击网页输入框，再发送文字">
+    <button id="browser-type" type="button">输入</button>
+    <button id="browser-enter" type="button">回车</button>
   </div>
 </section>
 </aside></div>

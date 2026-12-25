@@ -5,6 +5,35 @@ use crate::permission::PermissionMode;
 use crate::runtime::plan_tools::plan_hash;
 use crate::tools::ToolOutcome;
 
+fn loopback_navigation(args: &Value) -> bool {
+    args["action"] == "navigate"
+        && args["url"]
+            .as_str()
+            .and_then(|raw| reqwest::Url::parse(raw).ok())
+            .is_some_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+            })
+}
+
+impl RuntimeService {
+    // Resolve only after approval. The original origin remains the grant key,
+    // and the private route never enters the model's arguments or journal.
+    pub(crate) async fn browser_route(
+        &self,
+        args: &Value,
+    ) -> Result<Option<pa_plugin_protocol::workspace::BrowserBridge>, RpcError> {
+        if self.backend.location().local_root().is_some() || !loopback_navigation(args) {
+            return Ok(None);
+        }
+        self.backend
+            .browser_bridge()
+            .await
+            .map(Some)
+            .map_err(|_| RpcError::new(crate::wire::NOT_READY, "browser_forward_unavailable"))
+    }
+}
+
 pub(super) fn browser_origin(args: &Value) -> Option<String> {
     let raw = args["url"].as_str()?;
     let url = reqwest::Url::parse(raw).ok()?;
@@ -92,6 +121,8 @@ fn failure_effect(read_only: bool, browser: bool, message: &str) -> &'static str
                     | "browser_busy"
                     | "browser_unavailable"
                     | "browser_launch_failed"
+                    | "browser_forward_unavailable"
+                    | "browser_connection_refused"
             ))
     {
         "none"
@@ -292,19 +323,28 @@ pub(super) async fn call(
         .location()
         .local_root()
         .map(std::path::Path::to_path_buf);
-    let mut tool_context = json!({"session_id":session});
-    if browser {
-        tool_context["webui_port"] = json!(runtime.webui_port.load(Ordering::Relaxed));
+    let token = runtime.token(session, run)?;
+    let invoke_res = async {
+        let mut args = args;
+        let mut tool_context = json!({"session_id":session});
+        if browser {
+            tool_context["webui_port"] = json!(runtime.webui_port.load(Ordering::Relaxed));
+            if let Some(route) = runtime.browser_route(&args).await? {
+                tool_context["ssh_bridge"] = json!(route);
+                args["action"] = json!("navigate_ssh");
+            }
+        }
+        supervisor
+            .invoke_tool_with_context(
+                &slot.name,
+                args,
+                workspace_dir.as_deref(),
+                tool_context,
+                token,
+            )
+            .await
     }
-    let invoke_res = supervisor
-        .invoke_tool_with_context(
-            &slot.name,
-            args,
-            workspace_dir.as_deref(),
-            tool_context,
-            runtime.token(session, run)?,
-        )
-        .await;
+    .await;
     let outcome = match invoke_res {
         Ok((result, artifacts)) => ToolOutcome {
             status: "completed".into(),
@@ -334,6 +374,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_explicit_browser_loopback_navigation_needs_an_ssh_route() {
+        for url in [
+            "http://localhost:3000/",
+            "http://127.0.0.1:18080/",
+            "https://[::1]/",
+        ] {
+            assert!(loopback_navigation(&json!({"action":"navigate","url":url})));
+            assert!(!loopback_navigation(&json!({"action":"click","url":url})));
+        }
+        for url in [
+            "http://localhost.example/",
+            "https://example.org/",
+            "file:///tmp/a",
+        ] {
+            assert!(!loopback_navigation(
+                &json!({"action":"navigate","url":url})
+            ));
+        }
+    }
+
+    #[test]
     fn browser_refusals_and_observations_do_not_require_write_recovery() {
         for action in ["snapshot", "screenshot", "console", "network"] {
             let read = browser_observation(&json!({"action":action}));
@@ -348,6 +409,8 @@ mod tests {
             "browser_origin_denied",
             "browser_unavailable",
             "browser_busy",
+            "browser_connection_refused",
+            "browser_forward_unavailable",
         ] {
             assert_eq!(failure_effect(false, true, message), "none");
             assert_eq!(failure_effect(false, false, message), "unknown");

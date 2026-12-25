@@ -38,6 +38,15 @@ function allText(node) {
   return (self + ' ' + kids).trim();
 }
 
+test('browser forwarding failures show the original destination and actionable error once', () => {
+  const root = renderToolPretty(makeDoc(), {
+    call:{function:{name:'plugin_browser__browser'}}, args:{action:'navigate',url:'http://127.0.0.1:18080/'}, hasResult:true,
+    resultValue:{status:'failed',effect:'none',result:{code:'plugin_tool_failed',message:'browser_forward_unavailable',plugin_id:'browser',tool:'browser'}},
+  });
+  assert.match(allText(root),/SSH 转发失败.*远端服务.*127\.0\.0\.1:18080/);
+  assert.doesNotMatch(allText(root),/plugin_tool_failed/);
+});
+
 test('extracted content is inert text with its source and truncation visible', () => {
   const root = renderToolPretty(makeDoc(), {
     call:{function:{name:'web_extract'}}, args:{url:'https://example.org/doc'}, hasResult:true,

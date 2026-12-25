@@ -1,17 +1,6 @@
 import {activeSession, context, current} from '../state.mjs';
-
-const browserErrors = new Map([
-  ['browser_unavailable', '未找到浏览器。请检查浏览器插件及 Chrome、Edge 或 Chromium 安装。'],
-  ['browser_desktop_unavailable', '当前浏览器没有可显示的桌面窗口。可在此面板接管。'],
-  ['browser_launch_failed', '浏览器启动失败，请检查系统安装和运行环境。'],
-  ['browser_not_active', '当前会话没有打开的浏览器。'],
-  ['browser_takeover_required', '请先接管交互。'],
-  ['browser_origin_denied', '无法访问此站点。请核对地址和授权范围。'],
-  ['browser_timeout', '浏览器响应超时，请刷新核对当前页面。'],
-  ['browser_disconnected', '浏览器连接中断，请刷新。'],
-  ['browser_invalid_input', '浏览器无法接收此输入。'],
-  ['browser_navigation_failed', '无法打开页面，请检查地址和本地服务。'],
-]);
+import {scheduleStatusAutoClear, STATUS_AUTO_CLEAR_MS} from './dom.mjs';
+import {browserErrors} from '../browser-errors.mjs';
 
 export function previewUrl(value) {
   try {
@@ -60,8 +49,10 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
     return owner && owner === pane && current(state, owner.ctx) && owner.workspace === state.workspaceId;
   }
   function message(value) {
-    node('error').textContent = value;
-    node('error').hidden = !value;
+    const error = node('error');
+    error.textContent = value;
+    error.className = value ? 'status is-error' : 'status';
+    scheduleStatusAutoClear(error, value, error.className, STATUS_AUTO_CLEAR_MS, clock);
   }
   function showError(error) {
     if (error?.status === 401) { onUnauthorized(error); return; }
@@ -77,6 +68,7 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
     node('actions').hidden = !pane?.active;
     node('inputs').hidden = !interactive;
     node('control').textContent = pane?.takeover ? '交还模型' : '接管交互';
+    node('control').title = pane?.takeover ? '交还前请确认页面没有敏感内容' : '接管后关闭面板仍由你控制';
     canvas.tabIndex = interactive ? 0 : -1;
   }
   function clearPreview(hint) {
@@ -85,7 +77,6 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
     canvas.width = 0;
     node('origin').textContent = '';
     node('wait').textContent = hint;
-    node('wait').hidden = false;
   }
   function reset() {
     if (pane) {
@@ -93,7 +84,7 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
       pane.controller.abort();
       pane = null;
     }
-    clearPreview('请先打开可操作的会话。');
+    clearPreview('请先打开会话');
     address.value = '';
     node('state').textContent = '未连接';
     message('');
@@ -126,15 +117,13 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
         owner.width = frame.width;
         owner.height = frame.height;
         canvas.hidden = false;
-        node('wait').hidden = true;
         node('origin').textContent = frame.origin ?? '';
       } else if (owner.active && frame.blocked) {
         node('state').textContent = owner.takeover ? '已接管' : '访问受限';
-        clearPreview('页面已超出授权站点，预览与输入已停用。' +
-          (owner.takeover ? '请交还模型重新导航，或关闭浏览器。' : '请让模型重新导航，或关闭浏览器。'));
+        clearPreview('超出授权站点');
         node('origin').textContent = frame.origin ?? '';
       } else {
-        clearPreview(owner.active ? '正在获取画面…' : '等待模型打开浏览器，也可预览本地开发服务。');
+        clearPreview(owner.active ? '正在获取画面…' : '未打开');
       }
       controls();
     } catch (error) {
@@ -142,7 +131,7 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
       refresh = false;
       owner.takeover = false;
       owner.active = false;
-      clearPreview('画面不可用。');
+      clearPreview('已断开');
       node('state').textContent = '已断开';
       controls();
       showError(error);
@@ -200,7 +189,7 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
   node('close').onclick = () => send('close');
   node('open').onclick = () => {
     const url = previewUrl(address.value);
-    if (!url) { message('请输入 localhost、127.0.0.1 或 [::1] 的 HTTP 或 HTTPS 地址，不含账户信息。'); return; }
+    if (!url) { message('仅支持工作区回环地址，如 http://localhost:3000'); return; }
     return send('navigate', {url});
   };
   node('type').onclick = () => {

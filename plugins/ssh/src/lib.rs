@@ -476,6 +476,10 @@ impl PluginRuntime {
                 }
                 Ok(json!(SshStatusResult { sessions }))
             }
+            pa_plugin_protocol::workspace::METHOD_SSH_BROWSER_BRIDGE => {
+                self.forward_helper_rpc(method, params, HELPER_FS_TIMEOUT, false)
+                    .await
+            }
             METHOD_FS_LIST | METHOD_FS_STAT | METHOD_FS_READ | METHOD_FS_GLOB
             | METHOD_FS_SEARCH => {
                 self.forward_helper_rpc(method, params, HELPER_FS_TIMEOUT, false)
@@ -557,6 +561,13 @@ impl PluginRuntime {
             }
         };
 
+        if method == pa_plugin_protocol::workspace::METHOD_SSH_BROWSER_BRIDGE {
+            return session
+                .channel
+                .browser_bridge()
+                .await
+                .map(|route| json!(route));
+        }
         match session.channel.call(method, env.params, rpc_timeout).await {
             Ok(result) => Ok(result),
             Err(err) => {

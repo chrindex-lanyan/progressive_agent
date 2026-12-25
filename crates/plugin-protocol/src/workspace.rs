@@ -32,6 +32,16 @@ pub const METHOD_SSH_INSTALL_HELPER: &str = "ssh.install_helper";
 pub const METHOD_SSH_OPEN: &str = "ssh.open";
 pub const METHOD_SSH_CLOSE: &str = "ssh.close";
 pub const METHOD_SSH_STATUS: &str = "ssh.status";
+pub const METHOD_SSH_BROWSER_BRIDGE: &str = "ssh.browser_bridge";
+
+/// Private handoff between the SSH and browser daemons, never a tool argument
+/// or a public RPC result. Each stream starts with the ticket, IP family and
+/// big-endian port. A zero reply means the SSH channel is open.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserBridge {
+    pub port: u16,
+    pub ticket: uuid::Uuid,
+}
 
 pub const HELPER_METHOD_HANDSHAKE: &str = "helper.handshake";
 pub const HELPER_METHOD_PING: &str = "helper.ping";

@@ -219,6 +219,60 @@ async fn isolated_loopback_browser() {
     );
     ok!(ui("close"));
     assert_eq!(ok!(ui("frame"))["active"], false);
+    // A direct refusal is known to precede the HTTP request.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unavailable = format!("http://{}/", closed.local_addr().unwrap());
+    drop(closed);
+    assert_eq!(
+        rpc!(tool(json!({"action":"navigate","url":unavailable})))["error"]["message"],
+        "browser_connection_refused"
+    );
+
+    // Simulate the SSH daemon. The requested port is already occupied on
+    // the PA host. Only the bridged endpoint may receive HTTP traffic.
+    let bridge = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = bridge.local_addr().unwrap().port();
+    let ticket = Uuid::new_v4();
+    let service = tokio::spawn(async move {
+        let (mut socket, _) = bridge.accept().await.unwrap();
+        let mut key = [0; 16];
+        socket.read_exact(&mut key).await.unwrap();
+        assert_eq!(&key, ticket.as_bytes());
+        assert_eq!(socket.read_u8().await.unwrap(), 4);
+        let destination = socket.read_u16().await.unwrap();
+        socket.write_u8(0).await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        let headers = String::from_utf8(request).unwrap().to_ascii_lowercase();
+        assert!(headers.contains(&format!("host: 127.0.0.1:{destination}\r\n")));
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: 14\r\n\r\nremote fixture").await.unwrap();
+    });
+    let mut remote = tool(json!({"action":"navigate_ssh","url":other}));
+    let webui_port = forbidden.local_addr().unwrap().port();
+    remote["params"]["webui_port"] = json!(webui_port);
+    remote["params"]["ssh_bridge"] = json!({"port":port,"ticket":ticket});
+    assert_eq!(ok!(remote)["origin"], other);
+    service.await.unwrap();
+    let mut read_remote = tool(json!({"action":"snapshot","url":other}));
+    read_remote["params"]["webui_port"] = json!(webui_port);
+    let remote_text = ok!(read_remote);
+    assert!(remote_text.to_string().contains("remote fixture"));
+    // The bridge has stopped, but this origin still has a live Chromium tab.
+    assert_eq!(
+        rpc!(remote)["error"]["message"],
+        "browser_forward_unavailable"
+    );
+    ok!(ui("close"));
+    let mut manual = ui("navigate_ssh");
+    manual["params"]["url"] = json!(other);
+    manual["params"]["ssh_bridge"] = json!({"port":port,"ticket":ticket});
+    assert_eq!(
+        rpc!(manual)["error"]["message"],
+        "browser_forward_unavailable"
+    );
+    assert_eq!(ok!(ui("frame"))["active"], false);
     drop(stdin);
     assert!(child.wait().await.unwrap().success());
     // Chrome can speculative-connect before CDP pauses the request. No HTTP

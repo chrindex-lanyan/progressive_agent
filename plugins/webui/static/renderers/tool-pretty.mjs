@@ -2,6 +2,7 @@
 // Strictly DOM-safe (textContent only, never HTML parsing) and rendered ONLY
 // inside expanded <details>; collapsed headers stay governed by toolTitle().
 import {el,clipped,boundedPre,codePreview} from './safe.mjs';
+import {browserErrors} from '../browser-errors.mjs';
 
 function isObject(value){
   return !!value&&typeof value==='object'&&!Array.isArray(value);
@@ -350,6 +351,10 @@ export function renderToolPretty(doc,{call,args,resultValue,hasResult,callLazy,r
     renderListing(doc,box,key,activeArgs,env);
   }else if(['task_plan_set','task_plan_get'].includes(key)){
     renderTaskPlan(doc,box,activeArgs,env);
+  }else if(key==='plugin_browser__browser'&&env.ok===false&&browserErrors.has(env.payload?.message)){
+    const code=env.payload.message;
+    appendErrorCallout(doc,box,{code,message:browserErrors.get(code)},env.obj);
+    if(activeArgs)appendKvTable(doc,box,'参数',activeArgs);
   }else if(key==='web_extract'&&env.ok!==false&&typeof env.payload?.content==='string'){
     const page=env.payload;
     appendKvTable(doc,box,'网页来源',{网址:page.url??activeArgs?.url,服务商:page.provider,标题:page.title||undefined});

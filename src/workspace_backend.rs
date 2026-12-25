@@ -22,16 +22,17 @@ mod remote_tools;
 pub use remote_tools::RemoteToolPlan;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use pa_plugin_protocol::workspace::{
-    FsListResult, FsMkdirResult, FsReadEncoding, FsReadParams, FsReadResult, FsWriteResult,
-    HandshakeResult, JobCancelParams, METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ,
-    METHOD_FS_WRITE, METHOD_JOB_CANCEL, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN,
-    METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, METHOD_SSH_CLOSE, METHOD_SSH_OPEN, METHOD_SSH_STATUS,
-    RemoteWorkspaceState, SshAuthRef, SshOpenParams, SshOpenResult, SshTarget,
-    WorkspaceCallEnvelope,
+    BrowserBridge, FsListResult, FsMkdirResult, FsReadEncoding, FsReadParams, FsReadResult,
+    FsWriteResult, HandshakeResult, JobCancelParams, METHOD_FS_LIST, METHOD_FS_MKDIR,
+    METHOD_FS_READ, METHOD_FS_WRITE, METHOD_JOB_CANCEL, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT,
+    METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, METHOD_SSH_BROWSER_BRIDGE,
+    METHOD_SSH_CLOSE, METHOD_SSH_OPEN, METHOD_SSH_STATUS, RemoteWorkspaceState, SshAuthRef,
+    SshOpenParams, SshOpenResult, SshTarget, WorkspaceCallEnvelope,
 };
 
 use crate::{
@@ -417,6 +418,14 @@ impl WorkspaceTerminalOp {
 /// remote workspace plugins will supply their own implementation in later phases.
 pub trait WorkspaceBackend: Send + Sync {
     fn location(&self) -> &WorkspaceLocation;
+    fn browser_bridge(&self) -> BoxFuture<'_, Result<BrowserBridge, RpcError>> {
+        Box::pin(async {
+            Err(RpcError::new(
+                crate::wire::NOT_READY,
+                "browser_forward_unavailable",
+            ))
+        })
+    }
     fn capabilities(&self) -> WorkspaceCapabilities;
     fn connection_state(&self) -> &'static str {
         "connected"
@@ -1252,6 +1261,16 @@ fn map_remote_image_error(err: &RpcError) -> ToolError {
 }
 
 impl WorkspaceBackend for PluginWorkspaceBackend {
+    fn browser_bridge(&self) -> BoxFuture<'_, Result<BrowserBridge, RpcError>> {
+        Box::pin(async move {
+            let route = self
+                .call_remote_method(METHOD_SSH_BROWSER_BRIDGE, json!({}), Duration::from_secs(5))
+                .await?;
+            serde_json::from_value(route)
+                .map_err(|_| RpcError::new(crate::wire::NOT_READY, "browser_forward_unavailable"))
+        })
+    }
+
     fn location(&self) -> &WorkspaceLocation {
         &self.location
     }

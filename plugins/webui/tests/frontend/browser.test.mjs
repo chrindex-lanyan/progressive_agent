@@ -17,7 +17,7 @@ function setup(t, frame = {active:false}) {
   state.data = {metadata:{lifecycle:'active'}};
   const calls = [], drawn = [], timers = new Set();
   const clock = {
-    setTimeout(callback) {timers.add(callback); return callback;},
+    setTimeout(callback, delay) {timers.add(callback); callback.delay = delay; return callback;},
     clearTimeout(callback) {timers.delete(callback);},
   };
   function tick() {
@@ -114,7 +114,32 @@ test('developer preview opens only explicit local HTTP origins, without navigati
   node('url').value = 'http://localhost:8080';
   await node('open').onclick();
   assert.deepEqual(calls[1].params,{session_id:'session-a',action:'navigate',url:'http://localhost:8080/'});
-  assert.equal(node('error').hidden,true);
+  assert.equal(node('error').textContent,'');
+});
+
+test('preview errors expire independently of polling and clear on pane change', async t => {
+  const {view,node,calls,timers} = setup(t);
+  view.sync(true);
+  await settle();
+  assert.equal(node('wait').textContent,'未打开');
+  node('url').value = 'https://example.org';
+  node('open').onclick();
+  const old = [...timers].find(timer=>timer.delay===4000);
+  assert.ok(old);
+  node('open').onclick();
+  assert.equal(timers.has(old),false);
+  old();
+  assert.match(node('error').textContent,/localhost/);
+  const current = [...timers].find(timer=>timer.delay===4000);
+  timers.delete(current);
+  current();
+  assert.equal(node('error').textContent,'');
+  assert.equal(timers.size,1);
+  assert.equal(calls.length,1);
+  node('open').onclick();
+  view.sync(false);
+  assert.equal(timers.size,0);
+  assert.equal(node('error').textContent,'');
 });
 
 test('model views are read-only until takeover, then map coordinates and input to the presented origin', async t => {
@@ -214,11 +239,17 @@ test('only the current session draws frames, with no overlap or timer after hide
 });
 
 test('a frame failure stops polling and never displays the raw service response',async t=>{
-  const {view,node,timers} = setup(t,()=>{throw new Error('private details');});
+  const {view,node,timers,tick,calls} = setup(t,()=>{throw new Error('private details');});
   view.sync(true);
   await settle();
-  assert.equal(timers.size,0);
-  assert.equal(node('error').hidden,false);
+  assert.equal(timers.size,1);
+  assert.ok(node('error').textContent);
   assert.doesNotMatch(node('error').textContent,/private/);
+  tick();
+  await settle();
+  assert.equal(calls.length,1);
+  assert.equal(timers.size,0);
+  assert.equal(node('error').textContent,'');
+  assert.equal(node('wait').textContent,'已断开');
   assert.equal(node('refresh').disabled,false);
 });

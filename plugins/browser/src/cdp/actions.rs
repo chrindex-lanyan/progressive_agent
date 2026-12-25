@@ -137,11 +137,29 @@ impl Tab {
     async fn navigate(&mut self, url: &str) -> Result<()> {
         let previously_ready = self.ready;
         self.loaded = false;
+        self.redirected = false;
         self.ready = false;
         self.frame = None;
         self.console.clear();
         self.network.clear();
+        if let Some(forward) = &self.instance.forward {
+            forward.begin_navigation();
+        }
         let result = self.call("Page.navigate", json!({"url":url})).await?;
+        if result.get("errorText").is_some()
+            && !self.redirected
+            && self
+                .instance
+                .forward
+                .as_ref()
+                .is_some_and(|f| f.refused_before_send())
+        {
+            return Err("browser_forward_unavailable");
+        }
+        // A redirect may already have reached another handler.
+        if !self.redirected && result["errorText"] == "net::ERR_CONNECTION_REFUSED" {
+            return Err("browser_connection_refused");
+        }
         if result.get("errorText").is_some() || result["isDownload"] == true {
             return Err("browser_navigation_failed");
         }

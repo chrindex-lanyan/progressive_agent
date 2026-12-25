@@ -176,7 +176,7 @@ pub(super) fn augment_generic_help(
         super::extend_help_names(tools, &crate::recall::NAMES);
     }
     if super::search_tools::available(runtime) {
-        super::extend_help_names(tools, &["web.search"]);
+        super::extend_help_names(tools, super::search_tools::names(runtime));
     }
     if skills_available {
         super::skills::extend_help_schema(tools);
@@ -196,7 +196,7 @@ pub(super) fn augment_generic_help(
         extra.extend(super::web_read_tools::definitions());
     }
     if super::search_tools::available(runtime) {
-        extra.extend(super::search_tools::definitions());
+        extra.extend(super::search_tools::definitions(runtime));
     }
     if skills_available {
         extra.extend(super::skills::definitions());
@@ -513,7 +513,7 @@ fn help_outcome(
         all.extend(super::web_read_tools::definitions());
     }
     if super::search_tools::available(runtime) {
-        all.extend(super::search_tools::definitions());
+        all.extend(super::search_tools::definitions(runtime));
     }
     if skills_available {
         all.extend(super::skills::definitions());
@@ -539,7 +539,7 @@ fn help_outcome(
             super::extend_help_names(&mut all, &[super::web_read_tools::NAME]);
         }
         if super::search_tools::available(runtime) {
-            super::extend_help_names(&mut all, &["web.search"]);
+            super::extend_help_names(&mut all, super::search_tools::names(runtime));
         }
         if skills_available {
             super::skills::extend_help_schema(&mut all);

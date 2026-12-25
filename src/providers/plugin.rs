@@ -53,6 +53,7 @@ pub(super) enum Operation<'a> {
         body: Value,
     },
     Search,
+    Extract,
 }
 
 pub(super) enum Chunk<'a> {
@@ -86,9 +87,12 @@ impl Operation<'_> {
         let capabilities = result["capabilities"].as_array().ok_or_else(invalid)?;
         let has = |method: &str| capabilities.iter().any(|v| v == method);
         let Self::Inference { config, mut body } = self else {
-            return has("web.search")
-                .then_some("web.search")
-                .ok_or_else(invalid);
+            let method = if matches!(self, Self::Extract) {
+                "web.extract"
+            } else {
+                "web.search"
+            };
+            return has(method).then_some(method).ok_or_else(invalid);
         };
         match result.get("provider_version") {
             None if has("provider.complete") => {
@@ -306,6 +310,7 @@ fn plugin_error(error: &Value) -> ProviderError {
         Some("transport") => fail("transport", "plugin_transport"),
         Some("response_too_large") => fail("protocol", "response_too_large"),
         Some("invalid_search_response") => fail("protocol", "invalid_search_response"),
+        Some("invalid_extract_response") => fail("protocol", "invalid_extract_response"),
         Some("missing_done") => fail("incomplete", "missing_done"),
         Some("unterminated_sse_event") => fail("incomplete", "unterminated_sse_event"),
         Some("multiple_choices") => fail("unsupported", "multiple_choices"),

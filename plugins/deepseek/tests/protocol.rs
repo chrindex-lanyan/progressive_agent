@@ -148,6 +148,7 @@ async fn https_proxy_is_rejected_before_connect_or_proxy_auth() {
     let port = proxy.local_addr().expect("proxy addr").port();
     for (method, extra) in [
         ("web.search", json!({"queries": ["evidence"]})),
+        ("web.extract", json!({"url":"https://example.org/doc"})),
         ("provider.complete", json!({"body": {"stream": true}})),
     ] {
         let mut params = json!({
@@ -175,6 +176,87 @@ async fn https_proxy_is_rejected_before_connect_or_proxy_auth() {
             "proxy must not receive any TCP connection"
         );
     }
+}
+
+#[tokio::test]
+async fn extract_sends_only_the_reviewed_url_and_preserves_the_original_source() {
+    let server = start_mock_server(|_| {
+        let page = json!({"title":"资料","content":"# 标题\n正文","url":"https://other.example/"});
+        (StatusCode::OK, vec![], page.to_string().into_bytes())
+    })
+    .await;
+    let url = "https://example.org/说明?lang=zh";
+    let (code, frames, stdout, stderr) = stdio_call(
+        "web.extract",
+        json!({
+            "endpoint":format!("{}/v1/tools/fetch",server.url),
+            "api_key":SECRET,"url":url,
+        }),
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert_eq!(
+        frames[1]["result"],
+        json!({
+            "url":url,"title":"资料","content":"# 标题\n正文","provider":"deepseek","untrusted":true,"truncated":false,
+        })
+    );
+    assert_eq!(
+        *server.requests.lock().unwrap(),
+        vec![(
+            "/v1/tools/fetch".to_owned(),
+            json!({"url":url}),
+            Some(format!("Bearer {SECRET}"))
+        )]
+    );
+    assert!(!stdout.contains(SECRET) && !stderr.contains(SECRET));
+}
+
+#[tokio::test]
+async fn extract_clips_unicode_and_rejects_bad_urls_and_unusable_pages() {
+    let server = start_mock_server(|req| {
+        let page = match req["url"].as_str() {
+            Some("https://example.org/invalid") => json!({"content":["private detail"]}),
+            Some("https://example.org/empty") => json!({"title":"","content":"  "}),
+            Some("https://example.org/missing") => {
+                return (StatusCode::NOT_FOUND, vec![], b"private detail".to_vec());
+            }
+            _ => json!({"title":"题".repeat(301),"content":"📝".repeat(32_769)}),
+        };
+        (StatusCode::OK, vec![], page.to_string().into_bytes())
+    })
+    .await;
+    let endpoint = format!("{}/v1/tools/fetch", server.url);
+    let prefix = "https://example.org/";
+    let url = format!("{prefix}{}", "文".repeat(8192 - prefix.len()));
+    let (code, frames, _, _) = stdio_call(
+        "web.extract",
+        json!({"endpoint":endpoint,"api_key":SECRET,"url":url}),
+    )
+    .await;
+    assert_eq!(code, 0);
+    let page = &frames[1]["result"];
+    assert_eq!(page["title"], "题".repeat(300));
+    assert_eq!(page["content"], "📝".repeat(32_768));
+    assert_eq!(page["truncated"], true);
+    for (input, expected) in [
+        ("file:///local/file", "invalid_extract_request"),
+        ("https://user:pw@example.org/", "invalid_extract_request"),
+        (&format!("{url}a"), "invalid_extract_request"),
+        ("https://example.org/invalid", "invalid_extract_response"),
+        ("https://example.org/empty", "invalid_extract_response"),
+        ("https://example.org/missing", "http_status"),
+    ] {
+        let (code, frames, stdout, stderr) = stdio_call(
+            "web.extract",
+            json!({"endpoint":endpoint,"api_key":SECRET,"url":input}),
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert_eq!(frames[1]["error"]["message"], expected);
+        assert!(!stdout.contains("private detail") && !stderr.contains("private detail"));
+    }
+    assert_eq!(server.requests.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -445,7 +527,7 @@ async fn inference_requires_an_agreed_version() {
     assert!(frames[0]["result"].get("provider_version").is_none());
     assert_eq!(
         frames[0]["result"]["capabilities"],
-        json!(["provider.complete", "web.search"])
+        json!(["provider.complete", "web.search", "web.extract"])
     );
     assert_eq!(frames[1]["error"]["message"], "unknown_method");
 }

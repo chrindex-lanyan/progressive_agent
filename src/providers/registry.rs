@@ -110,6 +110,15 @@ impl ProviderRegistry {
         })
     }
 
+    pub(crate) fn extract_available(&self) -> bool {
+        self.search_provider().is_some()
+            && self.plugins().is_some_and(|plugins| {
+                plugins
+                    .iter()
+                    .any(|p| p.profile == Profile::DeepSeek && p.web_extract)
+            })
+    }
+
     pub(crate) fn search_allow_binding(&self, provider_id: &str) -> Option<&str> {
         self.catalog
             .providers

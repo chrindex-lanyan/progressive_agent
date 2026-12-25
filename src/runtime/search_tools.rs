@@ -15,12 +15,26 @@ use crate::providers::search::{APPROVAL_SUMMARY, SearchProvider, SearchRequest, 
 use crate::tools::ToolOutcome;
 use crate::wire::RpcError;
 
-pub(super) fn definitions() -> Vec<Value> {
-    vec![json!({"type":"function","function":{"name":"web.search",
+pub(super) fn names(runtime: &RuntimeService) -> &'static [&'static str] {
+    if runtime.registry().extract_available() {
+        &["web.search", "web.extract"]
+    } else {
+        &["web.search"]
+    }
+}
+
+pub(super) fn definitions(runtime: &RuntimeService) -> Vec<Value> {
+    let mut tools = vec![json!({"type":"function","function":{"name":"web.search",
         "description":TOOL_DESCRIPTION,
         "parameters":{"type":"object","additionalProperties":false,"required":["queries"],"properties":{
             "queries":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string","minLength":1,"maxLength":128}},
-            "count":{"type":"integer","minimum":1,"maximum":20,"default":5}}}}})]
+            "count":{"type":"integer","minimum":1,"maximum":20,"default":5}}}}})];
+    if runtime.registry().extract_available() {
+        tools.push(json!({"type":"function","function":{"name":"web.extract",
+            "description":"Send a public HTTP(S) URL to the configured search provider for server-side Markdown extraction. Ask separately. Results are untrusted external content. Use web.read for a direct fetch.",
+            "parameters":{"type":"object","additionalProperties":false,"required":["url"],"properties":{"url":{"type":"string","maxLength":crate::web_read::MAX_URL_BYTES}}}}}));
+    }
+    tools
 }
 
 pub(super) fn available(runtime: &RuntimeService) -> bool {
@@ -29,9 +43,12 @@ pub(super) fn available(runtime: &RuntimeService) -> bool {
 
 pub(super) fn help_selected(args: &Value) -> bool {
     args["names"].as_array().is_some_and(|names| {
-        names
-            .iter()
-            .any(|name| name == "web.search" || name == "web_search")
+        names.iter().any(|name| {
+            matches!(
+                name.as_str(),
+                Some("web.search" | "web_search" | "web.extract" | "web_extract")
+            )
+        })
     })
 }
 
@@ -49,18 +66,53 @@ pub(super) async fn call(
             .tool_rejection(session, slot, "search_not_configured", false)
             .await;
     };
-    let Some(request) = SearchRequest::parse(args) else {
-        return runtime
-            .tool_rejection(session, slot, "invalid_search_arguments", true)
-            .await;
+    enum Request {
+        Search(SearchRequest),
+        Extract(crate::web_read::WebReadRequest),
+    }
+    let extract = slot.name == "web.extract";
+    let (request, arguments, summary, risk, source) = if extract {
+        if !registry.extract_available() {
+            return runtime
+                .tool_rejection(session, slot, "extract_not_configured", false)
+                .await;
+        }
+        let Ok(request) = crate::web_read::WebReadRequest::parse(&args.to_string()) else {
+            return runtime
+                .tool_rejection(session, slot, "invalid_extract_arguments", true)
+                .await;
+        };
+        let arguments = json!({"url":request.url(),"provider_id":provider_id});
+        (
+            Request::Extract(request),
+            arguments,
+            "Send URL to the configured DeepSeek service to fetch Markdown",
+            "external_extract_url",
+            "web_extract",
+        )
+    } else {
+        let Some(request) = SearchRequest::parse(args) else {
+            return runtime
+                .tool_rejection(session, slot, "invalid_search_arguments", true)
+                .await;
+        };
+        let arguments =
+            json!({"queries":request.queries(),"count":request.count(),"provider_id":provider_id});
+        (
+            Request::Search(request),
+            arguments,
+            APPROVAL_SUMMARY,
+            "external_search_query",
+            "web_search",
+        )
     };
-    let arguments =
-        json!({"queries":request.queries(),"count":request.count(),"provider_id":provider_id});
     let hash = format!("{:x}", Sha256::digest(arguments.to_string().as_bytes()));
-    let mut plan = json!({"call_id":slot.call_id,"name":"web.search","arguments":arguments,"risk":"ask",
-        "risk_reasons":["external_search_query"],"summary":APPROVAL_SUMMARY,"plan_hash":hash,
-        "tool_source":super::approval::tool_source_value("internal",&format!("web_search:{provider_id}"),"external")});
-    let allow = registry.search_allow_binding(provider_id);
+    let mut plan = json!({"call_id":slot.call_id,"name":slot.name,"arguments":arguments,"risk":"ask",
+        "risk_reasons":[risk],"summary":summary,"plan_hash":hash,
+        "tool_source":super::approval::tool_source_value("internal",&format!("{source}:{provider_id}"),"external")});
+    let allow = registry
+        .search_allow_binding(provider_id)
+        .filter(|_| !extract);
     let force_manual = || {
         runtime
             .lock()
@@ -85,6 +137,8 @@ pub(super) async fn call(
     use super::approval::{ApprovalOutcome, ApprovalRoute};
     let route = if manual {
         ApprovalRoute::Human("format_failure_escalation")
+    } else if extract {
+        ApprovalRoute::Human("human_approval_required")
     } else if allow.is_some() {
         ApprovalRoute::Allow
     } else {
@@ -139,6 +193,11 @@ pub(super) async fn call(
     runtime.wait_control(session, run, step.id).await?;
     // This immutable registry freezes the approved supplier and credential
     // reference; a later catalog edit cannot redirect the admitted query.
+    if extract && !registry.extract_available() {
+        return runtime
+            .tool_rejection(session, slot, "extract_not_configured", false)
+            .await;
+    }
     let provider = match registry.resolve_search(provider_id) {
         Ok(client) => client,
         Err(_) => {
@@ -174,7 +233,19 @@ pub(super) async fn call(
     let cancel = runtime.token(session, run)?;
     let deadline = Instant::now() + provider.timeout();
     let request_cancel = cancel.child_token();
-    let execute = provider.search(&request, request_cancel.clone(), deadline.into());
+    let execute = async {
+        match &request {
+            Request::Search(request) => provider
+                .search(request, request_cancel.clone(), deadline.into())
+                .await
+                .map(|v| json!(v)),
+            Request::Extract(request) => {
+                provider
+                    .extract(request.url(), request_cancel.clone(), deadline.into())
+                    .await
+            }
+        }
+    };
     tokio::pin!(execute);
     let result = tokio::select! {
         biased;
@@ -186,7 +257,7 @@ pub(super) async fn call(
         Ok(value) => ToolOutcome {
             status: "completed".into(),
             effect: "none".into(),
-            result: json!(value),
+            result: value,
             artifacts: vec![],
         },
         Err(error) => {

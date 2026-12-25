@@ -68,17 +68,22 @@ impl PrefixLayout {
             }
             let frozen_names = names(frozen);
             let mut current_names = names(&current);
-            // A pre-release anchor can omit the additive host clock, including
-            // its help enum entry. Other visibility changes still go through the
-            // normal prefix validator: never restore revoked authority.
+            // Keep additive defaults (including their help entries) out of
+            // an existing protected prefix. A newly configured provider or a
+            // revoked tool still changes visibility and must be revalidated.
             let clock = crate::tools::SYSTEM_TIME_TOOL;
             let defer_clock = !frozen_names.contains(clock) && current_names.remove(clock);
             let auto_continue = auto_continue_tools::WIRE_NAME;
             let defer_auto =
                 !frozen_names.contains(auto_continue) && current_names.remove(auto_continue);
-            if frozen.len() + usize::from(defer_clock) + usize::from(defer_auto) == current.len()
-                && frozen_names == current_names
-            {
+            let defer_extract = frozen_names.contains("web_search")
+                && !frozen_names.contains("web_extract")
+                && current_names.remove("web_extract");
+            let additions = [defer_clock, defer_auto, defer_extract]
+                .into_iter()
+                .filter(|deferred| *deferred)
+                .count();
+            if frozen.len() + additions == current.len() && frozen_names == current_names {
                 return frozen.clone();
             }
         }
@@ -260,7 +265,7 @@ impl RuntimeService {
             registry.extend(super::skills::definitions());
         }
         if super::search_tools::available(self) {
-            registry.extend(super::search_tools::definitions());
+            registry.extend(super::search_tools::definitions(self));
         }
         registry
     }
@@ -340,7 +345,7 @@ impl RuntimeService {
             // Help's schema enum gets a copy that names the leader-visible set.
             super::plan_tools::extend_help_schema(&mut registry);
             if super::search_tools::available(self) {
-                super::extend_help_names(&mut registry, &["web.search"]);
+                super::extend_help_names(&mut registry, super::search_tools::names(self));
             }
             super::questions::extend_help_schema(&mut registry);
             // Periodic progress help retired alongside tool registration.
@@ -4417,6 +4422,32 @@ mod tests {
             layout.wire_tools(expanded.clone()),
             wire_definitions_with_version(expanded, layout.title_version),
             "new grants must reach the unchanged prefix validator"
+        );
+    }
+
+    #[test]
+    fn protected_search_prefix_defers_new_extract_without_masking_revocations() {
+        let tool = |name| json!({"type":"function","function":{"name":name,"parameters":{"type":"object","properties":{}}}});
+        let search = tool("web.search");
+        let read = tool("web.read");
+        let extract = tool("web.extract");
+        let mut layout = PrefixLayout::for_version(TitleVersion::OptionalV2);
+        let frozen = layout.wire_tools(vec![search.clone(), read.clone()]);
+        layout.frozen_tools = Some(frozen.clone());
+        let all = vec![search.clone(), read.clone(), extract.clone()];
+        assert_eq!(layout.wire_tools(all.clone()), frozen);
+        let revoked = vec![search, extract];
+        assert_eq!(
+            layout.wire_tools(revoked.clone()),
+            wire_definitions_with_version(revoked, layout.title_version)
+        );
+        layout.frozen_tools = Some(wire_definitions_with_version(
+            vec![read],
+            layout.title_version,
+        ));
+        assert_eq!(
+            layout.wire_tools(all.clone()),
+            wire_definitions_with_version(all, layout.title_version)
         );
     }
 

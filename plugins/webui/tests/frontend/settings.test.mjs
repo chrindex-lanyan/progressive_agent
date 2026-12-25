@@ -368,6 +368,22 @@ function manifestMatrix(levels = ['high', 'low']) {
   return {...thinkingMatrix, unsupported_behavior:'reject', profiles:[profile], plugins:[plugin]};
 }
 
+test('web extraction shares the selected search provider but never inherits its approval policy', async t => {
+  const matrix = manifestMatrix(), catalog = clone(editable);
+  matrix.plugins[0].web_extract = true;
+  catalog.providers.legacy.web_search = true;
+  const {f,field} = thinkingFixture(t,catalog,matrix);
+  await f.view.load();
+  assert.equal(field('web_extract'),undefined);
+  assert.equal(field('web_search').checked,true);
+  assert.match(field('web_search-label').textContent,/搜索与提取/);
+  assert.match(field('web_search-help').textContent,/完整网址.*单独审批.*仅适用于搜索/);
+  assert.match(f.node('settings-providers').textContent,/插件网页提取支持/);
+  const provider = toEditableCatalog(f.view.draft()).providers.legacy;
+  assert.equal(provider.web_search,true);
+  assert.equal(Object.hasOwn(provider,'web_extract'),false);
+});
+
 test('switching plugin projects its actual capabilities and keeps the original model settings', async t => {
   const matrix = manifestMatrix(), catalog = clone(editable);
   matrix.profiles[0].image_input = true;

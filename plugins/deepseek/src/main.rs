@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Native Rust preset DeepSeek provider and web search plugin.
+//! Native Rust preset DeepSeek provider and web tools plugin.
 //!
 //! Speaks the bounded stdio JSON-RPC 2.0 protocol expected by Core:
 //! one managed process handles `initialize` followed by one `provider.infer`,
-//! legacy `provider.complete` or `web.search` operation. Core retains retries, approvals, credentials,
+//! legacy `provider.complete`, `web.search` or `web.extract` operation. Core retains retries, approvals, credentials,
 //! total deadlines, and process cancellation.
 
 mod inference;
@@ -26,7 +26,8 @@ use url::Url;
 
 const MAX_FRAME: usize = 24 * 1024 * 1024;
 const MAX_BODY: usize = 16 * 1024 * 1024;
-const MAX_SEARCH_BODY: usize = 2 * 1024 * 1024;
+const MAX_WEB_BODY: usize = 2 * 1024 * 1024;
+const MAX_EXTRACT_CHARS: usize = 32_768;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_ENDPOINT_LEN: usize = 8192;
 const MAX_API_KEY_LEN: usize = 8185;
@@ -126,7 +127,7 @@ where
     let semantic = init["params"]["provider_versions"]
         .as_array()
         .is_some_and(|versions| versions.iter().any(|v| v == VERSION));
-    let mut capabilities = vec!["provider.complete", "web.search"];
+    let mut capabilities = vec!["provider.complete", "web.search", "web.extract"];
     if semantic {
         capabilities.push("provider.infer");
     }
@@ -159,6 +160,7 @@ where
         Some("provider.infer") if semantic => complete(params, id, writer, true).await?,
         Some("provider.complete") => complete(params, id, writer, false).await?,
         Some("web.search") => search(params).await?,
+        Some("web.extract") => extract(params).await?,
         _ => return Err(PluginError::code("unknown_method")),
     };
     emit(
@@ -273,7 +275,11 @@ fn validate_endpoint(value: Option<&Value>) -> Result<Url, PluginError> {
 }
 
 fn is_valid_result_url(raw: &str) -> bool {
-    if raw.len() > MAX_ENDPOINT_LEN || raw.chars().any(|ch| (ch as u32) < 33) {
+    raw.len() <= MAX_ENDPOINT_LEN && valid_web_url(raw)
+}
+
+fn valid_web_url(raw: &str) -> bool {
+    if raw.chars().any(|ch| (ch as u32) < 33) {
         return false;
     }
     if authority_has_userinfo(raw) {
@@ -538,12 +544,69 @@ async fn complete<W: AsyncWrite + Unpin>(
 fn clipped(value: Option<&Value>, limit: usize) -> Result<(String, bool), PluginError> {
     match value {
         None | Some(Value::Null) => Ok((String::new(), false)),
-        Some(Value::String(text)) => match text.char_indices().nth(limit) {
-            Some((byte_idx, _)) => Ok((text[..byte_idx].to_owned(), true)),
-            None => Ok((text.clone(), false)),
-        },
+        Some(Value::String(text)) => Ok(clip_text(text, limit)),
         Some(_) => Err(PluginError::code("invalid_search_response")),
     }
+}
+
+fn clip_text(text: &str, limit: usize) -> (String, bool) {
+    match text.char_indices().nth(limit) {
+        Some((byte_idx, _)) => (text[..byte_idx].to_owned(), true),
+        None => (text.to_owned(), false),
+    }
+}
+
+async fn post_web(transport: &Transport, encoded: Vec<u8>) -> Result<Vec<u8>, PluginError> {
+    let response = send_post(transport, encoded).await?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(PluginError::http_status(response.status().as_u16()));
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut payload = Vec::new();
+    while let Some(chunk_result) = tokio::time::timeout(transport.idle_timeout, stream.next())
+        .await
+        .map_err(|_| PluginError::code("timeout"))?
+    {
+        let chunk = chunk_result.map_err(|error| map_reqwest_error(&error))?;
+        if payload.len().saturating_add(chunk.len()) > MAX_WEB_BODY {
+            return Err(PluginError::code("response_too_large"));
+        }
+        payload.extend_from_slice(&chunk);
+    }
+
+    Ok(payload)
+}
+
+async fn extract(params: &Map<String, Value>) -> Result<Value, PluginError> {
+    // Fetch sends the reviewed URL to the configured service. Only the service
+    // endpoint receives the provider credentials.
+    let url = params
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|url| url.chars().nth(8192).is_none() && valid_web_url(url))
+        .ok_or_else(|| PluginError::code("invalid_extract_request"))?;
+    let transport = parse_transport(params)?;
+    let encoded = serde_json::to_vec(&json!({"url":url}))
+        .map_err(|_| PluginError::code("invalid_extract_request"))?;
+    let payload = post_web(&transport, encoded).await?;
+    #[derive(serde::Deserialize)]
+    struct Page {
+        #[serde(default)]
+        title: String,
+        content: String,
+    }
+    let page: Page = serde_json::from_slice(&payload)
+        .map_err(|_| PluginError::code("invalid_extract_response"))?;
+    if page.content.trim().is_empty() {
+        return Err(PluginError::code("invalid_extract_response"));
+    }
+    let (title, title_cut) = clip_text(&page.title, 300);
+    let (content, content_cut) = clip_text(&page.content, MAX_EXTRACT_CHARS);
+    Ok(json!({
+        "url":url,"title":title,"content":content,"provider":"deepseek",
+        "untrusted":true,"truncated":title_cut || content_cut,
+    }))
 }
 
 async fn fetch_search_page(
@@ -557,24 +620,7 @@ async fn fetch_search_page(
         "need_content": false,
     }))
     .map_err(|_| PluginError::code("invalid_search_request"))?;
-    let response = send_post(transport, encoded).await?;
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(PluginError::http_status(response.status().as_u16()));
-    }
-
-    let mut stream = response.bytes_stream();
-    let mut payload = Vec::new();
-    while let Some(chunk_result) = tokio::time::timeout(transport.idle_timeout, stream.next())
-        .await
-        .map_err(|_| PluginError::code("timeout"))?
-    {
-        let chunk = chunk_result.map_err(|error| map_reqwest_error(&error))?;
-        if payload.len().saturating_add(chunk.len()) > MAX_SEARCH_BODY {
-            return Err(PluginError::code("response_too_large"));
-        }
-        payload.extend_from_slice(&chunk);
-    }
-
+    let payload = post_web(transport, encoded).await?;
     let data: Value = serde_json::from_slice(&payload)
         .map_err(|_| PluginError::code("invalid_search_response"))?;
     let results = data

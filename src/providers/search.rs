@@ -200,6 +200,13 @@ pub(crate) trait SearchProvider: Send + Sync {
         cancel: CancellationToken,
         not_after: Instant,
     ) -> impl Future<Output = Result<SearchResult, ProviderError>> + Send;
+
+    fn extract(
+        &self,
+        url: &str,
+        cancel: CancellationToken,
+        not_after: Instant,
+    ) -> impl Future<Output = Result<Value, ProviderError>> + Send;
 }
 
 pub(super) struct DeepSeekSearch(ChatClient);
@@ -246,6 +253,48 @@ impl SearchProvider for DeepSeekSearch {
         )
         .await?;
         SearchResult::from_plugin(reply, request, "deepseek")
+    }
+
+    async fn extract(
+        &self,
+        url: &str,
+        cancel: CancellationToken,
+        not_after: Instant,
+    ) -> Result<Value, ProviderError> {
+        let client = &self.0;
+        client.validate_plugin_transport()?;
+        let endpoint = search_endpoint(&client.endpoint)?
+            .join("fetch")
+            .map_err(|_| fail("configuration", "invalid_extract_endpoint"))?;
+        let mut params = client.plugin_transport.clone();
+        params["endpoint"] = endpoint.as_str().into();
+        params["url"] = url.into();
+        let deadline = not_after.min(Instant::now() + self.timeout());
+        let reply = super::plugin::call(
+            super::plugin::Operation::Extract,
+            params,
+            deadline.saturating_duration_since(Instant::now()),
+            deadline,
+            cancel,
+            None,
+            |_| Err(fail("protocol", "extract_stream_not_supported")),
+        )
+        .await?;
+        if reply["url"] != url
+            || reply["provider"] != "deepseek"
+            || reply["untrusted"] != true
+            || !reply["truncated"].is_boolean()
+            || reply.as_object().is_none_or(|v| v.len() != 6)
+            || reply["title"]
+                .as_str()
+                .is_none_or(|s| s.chars().count() > 300)
+            || reply["content"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 32768)
+        {
+            return Err(fail("protocol", "invalid_extract_response"));
+        }
+        Ok(reply)
     }
 }
 

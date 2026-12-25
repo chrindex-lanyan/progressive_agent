@@ -2330,9 +2330,12 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     }
     const searchable = routes.some(row => row.web_search === true);
     if (searchable || provider.web_search) {
-      toggleField(behaviors, fieldId(provider, 'web_search'), '用作网页搜索服务（DeepSeek Search）', provider.web_search,
+      const extract = routes.some(row => row.web_search === true && row.web_extract === true);
+      const help = extract ? '搜索和网页提取共用该服务商。提取时将完整网址交给该服务商，每次单独审批。搜索端点信任仅适用于搜索。'
+        : '允许通过该服务商搜索网页。';
+      toggleField(behaviors, fieldId(provider, 'web_search'), extract ? '用作网页搜索与提取服务' : '用作网页搜索服务（DeepSeek Search）', provider.web_search,
         checked => updateProviderField(provider.key, 'web_search', checked),
-        plugins && !searchable ? {hint:'当前没有可用的搜索插件，已保留原设置。'} : {help:'允许通过该服务商搜索网页。'});
+        plugins && !searchable ? {hint:'当前没有可用的搜索插件，已保留原设置。'} : {help});
       if (searchPolicySupported && (searchPolicy(provider.web_search_policy) || provider.web_search)) {
         const review = searchReviewFor(provider);
         const policy = searchPolicy(provider.web_search_policy);

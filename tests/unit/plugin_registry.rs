@@ -1194,7 +1194,7 @@ fn preset_deepseek_auto_seeds_and_relocates_when_bundled() {
     );
     assert_eq!(declaration["supports_image_input"], false);
     assert_eq!(declaration["supports_web_search"], true);
-    assert_eq!(declaration["supports_web_extract"], false);
+    assert_eq!(declaration["supports_web_extract"], true);
 
     // Respect user uninstall across subsequent restarts.
     reg.dispatch_rpc(

@@ -81,8 +81,7 @@ pub(crate) fn effective_plugin(plugin: &PluginProviderDeclaration) -> Option<Plu
         efforts,
         image_input: supports_images(profile) && plugin.supports_image_input.unwrap_or(true),
         web_search: plugin.supports_web_search,
-        // No web.extract operation is wired into Core yet.
-        web_extract: false,
+        web_extract: plugin.supports_web_search && plugin.supports_web_extract,
     })
 }
 

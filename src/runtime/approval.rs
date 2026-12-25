@@ -406,6 +406,15 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
             }
             display["arguments"]["url"] = json!(url);
         }
+        "web.extract" => {
+            let url = text("url")?;
+            let request =
+                crate::web_read::WebReadRequest::parse(&json!({"url":url}).to_string()).ok()?;
+            if request.url() != url {
+                return None;
+            }
+            display["arguments"] = json!({"url":url,"provider":text("provider_id")?});
+        }
         "web.search" => {
             let queries = args
                 .get("queries")?
@@ -664,6 +673,7 @@ fn public_risks(value: &Value) -> Vec<&str> {
                         | "workspace_sandbox_command_not_supported"
                         | "os_sandboxed_working_directory_command"
                         | "external_search_query"
+                        | "external_extract_url"
                         | "external_web_request"
                         | "workspace_read_only"
                         | "force_manual"

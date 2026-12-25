@@ -2635,7 +2635,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         if(c?.storage_poisoned)noteText='存储需要恢复，消息不会发送。';
         else if(e.life&&e.life!=='active')noteText='会话当前为「'+lifecycleText(e.life)+'」，只能查看历史，消息不会发送。';
         else if(d?.controls?.user_stopped)noteText='会话已停止：新消息只会排队；点「恢复运行」继续。';
-        else if(d?.controls?.needs_review)noteText='有工具结果待核对，消息暂不会发送；请先核对受影响的操作。';
+        else if(d?.controls?.needs_review)noteText=toolOutcome?'':'有工具结果待核对，暂不能发送。';
         else if(d?.control_persistence_pending||d?.management_pending)noteText='会话状态正在确认，暂不能发送；草稿会保留。';
         // A reconnect briefly clears the workspace projection. Keep the
         // composer silent during that unconfirmed window: it is not a durable
@@ -2658,7 +2658,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       }
       composerBlocked.textContent=noteText;composerBlocked.hidden=!noteText;
       const sendNode=$('send-btn');
-      if(sendNode)sendNode.title=noteText||(e.modelPending?'模型切换确认后可发送':'Ctrl / ⌘ + Enter 发送');
+      if(sendNode)sendNode.title=noteText||(d?.controls?.needs_review?'请先核对工具结果':e.modelPending?'模型切换确认后可发送':'Ctrl / ⌘ + Enter 发送');
     }
     const composerResume=$('composer-resume-btn');
     if(composerResume){

@@ -641,13 +641,12 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
   const summaryMeta=result
     ?durationBadge(doc,result.duration_ms,'执行耗时（tool.started 至 tool.result）')
     :el(doc,'span','card-duration is-pending','等待结果');
-  patchChildren(header,summaryMeta?[label,summaryMeta]:[label]);
   node.dataset.eventId=result?.event_id??source?.event_id;
   const expand=options?.expandTranscript;
   const callParams=expand&&call?.arguments_truncated===true&&source
     ?{event_id:source.event_id,section:'tool_arguments',tool_call_index:index}:null;
   const resultParams=expand&&result?.body_truncated===true?{event_id:result.event_id,section:'body'}:null;
-  let resultValue,unknown=null;
+  let resultValue,unknown=null,outcomeLabel=null;
   if(result){
     const raw=result.display_content??result.message?.content;
     const parsed=jsonOrText(raw);
@@ -660,8 +659,16 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
       const reason=code==='timeout'?'执行超时':code==='outcome_unknown'?'未取得最终结果'
         :typeof code==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(code)?code:'';
       unknown='结果未确认'+(reason?' · '+reason:'');
+      outcomeLabel=code==='timeout'?'超时 · 结果未确认'
+        :code==='cancelled'?'取消 · 结果未确认'
+        :['plugin_disconnected','remote_disconnected','remote_effect_unknown'].includes(code)?'断连 · 结果未确认'
+        :'结果未确认';
     }
   }
+  const heading=[label];
+  if(outcomeLabel)heading.push(el(doc,'span','badge is-warn tool-outcome',outcomeLabel));
+  if(summaryMeta)heading.push(summaryMeta);
+  patchChildren(header,heading);
   // One disclosure per card. A present result is the stable identity anchor:
   // a late invocation or late outcome metadata updates the same card instead
   // of replacing its result viewport, open state, scroll offset or focus.

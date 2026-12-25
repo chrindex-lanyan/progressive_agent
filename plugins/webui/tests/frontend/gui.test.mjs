@@ -97,6 +97,8 @@ test('workspace search filters the rendered list and explains an empty result', 
   checkSwitch(true, /先处理未确认/);
   state.data.active_run_id = null;
   assert.equal(node('tool-outcome-notice').hidden, false);
+  assert.equal(node('composer-blocked-note').hidden, true);
+  assert.match(node('send-btn').title,/核对工具结果/);
   assert.match(node('tool-outcome-message').textContent, /不要直接重复操作.*新建会话/);
   assert.equal(node('tool-outcome-acknowledge-btn').hidden, true);
   state.capabilities.add('tool.verification.list');

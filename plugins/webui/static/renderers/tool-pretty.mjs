@@ -111,6 +111,7 @@ function renderCommand(doc,parent,key,args,env){
       const row=el(doc,'div','tool-pretty-chips');row.append(...topChips);parent.append(row);
     }
     if(env.ok===false)appendErrorCallout(doc,parent,env.error,env.obj);
+    else if(p?.business_success===false&&p.code)appendErrorCallout(doc,parent,p,env.obj);
     const count=Math.max(reqScripts?.length??0,resScripts?.length??0);
     for(let i=0;i<count;i++){
       const req=reqScripts?.[i]??null;
@@ -124,6 +125,9 @@ function renderCommand(doc,parent,key,args,env){
       }
       const sChips=[];
       if(typeof req?.cwd==='string'&&req.cwd)sChips.push(chip(doc,'cwd: '+req.cwd));
+      if(res?.timed_out===true)sChips.push(chip(doc,'已超时','is-warn'));
+      if(res?.cancelled===true)sChips.push(chip(doc,'已取消','is-warn'));
+      if(res?.stdout_truncated||res?.stderr_truncated)sChips.push(chip(doc,'输出已截断','is-warn'));
       const exitCode=Number.isSafeInteger(res?.exit_code)?res.exit_code:null;
       if(exitCode!==null)sChips.push(chip(doc,'exit '+exitCode,exitCode===0?'is-ok':'is-error'));
       if(typeof res?.code==='string'&&res.code)sChips.push(chip(doc,res.code,'is-warn'));

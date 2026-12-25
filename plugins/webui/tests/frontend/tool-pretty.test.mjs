@@ -66,6 +66,18 @@ test('remote service, forwarding policy and workspace failures give distinct act
   }
 });
 
+test('SSH timeout distinguishes a terminated script from an expired batch', () => {
+  const render=(status,scripts)=>allText(renderToolPretty(makeDoc(),{
+    call:{function:{name:'command_execute'}},args:{scripts:[{executor:'first'},{executor:'second'}]},hasResult:true,
+    resultValue:{status,result:{code:'timeout',business_success:false,scripts}},
+  }));
+  const expired=render('failed',[{timed_out:true,stdout:'partial',stdout_truncated:true}]);
+  assert.match(expired,/已超时.*输出已截断.*partial/);
+  const partial=render('completed',[{exit_code:0,stdout:'done'}]);
+  assert.match(partial,/失败.*timeout.*exit 0.*done/);
+  assert.doesNotMatch(partial,/已超时/);
+});
+
 test('SSH disconnect preserves output of previously completed commands', () => {
   const root=renderToolPretty(makeDoc(),{
     call:{function:{name:'command_execute'}},args:{scripts:[{executor:'bash',args:['-c','echo ok']}]},hasResult:true,

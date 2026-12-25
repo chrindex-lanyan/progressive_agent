@@ -1265,7 +1265,7 @@ impl Stream {
         Ok(())
     }
 
-    pub(super) fn reasoning_event(&mut self, kind: &str) -> Result<(), ProviderError> {
+    pub(super) fn reasoning_event(kind: &str) -> Result<(), ProviderError> {
         // Streaming reasoning deltas/parts are preview-only and never become
         // replay authority. Accept standard and common gateway variants (e.g.
         // `response.reasoning.delta`, `response.reasoning_summary.delta`) while

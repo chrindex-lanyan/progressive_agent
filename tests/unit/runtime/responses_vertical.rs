@@ -898,8 +898,18 @@ async fn responses_protected_checkpoint_resumes_at_the_local_limit_and_replays()
         if manual {
             frames.push(text_reply("malformed summary"));
         }
+        // Some routes emit reasoning even though the single-use summary
+        // request has disabled reasoning and never needs to replay it.
+        let reasoning = json!({"type":"reasoning","id":"rs_summary","summary":[]});
+        let visible = json!({"type":"message","id":"msg_summary","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":summary.to_string()}]});
         frames.extend([
-            text_reply(&summary.to_string()),
+            sse(&[
+                json!({"type":"response.output_item.added","output_index":0,"item":reasoning}),
+                json!({"type":"response.reasoning_text.delta","output_index":0,"delta":"PRIVATE_SUMMARY_TRACE"}),
+                json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+                json!({"type":"response.completed","response":{"status":"completed","output":[reasoning,visible],"usage":usage()}}),
+            ]),
             continuation_reply("after", false, "NEW_PROOF"),
             continuation_reply("next", false, "LAST_PROOF"),
         ]);
@@ -932,6 +942,11 @@ async fn responses_protected_checkpoint_resumes_at_the_local_limit_and_replays()
             f.runtime.resume(f.session, false).await.unwrap();
             done(&f).await;
         }
+        assert!(
+            !history(&f)
+                .iter()
+                .any(|e| e.kind == "model.failed" && e.payload["purpose"] == "context_summary")
+        );
         submit(&f, "verify continuation").await;
         done(&f).await;
         let requests = f.mock.requests.lock().unwrap().clone();
@@ -941,6 +956,8 @@ async fn responses_protected_checkpoint_resumes_at_the_local_limit_and_replays()
         assert!(!input.contains("OPAQUE_TEST"));
         let main = requests.last().unwrap()["input"].to_string();
         assert!(main.contains("retain old"));
+        assert!(!main.contains("PRIVATE_SUMMARY_TRACE"));
+        assert!(!main.contains("rs_summary"));
         assert!(!main.contains("older context details"));
         assert!(main.contains("NEW_PROOF"));
         assert_eq!(main.matches("OPAQUE_TEST").count(), 1);

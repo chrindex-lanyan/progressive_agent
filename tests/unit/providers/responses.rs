@@ -1919,6 +1919,71 @@ async fn probe_uses_base_models_for_responses_and_legacy_suffixes() {
 }
 
 #[tokio::test]
+async fn only_standalone_text_discards_unrequested_reasoning_from_json() {
+    let response = json!({"status":"completed","usage":usage(),"output":[
+        {"type":"reasoning","id":"rs_aux","summary":[{"type":"summary_text","text":"PRIVATE_TRACE"}]},
+        message_output("visible")
+    ]});
+    for mode in [CompletionMode::StandaloneText, CompletionMode::Conversation] {
+        let (url, server) = serve_once(
+            200,
+            response.to_string().into_bytes(),
+            "application/json",
+            "",
+        )
+        .await;
+        let client = local_client(url);
+        let body = client
+            .build_request(&[system(), user("summarize")], &[])
+            .unwrap();
+        let result = client
+            .complete_for(mode, body, CancellationToken::new(), None, None)
+            .await;
+        server.await.unwrap();
+        if mode == CompletionMode::Conversation {
+            assert_eq!(
+                result.unwrap_failure().code(),
+                "response_continuation_not_supported"
+            );
+        } else {
+            let reply = result.unwrap();
+            assert_eq!(
+                reply.message,
+                json!({"role":"assistant","content":"visible"})
+            );
+            assert_eq!(reply.usage.unwrap()["prompt_tokens"], 10);
+            assert!(!reply.metadata.to_string().contains("PRIVATE_TRACE"));
+        }
+    }
+}
+
+#[test]
+fn standalone_reasoning_cannot_supply_visible_text_or_replace_a_terminal() {
+    let mut collector = Collector::new();
+    collector.mode = CompletionMode::StandaloneText;
+    collector
+        .event(&event(
+            None,
+            json!({"type":"response.reasoning_summary_text.delta","delta":"PRIVATE_TRACE"}),
+        ))
+        .unwrap();
+    let error = collector.complete().unwrap_failure();
+    assert_eq!(error.code(), "missing_terminal");
+    assert!(
+        !error
+            .partial()
+            .unwrap()
+            .to_string()
+            .contains("PRIVATE_TRACE")
+    );
+
+    let mut collector = Collector::new();
+    collector.mode = CompletionMode::StandaloneText;
+    collector.event(&completed(json!([{"type":"reasoning","summary":[{"type":"summary_text","text":"PRIVATE_TRACE"}]}]), usage())).unwrap();
+    assert!(collector.complete().unwrap().message["content"].is_null());
+}
+
+#[tokio::test]
 async fn loopback_posts_canonical_body_and_completes_on_terminal_without_eof() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

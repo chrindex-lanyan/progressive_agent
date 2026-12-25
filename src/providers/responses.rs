@@ -25,10 +25,10 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::chat::{
-    ChatClient, Completion, Profile, ProviderConfig, ProviderError, classify_provider_error,
-    classify_untyped_gateway_error, fail, function_name, inference_http_error, nonempty_string,
-    object, project_tools, provider_error_code, sse_error, tool_call_protocol_error,
-    transport_error,
+    ChatClient, Completion, CompletionMode, Profile, ProviderConfig, ProviderError,
+    classify_provider_error, classify_untyped_gateway_error, fail, function_name,
+    inference_http_error, nonempty_string, object, project_tools, provider_error_code, sse_error,
+    tool_call_protocol_error, transport_error,
 };
 use super::sse::{Decoder, SseEvent};
 
@@ -940,6 +940,7 @@ impl Call {
 type TextDoneKey = (Option<String>, Option<u64>, Option<u64>);
 
 struct Collector {
+    mode: CompletionMode,
     text_delta: String,
     text_done: String,
     text_item: String,
@@ -962,6 +963,7 @@ struct Collector {
 impl Collector {
     fn new() -> Self {
         Self {
+            mode: CompletionMode::Conversation,
             text_delta: String::new(),
             text_done: String::new(),
             text_item: String::new(),
@@ -994,6 +996,13 @@ impl Collector {
             collector.metadata["profile_version"] = json!(continuation::profile_version(config));
         }
         Ok(collector)
+    }
+
+    // Some routes emit reasoning even with effort=none. For a standalone
+    // summary or title only the visible answer is consumed. Never copy the
+    // reasoning into text, audit metadata, or a replay carrier.
+    fn accepts_reasoning(&self) -> bool {
+        self.continuation.is_some() || self.mode == CompletionMode::StandaloneText
     }
 
     /// Authoritative completed representations win over streaming preview
@@ -1118,7 +1127,7 @@ impl Collector {
                     root.get("item")
                         .ok_or_else(|| fail("protocol", "missing_output_item"))?,
                 )?;
-                let kind = supported_output_kind(item, self.continuation.is_some())?;
+                let kind = supported_output_kind(item, self.accepts_reasoning())?;
                 if let Some(stream) = &mut self.continuation {
                     stream.item(root, false)?;
                 }
@@ -1203,7 +1212,7 @@ impl Collector {
                     root.get("item")
                         .ok_or_else(|| fail("protocol", "missing_output_item"))?,
                 )?;
-                let item_kind = supported_output_kind(item, self.continuation.is_some())?;
+                let item_kind = supported_output_kind(item, self.accepts_reasoning())?;
                 if let Some(stream) = &mut self.continuation {
                     stream.item(root, true)?;
                 }
@@ -1253,10 +1262,13 @@ impl Collector {
             "response.incomplete" => self.incomplete(root),
             "response.failed" => self.failed(root),
             "error" => Err(error_event(root)),
-            kind if kind.starts_with("response.reasoning") => match &mut self.continuation {
-                Some(stream) => stream.reasoning_event(kind),
-                None => Err(fail("unsupported", "response_continuation_not_supported")),
-            },
+            kind if kind.starts_with("response.reasoning") => {
+                if self.accepts_reasoning() {
+                    continuation::Stream::reasoning_event(kind)
+                } else {
+                    Err(fail("unsupported", "response_continuation_not_supported"))
+                }
+            }
             // Unknown response.* events and vendor extensions are ignored
             // inside the global byte bound; a missing terminal still fails.
             _ => Ok(()),
@@ -1616,7 +1628,7 @@ impl Collector {
         for (output_index, item) in items.iter().enumerate() {
             let item = object(item)?;
             let item_id = optional_string(item, "id")?.filter(|s| !s.is_empty());
-            match supported_output_kind(item, continuation_enabled)? {
+            match supported_output_kind(item, self.accepts_reasoning())? {
                 "message" => {
                     // In continuation mode `items` is already the canonicalized
                     // `stream.output()` and must project 1:1 with `project_output`.
@@ -1928,6 +1940,7 @@ fn error_event(root: &Map<String, Value>) -> ProviderError {
 /// output of build_request; dropping this future drops the response stream.
 pub(super) async fn complete(
     client: &ChatClient,
+    mode: CompletionMode,
     body: Value,
     cancel: CancellationToken,
     deltas: Option<Sender<Value>>,
@@ -1971,6 +1984,7 @@ pub(super) async fn complete(
         });
     let mut stream = response.bytes_stream();
     let mut collector = Collector::for_request(config, &body)?;
+    collector.mode = mode;
     if is_json_response {
         let mut raw = Vec::new();
         loop {

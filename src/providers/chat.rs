@@ -536,6 +536,14 @@ impl fmt::Debug for ProviderError {
 }
 impl Error for ProviderError {}
 
+/// A standalone result is consumed as text and is never replayed as an
+/// assistant turn. This is a per-call property, not a provider setting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompletionMode {
+    Conversation,
+    StandaloneText,
+}
+
 pub(crate) type Admission<'a> = Option<&'a (dyn Fn() -> Result<(), ProviderError> + Send + Sync)>;
 pub(super) fn admit(admission: Admission<'_>) -> Result<(), ProviderError> {
     match admission {
@@ -1509,11 +1517,29 @@ impl ChatClient {
         deltas: Option<Sender<Value>>,
         admission: Admission<'_>,
     ) -> Result<Completion, ProviderError> {
+        self.complete_for(
+            CompletionMode::Conversation,
+            body,
+            cancel,
+            deltas,
+            admission,
+        )
+        .await
+    }
+
+    pub(crate) async fn complete_for(
+        &self,
+        mode: CompletionMode,
+        body: Value,
+        cancel: CancellationToken,
+        deltas: Option<Sender<Value>>,
+        admission: Admission<'_>,
+    ) -> Result<Completion, ProviderError> {
         if cancel.is_cancelled() {
             return Err(fail("cancelled", "cancelled"));
         }
         if self.config.profile == Profile::OpenAiResponses {
-            return super::responses::complete(self, body, cancel, deltas, admission).await;
+            return super::responses::complete(self, mode, body, cancel, deltas, admission).await;
         }
         if self.config.profile == Profile::AnthropicMessages {
             return super::anthropic::complete(self, body, cancel, deltas, admission).await;

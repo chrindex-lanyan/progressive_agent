@@ -4013,8 +4013,15 @@ impl RuntimeService {
         step: &Step,
         snapshot: &(Uuid, Value),
     ) -> Result<Completion, RpcError> {
-        self.model_with(session, run, step, &step.model.client, snapshot, true, true)
-            .await
+        self.model_with(
+            session,
+            run,
+            step,
+            &step.model.client,
+            snapshot,
+            chat::CompletionMode::Conversation,
+        )
+        .await
     }
 
     pub(super) async fn auxiliary_model(
@@ -4038,13 +4045,17 @@ impl RuntimeService {
                     json!({"summary_provider_error":{"kind":error.kind(),"code":error.code()}}),
                 )
             })?;
-        self.model_with(session, run, step, &client, snapshot, false, false)
-            .await
+        self.model_with(
+            session,
+            run,
+            step,
+            &client,
+            snapshot,
+            chat::CompletionMode::StandaloneText,
+        )
+        .await
     }
 
-    // Retry and preview are independent per-call flags; naming both keeps the
-    // two call sites explicit.
-    #[allow(clippy::too_many_arguments)]
     async fn model_with(
         &self,
         session: Uuid,
@@ -4052,13 +4063,11 @@ impl RuntimeService {
         step: &Step,
         provider: &ChatClient,
         snapshot: &(Uuid, Value),
-        allow_retry: bool,
-        allow_preview: bool,
+        mode: chat::CompletionMode,
     ) -> Result<Completion, RpcError> {
-        let attempts = if allow_retry {
-            step.settings.model_retry_limit + 1
-        } else {
-            1
+        let (purpose, attempts) = match mode {
+            chat::CompletionMode::Conversation => ("main", step.settings.model_retry_limit + 1),
+            chat::CompletionMode::StandaloneText => ("context_summary", 1),
         };
         // A malformed tool-call response never became a committed Completion,
         // so it may be replayed once per step. This is separate from the
@@ -4068,11 +4077,6 @@ impl RuntimeService {
         for attempt in 0..attempts {
             self.wait_control(session, run, step.id).await?;
             let attempt_id = Uuid::new_v4();
-            let purpose = if allow_preview {
-                "main"
-            } else {
-                "context_summary"
-            };
             self.admit_budget(session, run, attempt_id, purpose, &step.model, &snapshot.1)
                 .await?;
             {
@@ -4118,7 +4122,7 @@ impl RuntimeService {
                 }
             };
             let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-            let preview_tx = if !allow_preview { None } else { Some(tx) };
+            let preview_tx = (mode == chat::CompletionMode::Conversation).then_some(tx);
             // This callback also runs after a preset plugin's asynchronous
             // handshake. Frozen snapshots and retries never carry authority.
             let admission = || {
@@ -4137,7 +4141,8 @@ impl RuntimeService {
                 }
                 Ok(())
             };
-            let completion = provider.complete_with_admission(
+            let completion = provider.complete_for(
+                mode,
                 snapshot.1.clone(),
                 cancel.clone(),
                 preview_tx,

@@ -321,7 +321,7 @@ function contextUse(usage) {
   const percent = prompt * 100 / capacity;
   const source = estimated ? (integer(budget.compacted_input_tokens) === null ? '当前估算' : '压缩后估算') : '最近主请求回传';
   return {percent: percent.toFixed(1) + '%', ratio: Math.min(100, percent), source, estimated,
-    amount: grouped(prompt) + ' / ' + grouped(capacity) + ' tok'};
+    amount: compactTokens(prompt) + ' / ' + compactTokens(capacity) + ' tok'};
 }
 export function sessionPulseView(data) {
   const usage = objectValue(data?.usage) ?? {}, counters = runCounters(data);
@@ -458,6 +458,7 @@ export function createUsageView(state) {
     if (sig === lastRenderSig) return;
     lastRenderSig = sig;
     const pulse = sessionPulseView(state.data);
+    const warning = usageWarning(usage);
     const inputLimit = integer(usage?.budget?.input_limit_tokens);
     set('pulse-context-label', '上下文');
     set('usage-context-percent', pulse.contextPercent);
@@ -476,7 +477,8 @@ export function createUsageView(state) {
       ring.hidden = pct === null;
       if (pct !== null) {
         ring.style.setProperty('--ctx-pct', pct.toFixed(1) + '%');
-        ring.dataset.level = pct >= 95 ? 'danger' : pct >= 80 ? 'warn' : 'ok';
+        ring.dataset.level = warning?.level === 'exhausted' || pct >= 95 ? 'danger'
+          : warning?.level === 'near' || pct >= 80 ? 'warn' : 'ok';
       }
     }
     if (!$('usage-panel')) return;
@@ -485,16 +487,14 @@ export function createUsageView(state) {
     if (!session) {
       set('usage-empty', '[空]');
       setHidden('usage-empty', false); setHidden('usage-body', true);
-      setHidden('usage-warning', true); setHidden('usage-summary-badge', true);
-      set('usage-summary-badge', '');
+      setHidden('usage-warning', true);
       hideCompaction();
       return;
     }
     if (!usage || typeof usage !== 'object' || Array.isArray(usage)) {
       set('usage-empty', '[空]');
       setHidden('usage-empty', false); setHidden('usage-body', true);
-      setHidden('usage-warning', true); setHidden('usage-summary-badge', true);
-      set('usage-summary-badge', '');
+      setHidden('usage-warning', true);
       hideCompaction();
       return;
     }
@@ -516,15 +516,21 @@ export function createUsageView(state) {
     setHidden('usage-input-limit-card', inputLimit === null);
     setMetric('usage-input-limit', tokenText(inputLimit));
     setHidden('usage-input-remaining-card', inputLimit === null);
-    set('usage-input-remaining-label', estimated ? '本地发送余量（估算）' : '本地发送余量');
-    set('usage-input-remaining', grouped(budget.remaining_input_tokens));
+    setHidden('usage-input-remaining-detail-card', inputLimit === null);
+    const remainingLabel = estimated ? '本地发送余量（估算）' : '本地发送余量';
+    set('usage-input-remaining-label', remainingLabel);
+    set('usage-input-remaining-detail-label', remainingLabel);
+    set('usage-input-remaining', compactTokens(budget.remaining_input_tokens));
+    setMetric('usage-input-remaining-detail', tokenText(budget.remaining_input_tokens));
     set('usage-remaining-label', estimated ? '有效窗口余量（估算）' : '有效窗口余量');
     setMetric('usage-remaining', tokenText(budget.remaining_context_tokens));
     setHidden('usage-budget-card', integer(budget.context_budget_tokens) !== null && budget.context_budget_tokens === budget.context_window);
     setMetric('usage-budget', tokenText(budget.context_budget_tokens));
     setMetric('usage-window', tokenText(budget.context_window));
-    set('usage-prompt-total', grouped(totals.prompt_tokens));
-    set('usage-completion-total', grouped(totals.completion_tokens));
+    set('usage-prompt-total', compactTokens(totals.prompt_tokens));
+    set('usage-completion-total', compactTokens(totals.completion_tokens));
+    setMetric('usage-prompt-total-detail', tokenText(totals.prompt_tokens));
+    setMetric('usage-completion-total-detail', tokenText(totals.completion_tokens));
     setMetric('usage-total', tokenText(totals.total_tokens));
     setMetric('usage-cached', tokenText(totals.cached_tokens));
     setMetric('usage-cache-hit', tokenText(totals.cache_hit_tokens));
@@ -685,19 +691,8 @@ export function createUsageView(state) {
         }
       }
     }
-    const warning = usageWarning(usage);
-    const warnNode = $('usage-warning');
-    if (warnNode) {
-      warnNode.hidden = !warning;
-      warnNode.className = 'notice usage-warning' + (warning?.level === 'exhausted' ? ' is-critical' : '');
-      setMetric('usage-warning', warning?.message ?? '');
-    }
-    const badge = $('usage-summary-badge');
-    if (badge) {
-      if (warning) { badge.hidden = false; badge.textContent = warning.level === 'exhausted' ? '已耗尽' : '接近上限'; }
-      else if (Number.isSafeInteger(usage.requests)) { badge.hidden = false; setMetric('usage-summary-badge', usage.requests + ' 次'); }
-      else { badge.hidden = true; badge.textContent = ''; }
-    }
+    setHidden('usage-warning', !warning);
+    set('usage-warning', warning?.message ?? '');
   }
   return {render};
 }

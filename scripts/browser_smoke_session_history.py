@@ -72,7 +72,9 @@ def _read_history_match(ui: 'Browser', label: str, text: str, *, literal_html: b
     read_at, event_id = ui.click_with_rpc_cursor('#history-results button[data-history-event]', data_key='historyEvent')
     if not event_id:
         raise base.Failure('history original click did not identify the event')
-    ui.check(label, "document.querySelector('#history-read-text')"
+    ui.check(label, "document.querySelector('#history-matches').hidden"
+             "&&document.querySelector('#history-back').checkVisibility()"
+             "&&document.querySelector('#history-read-text')"
              ".checkVisibility({checkVisibilityCSS:true,checkOpacity:true})"
              "&&document.querySelector('#history-read-text').textContent===" + json.dumps(text)
              + ("&&!document.querySelector('#history-panel img,#history-panel script')" if literal_html else ''))
@@ -94,7 +96,10 @@ def exercise_current_session_history(ui: 'Browser', session_id: str) -> None:
         assistant_query, ('history body search returns visible assistant source',
                           "document.querySelectorAll('#history-results li').length===1"
                           "&&document.querySelector('#history-results').textContent.includes('助手')"
-                          "&&document.querySelector('#history-results').textContent.includes('<img src=')"),
+                          "&&document.querySelector('#history-results mark')?.textContent==='Browser smoke complete'"
+                          "&&document.querySelector('#history-reader').hidden"
+                          "&&!document.querySelector('#history-results img,#history-results script')"
+                          "&&document.querySelector('#history-results').scrollWidth<=document.querySelector('#history-results').clientWidth"),
         'history event read preserves exact raw assistant text safely', base.FINAL, literal_html=True)
     ui.js("const e=document.querySelector('#history-query');e.value='';e.dispatchEvent(new Event('input',{bubbles:true}));return true;")
     user_start, user_read, user_event = search_and_read(

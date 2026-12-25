@@ -88,7 +88,8 @@ test('every boolean switch uses the shared sliding switch, not a native checkbox
   assert.doesNotMatch(styles, /#settings-compaction-l2-enabled[^{]*\{[^}]*appearance:auto/);
   assert.match(styles, /\.settings-toggle-input\[type=checkbox\]\{[^}]*width:32px;height:18px/);
   assert.match(styles, /\.blackboard-head-actions \.check\{[^}]*align-items:center/);
-  assert.match(styles, /#history-form>\.history-actions \.check\{[^}]*align-items:center/);
+  assert.match(html, /id="history-case"[^>]*aria-pressed="false"[^>]*aria-label="区分英文字母大小写"/);
+  assert.match(styles, /#history-form #history-case\[aria-pressed="true"\]\{[^}]*background:var\(--tint\)/);
   const settingsView = read('views/settings.mjs');
   assert.doesNotMatch(settingsView, /confirmation \? '' : 'settings-toggle-input'/);
   assert.match(settingsView, /const input = el\(doc, 'input', 'settings-toggle-input'\);/);
@@ -529,9 +530,9 @@ test('thinking rows use only the timeline gap even when expanded', () => {
 test('session tool lists align card padding and keep embedded disclosures inline', () => {
   assert.doesNotMatch(styles, /#inspector-session-space \.queue-item,\s*:root\[data-style="material-design"\] #inspector-session-space \.run-item\{/);
   assert.match(styles, /#inspector-session-space \.queue-item\{\s*padding:8px 0;/);
-  assert.match(styles, /#runs-list > \.run-item\{\s*padding:7px 9px;/);
-  assert.match(styles, /#runs-list > \.run-item\.is-active\{[^}]*padding-left:7px;/);
-  assert.match(styles, /#runs-list > \.run-item\.is-failed\{[^}]*padding-left:7px;/);
+  assert.match(styles, /#runs-list \.run-head\{\s*display:grid/);
+  assert.match(styles, /#runs-list > \.is-warning\{--run-color:var\(--warn\)/);
+  assert.match(styles, /#runs-list > \.is-failed\{--run-color:var\(--danger\)/);
   assert.match(styles, /#jobs-list > \.job-item\.is-active\{[^}]*padding-left:8px;/);
   assert.match(styles, /#jobs-list > \.job-item\.is-failed\{[^}]*padding-left:8px;/);
   assert.match(styles, /#task-plan-items > \.task-plan-item\.is-active\{[^}]*padding-left:8px;/);

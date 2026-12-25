@@ -177,9 +177,9 @@ def exercise_message_wake(ui, workspace, fixture, output, count, read_fixture_te
                   && !input.querySelector('img,script,iframe,object,embed');
               }) && [...transcript.querySelectorAll('.msg-assistant')].some(x=>
                      x.getClientRects().length>0 && x.textContent.includes(wanted.final))
-                && document.querySelector('#queue-empty').getClientRects().length>0
+                && document.querySelector('#input-queue').hidden
                 && document.querySelector('#queue-list').children.length===0
-                && document.querySelector('#queue-count').textContent==='待处理 0 · 运行 '+wanted.run_ids.length
+                && document.querySelector('#queue-count').textContent==='待处理 0'
                 && runs.length===wanted.run_ids.length && runs.every((row,i)=>row.getClientRects().length>0
                    && row.querySelector('.run-id')?.textContent==='运行 ID：'+wanted.run_ids.at(-1-i))
                 && document.querySelector('#run-active').textContent==='—';
@@ -330,7 +330,7 @@ def exercise_message_wake(ui, workspace, fixture, output, count, read_fixture_te
                                     '#settings-team-messages > .settings-team-message:first-child > p:not(.hint)',
                                     '#settings-team-messages', text_matches, pane_selector='#inspector')
             open_input_queue()
-            ui.check('fresh wake queue is empty at 438px', "innerWidth===438 && document.querySelector('#queue-empty').checkVisibility()"
+            ui.check('fresh wake queue is empty at 438px', "innerWidth===438 && document.querySelector('#input-queue').hidden"
                      " && !document.querySelector('#queue-list').children.length")
             ui.close_inspector()
             article = '[data-input-origin="team_message"][data-event-id=' + json.dumps(fresh_message['id']) + ']'

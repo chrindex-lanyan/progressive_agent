@@ -447,7 +447,7 @@ dialog::backdrop, .settings-dialog::backdrop,
   border-color: var(--line);
 }
 .settings-thinking-mapping { background: var(--paper); border-color: var(--line-soft); }
-.chat-header, .queue-item, .run-item { border-color: var(--line-soft); }
+.chat-header, .queue-item { border-color: var(--line-soft); }
 
 /* Editorial chat stream: borderless assistant flow + soft right user pill. */
 .msg-row.msg-assistant { background: transparent; border-color: transparent; box-shadow: none; }
@@ -550,7 +550,7 @@ button.danger:hover:not(:disabled) {
   border-color: var(--danger-line);
   color: var(--danger);
 }
-.badge.is-error, .status-chip.is-error, .settings-danger-note, .run-failure-notice, .usage-warning.is-critical {
+.badge.is-error, .status-chip.is-error, .settings-danger-note, .run-failure-notice {
   background: var(--danger-bg);
   color: var(--danger);
   border-color: var(--danger-line);
@@ -559,8 +559,6 @@ button.danger:hover:not(:disabled) {
 .badge.is-ok { background: var(--ok-bg); border-color: var(--line); }
 /* Quiet default status chips in chat header; only warn/error draw attention. */
 .status-chip.is-ok { background: var(--soft); border-color: var(--line-soft); color: var(--muted) !important; }
-#activity-state[data-state="running"] { color: var(--blue); background: var(--tint); border-color: var(--line); }
-#activity-state[data-state="failed"] { color: var(--danger); background: var(--danger-bg); border-color: var(--danger-line); }
 .badge.is-warn, .status-chip.is-warn, .settings-restart-note,
 .composer-blocked-note, .preview-interrupted {
   background: var(--warn-bg);
@@ -568,7 +566,6 @@ button.danger:hover:not(:disabled) {
   border-color: var(--warn-line);
 }
 .settings-warning, .settings-tab[data-dirty="true"]::after { color: var(--warn); }
-.run-item.is-active { border-left-color: var(--warn); }
 
 /* Code & syntax previews */
 pre, .markdown code, .settings-discovery-fact code {

@@ -126,7 +126,7 @@ def _confirm_unknown(ui, api, scope):
 
     accepted_at = ui.click_with_native_confirmation(selector, accept=True, expected_text=warning)
     base.require(observed(cancelled_at, accepted_at) == cancelled, 'late request before acknowledgement confirmation')
-    ui.check('review cleared but remains stopped', "document.querySelector('#control-chips').textContent.includes('未知结果待处理：否')&&document.querySelector('#control-chips').textContent.includes('用户停止：是')&&document.querySelector('#composer-resume-btn').getClientRects().length>0&&!document.querySelector('#resume-btn').disabled&&!document.querySelector('#reset-budget').checked")
+    ui.check('review cleared but remains stopped', "!document.querySelector('#control-chips').textContent.includes('待确认结果')&&document.querySelector('#control-chips').textContent.includes('用户停止')&&document.querySelector('#composer-resume-btn').getClientRects().length>0&&!document.querySelector('#resume-btn').disabled&&!document.querySelector('#reset-budget').checked")
     base.wait_for('native acknowledgement response', lambda: any(
         row.get('http') is not None or row.get('transportError') for row in observed(accepted_at)[1:]))
     reviewed = api.rpc(method, scope)
@@ -241,7 +241,7 @@ def exercise_approval_recovery(ui, api, scope, workspace, fixture, count, *, dee
     ui.click('button[aria-label="允许当前待审批操作"]')
     base.wait_for('unknown marker exists', lambda: marker.is_file() and marker.stat().st_size > 0)
     marker_bytes, marker_mtime = marker.read_bytes(), marker.stat().st_mtime_ns
-    ui.check('unknown run needs review and is idle', "document.querySelector('#control-chips').textContent.includes('未知结果待处理：是')&&document.querySelector('#run-active').textContent==='—'&&document.querySelector('#runs-list').textContent.includes('needs_review')")
+    ui.check('unknown run needs review and is idle', "document.querySelector('#control-chips').textContent.includes('待确认结果')&&document.querySelector('#run-active').textContent==='—'&&document.querySelector('#runs-list .run-title').textContent==='工具结果待确认'")
     unknown = """(() => {
       const results=[...document.querySelectorAll('.tool-card .tool-card-content pre[data-tool-part="result"]')];
       if(results.length!==1)return false;

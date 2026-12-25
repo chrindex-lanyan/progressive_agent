@@ -60,10 +60,10 @@ class DefaultBrowserEntryTests(unittest.TestCase):
             call.ui.click('#session-list .session-item'),
             call.ui.check('first session selected and ready', ANY),
             call.ui.js("return document.querySelector('#session-list .is-selected').dataset.sessionId;"),
-            call.ui.check('activity details and composer run menu start folded with a compact normal state', ANY),
+            call.ui.check('activity starts idle and composer run menu starts folded', ANY),
             call.ui.panel('#activity-details'),
-            call.ui.check('expanded activity exposes real queue run state and composer exposes run actions', ANY),
-            call.ui.check('activity input queue visible and empty', ANY),
+            call.ui.check('empty activity shows one placeholder and composer exposes run actions', ANY),
+            call.ui.check('empty input queue stays hidden', ANY),
         ])
 
 

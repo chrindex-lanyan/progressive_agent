@@ -11,6 +11,7 @@ function fixture(t, {usage, data = true, session = true} = {}) {
   const node = id => {
     if (!nodes.has(id)) {
       const created = new Node('div');
+      created.style = {setProperty(key, value) { this[key] = value; }};
       created.hidden = false;
       created.textContent = '';
       nodes.set(id, created);
@@ -96,8 +97,6 @@ test('full usage renders actual, estimated, budget and aggregate values', t => {
   assert.match(f.node('usage-source').textContent, /窗口 模型声明/);
   assert.doesNotMatch(f.node('usage-source').textContent, /declared|operator_cap|model_window/);
   assert.equal(f.node('usage-warning').hidden, true);
-  assert.equal(f.node('usage-summary-badge').hidden, false);
-  assert.equal(f.node('usage-summary-badge').textContent, '3 次');
   assert.equal(usageWarning(clone(fullUsage)), null);
 });
 test('null estimated input is shown as unavailable, not zero', t => {
@@ -117,7 +116,6 @@ test('missing usage data shows an empty state without extra values', t => {
     assert.equal(f.node('usage-empty').hidden, false);
     assert.equal(f.node('usage-body').hidden, true);
     assert.equal(f.node('usage-warning').hidden, true);
-    assert.equal(f.node('usage-summary-badge').hidden, true);
   }
 });
 test('null usage totals and unavailable budget use 不可得 rather than 0', t => {
@@ -142,7 +140,6 @@ test('null usage totals and unavailable budget use 不可得 rather than 0', t =
   assert.match(f.node('usage-source').textContent, /不可用/);
   assert.doesNotMatch(f.node('usage-source').textContent, /unavailable/);
   assert.equal(f.node('usage-warning').hidden, true);
-  assert.equal(f.node('usage-summary-badge').textContent, '2 次');
 });
 test('the composer and summary prefer compatible main usage over the next estimate', t => {
   const usage = clone(fullUsage);
@@ -153,8 +150,9 @@ test('the composer and summary prefer compatible main usage over the next estima
   assert.equal(f.node('pulse-context').textContent, '79.9%');
   assert.equal(f.node('usage-context-percent').textContent, '79.9%');
   assert.equal(f.node('usage-context-source').textContent, '最近主请求回传');
-  assert.equal(f.node('usage-context-amount').textContent, '799,118 / 1,000,000 tok');
-  assert.equal(f.node('usage-input-remaining').textContent, '59,744');
+  assert.equal(f.node('usage-context-amount').textContent, '799K / 1M tok');
+  assert.equal(f.node('usage-input-remaining').textContent, '59.7K');
+  assert.match(f.node('usage-input-remaining-detail').textContent, /59,744/);
   assert.equal(f.node('usage-cache-rate').textContent, '30.0%');
   usage.budget.reported_input_tokens = null;
   f.view.render();
@@ -164,9 +162,31 @@ test('the composer and summary prefer compatible main usage over the next estima
   assert.equal(f.node('pulse-context').textContent, '—');
 });
 
+test('usage overview abbreviates tokens and keeps exact figures in details', t => {
+  const usage = clone(fullUsage);
+  usage.requests = 329;
+  Object.assign(usage.budget, {context_window:1_000_000, context_budget_tokens:1_000_000,
+    reported_input_tokens:165_109, input_limit_tokens:871_744, remaining_input_tokens:706_635});
+  Object.assign(usage.totals, {prompt_tokens:110_498_061, completion_tokens:570_180});
+  const f = fixture(t, {usage});
+  assert.equal(f.node('usage-context-track').dataset.level, 'ok');
+  assert.equal(f.node('pulse-context-ring').dataset.level, 'ok');
+  assert.equal(f.node('usage-context-amount').textContent, '165K / 1M tok');
+  for (const [id, brief, exact] of [
+    ['usage-prompt-total', '110M', '110,498,061'],
+    ['usage-completion-total', '570K', '570,180'],
+    ['usage-input-remaining', '707K', '706,635'],
+  ]) {
+    assert.equal(f.node(id).textContent, brief);
+    assert.ok(f.node(id + '-detail').textContent.includes(exact));
+  }
+});
+
 test('default usage view keeps history and diagnostics collapsed below the four key metrics', () => {
   const html = readFileSync(new URL('../../static/index.html', import.meta.url),'utf8');
   const overview = html.slice(html.indexOf('class="usage-overview"'),html.indexOf('<details id="usage-details"'));
+  assert.match(html, /<details id="usage-panel" open><summary>上下文用量<\/summary>/);
+  assert.match(html, /id="usage-warning" class="sr-only" role="status"/);
   assert.equal(overview.match(/class="usage-key"/g)?.length, 4);
   assert.match(overview, /<details id="usage-compaction-history"[^>]*hidden>/);
   assert.doesNotMatch(overview, /摘要引用|L2 计划|估算费用/);
@@ -246,9 +266,16 @@ test('local input headroom, window balance and recent main estimates stay distin
   assert.match(f.node('usage-compaction-history-list').children[0].textContent,/发送受阻.*强制压缩阈值.*近期保护窗口/);
   assert.equal(f.node('pulse-context-label').textContent,'上下文');
   assert.equal(f.node('pulse-context').textContent,'79.9%');
+  for (const id of ['usage-context-track', 'pulse-context-ring']) {
+    assert.equal(f.node(id).dataset.level, 'warn');
+    assert.equal(f.node(id).style['--ctx-pct'], '79.9%');
+  }
   Object.assign(usage.budget,{current_input_tokens:800_100,current_input_estimated:true,remaining_input_tokens:0});
   f.view.render();
   assert.match(f.node('usage-warning').textContent,/本地发送余量已耗尽/);
+  for (const id of ['usage-context-track', 'pulse-context-ring']) {
+    assert.equal(f.node(id).dataset.level, 'danger');
+  }
   assert.equal(f.node('usage-input-remaining-label').textContent,'本地发送余量（估算）');
   Object.assign(usage.budget,{current_input_tokens:null,remaining_input_tokens:null});
   f.view.render();
@@ -257,6 +284,7 @@ test('local input headroom, window balance and recent main estimates stay distin
   f.state.data.usage = clone(fullUsage);
   f.view.render();
   assert.equal(f.node('usage-input-remaining-card').hidden,true);
+  assert.equal(f.node('usage-input-remaining-detail-card').hidden,true);
   assert.equal(f.node('pulse-context-label').textContent,'上下文');
   assert.equal(f.node('pulse-context').textContent,'87.5%');
 });
@@ -267,8 +295,7 @@ test('zero remaining context is an exhausted, non-blocking warning', t => {
   assert.equal(f.node('usage-remaining').textContent, '0');
   assert.equal(f.node('usage-warning').hidden, false);
   assert.match(f.node('usage-warning').textContent, /已耗尽/);
-  assert.match(f.node('usage-warning').className, /is-critical/);
-  assert.equal(f.node('usage-summary-badge').textContent, '已耗尽');
+  assert.equal(f.node('usage-context-track').dataset.level, 'danger');
 });
 test('near remaining context is a warning without changing controls', t => {
   const usage = clone(fullUsage);
@@ -276,8 +303,7 @@ test('near remaining context is a warning without changing controls', t => {
   const f = fixture(t, {usage});
   assert.equal(f.node('usage-warning').hidden, false);
   assert.match(f.node('usage-warning').textContent, /剩余不足 10%/);
-  assert.doesNotMatch(f.node('usage-warning').className, /is-critical/);
-  assert.equal(f.node('usage-summary-badge').textContent, '接近上限');
+  assert.equal(f.node('usage-context-track').dataset.level, 'warn');
 });
 test('rerender reflects updated state without any RPC side effects', t => {
   const f = fixture(t, {usage: clone(fullUsage)});
@@ -290,7 +316,11 @@ test('rerender reflects updated state without any RPC side effects', t => {
   assert.match(f.node('usage-requests').textContent, /4/);
   assert.equal(f.node('usage-warning').hidden, false);
   assert.match(f.node('usage-warning').textContent, /已耗尽/);
-  assert.equal(f.node('usage-summary-badge').textContent, '已耗尽');
+  assert.equal(f.node('usage-context-track').dataset.level, 'danger');
+  Object.assign(changed.budget, {last_prompt_tokens:100, remaining_context_tokens:700});
+  f.view.render();
+  assert.equal(f.node('usage-context-track').dataset.level, 'ok');
+  assert.equal(f.node('usage-warning').hidden, true);
 });
 test('usage warning helper handles missing budget and partial capacities', () => {
   assert.equal(usageWarning({}), null);
@@ -588,7 +618,8 @@ test('large usage amounts show compact Chinese units with exact text-only annota
   usage.compaction = {mode:'automatic',covered_count:142,before:{tokens:1632684},after:{bytes:914147},l1:64,l2:142,keep:8,summary_requests:10000,summary_asset_ref:'<img src=123456789>'};
   const f = fixture(t, {usage});
   assert.equal(f.node('usage-total').textContent, '3973.6万（39,736,008）');
-  assert.equal(f.node('usage-prompt-total').textContent, '100,000,000');
+  assert.equal(f.node('usage-prompt-total').textContent, '100M');
+  assert.equal(f.node('usage-prompt-total-detail').textContent, '1亿（100,000,000）');
   assert.equal(f.node('usage-estimated-input').textContent, '19.57万（195,704.123456）');
   assert.equal(f.node('usage-compaction-before').textContent, '163.27万（1,632,684） 词元');
   assert.equal(f.node('usage-compaction-after').textContent, '91.41万（914,147） 字节');
@@ -622,7 +653,6 @@ test('large usage counts and cumulative budgets preserve all exact values and cu
   assert.equal(f.node('usage-requests').hidden,true,'hides duplicate request count when cumulative card matches');
   assert.equal(f.node('usage-missing').hidden,false);
   assert.equal(f.node('usage-missing').textContent,'缺用量响应 1万（10,001）');
-  assert.equal(f.node('usage-summary-badge').textContent,'1.2万（12,000） 次');
   assert.ok(f.node('usage-source').textContent.includes('人工上限 100万（1,000,000）'));
   assert.equal(f.node('usage-cumulative-requests').textContent,'1.2万（12,000） / 2万（20,000）');
   assert.equal(f.node('usage-cumulative-tokens-value').textContent,'3974.8万（39,748,008） / 1亿（100,000,000）');

@@ -241,6 +241,7 @@ export function createJobsView(state,{rpc,onChange,onError}) {
     $('jobs-section').hidden=!supported;
     if(!supported)return;
     const active=jobs.filter(jobActive).length;
+    $('jobs-count').hidden=!jobs.length;
     $('jobs-count').textContent=active>0?active+' 运行中 · 共 '+jobs.length:String(jobs.length);
     $('jobs-empty').hidden=jobs.length>0;
     const list=$('jobs-list');
@@ -263,7 +264,7 @@ export function createJobsView(state,{rpc,onChange,onError}) {
       toggle.setAttribute('aria-expanded',String(jobsExpanded));
       toggle.textContent=jobsExpanded
         ?'收起'
-        :`展开其余 ${hiddenCount} 项（共 ${ordered.length} 项）`;
+        :`展开其余 ${hiddenCount} 项`;
       toggle.onclick=()=>{jobsExpanded=!jobsExpanded;render();};
     }
     $('jobs-refresh-btn').disabled=!state.capabilities.has('job.list');

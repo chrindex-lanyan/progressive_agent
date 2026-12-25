@@ -162,7 +162,11 @@ const sessionHistory=createSessionHistory(state,{rpc,onError});
 const usage=createUsageView(state);
 const navigation=createSessionNavigation();
 const sidebar=createSessionSidebar({onToggle:()=>paneResizers.syncLayout()});
-const settings=createSettingsView(state,{rpc,refreshCatalog:()=>{workspace.catalog();events.schedule();},onChange:render,onError,canProbeProvider:()=>state.capabilities.has('provider.test'),probeProvider:binding=>rpc.call('provider.test',binding),
+let catalogRequest=0;
+const settings=createSettingsView(state,{rpc,onChange:render,onError,
+  refreshCatalog:()=>{catalogRequest++;workspace.catalog();events.schedule();},
+  onProviderPluginsChanged:()=>{void loadCatalog();events.schedule();},
+  canProbeProvider:()=>state.capabilities.has('provider.test'),probeProvider:binding=>rpc.call('provider.test',binding),
   listWorkbenchArchives:async ()=>(await workbenchClient.list()).filter(isArchivedWorkspace).map(row=>({...row,manageable:true})),
   openArchiveManagement:async row=>{
     if(state.workbench){
@@ -368,13 +372,12 @@ window.addEventListener('hashchange',()=>{
   if(link.workspace===state.workspaceId&&parseWorkspaceHash(hash)){void openLinkedSession();return;}
   void workbench.switchTo(link.workspace,link.session,()=>{if(location.hash===hash)rememberSession(state.session);},()=>location.hash===hash);
 });
-let catalogRequest=0;
 async function loadCatalog(){
   if(!state.capabilities.has('provider.catalog'))return;
   const ctx=context(state),info=state.info,workspaceId=state.workspaceId,request=++catalogRequest;
-  const valid=()=>state.workbench
-    ?state.authenticated&&state.info===info&&state.workspaceId===workspaceId&&request===catalogRequest
-    :current(state,ctx);
+  const valid=()=>request===catalogRequest&&(state.workbench
+    ?state.authenticated&&state.info===info&&state.workspaceId===workspaceId
+    :current(state,ctx));
   try{const catalog=await rpc.call('provider.catalog',{});if(!valid())return;state.catalog=catalog;workspace.catalog();render();}
   catch(e){if(valid())onError(e,'model-status');}
 }

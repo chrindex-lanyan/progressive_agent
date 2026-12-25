@@ -55,7 +55,7 @@ function defaultHandler(method) {
   if (method === 'provider.settings.reset') { providerSavedState = false; return {catalog: clone(sanitized), source: 'config', defaults: clone(providerDefaults), limits: clone(providerLimits)}; }
   throw new Error('Unexpected RPC ' + method);
 }
-function fixture(t, handler = defaultHandler, {capabilities = [...SETTINGS_CAPABILITIES], authenticated = true, probeProvider = null} = {}) {
+function fixture(t, handler = defaultHandler, {capabilities = [...SETTINGS_CAPABILITIES], authenticated = true, probeProvider = null, onProviderPluginsChanged} = {}) {
   if (handler === defaultHandler) providerSavedState = false;
   const nodes = new Map();
   const node = id => {
@@ -119,6 +119,7 @@ function fixture(t, handler = defaultHandler, {capabilities = [...SETTINGS_CAPAB
   const rpc = {async call(method, params) { calls.push({method, params}); return handler(method, params, calls); }};
   const view = createSettingsView(state, {
     rpc,
+    onProviderPluginsChanged,
     refreshCatalog: catalog => refreshed.push(catalog),
     probeProvider,
     canProbeProvider: () => Boolean(probeProvider),
@@ -356,6 +357,248 @@ function thinkingFixture(t, catalog, adapterCapabilities = thinkingMatrix) {
   const select=(suffix,value)=>{const node=field(suffix);node.value=value;node.onchange({target:node});};
   return {f,field,select,model:()=>catalog.providers.legacy.models.default};
 }
+
+function manifestMatrix(levels = ['high', 'low']) {
+  const profile = {...clone(thinkingMatrix.profiles[2]), text_input:true, function_tools:true, multiple_function_calls:true,
+    structured_output:false, image_input:false,
+    continuation:{state:'reasoning_content', instructions:'reproject', tools:'reproject', effort:'reproject', compaction:'text'}};
+  const plugin = {...profile, id:'deepseek', web_search:true, web_extract:false,
+    declared:{image_input:true, web_search:true, web_extract:true, thinking_levels:[...levels, 'future']},
+    thinking:{mode:levels.length ? 'deepseek' : 'unsupported', efforts:levels, mapping:{implicit_efforts:levels}}};
+  return {...thinkingMatrix, unsupported_behavior:'reject', profiles:[profile], plugins:[plugin]};
+}
+
+test('switching plugin projects its actual capabilities and keeps the original model settings', async t => {
+  const matrix = manifestMatrix(), catalog = clone(editable);
+  matrix.profiles[0].image_input = true;
+  catalog.providers.legacy.models.default.vision = true;
+  const {f,field,select} = thinkingFixture(t, catalog, matrix);
+  await f.view.load();
+  const original = toEditableCatalog(f.view.draft());
+  const efforts = () => field('effort-high').childNodes.map(option => option.value);
+  assert.deepEqual(efforts(), ['', 'none', 'low', 'high', 'max']);
+  assert.equal(field('vision_enabled').disabled, false);
+  assert.ok(field('web_search'), 'independent of the selected chat plugin');
+  assert.equal(field('web_extract'), undefined);
+  select('plugin', 'deepseek');
+  assert.deepEqual(efforts(), ['', 'high', 'low']);
+  assert.equal(field('vision_enabled').disabled, true);
+  assert.match(field('reasoning-status').textContent, /待补配置：none、max/);
+  const table = descendants(f.node('settings-providers')).find(node => node.className?.includes('settings-adapter-capabilities'));
+  assert.match(table.textContent, /图片输入插件已声明，当前未接入/);
+  assert.match(table.textContent, /插件网页搜索支持插件网页提取插件已声明，当前未接入/);
+  assert.match(table.textContent, /插件声明但未接入的挡位future/);
+  await f.view.save();
+  assert.match(f.node('settings-status').textContent, /挡位「none、max」/);
+  select('plugin', '');
+  assert.equal(field('vision_enabled').disabled, false);
+  assert.deepEqual(toEditableCatalog(f.view.draft()), original);
+});
+
+test('an explicit empty manifest or a disabled plugin preserves saved fields on unrelated writes', async t => {
+  for (const disabled of [false, true]) {
+    const matrix = manifestMatrix([]), catalog = clone(editable);
+    if (disabled) matrix.plugins = [];
+    else matrix.plugins[0].web_search = false;
+    Object.assign(catalog.providers.legacy, {plugin:'deepseek', web_search:true});
+    const {f,field,model} = thinkingFixture(t, catalog, matrix);
+    await f.view.load();
+    const provider = f.view.draft().providers[0];
+    assert.equal(field('plugin').value, 'deepseek');
+    assert.equal(field('web_search').checked, true);
+    assert.match(field('web_search-hint').textContent, /没有可用的搜索插件/);
+    assert.equal(field('reasoning-thinking'), undefined);
+    assert.match(field('reasoning-status').textContent, /已保留：none、low、high、max/);
+    f.view.updateProviderField(provider.key, 'name', 'Unrelated edit');
+    await f.view.save();
+    const write = f.calls.find(call => call.method === 'provider.settings.save').params.catalog.providers.legacy;
+    assert.equal(write.plugin, 'deepseek');
+    assert.equal(write.web_search, true);
+    assert.deepEqual(model().thinking_levels, catalog.providers.legacy.models.default.thinking_levels);
+    assert.deepEqual(model().thinking_level_map, catalog.providers.legacy.models.default.thinking_level_map);
+  }
+});
+
+test('activation checks actual plugin and search availability and validates only active model capabilities', () => {
+  const matrix = manifestMatrix(), draft = fromEditableCatalog(clone(editable));
+  const provider = draft.providers[0], model = provider.models[0];
+  draft.default = null;
+  provider.web_search = true;
+  const errors = saved => validateDraft(draft, providerLimits, matrix, saved).join(' ');
+  assert.equal(errors(), '', 'built-in chat stays independent of the search plugin');
+  matrix.plugins[0].web_search = false;
+  assert.match(errors(), /没有可用的网页搜索插件/);
+  provider.web_search = false;
+  provider.plugin = 'deepseek';
+  model.vision = model.extra.vision_enabled = true;
+  model.enabled = false;
+  assert.equal(errors(), '');
+  const saved = clone(draft);
+  model.enabled = true;
+  assert.match(errors(saved), /不支持图片输入/);
+  assert.match(errors(saved), /挡位「none、max」/);
+  assert.equal(errors(clone(draft)), '', 'unchanged existing model');
+  matrix.plugins = [];
+  model.extra.vision_enabled = false;
+  assert.match(errors(saved), /预置插件未启用/, 'cannot activate a model on a missing plugin');
+  assert.equal(errors(clone(draft)), '', 'an existing active model is preserved');
+  provider.enabled = false;
+  assert.equal(errors(), '');
+  const paused = clone(draft);
+  provider.enabled = true;
+  assert.match(errors(paused), /预置插件未启用/);
+});
+
+test('new thinking levels inherit manifest order and use the effective effort of an alias', async t => {
+  const matrix = manifestMatrix(), catalog = clone(editable);
+  catalog.providers.legacy.plugin = 'deepseek';
+  Object.assign(catalog.providers.legacy.models.default, {thinking:false, thinking_levels:[], thinking_level_map:{}, default_thinking_level:null});
+  const {f,field} = thinkingFixture(t, catalog, matrix);
+  await f.view.load();
+  field('reasoning-thinking').onchange({target:{checked:true}});
+  const draft = f.view.draft(), model = draft.providers[0].models[0];
+  assert.equal(model.thinking_levels, 'high, low');
+  assert.equal(model.default_thinking_level, 'high');
+  model.thinking_levels = model.default_thinking_level = 'alias';
+  model.thinking_level_mapText = JSON.stringify({alias:{reasoning_effort:'low'}});
+  assert.deepEqual(validateDraft(draft, providerLimits, matrix), []);
+  model.thinking_level_mapText = JSON.stringify({alias:{reasoning_effort:'future'}});
+  assert.match(validateDraft(draft, providerLimits, matrix).join(' '), /挡位「alias」/);
+  model.thinking_level_mapText = JSON.stringify({alias:{thinking:false}});
+  assert.deepEqual(validateDraft(draft, providerLimits, manifestMatrix([])), []);
+  model.thinking_level_mapText = JSON.stringify({alias:{thinking:true}});
+  assert.match(validateDraft(draft, providerLimits, manifestMatrix(['none'])).join(' '), /挡位「alias」/);
+  const off = thinkingFixture(t, catalog, manifestMatrix(['none']));
+  await off.f.view.load();
+  off.field('reasoning-thinking').onchange({target:{checked:true}});
+  assert.deepEqual(off.field('mode-none').childNodes.map(option => option.value), ['', 'off']);
+});
+
+test('automatic default selection skips a saved model whose default effort is no longer available', async t => {
+  const catalog = clone(editable);
+  catalog.default = null;
+  catalog.providers.legacy.plugin = 'deepseek';
+  catalog.providers.legacy.models.second = {...catalog.providers.legacy.models.default, default_thinking_level:'low'};
+  const {f} = thinkingFixture(t, catalog, manifestMatrix(['low']));
+  await f.view.load();
+  f.view.updateProviderField(f.view.draft().providers[0].key, 'name', 'Updated');
+  await f.view.save();
+  const write = f.calls.find(call => call.method === 'provider.settings.save');
+  assert.equal(write.params.catalog.default.model_id, 'second');
+});
+
+test('an unavailable plugin cannot become the default, even without a default thinking level', () => {
+  const saved = fromEditableCatalog(clone(editable)), matrix = {...manifestMatrix(), plugins:[]};
+  const provider = saved.providers[0];
+  provider.plugin = 'deepseek';
+  provider.models[0].default_thinking_level = '';
+  provider.models.push({...provider.models[0], id:'second'});
+  const draft = clone(saved);
+  assert.deepEqual(validateDraft(draft, providerLimits, matrix, saved), []);
+  draft.default.model_id = 'second';
+  assert.match(validateDraft(draft, providerLimits, matrix, saved).join(' '), /默认模型的预置插件未启用/);
+});
+
+test('a plugin change in another window gives actionable save errors and retains the draft', async t => {
+  let code;
+  const f = fixture(t, method => {
+    if (method === 'provider.settings.save') throw Object.assign(Error('private details'), {code:-32020, data:{code}});
+    return defaultHandler(method);
+  });
+  await f.view.load();
+  f.view.updateProviderField(f.view.draft().providers[0].key, 'name', 'Keep these edits');
+  for (const [reason, hint] of [['provider_plugin_unavailable', /启用插件/], ['provider_plugin_web_search', /网页搜索插件/],
+    ['provider_plugin_thinking_level', /挡位映射/]]) {
+    code = reason;
+    await f.view.save();
+    assert.match(f.node('settings-status').textContent, hint);
+    assert.doesNotMatch(f.node('settings-status').textContent, /private details|provider_plugin/);
+    assert.equal(f.view.draft().providers[0].name, 'Keep these edits');
+  }
+});
+
+test('unavailable or narrowed plugins allow removing one stale level while retaining the others', () => {
+  const saved = fromEditableCatalog(clone(editable));
+  saved.providers[0].plugin = 'deepseek';
+  saved.providers[0].models[0].vision = true;
+  for (const matrix of [{...manifestMatrix(), plugins:[]}, manifestMatrix(['low'])]) {
+    const draft = clone(saved), model = draft.providers[0].models[0];
+    const errors = () => validateDraft(draft, providerLimits, matrix, saved).join(' ');
+    model.thinking_levels = 'low, high, max';
+    model.thinking_level_mapText = JSON.stringify({high:{reasoning_effort:'high', thinking:true}});
+    assert.equal(errors(), '', 'removed none and reordered mapping keys');
+    model.extra.vision_enabled = true;
+    assert.match(errors(), /不支持图片输入/);
+    model.extra.vision_enabled = false;
+    model.default_thinking_level = 'max';
+    assert.match(errors(), /挡位「max」/);
+    model.default_thinking_level = '';
+    assert.equal(errors(), '', 'clearing a stale default remains possible');
+    model.thinking_levels += ', alias';
+    model.thinking_level_mapText = JSON.stringify({high:{thinking:true, reasoning_effort:'high'}, alias:{reasoning_effort:'low'}});
+    if (matrix.plugins.length) assert.equal(errors(), '', 'new valid mapping alongside stale levels');
+    else assert.match(errors(), /挡位「alias」/);
+    model.thinking_levels = 'low, high, max';
+    model.thinking_level_mapText = JSON.stringify({high:{reasoning_effort:'max'}});
+    assert.match(errors(), /挡位「high」/);
+    model.thinking_level_mapText = '{}';
+    assert.match(errors(), /挡位「high」/, 'switching to implicit mapping changes the effective effort');
+    model.thinking_levels = 'low, max';
+    assert.equal(errors(), '', 'removing the mapped level is allowed');
+  }
+});
+
+test('provider plugin toggles refresh the active workspace even when provider settings were never loaded', async t => {
+  let refreshes = 0;
+  const plugin = {id:'deepseek', kind:'provider', name:'DeepSeek', enabled:true, installed:true,
+    provides:{providers:[{id:'deepseek', protocol:'deep_seek'}]}};
+  const f = fixture(t, method => {
+    if (method === 'plugin.list') return {revision:1, plugins:[plugin]};
+    if (method === 'plugin.disable') return {revision:2, plugin:{...plugin, enabled:false}};
+    throw Error('unexpected ' + method);
+  }, {capabilities:[...SETTINGS_CAPABILITIES, 'plugin.list', 'plugin.enable', 'plugin.disable'],
+    onProviderPluginsChanged:() => { refreshes++; }});
+  await f.view.open('ingress');
+  const toggle = descendants(f.node('pm-list')).find(node => node.type === 'checkbox' && !node.disabled);
+  assert.ok(toggle);
+  refreshes = 0;
+  toggle.checked = false;
+  await toggle.onchange();
+  assert.equal(refreshes, 1);
+  assert.equal(f.view.draft(), null);
+  assert.deepEqual(f.calls.map(row => row.method), ['plugin.list', 'plugin.disable']);
+});
+
+test('plugin refresh updates effective options without replacing the edited provider draft', async t => {
+  const matrix = manifestMatrix(), catalog = clone(editable);
+  catalog.providers.legacy.plugin = 'deepseek';
+  let active = true, refreshes = 0;
+  const f = fixture(t, method => {
+    if (method === 'provider.settings.get') return {...defaultHandler(method), catalog:clone(catalog),
+      adapter_capabilities:active ? matrix : {...matrix, plugins:[]}};
+    if (method === 'plugin.list') return {revision:1, plugins:[], bundled:[], warnings:[]};
+    throw Error('unexpected ' + method);
+  }, {capabilities:[...SETTINGS_CAPABILITIES, 'plugin.list'], onProviderPluginsChanged:() => { refreshes++; }});
+  f.view.open();
+  await settle();
+  const field = suffix => descendants(f.node('settings-providers')).find(node => node.id?.endsWith('-' + suffix));
+  const provider = f.view.draft().providers[0];
+  f.view.updateProviderField(provider.key, 'name', 'Unsaved');
+  assert.ok(field('web_search'));
+  active = false;
+  await f.view.selectTab('ingress');
+  await settle();
+  assert.match(field('plugin').textContent, /未安装或未启用/);
+  assert.equal(field('web_search'), undefined);
+  active = true;
+  await f.view.pluginManagerView.load();
+  await settle();
+  assert.ok(field('web_search'));
+  assert.equal(f.view.draft().providers[0].name, 'Unsaved');
+  assert.equal(refreshes, 2);
+  assert.equal(f.view.hasDirty(), true);
+  assert.deepEqual(f.errors, []);
+});
 
 test('manual model entry focuses the request name and only suggests IDs for untouched new models', async t => {
   const {f,field}=thinkingFixture(t,clone(editable)); await f.view.load();

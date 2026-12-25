@@ -6,7 +6,7 @@ import {$,status,option} from './dom.mjs';
 import {displayedHarnessCapabilities,harnessSupported,mcpSupported,mcpRefreshSupported,ingressSupported,ingressOperationSupported,pluginStatusSupported,pluginRegistrySupported,hasHostCapability,hasScopedCapability,hasHostCapabilities,hasGlobalOrScopedCapability,hasGlobalOrScopedCapabilities} from '../state.mjs';
 import {callGlobalOrScopedRpc,humanizeError,isRevisionConflict} from '../rpc.mjs';
 import {createWorkspaceLifecycle,workspaceLifecycleSupported,createWorkspaceArchive} from './workspace-lifecycle.mjs';
-import {renderAdapterCapabilities} from './provider-capabilities.mjs';
+import {adapterPlugins,adapterRoute,renderAdapterCapabilities} from './provider-capabilities.mjs';
 import {adapterThinkingPolicy,createModelThinkingEditor,usableThinkingLevel} from './model-thinking.mjs';
 import {bindDialogFocusTrap} from '../dialog-focus.mjs';
 
@@ -624,13 +624,24 @@ export function emptyProviderDraft(providerDefaults = {}, id = 'provider-1', key
     headersText: formatJson(p.headers ?? {}), proxyText: formatJson(p.proxy ?? null),
     models: []};
 }
-function defaultThinkingError(provider, model, adapters) {
+function imageInputAllowed(provider, adapters) {
+  const row = adapterRoute(adapters, provider.profile, provider.plugin);
+  if (!row && provider.plugin && adapterPlugins(adapters, provider.profile)) return false;
+  return row?.image_input ?? (provider.profile !== 'deep_seek');
+}
+function defaultModelError(provider, model, adapters) {
+  if (provider.plugin && adapterPlugins(adapters, provider.profile) && !adapterRoute(adapters, provider.profile, provider.plugin)) {
+    return '默认模型的预置插件未启用，请先启用插件或选择其他模型。';
+  }
+  if (model.extra?.vision_enabled && !imageInputAllowed(provider, adapters)) {
+    return '默认模型当前调用方式不支持图片输入，请关闭视觉激活或选择其他模型。';
+  }
   const level = textOf(model.default_thinking_level).trim();
   if (!level || !model.thinking || !levelList(model.thinking_levels).includes(level)) return null;
   let map;
   try { map = parseThinkingMap(model.thinking_level_mapText); } catch { return null; }
   const mapping = Object.hasOwn(map, level) ? map[level] : null;
-  const policy = adapterThinkingPolicy(adapters, provider.profile);
+  const policy = adapterThinkingPolicy(adapters, provider.profile, provider.plugin);
   if (provider.profile === 'open_ai' && policy?.mode !== 'chat_effort') {
     return '当前 Core 的 OpenAI Chat Completions 不支持配置思考挡位；请清空默认思考挡位或升级 Core。';
   }
@@ -640,6 +651,7 @@ function defaultThinkingError(provider, model, adapters) {
       + '」缺少有效的 reasoning_effort。请在该模型的「Responses 推理强度」表单中修正，不能用 thinking 布尔值或 anthropic_thinking。';
   }
   if (provider.profile === 'deep_seek') {
+    if (policy) return usableThinkingLevel(policy, level, mapping) ? null : '当前调用方式不支持默认思考挡位「' + shown(level) + '」。';
     const builtins = ['none', 'low', 'high', 'max'];
     if (!mapping && !builtins.includes(level)) return 'DeepSeek 默认模型的自定义思考挡位须在高级模型配置中添加映射。';
     if (mapping?.reasoning_effort != null && !builtins.includes(mapping.reasoning_effort)) {
@@ -653,8 +665,7 @@ function firstEnabledDefault(currentDraft, adapters) {
     if (provider.enabled === false || !textOf(provider.id).trim()) continue;
     const model = (provider.models ?? []).find(item => item.enabled !== false
       && textOf(item.id).trim()
-      && !(provider.profile === 'deep_seek' && item.extra?.vision_enabled === true)
-      && !defaultThinkingError(provider, item, adapters));
+      && !defaultModelError(provider, item, adapters));
     if (model) return {provider_id: provider.id, model_id: model.id};
   }
   return null;
@@ -800,7 +811,14 @@ function validLabel(value, maximum = null) {
   return typeof value === 'string' && (maximum === null || bytes(value) <= maximum) && !/[\u0000-\u001f\u007f]/.test(value);
 }
 
-export function validateDraft(draft, limits = null, adapters = null) {
+function samePluginMapping(mapping, prior) {
+  // No mapping uses the level ID as the implicit effort. An explicit empty mapping does not.
+  if (!mapping || !prior) return mapping === prior;
+  return (mapping.thinking ?? null) === (prior.thinking ?? null)
+    && (mapping.reasoning_effort ?? null) === (prior.reasoning_effort ?? null);
+}
+
+export function validateDraft(draft, limits = null, adapters = null, saved = null) {
   const errors = [];
   const maxProviders = limitValue(limits, 'max_providers');
   const maxModels = limitValue(limits, 'max_models');
@@ -818,14 +836,26 @@ export function validateDraft(draft, limits = null, adapters = null) {
   let totalModels = 0;
   for (const provider of draft.providers) {
     const label = '服务商「' + shown(provider.id || provider.name || '未命名') + '」';
-    const thinkingPolicy = adapterThinkingPolicy(adapters,provider.profile);
+    const plugins = adapterPlugins(adapters, provider.profile);
+    const thinkingPolicy = adapterThinkingPolicy(adapters, provider.profile, provider.plugin);
+    const previous = saved?.providers.find(item => item.enabled && item.id === provider.id && item.profile === provider.profile);
+    const missingPlugin = plugins && provider.plugin && !plugins.some(row => row.id === provider.plugin);
     if (typeof provider.id !== 'string' || !provider.id) errors.push('服务商 ID 不能为空');
     else if (!ID_PATTERN.test(provider.id)) errors.push(label + '的服务商 ID 只能包含字母、数字、点、下划线或连字符');
     else if (maxIdBytes !== null && bytes(provider.id) > maxIdBytes) errors.push(label + '的服务商 ID 超过 Core 上限 ' + maxIdBytes + ' 字节');
     else if (providerIds.has(provider.id)) errors.push(label + '的服务商 ID 重复');
     else providerIds.add(provider.id);
-    if (provider.plugin && provider.plugin !== 'deepseek') errors.push(label + ' 的预置插件不受支持');
-    if ((provider.plugin || provider.web_search) && provider.profile !== 'deep_seek') errors.push(label + ' 的 DeepSeek 预置插件和搜索需要 deep_seek 协议');
+    if (!plugins) {
+      if (provider.plugin && provider.plugin !== 'deepseek') errors.push(label + ' 的预置插件不受支持');
+      if ((provider.plugin || provider.web_search) && provider.profile !== 'deep_seek') errors.push(label + ' 的 DeepSeek 预置插件和搜索需要 deep_seek 协议');
+    } else if (provider.enabled) {
+      if (missingPlugin && provider.plugin !== previous?.plugin) {
+        errors.push(label + ' 的预置插件未启用或不支持当前协议');
+      }
+      if (provider.web_search && !previous?.web_search && !plugins.some(row => row.web_search === true)) {
+        errors.push(label + ' 当前没有可用的网页搜索插件');
+      }
+    }
     if (!validLabel(provider.name, maxLabelBytes)) errors.push(label + ' 名称超过 Core 上限或包含控制字符');
     if (!validBaseUrl(provider.base_url, maxBaseUrlBytes)) errors.push(label + '的接口地址必须是以 http:// 或 https:// 开头的绝对地址，且不能包含用户名、密码、查询串或片段');
     if (typeof provider.api_key_env !== 'string') errors.push(label + ' 的 API 密钥 环境变量名必须是字符串');
@@ -859,12 +889,21 @@ export function validateDraft(draft, limits = null, adapters = null) {
       checkInteger(model.context_window, 1, maxTokens, modelLabel + ' 的 context_window', errors);
       checkInteger(model.max_output_tokens, 1, maxTokens, modelLabel + ' 的 max_output_tokens', errors);
       const extra = model.extra ?? {};
+      const pluginModel = plugins && provider.plugin && provider.enabled && model.enabled;
+      const original = pluginModel && previous?.plugin === provider.plugin
+        ? previous.models.find(item => item.enabled && item.id === model.id) : null;
+      if (pluginModel && missingPlugin && previous?.plugin === provider.plugin && !original) {
+        errors.push(modelLabel + ' 的预置插件未启用，无法启用该模型。');
+      }
       if (Object.hasOwn(extra, 'output_tokens') && extra.output_tokens !== null) {
         const maximum = Number(model.max_output_tokens);
         checkInteger(extra.output_tokens, 1, Number.isSafeInteger(maximum) && maximum > 0 ? maximum : maxTokens,
           modelLabel + ' 的 output_tokens', errors);
       }
       if (extra.vision_enabled === true && !model.vision) errors.push(modelLabel + ' 设置了 vision_enabled，但未声明 vision');
+      if (pluginModel && extra.vision_enabled && !original?.extra?.vision_enabled && !imageInputAllowed(provider, adapters)) {
+        errors.push(modelLabel + ' 当前调用方式不支持图片输入，请关闭视觉激活。');
+      }
       if (Object.hasOwn(extra, 'responses_dynamic_tools') && typeof extra.responses_dynamic_tools !== 'boolean') {
         errors.push(modelLabel + ' 的 Responses 动态工具开关必须是布尔值');
       }
@@ -931,9 +970,20 @@ export function validateDraft(draft, limits = null, adapters = null) {
       const defaultLevel = textOf(model.default_thinking_level).trim();
       const defaultOutput = limitValue(limits,'default_output_tokens') ?? 4096;
       const maxOutput = model.extra?.output_tokens ?? Math.min(Number(model.max_output_tokens),defaultOutput);
-      if (map && model.thinking && thinkingPolicy && thinkingPolicy.mode !== 'unsupported') {
-        const incomplete = levels.filter(level => !usableThinkingLevel(thinkingPolicy,level,Object.hasOwn(map,level)?map[level]:null,maxOutput));
-        if (incomplete.length) errors.push(modelLabel + ' 的挡位「' + incomplete.map(shown).join('、') + '」尚未配置有效的协议选项，请在模型卡修正或移除这些挡位。');
+      const checkThinking = plugins && provider.plugin ? pluginModel : thinkingPolicy && thinkingPolicy.mode !== 'unsupported';
+      if (map && model.thinking && checkThinking) {
+        // A plugin can lose capabilities. Keep untouched levels, and allow individual removals.
+        const existing = original?.thinking ? levelList(original.thinking_levels) : [];
+        const oldMap = original?.thinking ? parseJsonText(original.thinking_level_mapText, {}) : {};
+        const incomplete = levels.filter(level => {
+          const mapping = Object.hasOwn(map, level) ? map[level] : null;
+          const prior = Object.hasOwn(oldMap, level) ? oldMap[level] : null;
+          if (existing.includes(level) && (level !== defaultLevel || level === original.default_thinking_level)
+              && samePluginMapping(mapping, prior)) return false;
+          return !thinkingPolicy || !usableThinkingLevel(thinkingPolicy, level, mapping, maxOutput);
+        });
+        if (incomplete.length) errors.push(modelLabel + ' 的挡位「' + incomplete.map(shown).join('、') + '」'
+          + (missingPlugin ? '需要先启用预置插件才能添加或修改。' : '尚未配置有效的协议选项，请在模型卡修正或移除这些挡位。'));
       }
       if (defaultLevel && !levels.includes(defaultLevel)) errors.push(modelLabel + ' 的 default_thinking_level 必须包含在 thinking_levels 中');
       if (defaultLevel && provider.profile === 'anthropic_messages' && !map?.[defaultLevel]?.anthropic_thinking) {
@@ -964,9 +1014,10 @@ export function validateDraft(draft, limits = null, adapters = null) {
         const model = provider?.models?.find(item => item.id === modelId);
         if (!provider || !model) errors.push('默认模型引用了不存在的服务商 / 模型');
         else if (!provider.enabled || !model.enabled) errors.push('默认模型必须指向启用的服务商和模型');
-        else {
-          const thinkingError = defaultThinkingError(provider, model, adapters);
-          if (thinkingError) errors.push(thinkingError);
+        else if (!(provider.plugin && adapterPlugins(adapters, provider.profile)
+            && saved?.default?.provider_id === providerId && saved?.default?.model_id === modelId)) {
+          const defaultError = defaultModelError(provider, model, adapters);
+          if (defaultError) errors.push(defaultError);
         }
       }
     }
@@ -986,7 +1037,10 @@ function providerSaveError(error) {
       selection_disabled: '默认模型必须指向启用的服务商和模型',
       unknown_provider: '默认模型引用的服务商不存在，请重新选择',
       unknown_model: '默认模型引用的模型不存在，请重新选择',
-      chat_vision_configuration: '默认模型启用了当前协议不支持的视觉输入，请关闭视觉激活或更换默认模型',
+      chat_vision_configuration: '模型启用了当前调用方式不支持的视觉输入，请关闭视觉激活或更换默认模型',
+      provider_plugin_unavailable: '预置插件当前不可用，请启用插件或切回内置适配',
+      provider_plugin_web_search: '当前协议没有可用的网页搜索插件，请检查插件或关闭网页搜索',
+      provider_plugin_thinking_level: '插件不支持所选思考挡位，请检查挡位映射和默认挡位',
       openai_reasoning_configuration: 'Chat Completions 只接受受支持的推理强度，请修正默认挡位的映射。',
       openai_responses_reasoning_configuration: 'Responses 思考挡位须映射 reasoning_effort，不能填 thinking 布尔值或 anthropic_thinking',
       responses_unencrypted_reasoning_replay_configuration: '未加密推理回放仅支持 OpenAI Responses 协议；请关闭该开关或切回 Responses',
@@ -1033,9 +1087,9 @@ export function scrollTabIntoStrip(strip, button) {
   else return false;
   return true;
 }
-export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onChange = () => {}, onError = fallbackOnError, listWorkbenchArchives, openArchiveManagement, probeProvider = null, canProbeProvider = () => false} = {}) {
+export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onProviderPluginsChanged = () => {}, onChange = () => {}, onError = fallbackOnError, listWorkbenchArchives, openArchiveManagement, probeProvider = null, canProbeProvider = () => false} = {}) {
   let draft = null, loaded = false, dirty = false, busy = null, source = null, sourceFile = null;
-  let requestSequence = 0, activeTab = 'provider', providerRevision = null, hasOpened = false;
+  let requestSequence = 0, pluginRefreshSequence = 0, activeTab = 'provider', providerRevision = null, hasOpened = false;
   let credentialStates = {}, providerWarnings = [];
   let credentialsSupported = false, baseline = null, providerRefreshRequired = false;
   let providerDefaults = null, providerLimits = null, adapterCapabilities = null;
@@ -1138,8 +1192,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
             rpc,
             onOpenProviderSettings: () => selectTab('provider'),
             onPluginsChanged: enabledProviderIds => {
-              providerDefaults = {...(providerDefaults ?? {}), preset_plugins: enabledProviderIds};
-              if (draft) renderProviders();
+              onProviderPluginsChanged();
+              void refreshPluginCapabilities(enabledProviderIds);
             },
           });
         } else harness = view.createHarnessView(state, {...options,
@@ -1961,6 +2015,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     parent.append(wrap); return select;
   }
   function searchReviewFor(provider) {
+    const plugins = adapterPlugins(adapterCapabilities, provider.profile);
+    if (plugins && !plugins.some(row => row.web_search === true)) return null;
     const review = savedSearchReview;
     return !providerRefreshRequired && review?.key === provider.key && providerRevision !== null && provider.enabled && provider.web_search
       && provider.id === review.provider_id && provider.profile === review.profile && provider.base_url === review.baseUrl
@@ -1994,7 +2050,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const provider = draft?.providers?.find(item => item.key === providerKey);
     if (!provider || !PROVIDER_TEXT_FIELDS.has(field)) return;
     const previous = provider[field];
-    if (field === 'profile' && previous === 'deep_seek' && previous !== value
+    if (field === 'profile' && previous !== value
         && (provider.plugin || provider.web_search)
         && !globalThis.confirm('切换协议将关闭当前的 DeepSeek 插件或网页搜索，并取消对应的搜索授权。继续切换？')) {
       $(fieldId(provider, 'profile')).value = previous;
@@ -2009,7 +2065,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       if (draft.default?.provider_id === previous) draft.default.provider_id = provider.id;
       renderDefaults();
     } else provider[field] = String(value ?? '');
-    if (field === 'profile' && provider.profile !== 'deep_seek') { provider.plugin = ''; provider.web_search = false; }
+    if (field === 'profile' && previous !== value) { provider.plugin = ''; provider.web_search = false; }
     const nextTransport = transportField ? searchTransportIdentity(provider.headersText, provider.proxyText) : null;
     if ((['id', 'profile', 'base_url', 'enabled', 'web_search'].includes(field) && previous !== provider[field])
         || (transportField && (nextTransport === null || previousTransport !== nextTransport))) {
@@ -2031,8 +2087,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (previousCredentials || field === 'id' || field === 'base_url') syncCredentialDot(provider);
     recomputeDirty();
     if (field === 'name') renderDefaults();
-    if (field === 'profile' || field === 'web_search') renderProviders();
-    if (field === 'profile') $(fieldId(provider, 'profile'))?.focus?.({preventScroll:true});
+    if (field === 'profile' || field === 'plugin' || field === 'web_search') renderProviders();
+    if (field === 'profile' || field === 'plugin') $(fieldId(provider, field))?.focus?.({preventScroll:true});
   }
   function syncModelOutputPlaceholders(model) {
     const cap = defaultOutputCap(providerLimits, providerDefaults);
@@ -2260,16 +2316,23 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     toggleField(behaviors, fieldId(provider, 'enabled'), '启用该服务商', provider.enabled,
       checked => updateProviderField(provider.key, 'enabled', checked),
       {help: '停用后不可用于新会话。'});
-    const deepseekPluginEnabled = Boolean(providerDefaults?.preset_plugins?.includes('deepseek'));
-    if (provider.profile === 'deep_seek' && (deepseekPluginEnabled || provider.plugin === 'deepseek')) {
-      selectField(grid, fieldId(provider, 'plugin'), 'DeepSeek 调用方式', provider.plugin || '',
-        [['', '内置 Chat 适配'], ['deepseek', deepseekPluginEnabled ? 'DeepSeek 预置插件' : 'DeepSeek 预置插件（未安装或未启用）']],
+    const plugins = adapterPlugins(adapterCapabilities, provider.profile);
+    const routes = plugins ?? (provider.profile === 'deep_seek' && providerDefaults?.preset_plugins?.includes('deepseek')
+      ? [{id:'deepseek', web_search:true}] : []);
+    if (routes.length || provider.plugin) {
+      const pluginLabel = id => (id === 'deepseek' ? 'DeepSeek' : id) + ' 预置插件';
+      const choices = [['', '内置 Chat 适配'], ...routes.map(row => [row.id, pluginLabel(row.id)])];
+      if (provider.plugin && !routes.some(row => row.id === provider.plugin)) {
+        choices.push([provider.plugin, pluginLabel(provider.plugin) + '（未安装或未启用）']);
+      }
+      selectField(grid, fieldId(provider, 'plugin'), provider.profile === 'deep_seek' ? 'DeepSeek 调用方式' : '调用方式', provider.plugin || '', choices,
         value => updateProviderField(provider.key, 'plugin', value));
     }
-    if (provider.profile === 'deep_seek' && (deepseekPluginEnabled || provider.web_search)) {
+    const searchable = routes.some(row => row.web_search === true);
+    if (searchable || provider.web_search) {
       toggleField(behaviors, fieldId(provider, 'web_search'), '用作网页搜索服务（DeepSeek Search）', provider.web_search,
         checked => updateProviderField(provider.key, 'web_search', checked),
-        {help: '允许通过该服务商搜索网页。'});
+        plugins && !searchable ? {hint:'当前没有可用的搜索插件，已保留原设置。'} : {help:'允许通过该服务商搜索网页。'});
       if (searchPolicySupported && (searchPolicy(provider.web_search_policy) || provider.web_search)) {
         const review = searchReviewFor(provider);
         const policy = searchPolicy(provider.web_search_policy);
@@ -2307,7 +2370,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       '支持 url 或 url_env；null 表示不用代理。');
     advanced.append(credentialAdvanced);
     setup.append(advanced);
-    const support = renderAdapterCapabilities(doc, adapterCapabilities, provider.profile);
+    const support = renderAdapterCapabilities(doc, adapterCapabilities, provider.profile, provider.plugin);
     if (support) setup.append(support);
     const modelsHead = el(doc, 'div', 'settings-models-head');
     modelsHead.append(el(doc, 'h4', '', '模型'));
@@ -2495,14 +2558,16 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       const reportVision = notice('base');
       panes.base.append(explanation);
       syncVision = () => {
-        const reason = provider.profile === 'deep_seek' ? 'DeepSeek 原生协议不支持图片输入' : !model.vision ? '请先声明模型具备视觉能力' : '';
+        const reason = !imageInputAllowed(provider, adapterCapabilities)
+          ? (provider.profile === 'deep_seek' && !provider.plugin ? 'DeepSeek 原生协议不支持图片输入' : '当前调用方式不支持图片输入')
+          : !model.vision ? '请先声明模型具备视觉能力' : '';
         activation.disabled = Boolean(reason && !model.extra.vision_enabled);
         explanation.hidden = !reason;
         explanation.textContent = reason + (model.extra.vision_enabled && reason ? '，请关闭视觉激活或调整配置。' : '');
         reportVision(model.extra.vision_enabled && reason ? '检查图片输入' : '');
       };
     }
-    const policy = adapterThinkingPolicy(adapterCapabilities,provider.profile);
+    const policy = adapterThinkingPolicy(adapterCapabilities, provider.profile, provider.plugin);
     let mappings = {};
     try { mappings = parseThinkingMap(model.thinking_level_mapText); } catch { /* preserve the draft until explicitly edited */ }
     const thinking = createModelThinkingEditor(doc, {
@@ -3022,6 +3087,26 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       });
     }
   }
+  async function refreshPluginCapabilities(enabledProviderIds) {
+    if (!draft || busy || !supported()) return;
+    if (!Array.isArray(adapterCapabilities?.plugins)) {
+      providerDefaults = {...(providerDefaults ?? {}), preset_plugins: enabledProviderIds};
+      renderProviders();
+      return;
+    }
+    // Refresh only route metadata. The form may hold edits against its saved revision.
+    const request = {sequence: requestSequence, epoch: providerEpoch()};
+    const refresh = ++pluginRefreshSequence;
+    try {
+      const result = await callGlobalOrScoped('provider.settings.get', {});
+      if (!current(request) || refresh !== pluginRefreshSequence || !Array.isArray(result?.adapter_capabilities?.plugins)) return;
+      providerDefaults = {...(providerDefaults ?? {}), preset_plugins: enabledProviderIds};
+      adapterCapabilities = result.adapter_capabilities;
+      renderProviders();
+    } catch (error) {
+      if (current(request) && refresh === pluginRefreshSequence) onError(error, 'settings-status');
+    }
+  }
   async function loadProvider() {
     if (!ensureSupported() || busy) return;
     cancelAutoDiscovery();
@@ -3056,7 +3141,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const hasDefault = Boolean(textOf(draft.default?.provider_id).trim() || textOf(draft.default?.model_id).trim());
     const autoDefault = hasDefault ? null : firstEnabledDefault(draft, adapterCapabilities);
     const draftToSave = autoDefault ? {...draft, default: autoDefault} : draft;
-    const errors = validateDraft(draftToSave, providerLimits, adapterCapabilities);
+    const saved = adapterCapabilities?.plugins && baseline ? JSON.parse(baseline) : null;
+    const errors = validateDraft(draftToSave, providerLimits, adapterCapabilities, saved);
     if (errors.length) {
       status('settings-status', '本地校验未通过：' + errors.slice(0, 8).join('；') + (errors.length > 8 ? '；……' : ''), 'is-error');
       return;

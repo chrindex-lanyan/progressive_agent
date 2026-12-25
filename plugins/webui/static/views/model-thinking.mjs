@@ -1,17 +1,17 @@
 // Graphical editor for the existing model catalog. The server supplies the
 // protocol vocabulary; the editor never infers a model's supported levels.
+import {adapterRoute} from './provider-capabilities.mjs';
+
 const ELIGIBLE = /^[A-Za-z0-9_.-]{1,128}$/;
 const LABELS = {chat_effort:'Chat Completions 推理强度', responses_effort:'Responses 推理强度', anthropic_thinking:'Anthropic 思考模式', deepseek:'DeepSeek 思考开关与推理强度'};
 const MODE_LABELS = {adaptive:'自适应', enabled:'手动词元预算'};
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const tokens = value => Array.isArray(value) && value.length <= 32 && value.every(id => typeof id === 'string' && ELIGIBLE.test(id))
   && new Set(value).size === value.length;
+const canEnableThinking = policy => policy.efforts.some(id => id !== 'none');
 
-export function adapterThinkingPolicy(matrix, profile) {
-  if (matrix?.version !== 1 || matrix.scope !== 'adapter_implementation' || !Array.isArray(matrix.profiles)) return null;
-  const rows = matrix.profiles.filter(row => row?.profile === profile);
-  if (rows.length !== 1) return null;
-  const {thinking} = rows[0];
+export function adapterThinkingPolicy(matrix, profile, plugin = '') {
+  const thinking = adapterRoute(matrix, profile, plugin)?.thinking;
   if (!object(thinking) || !tokens(thinking.efforts)) return null;
   if (thinking.mode === 'unsupported') return {mode:'unsupported'};
   if (!Object.hasOwn(LABELS, thinking.mode)) return null;
@@ -29,14 +29,16 @@ export function usableThinkingLevel(policy, id, mapping, maxOutput) {
   const effort = mapping?.reasoning_effort;
   const thinking = mapping?.thinking;
   const native = mapping?.anthropic_thinking;
-  const validEffort = effort != null && policy.efforts.includes(effort);
+  const validEffort = effort != null && policy.efforts?.includes(effort);
   switch (policy.mode) {
+  case 'unsupported': return mapping != null && native == null && effort == null && thinking !== true;
   case 'chat_effort':
   case 'responses_effort': return thinking == null && native == null
     && (mapping == null ? policy.implicit.includes(id) : validEffort);
   case 'anthropic_thinking': return thinking == null && policy.modes.includes(native?.type) && (effort == null || validEffort)
     && (native.type !== 'enabled' || (Number.isSafeInteger(native.budget_tokens) && native.budget_tokens >= policy.budgetMin && native.budget_tokens < maxOutput));
   case 'deepseek': return native == null && (effort == null || validEffort)
+    && (thinking !== true || canEnableThinking(policy))
     && (mapping != null || policy.implicit.includes(id));
   default: return false;
   }
@@ -77,7 +79,7 @@ function defaultLevelSeed(policy, maxLevels) {
     }));
   }
   const preferred = policy.mode === 'deepseek'
-    ? ['none','low','high','max']
+    ? policy.efforts
     : ['none','low','medium','high','max'];
   const ids = preferred.filter(id => policy.efforts.includes(id));
   for (const id of policy.efforts) if (ids.length < limit && !ids.includes(id)) ids.push(id);
@@ -100,8 +102,8 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
   section.append(heading);
   const status = el('p','hint'); status.id = prefix+'-status'; status.setAttribute('role','status');
   if (!policy || policy.mode === 'unsupported') {
-    section.append(el('p','hint', policy ? '当前协议不支持配置思考挡位。'
-      : '当前 Core 未提供该协议的思考选项。已有设置会保留，升级 Core 后可编辑。'));
+    section.append(el('p','hint', policy ? '当前调用方式不支持配置思考挡位。'
+      : '当前调用方式未提供思考选项。已有设置会保留。'));
     if (initial.enabled || initial.levels.length || Object.keys(initial.map).length || initial.defaultLevel) {
       let enabled = initial.enabled;
       const clear = button(prefix+'-clear', '', () => {
@@ -349,7 +351,8 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
         mode.onchange = effort.onchange = budget.oninput = edit;
         controls.append(field('思考模式',mode),field('推理强度',effort),budgetField);
       } else if (policy.mode === 'deepseek') {
-        const mode = selectFor(id,'mode',['on','off'],typeof existing?.thinking==='boolean'?(existing.thinking?'on':'off'):'',value=>value==='on'?'显式开启':'显式关闭');
+        const modes = canEnableThinking(policy) ? ['on','off'] : ['off'];
+        const mode = selectFor(id,'mode',modes,typeof existing?.thinking==='boolean'?(existing.thinking?'on':'off'):'',value=>value==='on'?'显式开启':'显式关闭');
         const edit = () => {
           if (!canEdit()) return;
           const mapping = effort.value ? {reasoning_effort:effort.value} : {};

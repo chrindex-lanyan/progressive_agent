@@ -1337,10 +1337,9 @@ impl L2Coverage {
 }
 
 pub(crate) fn has_provider_continuation(messages: &[Value]) -> bool {
-    messages.iter().any(|message| {
-        message.get(crate::providers::continuation::FIELD).is_some()
-            || message.get(crate::images::MESSAGE_FIELD).is_some()
-    })
+    messages
+        .iter()
+        .any(|message| message.get(crate::providers::continuation::FIELD).is_some())
 }
 
 fn has_image_input(messages: &[Value]) -> bool {
@@ -1361,19 +1360,64 @@ fn at_turn_boundary(messages: &[Value], end: usize) -> bool {
         && messages[end + 1]["role"] == "user"
 }
 
-fn protected_turn_end(messages: &[Value], sources: &[MessageSource], end: usize) -> bool {
-    at_turn_boundary(messages, end)
-        && sources[end - 1].kind == "model.response"
-        && sources[end].kind == "user.message"
+// A Responses checkpoint can replay each retained output item verbatim,
+// including encrypted reasoning. Other adapters may merge adjacent assistant
+// messages or discard continuation data when the prefix changes.
+pub(crate) fn can_rebase_tool_groups(
+    messages: &[Value],
+    config: &crate::providers::chat::ProviderConfig,
+) -> bool {
+    use crate::providers::responses::continuation;
+
+    continuation::enabled(config)
+        && messages
+            .iter()
+            .filter(|message| message.get(continuation::FIELD).is_some())
+            .all(|message| continuation::validate_config(message, config).is_ok())
+}
+
+fn at_tool_boundary(messages: &[Value], end: usize) -> bool {
+    end >= 2
+        && end < messages.len().saturating_sub(1)
+        && messages[end]["role"] == "tool"
+        && messages[end + 1]["role"] == "assistant"
+        && messages[end + 1][crate::providers::continuation::FIELD]["output"].is_array()
+}
+
+// The planner and replay separately verify that all calls through this
+// boundary have matching, known results, including parallel calls.
+pub(crate) fn protected_l2_boundary(
+    messages: &[Value],
+    end: usize,
+    last_kind: &str,
+    next_kind: &str,
+    rebase_tools: bool,
+) -> bool {
+    match (last_kind, next_kind) {
+        ("model.response", "user.message") => at_turn_boundary(messages, end),
+        ("model.response", "goal.round") if rebase_tools => at_turn_boundary(messages, end),
+        ("tool.result", "model.response") if rebase_tools => at_tool_boundary(messages, end),
+        _ => false,
+    }
 }
 
 /// Explain an empty protected-prefix plan. The planner has already checked
 /// structure and measured the entries. Once a complete first turn exists,
 /// no later (longer) interval can evade the same size or tool constraint.
-pub(crate) fn protected_l2_skip_reason(
+#[cfg(test)]
+fn protected_l2_skip_reason(
     messages: &[Value],
     sources: &[MessageSource],
     keep: usize,
+) -> &'static str {
+    protected_l2_skip_reason_for_model(messages, sources, keep, None)
+}
+
+pub(crate) fn protected_l2_skip_reason_for_model(
+    messages: &[Value],
+    sources: &[MessageSource],
+    keep: usize,
+    config: Option<&crate::providers::chat::ProviderConfig>,
 ) -> &'static str {
     if has_image_input(messages) {
         return "root_image_context_protected";
@@ -1382,8 +1426,16 @@ pub(crate) fn protected_l2_skip_reason(
     if limit == 0 {
         return "l2_recent_window";
     }
-    let Some(end) = (2..sources.len()).find(|&end| protected_turn_end(messages, sources, end))
-    else {
+    let rebase_tools = config.is_some_and(|config| can_rebase_tool_groups(messages, config));
+    let Some(end) = (2..sources.len()).find(|&end| {
+        protected_l2_boundary(
+            messages,
+            end,
+            &sources[end - 1].kind,
+            &sources[end].kind,
+            rebase_tools,
+        )
+    }) else {
         return "provider_continuation_protected";
     };
     if end > limit {
@@ -1400,12 +1452,18 @@ pub(crate) fn protected_l2_skip_reason(
     "l2_input_limit"
 }
 
-/// A changed prefix invalidates the provider's continuation. Only a new
-/// summary of whole turns may start a fresh prefix. Images stay protected.
-/// The planner and replay additionally check the source event kinds.
+/// Structural check. Planning and replay additionally verify event kinds
+/// and whether the frozen model can rebase the retained tool groups.
 pub(crate) fn l2_interval_allowed(messages: &[Value], start: usize, end: usize) -> bool {
-    !has_provider_continuation(messages)
-        || (start == 0 && at_turn_boundary(messages, end) && !has_image_input(messages))
+    if !has_provider_continuation(messages) {
+        return messages
+            .get(1..)
+            .and_then(|history| history.get(start..end))
+            .is_some_and(|interval| !has_image_input(interval));
+    }
+    start == 0
+        && (at_turn_boundary(messages, end) || at_tool_boundary(messages, end))
+        && !has_image_input(messages)
 }
 
 /// A known failure or a command that did not start is still a resolved result.
@@ -1438,13 +1496,35 @@ pub fn plan_l2_coverage(
     .map(|draft| draft.map(|(coverage, _)| coverage))
 }
 
-/// A manual pass can leave a whole tool group verbatim and start a later
-/// interval. Keep every earlier summary in place unless this interval extends it.
-pub(crate) fn manual_l2_start(
+#[cfg(test)]
+pub(crate) fn l2_start(
     messages: &[Value],
     sources: &[MessageSource],
     keep: usize,
     max_input: usize,
+    manual: bool,
+) -> Result<usize, &'static str> {
+    l2_start_with_fit(
+        messages,
+        sources,
+        keep,
+        max_input,
+        manual,
+        &Default::default(),
+        |_| Ok(true),
+    )
+}
+
+/// Keep an unrepresentable tool group intact. The ordinary coverage planner
+/// still chooses the longest prefix and the final wire fit within the suffix.
+pub(crate) fn l2_start_with_fit(
+    messages: &[Value],
+    sources: &[MessageSource],
+    keep: usize,
+    max_input: usize,
+    manual: bool,
+    config: &crate::providers::chat::ProviderConfig,
+    mut fits_wire: impl FnMut(Vec<u8>) -> Result<bool, &'static str>,
 ) -> Result<usize, &'static str> {
     let checkpoint = sources
         .iter()
@@ -1460,41 +1540,75 @@ pub(crate) fn manual_l2_start(
     }
     let mut reason = "l2_recent_window";
     let mut candidate = None;
+    let mut candidate_bytes = 0usize;
+    // Compare like-for-like message sizes, including JSON escaping and the
+    // model's summary wrapper. Leave short instructions before a gap intact.
+    let template = render_summary(&L2SummaryOutput {
+        goal: "x".into(),
+        constraints: Vec::new(),
+        completed: Vec::new(),
+        open: Vec::new(),
+        risks: Vec::new(),
+        next: Vec::new(),
+    })
+    .map_err(|_| "l2_planning_failed")?;
+    let summary_overhead = l2_summary_message(&template, config).to_string().len();
     while start < limit {
-        let end = start
-            + 1
-            + messages[start + 1]["tool_calls"]
-                .as_array()
-                .map_or(0, Vec::len);
+        let calls = messages[start + 1]["tool_calls"].as_array();
+        let end = start + 1 + calls.map_or(0, Vec::len);
         if end > limit {
             break;
         }
         let group = &sources[start..end];
-        if group.iter().any(|s| {
+        let tool_group = end > start + 1;
+        // The coverage planner only sees the suffix. Validate any tool group
+        // we might skip, including the ids on the projected result messages.
+        if tool_group || messages[end]["role"] == "tool" {
+            ProtectedSet::build(&messages[start..=end], group, 0, &BTreeSet::new())
+                .map_err(|_| "l2_planning_failed")?;
+        }
+        if has_image_input(&messages[start + 1..=end]) {
+            reason = "root_image_context_protected";
+        } else if group.iter().any(|s| {
             s.tool_result
                 .as_ref()
                 .is_some_and(|t| !l2_outcome_is_resolved(&t.status, &t.effect))
         }) {
             reason = "l2_protected_tool";
         } else {
-            let fits = |from: usize| {
+            let mut fits = |from: usize| -> Result<bool, &'static str> {
                 let entries = l2_summary_entries(&messages[from + 1..=end], &sources[from..end]);
-                encode_l2_summary_entries(&entries, None)
-                    .map(|input| input.len() <= max_input)
-                    .map_err(|_| "l2_planning_failed")
+                let input =
+                    encode_l2_summary_entries(&entries, None).map_err(|_| "l2_planning_failed")?;
+                Ok(input.len() <= max_input && (!tool_group || fits_wire(input)?))
             };
-            if fits(start)? {
-                let first = *candidate.get_or_insert(start);
-                // A short instruction just before a protected call can be
-                // smaller than the summary marker alone. Keep it verbatim
-                // if the following group forces a new interval.
-                if end == start + 1
-                    && messages[first + 1..=end]
-                        .iter()
-                        .map(|m| m.to_string().len())
-                        .sum::<usize>()
-                        < L2_SUMMARY_PREFIX.len()
+            if tool_group {
+                // Try the ordinary contiguous prefix first. A short instruction
+                // or a carried summary may be the only reason it does not fit.
+                let first = candidate.unwrap_or(start);
+                if let Some(i) = checkpoint
+                    && first == i + 1
+                    && fits(i)?
                 {
+                    return Ok(i);
+                }
+                if fits(first)? {
+                    return Ok(first);
+                }
+                if first < start && fits(start)? {
+                    return Ok(start);
+                }
+            } else if !manual || fits(start)? {
+                let first = *candidate.get_or_insert(start);
+                let message = &messages[end];
+                // Long text already pays for the wrapper. Serialize only small messages.
+                let text_len = message["content"].as_str().map_or(0, str::len);
+                candidate_bytes += if text_len < summary_overhead {
+                    message.to_string().len()
+                } else {
+                    text_len
+                };
+                if candidate_bytes <= summary_overhead {
                     start = end;
                     continue;
                 }
@@ -1509,7 +1623,13 @@ pub(crate) fn manual_l2_start(
             reason = "l2_input_limit";
         }
         candidate = None;
+        candidate_bytes = 0;
         start = end;
+    }
+    // Do not spend an automatic request re-summarizing a checkpoint or
+    // replacing a tail shorter than the summary template itself.
+    if !manual && candidate.is_some() && (checkpoint.is_some() || reason != "l2_recent_window") {
+        return Err("l2_no_new_history");
     }
     candidate.ok_or(reason)
 }
@@ -1523,6 +1643,26 @@ pub(crate) fn plan_l2_coverage_after(
     l1_skipped: &[PlanSkipped],
     max_input_bytes: usize,
     prior: Option<(usize, &str)>,
+) -> Result<Option<(L2Coverage, Vec<usize>)>, PlanError> {
+    plan_l2_coverage_for_model(
+        messages,
+        sources,
+        keep_recent_messages,
+        l1_skipped,
+        max_input_bytes,
+        prior,
+        None,
+    )
+}
+
+pub(crate) fn plan_l2_coverage_for_model(
+    messages: &[Value],
+    sources: &[MessageSource],
+    keep_recent_messages: usize,
+    l1_skipped: &[PlanSkipped],
+    max_input_bytes: usize,
+    prior: Option<(usize, &str)>,
+    config: Option<&crate::providers::chat::ProviderConfig>,
 ) -> Result<Option<(L2Coverage, Vec<usize>)>, PlanError> {
     let continuation = has_provider_continuation(messages);
     if continuation && has_image_input(messages) {
@@ -1555,13 +1695,21 @@ pub(crate) fn plan_l2_coverage_after(
     if prior_count > limit {
         return Ok(None);
     }
+    let rebase_tools = continuation && config.is_some_and(|c| can_rebase_tool_groups(messages, c));
     // A checkpoint is also rendered as an assistant message. Never summarize
     // it by itself, or treat a reminder in the current turn as a new request.
     let can_end = |end: usize| {
         if end == 1 && sources[0].kind == crate::projection::CHECKPOINT_KIND {
             return false;
         }
-        !continuation || protected_turn_end(messages, sources, end)
+        !continuation
+            || protected_l2_boundary(
+                messages,
+                end,
+                &sources[end - 1].kind,
+                &sources[end].kind,
+                rebase_tools,
+            )
     };
     let mut size = encode_l2_summary_entries(&[], prior.map(|(_, summary)| summary))?.len();
     let mut calls = BTreeSet::new();
@@ -1572,7 +1720,9 @@ pub(crate) fn plan_l2_coverage_after(
         if source.event_id.is_nil() {
             return Err(PlanError::Structure);
         }
-        if l1_protected.contains(&source.event_id) {
+        if l1_protected.contains(&source.event_id)
+            || message.get(crate::images::MESSAGE_FIELD).is_some()
+        {
             limit = limit.min(index);
         }
         match message["role"].as_str().unwrap_or("") {

@@ -147,7 +147,7 @@ pub(super) struct PendingCompaction {
     pub(super) summary: Option<Vec<u8>>,
     /// Asset-only application audit appended only after the v4 main snapshot exists.
     pub(super) summary_audit: Option<Value>,
-    continue_manual: bool,
+    next_segment: bool,
     manual_l1_reuse: bool,
     pub(super) prefix: MainPrefix,
 }
@@ -216,7 +216,7 @@ enum L1PinScope {
     ActivePrefix { allow_l2_pins: bool },
     Pv4All,
     Manual,
-    ManualTail,
+    CheckpointTail,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -703,16 +703,8 @@ impl RuntimeService {
                 crate::providers::continuation::strip_carriers(msgs, config);
                 true
             };
-            let (mut ids, mut messages, mut flags) = collect(checkpoint.as_ref())?;
+            let (ids, mut messages, mut flags) = collect(checkpoint.as_ref())?;
             flags.pre_stripped_continuation = strip_for_non_continuation(&mut messages);
-            if checkpoint.is_some()
-                && messages
-                    .iter()
-                    .any(|m| m.get(crate::images::MESSAGE_FIELD).is_some())
-            {
-                (ids, messages, flags) = collect(None)?;
-                flags.pre_stripped_continuation = strip_for_non_continuation(&mut messages);
-            }
             drop(live_history);
             Ok((ids, messages, history, flags))
         })
@@ -921,6 +913,51 @@ impl RuntimeService {
             .map(|snap| snap.payload["projection_version"].as_u64().unwrap_or(2))
     }
 
+    fn protocol_anchor(
+        snapshot: &JournalEvent,
+        step: &Step,
+        prompt_tokens: u64,
+    ) -> Option<crate::compaction::ProtocolTokenAnchor> {
+        let payload = &snapshot.payload;
+        if payload["context_estimator"].as_str() != Some(crate::compaction::ESTIMATOR) {
+            return None;
+        }
+        let reserve = payload["provider_config"]["max_output_tokens"]
+            .as_u64()
+            .unwrap_or(u64::from(step.model.config.max_output_tokens));
+        let body_estimate_tokens = payload["context_estimate_tokens"]
+            .as_u64()?
+            .saturating_sub(reserve)
+            .saturating_sub(256);
+        (prompt_tokens > 0 && body_estimate_tokens > 0).then_some(
+            crate::compaction::ProtocolTokenAnchor {
+                prompt_tokens,
+                body_estimate_tokens,
+            },
+        )
+    }
+
+    // live_checkpoint has already matched the frozen model and configuration.
+    // Only the response to that exact main request measured its projected tail.
+    fn checkpoint_meter(
+        history: &[JournalEvent],
+        step: &Step,
+        index: usize,
+    ) -> Option<crate::compaction::ProtocolTokenAnchor> {
+        let snapshot = &history[index];
+        let id = json!(snapshot.event_id);
+        let response = history[index + 1..].iter().rev().find(|event| {
+            event.kind == "model.response"
+                && event.payload["purpose"] == "main"
+                && event.payload["snapshot_event_id"] == id
+        })?;
+        Self::protocol_anchor(
+            snapshot,
+            step,
+            response.payload["usage"]["prompt_tokens"].as_u64()?,
+        )
+    }
+
     /// Pure synchronous lookup of the newest matching main-model protocol anchor.
     ///
     /// Anchors are scoped by model, protocol, checkpoint and projection version so a
@@ -938,6 +975,10 @@ impl RuntimeService {
         let matches_model = Self::matches_calibration_model(step);
         let mut fallback: Option<crate::compaction::ProtocolTokenAnchor> = None;
         for event in history.iter().rev() {
+            // Older snapshots cannot reference a checkpoint created later.
+            if Some(event.event_id) == checkpoint_id {
+                break;
+            }
             if event.kind != "model.response" || event.payload["purpose"] != "main" {
                 continue;
             }
@@ -965,24 +1006,11 @@ impl RuntimeService {
             };
             if !matches_model(&snapshot.payload)
                 || Self::snapshot_checkpoint_id(snapshot) != checkpoint_id
-                || snapshot.payload["context_estimator"].as_str()
-                    != Some(crate::compaction::ESTIMATOR)
             {
                 continue;
             }
-            let Some(total_est) = snapshot.payload["context_estimate_tokens"].as_u64() else {
+            let Some(candidate) = Self::protocol_anchor(snapshot, step, prompt_tokens) else {
                 continue;
-            };
-            let reserve = snapshot.payload["provider_config"]["max_output_tokens"]
-                .as_u64()
-                .unwrap_or(u64::from(step.model.config.max_output_tokens));
-            let body_est = total_est.saturating_sub(reserve).saturating_sub(256);
-            if body_est == 0 {
-                continue;
-            }
-            let candidate = crate::compaction::ProtocolTokenAnchor {
-                prompt_tokens,
-                body_estimate_tokens: body_est,
             };
             let snap_pv = snapshot.payload["projection_version"].as_u64().unwrap_or(2);
             if target_projection_version.is_none_or(|want| snap_pv == want) {
@@ -1106,6 +1134,21 @@ impl RuntimeService {
         Ok(())
     }
 
+    async fn automatic_compact_skipped(
+        &self,
+        session: Uuid,
+        step_id: Value,
+        reason: &str,
+    ) -> Result<(), RpcError> {
+        self.append(
+            session,
+            "audit.note",
+            json!({"action":"automatic_compact_skipped", "step_id":step_id, "reason":reason}),
+        )
+        .await?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn l2_failure(
         &self,
@@ -1128,6 +1171,9 @@ impl RuntimeService {
         if fallback_raw {
             if manual || !compaction_skipped(reason) {
                 self.record_compaction_failure(session, manual, reason, detail)
+                    .await?;
+            } else {
+                self.automatic_compact_skipped(session, detail["step_id"].clone(), reason)
                     .await?;
             }
             Ok(None)
@@ -1203,7 +1249,7 @@ impl RuntimeService {
                 Some(&plan),
             )
             .await?;
-            if !plan.continue_manual {
+            if !plan.next_segment {
                 break;
             }
         }
@@ -1312,14 +1358,12 @@ impl RuntimeService {
             // snapshot itself gates, flags and returns the legacy M1 error.
             return Ok(None);
         };
-        if history
+        let protected_image = history
             .iter()
-            .any(|event| event.payload.get("root_image").is_some())
-        {
-            if manual {
-                self.manual_compact_failed(session, "root_image_context_protected", json!({}))
-                    .await?;
-            }
+            .any(|event| event.payload.get("root_image").is_some());
+        if protected_image && manual {
+            self.manual_compact_failed(session, "root_image_context_protected", json!({}))
+                .await?;
             return Ok(None);
         }
         let boundary = Self::checkpoint_boundary(standalone, &step.model.config, &context);
@@ -1340,45 +1384,85 @@ impl RuntimeService {
                 flags.checkpoint_history,
             )
             .await?;
-        let raw_anchor = Self::scan_protocol_anchor(&history, step, Some(2), checkpoint_id);
+        // A new automatic checkpoint already includes its L2 interval. Only the
+        // uncovered L1 previews are missing from this step's initial view.
+        let checkpoint =
+            checkpoint_id.and_then(|id| history.iter().rposition(|e| e.event_id == id));
+        let manual_checkpoint =
+            checkpoint.is_some_and(|i| history[i].payload["manual_compact"] == true);
+        let fresh_auto = checkpoint.filter(|&i| {
+            !manual_checkpoint
+                && !history[i + 1..]
+                    .iter()
+                    .any(crate::projection::is_main_projection)
+        });
+        let tail = if fresh_auto.is_some() {
+            self.latest_pinned_l1(&history, step, checkpoint_id, L1PinScope::CheckpointTail)
+                .await?
+                .map(|(pins, _)| pins)
+        } else {
+            None
+        };
+        let checkpoint_anchor = fresh_auto.and_then(|i| Self::checkpoint_meter(&history, step, i));
         let body_input_tokens = Self::body_input_tokens(&step.model.config, estimate);
-        let gate = Self::gate_failure(step, body_bytes, body_input_tokens, raw_anchor);
-        let non_blocking = gate.is_none() || overflow_recovery || standalone;
+        let raw_anchor = if tail.as_ref().is_some_and(|pins| pins.is_empty()) {
+            checkpoint_anchor
+        } else {
+            Self::scan_protocol_anchor(&history, step, Some(2), checkpoint_id)
+        };
         let budget = Self::context_budget(step);
         let (under_pressure, threshold, calibrated_input, calibrated_source) =
             Self::compaction_pressure(step, body_input_tokens, raw_anchor);
+        // A new checkpoint's lower meter can defer soft work, but must not
+        // loosen either the hard trigger or the original send limit.
+        let (gate_input, gate_source) =
+            if fresh_auto.is_some() && body_input_tokens > calibrated_input {
+                (body_input_tokens, "script_heuristic")
+            } else {
+                (calibrated_input, calibrated_source)
+            };
+        let gate = Self::gate_failure(step, body_bytes, gate_input, None);
+        let mut non_blocking = gate.is_none() || overflow_recovery || standalone;
+        if protected_image {
+            if under_pressure && gate.is_none() {
+                self.automatic_compact_skipped(
+                    session,
+                    json!(step.id),
+                    "root_image_context_protected",
+                )
+                .await?;
+            }
+            return Ok(None);
+        }
         // Maintain the existing pressure policy independently of admission.
-        let raw_below_trigger = gate.is_none() && calibrated_input <= budget.hard_trigger_limit();
+        let raw_below_trigger = gate.is_none() && gate_input <= budget.hard_trigger_limit();
         let effective_soft_limit = budget.soft_pressure_token_limit();
         let prev_main_pv = Self::last_main_snapshot_pv(&history, step, checkpoint_id);
         let stay_compacted = matches!(prev_main_pv, Some(3 | 4))
             && effective_soft_limit > 0
             && calibrated_input >= effective_soft_limit.saturating_mul(95) / 100;
         let stay_l2 = prev_main_pv == Some(4) && stay_compacted;
-        // Below the automatic threshold only keep the manual checkpoint's
-        // existing replacements. Never promote newer results into L1 here.
-        let reuse_only = raw_below_trigger
+        // Below threshold, preserve existing previews without adding any.
+        let mut reuse_only = raw_below_trigger
             && !manual
             && !under_pressure
             && !stay_compacted
             && !overflow_recovery;
-        if reuse_only {
-            let manual_l1 = checkpoint_id
-                .and_then(|id| history.iter().rev().find(|e| e.event_id == id))
-                .filter(|e| e.payload["manual_compact"] == true)
-                .and_then(|e| e.payload["context_plan_summary"]["l1"]["transforms"].as_u64());
-            if !settings.l1_enabled || manual_l1.unwrap_or(0) == 0 {
-                return Ok(None);
-            }
+        let inherit_tail = tail.as_ref().is_some_and(|pins| !pins.is_empty());
+        let manual_tail = reuse_only && manual_checkpoint;
+        let reuse_pv3 = prev_main_pv == Some(3) && (!reuse_only || checkpoint.is_some());
+        if reuse_only && (!settings.l1_enabled || !(inherit_tail || manual_tail || reuse_pv3)) {
+            return Ok(None);
         }
-        let failure = gate.unwrap_or(GateFailure::Budget);
-        let base_detail = json!({
+        let mut failure = gate.unwrap_or(GateFailure::Budget);
+        let mut base_detail = json!({
             "run_id": run,
+            "step_id": step.id,
             "mode": if manual { "manual" } else { "automatic" },
             "before_body_bytes": body_bytes as u64,
             "before_estimate_tokens": estimate as u64,
-            "pressure_input_tokens": calibrated_input,
-            "pressure_input_source": calibrated_source,
+            "pressure_input_tokens": gate_input,
+            "pressure_input_source": gate_source,
             "pressure_threshold_tokens": threshold,
             "input_estimate_tokens": body_input_tokens.saturating_add(256),
             "input_budget_tokens": budget.input_budget_tokens(),
@@ -1407,6 +1491,10 @@ impl RuntimeService {
                 return self
                     .block_context_with_reason(session, failure, "l2_disabled", detail)
                     .await;
+            }
+            if under_pressure && gate.is_none() {
+                self.automatic_compact_skipped(session, json!(step.id), "l2_disabled")
+                    .await?;
             }
             return Ok(None);
         }
@@ -1463,33 +1551,40 @@ impl RuntimeService {
         let l1_anchor = Self::scan_protocol_anchor(&history, step, Some(3), checkpoint_id);
         let (base_sources, base_verified) = self.build_l1_inputs(session, &ids, &history).await?;
         let mut cached_l1_inputs = Some((base_sources, base_verified));
-        // Sticky L1 fast path: when the previous main step was L1-only (`pv=3`),
-        // reuse its exact pinned transform set without mutating newer tail tool
-        // outputs as long as the reused request stays admissible and below soft
-        // pressure. This keeps the prompt prefix byte-identical for KV caching
-        // instead of busting cache on every step as new tool results age out.
-        if (reuse_only || prev_main_pv == Some(3))
-            && !manual
-            && !overflow_recovery
-            && let Some((ref sources, ref verified)) = cached_l1_inputs
-            && let Some(sticky_draft) = self
-                .l1_plan_sticky(
-                    step,
-                    &ids,
-                    &history,
-                    &view,
-                    sources,
-                    verified,
-                    settings,
-                    keep_recent_messages,
-                    if reuse_only {
-                        L1PinScope::ManualTail
-                    } else {
-                        L1PinScope::Pv3Only
-                    },
-                )
+        // Only compare the checkpoint meter with its exact restored view.
+        // Ordinary planning and changed preview sets keep their own anchors.
+        let sticky_pins = if manual || overflow_recovery {
+            None
+        } else if inherit_tail {
+            tail
+        } else if manual_tail || reuse_pv3 {
+            let scope = if manual_tail {
+                L1PinScope::CheckpointTail
+            } else {
+                L1PinScope::Pv3Only
+            };
+            self.latest_pinned_l1(&history, step, checkpoint_id, scope)
                 .await?
+                .map(|(pins, _)| pins)
+        } else {
+            None
+        };
+        if let Some(pins) = sticky_pins.as_ref()
+            && let Some((ref sources, ref verified)) = cached_l1_inputs
+            && let Some(sticky_draft) = Self::l1_plan_sticky(
+                &view,
+                sources,
+                verified,
+                settings,
+                keep_recent_messages,
+                pins,
+            )
         {
+            let sticky_anchor = if inherit_tail {
+                checkpoint_anchor
+            } else {
+                l1_anchor
+            };
             let mut sticky_view = view.clone();
             if sticky_draft.apply(&mut sticky_view, &ids).is_ok()
                 && let Ok((after_bytes, after_estimate)) = self
@@ -1504,13 +1599,21 @@ impl RuntimeService {
             {
                 let after_input_tokens =
                     Self::body_input_tokens(&step.model.config, after_estimate);
-                let sticky_ok = after_bytes < body_bytes
+                // A high measured input can require work even when the raw
+                // estimate alone was below the threshold. A failed gate on
+                // this smaller view also rules out falling back to raw.
+                let (pressure, _, input, source) =
+                    Self::compaction_pressure(step, after_input_tokens, sticky_anchor);
+                if let Some(block) = Self::gate_failure(step, after_bytes, input, None) {
+                    base_detail["pressure_input_tokens"] = json!(input);
+                    base_detail["pressure_input_source"] = json!(source);
+                    failure = block;
+                    non_blocking = false;
+                    reuse_only = false;
+                } else if pressure || after_input_tokens > budget.hard_trigger_limit() {
+                    reuse_only = false;
+                } else if after_bytes < body_bytes
                     && after_estimate < estimate
-                    && Self::gate_failure(step, after_bytes, after_input_tokens, l1_anchor)
-                        .is_none()
-                    && after_input_tokens <= budget.hard_trigger_limit()
-                    && !Self::compaction_pressure(step, after_input_tokens, l1_anchor).0;
-                if sticky_ok
                     && let Ok(mut pending) = Self::finalize_l1_only_plan(
                         sticky_draft,
                         budget,
@@ -1521,7 +1624,7 @@ impl RuntimeService {
                         prefix.clone(),
                     )
                 {
-                    pending.manual_l1_reuse = reuse_only;
+                    pending.manual_l1_reuse = manual_tail;
                     return Ok(Some(pending));
                 }
             }
@@ -1677,9 +1780,24 @@ impl RuntimeService {
                 if let Some((after_bytes, after_estimate)) = measured {
                     let after_input_tokens =
                         Self::body_input_tokens(&step.model.config, after_estimate);
-                    let l1_input = after_input_tokens.max(
-                        crate::compaction::calibrate_input_tokens(after_input_tokens, l1_anchor).0,
-                    );
+                    // A normal pass may reproduce the exact same previews.
+                    // Keep their meter only if every target and replacement matches.
+                    let same_tail = inherit_tail
+                        && sticky_pins.as_ref().is_some_and(|pins| {
+                            pins.len() == l1.transforms.len()
+                                && l1.transforms.iter().all(|t| {
+                                    pins.get(&t.target_event_id)
+                                        == Some(&t.replacement_asset.sha256)
+                                })
+                        });
+                    let anchor = if same_tail {
+                        checkpoint_anchor
+                    } else {
+                        l1_anchor
+                    };
+                    let (l1_under_pressure, _, calibrated_l1, _) =
+                        Self::compaction_pressure(step, after_input_tokens, anchor);
+                    let l1_input = after_input_tokens.max(calibrated_l1);
                     let l1_needs_l2 = Self::gate_failure(step, after_bytes, l1_input, None)
                         .is_some()
                         || after_bytes >= body_bytes
@@ -1728,18 +1846,14 @@ impl RuntimeService {
                         }
                     } else {
                         let mut skip_l1_only = false;
+                        // Judge remaining pressure on the L1 view even when the
+                        // original request crossed the hard trigger.
                         if settings.l2_enabled
                             && (manual
                                 || overflow_recovery
                                 || l1_input > budget.hard_trigger_limit()
-                                || (raw_below_trigger
-                                    && (stay_l2
-                                        || Self::compaction_pressure(
-                                            step,
-                                            after_input_tokens,
-                                            l1_anchor,
-                                        )
-                                        .0)))
+                                || l1_under_pressure
+                                || (raw_below_trigger && stay_l2))
                         {
                             let pending = self
                                 .prepare_l2(
@@ -1813,6 +1927,10 @@ impl RuntimeService {
                 return Ok(Some(pending));
             }
             let Some((next_history, next_view)) = saved_for_unpinned else {
+                if !manual && !settings.l2_enabled && under_pressure && gate.is_none() {
+                    self.automatic_compact_skipped(session, json!(step.id), "l2_disabled")
+                        .await?;
+                }
                 return Ok(None);
             };
             let spent_pass1 = self
@@ -1836,7 +1954,18 @@ impl RuntimeService {
         input: Vec<u8>,
         extension: Option<crate::compaction::L2Extension>,
     ) -> Option<L2Input> {
-        let user = crate::compaction::l2_summary_user_message(input).ok()?;
+        let (user, bytes) = Self::summary_wire(step, input).ok()??;
+        Some(L2Input {
+            coverage,
+            user,
+            request_sha256: digest(&bytes),
+            extension,
+        })
+    }
+
+    fn summary_wire(step: &Step, input: Vec<u8>) -> Result<Option<(Value, Vec<u8>)>, &'static str> {
+        let user = crate::compaction::l2_summary_user_message(input)
+            .map_err(|_| "l2_summary_request_invalid")?;
         let config = crate::compaction::l2_summary_provider_config(&step.model.config);
         let (_, bytes, estimate, _) = Self::build_body_with_config(
             &config,
@@ -1846,16 +1975,11 @@ impl RuntimeService {
             ],
             &[],
         )
-        .ok()?;
+        .map_err(|_| "l2_summary_request_invalid")?;
         let input_tokens = Self::body_input_tokens(&config, estimate);
-        Self::context_budget(step)
+        Ok(Self::context_budget(step)
             .summary_wire_fits(bytes.len(), input_tokens)
-            .then(|| L2Input {
-                coverage,
-                user,
-                request_sha256: digest(&bytes),
-                extension,
-            })
+            .then_some((user, bytes)))
     }
 
     fn fit_l2_input(
@@ -1995,6 +2119,9 @@ impl RuntimeService {
             else {
                 continue;
             };
+            if !compaction::l2_interval_allowed(view, 0, count) {
+                continue;
+            }
             let entries = compaction::l2_summary_entries(messages, sources_prefix);
             let config = step.model.config.clone();
             let Some(verified) = self
@@ -2011,13 +2138,14 @@ impl RuntimeService {
                 continue;
             };
             let prior = Some((count, verified.rendered.as_str()));
-            let Some((mut coverage, new_ends)) = compaction::plan_l2_coverage_after(
+            let Some((mut coverage, new_ends)) = compaction::plan_l2_coverage_for_model(
                 view,
                 sources,
                 keep_recent_messages,
                 skipped,
                 max_input,
                 prior,
+                Some(&step.model.config),
             )
             .ok()
             .flatten() else {
@@ -2037,36 +2165,43 @@ impl RuntimeService {
                             Self::l2_input(step, truncated, verified.input.clone(), extension)
                         })
                         .is_none();
-                let should_advance =
-                    if (fallback_raw && (manual || force_advance)) || needs_wire_extension {
-                        true
+                // Without an admissible raw/L1 request, keep a sendable cached
+                // prefix as the baseline for the bounded extension below.
+                let keep_cached = same_transport && !fallback_raw;
+                let should_advance = if (!keep_cached && (manual || force_advance))
+                    || needs_wire_extension
+                {
+                    true
+                } else {
+                    let mut previous_view = compaction::view_with_l2_summary(
+                        view,
+                        count,
+                        &verified.rendered,
+                        blackboard_hint,
+                        &step.model.config,
+                    );
+                    let (previous_bytes, previous_estimate) = self
+                        .measure_main_body(
+                            step,
+                            &mut previous_view,
+                            &prefix.tools,
+                            auxiliary,
+                            sources.len() - count + 1,
+                        )
+                        .await?;
+                    let previous_input =
+                        Self::body_input_tokens(&step.model.config, previous_estimate);
+                    if keep_cached {
+                        Self::l2_admission(step, previous_bytes, previous_input, anchor).is_err()
                     } else {
-                        let mut previous_view = compaction::view_with_l2_summary(
-                            view,
-                            count,
-                            &verified.rendered,
-                            blackboard_hint,
-                            &step.model.config,
-                        );
-                        let (previous_bytes, previous_estimate) = self
-                            .measure_main_body(
-                                step,
-                                &mut previous_view,
-                                &prefix.tools,
-                                auxiliary,
-                                sources.len() - count + 1,
-                            )
-                            .await?;
-                        let previous_input =
-                            Self::body_input_tokens(&step.model.config, previous_estimate);
-                        let calibrated =
-                            crate::compaction::calibrate_input_tokens(previous_input, anchor).0;
+                        let (pressure, _, calibrated, _) =
+                            Self::compaction_pressure(step, previous_input, anchor);
                         previous_bytes as u64 > crate::compaction::MAX_MAIN_REQUEST_WIRE_BYTES
                             || previous_input.max(calibrated)
                                 > Self::context_budget(step).hard_trigger_limit()
-                            || (fallback_raw
-                                && Self::compaction_pressure(step, previous_input, anchor).0)
-                    };
+                            || pressure
+                    }
+                };
                 if should_advance
                     && let Ok(Some(next)) = Self::fit_l2_input(
                         step,
@@ -2274,10 +2409,28 @@ impl RuntimeService {
         // provider body limit, which also counts the envelope and escaping.
         let budget = Self::context_budget(step);
         let max_summary_input = budget.summary_input_budget();
+        let fits_wire = |input| Self::summary_wire(step, input).map(|request| request.is_some());
         let mut skip_reason = "l2_no_legal_coverage";
-        let start = if manual && !crate::compaction::has_provider_continuation(&l1_view) {
-            match crate::compaction::manual_l2_start(&l1_view, sources, keep, max_summary_input) {
-                Ok(start) => start,
+        let start = if (manual || max_summary_input > 0)
+            && !crate::compaction::has_provider_continuation(&l1_view)
+        {
+            match crate::compaction::l2_start_with_fit(
+                &l1_view,
+                sources,
+                keep,
+                max_summary_input,
+                manual,
+                &step.model.config,
+                fits_wire,
+            ) {
+                Ok(start) => {
+                    // A complete group is available. Automatic planning still
+                    // has to fit it in the bounded summary input.
+                    if !manual {
+                        skip_reason = "l2_input_limit";
+                    }
+                    start
+                }
                 Err(reason) => {
                     skip_reason = reason;
                     sources.len()
@@ -2286,18 +2439,24 @@ impl RuntimeService {
         } else {
             0
         };
-        let (mut coverage, new_ends) = match crate::compaction::plan_l2_coverage_after(
+        let (mut coverage, new_ends) = match crate::compaction::plan_l2_coverage_for_model(
             &l1_view[start..],
             &sources[start..],
             keep,
             &l1.skipped,
             max_summary_input,
             None,
+            Some(&step.model.config),
         ) {
             Ok(Some(coverage)) => coverage,
             Ok(None) => {
                 let reason = if crate::compaction::has_provider_continuation(&l1_view) {
-                    crate::compaction::protected_l2_skip_reason(&l1_view, sources, keep)
+                    crate::compaction::protected_l2_skip_reason_for_model(
+                        &l1_view,
+                        sources,
+                        keep,
+                        Some(&step.model.config),
+                    )
                 } else {
                     skip_reason
                 };
@@ -2612,28 +2771,31 @@ impl RuntimeService {
                     .await;
             }
         };
-        // Automatic continuation still requires hard pressure. An
-        // explicit command may spend its second request under soft pressure.
+        // A reused summary costs no request. If raw/L1 cannot be sent, try
+        // advancing from this fallback once under soft pressure or on /compact.
+        // A freshly generated summary still needs hard pressure for a second
+        // automatic request.
         let mut extension_retry: Option<Value> = None;
         let after_input = Self::body_input_tokens(&step.model.config, after_estimate);
+        let (pressure, _, calibrated, _) = Self::compaction_pressure(step, after_input, anchor);
         let needs_extension = after_bytes as u64 > crate::compaction::MAX_MAIN_REQUEST_WIRE_BYTES
-            || after_input.max(crate::compaction::calibrate_input_tokens(after_input, anchor).0)
-                > budget.hard_trigger_limit();
-        if first_was_new
-            && max_new_summaries >= 2
-            && (needs_extension
-                || (manual && Self::compaction_pressure(step, after_input, anchor).0))
-            && after_bytes < before_body_bytes
-        {
+            || after_input.max(calibrated) > budget.hard_trigger_limit();
+        let try_extension = if first_was_new {
+            max_new_summaries >= 2 && (needs_extension || (manual && pressure))
+        } else {
+            !fallback_raw && max_new_summaries > 0 && (manual || pressure || needs_extension)
+        };
+        if try_extension && after_bytes < before_body_bytes {
             let prior_count = coverage.len();
             let prior_summary = summary.as_str();
-            let extension_plan = crate::compaction::plan_l2_coverage_after(
+            let extension_plan = crate::compaction::plan_l2_coverage_for_model(
                 &l1_view[start..],
                 &sources[start..],
                 keep,
                 &l1.skipped,
                 max_summary_input,
                 Some((prior_count, prior_summary)),
+                Some(&step.model.config),
             )
             .ok()
             .flatten();
@@ -2686,6 +2848,7 @@ impl RuntimeService {
                         {
                             Ok((second_bytes, second_estimate))
                                 if second_bytes < after_bytes
+                                    && second_estimate < before_estimate
                                     && Self::l2_admission(
                                         step,
                                         second_bytes,
@@ -2743,25 +2906,30 @@ impl RuntimeService {
                 }
             }
         }
-        // A closed but unresolvable group prevents a contiguous extension.
-        // Commit the first interval before starting another on its far side.
+        // A gap prevents a contiguous extension. Keep the current interval
+        // as a checkpoint so the next pass can start beyond the gap.
         let end = start + coverage.len();
-        let continue_manual = standalone
-            && first_was_new
-            && max_new_summaries == 2
-            && extension_retry.is_none()
-            && candidate_id == summary_event_candidate
-            && Self::compaction_pressure(
-                step,
-                Self::body_input_tokens(&step.model.config, after_estimate),
-                anchor,
-            )
-            .0
-            && crate::compaction::manual_l2_start(
+        let next_segment = ((!manual && start == 0)
+            || (standalone
+                && first_was_new
+                && max_new_summaries == 2
+                && extension_retry.is_none()
+                && candidate_id == summary_event_candidate
+                && Self::compaction_pressure(
+                    step,
+                    Self::body_input_tokens(&step.model.config, after_estimate),
+                    anchor,
+                )
+                .0))
+            && !crate::compaction::has_provider_continuation(&l1_view)
+            && crate::compaction::l2_start_with_fit(
                 &l1_view[end..],
                 &sources[end..],
                 keep,
                 max_summary_input,
+                manual,
+                &step.model.config,
+                fits_wire,
             )
             .is_ok_and(|offset| offset > 0);
         // The retry is decided; the original full view is no longer needed.
@@ -2788,6 +2956,17 @@ impl RuntimeService {
                     deferred_failure.filter(|_| defer_block),
                 )
                 .await;
+        }
+        if !manual
+            && !defer_block
+            && !overflow_recovery
+            && pressure
+            && !first_was_new
+            && candidate_id == summary_event_candidate
+            && extension_retry.is_none()
+        {
+            self.automatic_compact_skipped(session, json!(step.id), "l2_no_new_history")
+                .await?;
         }
         let summary_bytes = summary.into_bytes();
         let summary_asset = self.asset(summary_bytes.clone()).await?;
@@ -2926,7 +3105,7 @@ impl RuntimeService {
             replacements: l1.replacements.clone(),
             summary: Some(summary_bytes),
             summary_audit: Some(summary_event),
-            continue_manual,
+            next_segment,
             manual_l1_reuse: false,
             prefix: prefix.clone(),
         }))
@@ -2943,7 +3122,7 @@ impl RuntimeService {
     /// * `L1PinScope::Pv4All` matches `pv=4` only and pins ALL L1 transforms
     ///   (both L2-covered and uncovered tail) for cache-stable sticky reuse.
     /// * `Manual` keeps existing L1 pins from either version before adding
-    ///   new candidates. `ManualTail` restores only the manual checkpoint's
+    ///   new candidates. `CheckpointTail` restores only the checkpoint's
     ///   replacements outside its summarized range.
     async fn latest_pinned_l1(
         &self,
@@ -2956,14 +3135,19 @@ impl RuntimeService {
         let summary_config = json!(crate::compaction::l2_summary_provider_config(
             &step.model.config
         ));
+        let mut newer_main = false;
         let Some(latest_compacted) = history.iter().rev().find(|event| {
             // The checkpoint itself names its parent. It cannot match the
             // child snapshot lookup below, even when its tail is still live.
             if Some(event.event_id) == checkpoint_id {
-                return event.payload["manual_compact"] == true
+                // A manual checkpoint persists. An automatic checkpoint hands
+                // its tail to the next main request only, then that request
+                // owns the previews (or explicitly returned to raw history).
+                return (!newer_main || event.payload["manual_compact"] == true)
                     && !matches!(scope, L1PinScope::Pv3Only | L1PinScope::Pv4All);
             }
-            scope != L1PinScope::ManualTail
+            newer_main |= crate::projection::is_main_projection(event);
+            scope != L1PinScope::CheckpointTail
                 && event.kind == "request.snapshot"
                 && event.payload["purpose"] == "main"
                 && event.payload["selection"] == selection
@@ -2996,7 +3180,7 @@ impl RuntimeService {
                     )
                     .ok()
                     .filter(|cfg| {
-                        // live_checkpoint already checked the manual checkpoint
+                        // live_checkpoint already checked the checkpoint
                         // owning this tail. Other plans require a full match.
                         checkpoint_tail
                             || json!(crate::compaction::l2_summary_provider_config(cfg))
@@ -3155,7 +3339,7 @@ impl RuntimeService {
             replacements,
             summary: None,
             summary_audit: None,
-            continue_manual: false,
+            next_segment: false,
             manual_l1_reuse: false,
             prefix,
         })
@@ -3232,6 +3416,10 @@ impl RuntimeService {
             .db(move |s| s.list_verifications(session))
             .await?
             .into_iter()
+            // Acknowledgement allows the session to continue without resolving the effect.
+            .filter(|record| {
+                record.resolution != crate::journal::VerificationResolution::AcknowledgedUnknown
+            })
             .map(|record| record.call_id)
             .collect();
         for source in &mut sources {
@@ -3242,41 +3430,22 @@ impl RuntimeService {
         Ok((sources, verified))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn l1_plan_sticky(
-        &self,
-        step: &Step,
-        ids: &[Uuid],
-        history: &[JournalEvent],
+    fn l1_plan_sticky(
         view: &[Value],
         sources: &[crate::compaction::MessageSource],
         verified: &std::collections::BTreeSet<Uuid>,
         settings: &crate::compaction::CompactionSettings,
         keep_recent_messages: usize,
-        scope: L1PinScope,
-    ) -> Result<Option<crate::compaction::L1Draft>, RpcError> {
-        let checkpoint_id = Self::checkpoint_id_for_view(ids, history);
-        let Some((pinned, None)) = self
-            .latest_pinned_l1(history, step, checkpoint_id, scope)
-            .await?
-        else {
-            return Ok(None);
-        };
-        if pinned.is_empty() {
-            return Ok(None);
-        }
+        pinned: &std::collections::BTreeMap<Uuid, String>,
+    ) -> Option<crate::compaction::L1Draft> {
         let contract = crate::compaction::chat_completions_v1();
         let mut limits = settings.l1_limits();
         limits.keep_recent_messages = keep_recent_messages;
-        let Ok(Some(draft)) = crate::compaction::plan_l1_pinned_only(
-            view, sources, &limits, verified, &contract, &pinned,
-        ) else {
-            return Ok(None);
-        };
-        if draft.transforms.len() != pinned.len() {
-            return Ok(None);
-        }
-        Ok(Some(draft))
+        let draft = crate::compaction::plan_l1_pinned_only(
+            view, sources, &limits, verified, &contract, pinned,
+        )
+        .ok()??;
+        (draft.transforms.len() == pinned.len()).then_some(draft)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3640,6 +3809,60 @@ impl RuntimeService {
         .then(|| vec![json!({"role":"user","content":"[checkpoint]"})])
     }
 
+    // A preview folded into the summary is no longer present in the main input.
+    fn visible_l1_previews(plan: &crate::compaction::Plan) -> HashSet<(Uuid, &str)> {
+        let covered: HashSet<_> = plan
+            .l2
+            .iter()
+            .flat_map(|l2| &l2.covered.messages)
+            .map(|m| m.event_id)
+            .collect();
+        plan.l1
+            .transforms
+            .iter()
+            .filter(|t| !covered.contains(&t.target_event_id))
+            .map(|t| (t.target_event_id, t.replacement_asset.sha256.as_str()))
+            .collect()
+    }
+
+    // Compare adjacent main views, including standalone checkpoints and manual
+    // reuse. An intervening raw request resets the baseline, even if an older
+    // plan is still eligible for pinning.
+    async fn l1_preview_delta(
+        &self,
+        history: &[JournalEvent],
+        plan: &crate::compaction::Plan,
+    ) -> Option<Value> {
+        let current = Self::visible_l1_previews(plan);
+        let mut reused = 0;
+        if !current.is_empty()
+            && let Some(last) = history
+                .iter()
+                .rev()
+                .find(|e| crate::projection::is_main_projection(e))
+        {
+            match last.payload["projection_version"].as_u64()? {
+                1 | 2 => {}
+                3 | 4 => {
+                    let reference: crate::journal::AssetRef =
+                        serde_json::from_value(last.payload["context_plan_asset"].clone()).ok()?;
+                    // This comparison is display-only. Missing evidence omits
+                    // the counts without turning an optional read into a storage fault.
+                    let bytes = self
+                        .db(move |store| Ok(store.read_asset(&reference).ok()))
+                        .await
+                        .ok()??;
+                    let prior = crate::compaction::decode_plan(&bytes).ok()?;
+                    reused = current
+                        .intersection(&Self::visible_l1_previews(&prior))
+                        .count();
+                }
+                _ => return None,
+            }
+        }
+        Some(json!({"added": current.len() - reused, "reused": reused}))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn snapshot_with(
         &self,
@@ -3748,6 +3971,12 @@ impl RuntimeService {
             }
         } else {
             None
+        };
+        let preview_delta = match (&main_view, compaction) {
+            (Some((_, _, history, _)), Some(pending)) => {
+                self.l1_preview_delta(history, &pending.plan).await
+            }
+            _ => None,
         };
         let flags = main_view.as_ref().map(|view| view.3).unwrap_or_default();
         let (context_ids, mut messages) = if let Some((ids, context, _history, _)) = main_view {
@@ -3965,6 +4194,9 @@ impl RuntimeService {
             payload["context_plan_sha256"] = json!(plan_asset.sha256);
             payload["context_plan_format_version"] = json!(pending.plan.version);
             payload["context_plan_summary"] = crate::compaction::plan_summary(&pending.plan);
+            if let Some(delta) = preview_delta {
+                payload["l1_preview_delta"] = delta;
+            }
             if pending.manual_l1_reuse {
                 payload["manual_l1_reuse"] = json!(true);
             }
@@ -3972,6 +4204,8 @@ impl RuntimeService {
                 payload["context_summary_candidate_event_id"] = audit["candidate_event_id"].clone();
                 if audit["mode"] == "manual" {
                     payload["manual_compact"] = json!(true);
+                } else if pending.next_segment {
+                    payload["context_summary_segmented"] = json!(true);
                 }
             }
             payload["context_estimate_before_tokens"] =

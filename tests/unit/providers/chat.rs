@@ -339,6 +339,28 @@ fn deepseek_thinking_switch_and_openai_effort_are_separate() {
 }
 
 #[test]
+fn deepseek_tool_checkpoint_preserves_tail_reasoning_verbatim() {
+    let config = ProviderConfig {
+        profile: Profile::DeepSeek,
+        thinking: Some(true),
+        ..Default::default()
+    };
+    let messages = vec![
+        json!({"role":"system","content":"instr"}),
+        json!({"role":"user","content":"inspect"}),
+        json!({"role":"assistant","content":null,"reasoning_content":"old","tool_calls":[call("a")]}),
+        json!({"role":"tool","tool_call_id":"a","content":"first"}),
+        json!({"role":"assistant","content":null,"reasoning_content":" live\n","tool_calls":[call("b")]}),
+        json!({"role":"tool","tool_call_id":"b","content":"second"}),
+    ];
+    let view = crate::compaction::view_with_l2_summary(&messages, 3, "summary", None, &config);
+    let body = build_request(&config, &view, &tools()).unwrap();
+    assert_eq!(body["messages"][2]["reasoning_content"], " live\n");
+    assert_eq!(body["messages"][3], messages[5]);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 4);
+}
+
+#[test]
 fn all_deepseek_assistant_history_requires_original_reasoning_with_tools() {
     let adapter = client(Profile::DeepSeek);
     let missing = [

@@ -48,6 +48,90 @@ fn collect_with_config(
     collector.complete()
 }
 #[test]
+fn goal_round_after_a_final_response_requires_checkpoint_support() {
+    use crate::compaction::protected_l2_boundary;
+
+    let mut messages = history();
+    let body = build_request(&config(), &messages, &[]).unwrap();
+    messages.push(
+        collect(&body, vec![terminal(vec![text("msg_1", "done")])])
+            .unwrap()
+            .message,
+    );
+    messages.push(json!({"role":"user","content":"harness reminder"}));
+    let allowed =
+        |kind, rebase| protected_l2_boundary(&messages, 2, "model.response", kind, rebase);
+    assert!(allowed("goal.round", true));
+    assert!(!allowed("goal.round", false));
+    assert!(!allowed("reminder.injected", true));
+}
+
+#[test]
+fn checkpoint_cut_requires_compatible_responses_output_and_known_parallel_results() {
+    use crate::compaction::{
+        L2_SUMMARY_INPUT_MAX_BYTES, MessageSource, ToolResultFacts, plan_l2_coverage_for_model,
+    };
+    use uuid::Uuid;
+    let config = config();
+    let mut messages = history();
+    let mut sources = Vec::new();
+    let mut record = |kind: &str, id: Option<&str>| {
+        sources.push(MessageSource {
+            event_id: Uuid::new_v4(),
+            seq: (sources.len() + 1).to_string(),
+            kind: kind.into(),
+            tool_result: id.map(|id| ToolResultFacts {
+                call_id: Uuid::new_v4(),
+                provider_tool_id: id.into(),
+                status: "completed".into(),
+                effect: "read".into(),
+                verified: false,
+            }),
+        });
+    };
+    record("user.message", None);
+    for (index, ids) in [["a", "b"].as_slice(), &["c"]].iter().enumerate() {
+        let body = build_request(&config, &messages, &tools()).unwrap();
+        let mut output = vec![reasoning(&format!("rs_{index}"))];
+        for id in *ids {
+            let mut item = call();
+            item["id"] = json!(format!("fc_{id}"));
+            item["call_id"] = json!(id);
+            output.push(item);
+        }
+        messages.push(collect(&body, vec![terminal(output)]).unwrap().message);
+        record("model.response", None);
+        for id in *ids {
+            messages.push(json!({"role":"tool","tool_call_id":id,"content":"result"}));
+            record("tool.result", Some(id));
+        }
+    }
+    let plan = |model, sources: &[MessageSource], keep| {
+        plan_l2_coverage_for_model(
+            &messages,
+            sources,
+            keep,
+            &[],
+            L2_SUMMARY_INPUT_MAX_BYTES,
+            None,
+            Some(model),
+        )
+        .unwrap()
+    };
+    let (coverage, ends) = plan(&config, &sources, 2).unwrap();
+    assert_eq!(ends, [4]);
+    assert_eq!(coverage.len(), 4);
+    assert!(plan(&config, &sources, 3).is_none());
+    let switched = ProviderConfig {
+        model: "different".into(),
+        ..config.clone()
+    };
+    assert!(plan(&switched, &sources, 2).is_none());
+    sources[2].tool_result.as_mut().unwrap().effect = "unknown".into();
+    assert!(plan(&config, &sources, 2).is_none());
+}
+
+#[test]
 fn unencrypted_reasoning_replay_is_opt_in_and_bound_to_the_session() {
     let strict = config();
     let compat = ProviderConfig {

@@ -144,6 +144,12 @@ async fn manual_l1_precedes_summary_and_preserves_only_uncovered_replacements_af
         let usage = &f.runtime.state(f.session).await.unwrap()["usage"];
         assert_eq!(usage["compaction"]["history_total"], 1);
         assert_eq!(usage["compaction"]["plan"]["projection_version"], 4);
+        // Both previews helped generate the plan, but only the uncovered
+        // one remains in the main view. Manual reuse adds no history row.
+        let row = &usage["compaction"]["history"][0];
+        assert_eq!(row["l1_transforms"], 2);
+        assert_eq!(row["l1_added"], 1);
+        assert_eq!(row["l1_reused"], 0);
         let requests = f.mock.requests.lock().unwrap();
         assert_eq!(requests.len(), if standalone { 7 } else { 8 });
         assert!(

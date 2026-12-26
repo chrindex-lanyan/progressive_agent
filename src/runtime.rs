@@ -1837,6 +1837,8 @@ impl RuntimeService {
                             "context_estimate_tokens",
                             "manual_compact",
                             "manual_l1_reuse",
+                            "l1_preview_delta",
+                            "step_id",
                             "selection",
                             crate::projection::CHECKPOINT_FIELD,
                         ],
@@ -1922,8 +1924,8 @@ impl RuntimeService {
                         "tool_call_count",
                     ],
                 ),
-                "audit.note" if matches!(p["action"].as_str(), Some("manual_compact_failed" | "automatic_compact_failed" | "context_blocked")) => {
-                    fields(p, &["action", "reason", "summary_failure", "run_id", "mode"])
+                "audit.note" if matches!(p["action"].as_str(), Some("manual_compact_failed" | "automatic_compact_failed" | "automatic_compact_skipped" | "context_blocked")) => {
+                    fields(p, &["action", "reason", "summary_failure", "run_id", "mode", "step_id"])
                 }
                 "audit.note" if p["action"] == "project_instructions_unavailable" => {
                     last_instruction_error = Some((

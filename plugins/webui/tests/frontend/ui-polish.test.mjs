@@ -421,6 +421,14 @@ test('file toolbar icons share fixed SVG geometry instead of font glyphs', () =>
   assert.match(styles, /\.wf-icon\{[\s\S]*?width:14px;[\s\S]*?height:14px;[\s\S]*?stroke-width:1\.6;/);
 });
 
+test('inline file buttons follow the text baseline and truncate long paths', () => {
+  const rule = styles.match(/\.markdown button\.file-reference\{([^}]+)\}/)?.[1];
+  assert.match(rule, /vertical-align:baseline/);
+  assert.match(rule, /line-height:normal/);
+  assert.match(rule, /max-width:100%/);
+  assert.match(rule, /text-overflow:ellipsis/);
+});
+
 test('workspace file panes expose symmetric collapse toggles with matching styles', () => {
   const toolbar = html.match(/<div class="wf-toolbar">[\s\S]*?<\/div>/)[0];
   const treeToggle = toolbar.match(/<button id="wf-tree-toggle"[\s\S]*?<\/button>/)[0];

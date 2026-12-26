@@ -47,7 +47,32 @@ fn checkpoint_source(event: &JournalEvent) -> bool {
                 && p["input_ids"].as_array().is_some_and(Vec::is_empty)))
         && p["projection_version"] == 4
         && p["context_summary_candidate_event_id"].is_string()
-        && (p["manual_compact"] == true || p["context_plan_summary"]["l2"]["insertion_index"] == 0)
+}
+
+// Older snapshots only expose the gap through the retained history.
+// New plans can also identify an oversized tool group by measuring the wire.
+// Keep the completed interval so the next pass can start on the far side.
+fn segmented_checkpoint(last: &JournalEvent, prior: &[JournalEvent]) -> bool {
+    let summary = &last.payload["context_plan_summary"]["l2"];
+    if last.payload["context_summary_segmented"] == true
+        || summary["insertion_index"].as_u64().is_some_and(|i| i > 0)
+    {
+        return true;
+    }
+    let Some(end) = summary["covered"]["last_event_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return false;
+    };
+    prior
+        .iter()
+        .rev()
+        .take_while(|e| e.event_id != end)
+        .any(|e| {
+            (e.kind == "tool.result" && e.payload["effect"] == "unknown")
+                || (e.kind == "user.message" && e.payload.get("images").is_some())
+        })
 }
 
 /// Transport deadlines do not change the context represented by a committed
@@ -87,8 +112,8 @@ pub(crate) fn live_checkpoint(
     if !compatible(last, selection, &json!(config)) {
         return Ok(None);
     }
-    // Only an explicitly committed manual operation bypasses the automatic
-    // rollover threshold. Legacy v4 requests keep their original semantics.
+    // This selects a base for a new request only. Replay follows the frozen
+    // CHECKPOINT_FIELD on each historical request.
     let anchor = if checkpoint_source(last)
         && (last.payload["manual_compact"] == true
             || crate::providers::continuation::enabled(config)
@@ -96,7 +121,9 @@ pub(crate) fn live_checkpoint(
                 .as_u64()
                 .is_some_and(|count| {
                     count >= (crate::compaction::MAX_L2_COVERED_MESSAGES / 2) as u64
-                })) {
+                })
+            || segmented_checkpoint(last, &history[..index]))
+    {
         index
     } else if let Some(value) = last.payload.get(CHECKPOINT_FIELD) {
         let id: Uuid = parse(value.clone())?;

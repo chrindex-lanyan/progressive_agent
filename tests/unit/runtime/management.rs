@@ -85,6 +85,20 @@ pub(super) fn seed_unknowns(
     session: Uuid,
     count: usize,
 ) -> (Vec<CallSlot>, Vec<JournalEvent>) {
+    seed_unknowns_with_result(
+        store,
+        session,
+        count,
+        json!({"code":"outcome_unknown","not_executed":false}),
+    )
+}
+
+pub(super) fn seed_unknowns_with_result(
+    store: &mut Storage,
+    session: Uuid,
+    count: usize,
+    result: Value,
+) -> (Vec<CallSlot>, Vec<JournalEvent>) {
     committed(
         store,
         session,
@@ -112,7 +126,7 @@ pub(super) fn seed_unknowns(
     );
     let originals = slots.iter().map(|slot| {
         let normalized = json!({"status":"unknown","effect":"unknown",
-            "result":{"code":"outcome_unknown","not_executed":false},"artifacts":[]});
+            "result":result,"artifacts":[]});
         committed(store, session, slot.primary_result_event_id, "tool.result", json!({
             "call_id":slot.call_id,"primary_result_event_id":slot.primary_result_event_id,
             "provider_tool_id":slot.provider_tool_id,"status":"unknown","effect":"unknown",

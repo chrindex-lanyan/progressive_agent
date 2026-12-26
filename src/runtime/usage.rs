@@ -568,6 +568,7 @@ enum CompactionRunSig {
     Pv3 {
         transforms: u64,
         replaced_bytes: Option<u64>,
+        checkpoint: Option<Uuid>,
     },
     Pv4 {
         summary_asset: String,
@@ -588,7 +589,24 @@ fn compaction_projection(
     let mut plans: Vec<(Uuid, String, Value)> = Vec::new();
     let mut summary_by_snapshot: HashMap<Uuid, (&'static str, Option<bool>)> = HashMap::new();
     let mut summary_by_sha: HashMap<String, (&'static str, Option<bool>)> = HashMap::new();
+    // Attach the skip to a usable plan from the same step, so consecutive
+    // L1 previews or reused summaries still fold into one history entry.
+    let mut plan_skips = HashMap::new();
+    let mut pending_skip = None;
     for event in history {
+        if event.kind == "audit.note" && event.payload["action"] == "automatic_compact_skipped" {
+            pending_skip = event.payload["step_id"]
+                .as_str()
+                .zip(event.payload["reason"].as_str());
+        } else if event.kind == "request.snapshot"
+            && event.payload["purpose"] == "main"
+            && let Some((id, reason)) = pending_skip.take()
+            && event.payload["step_id"] == id
+            && matches!(event.payload["projection_version"].as_u64(), Some(3 | 4))
+            && event.payload["manual_l1_reuse"] != true
+        {
+            plan_skips.insert(id, reason);
+        }
         if event.kind != "context.summary" || event.payload["status"] != "ok" {
             continue;
         }
@@ -610,6 +628,7 @@ fn compaction_projection(
     }
     let mut history_rows: Vec<Value> = Vec::new();
     let mut last_compaction_sig: Option<CompactionRunSig> = None;
+    let mut last_preview_count = None;
     let mut mode = None;
     for event in history {
         if event.kind == "audit.note" && event.payload["action"] == "context_blocked" {
@@ -628,7 +647,11 @@ fn compaction_projection(
         if event.kind == "audit.note"
             && matches!(
                 event.payload["action"].as_str(),
-                Some("manual_compact_failed" | "automatic_compact_failed")
+                Some(
+                    "manual_compact_failed"
+                        | "automatic_compact_failed"
+                        | "automatic_compact_skipped"
+                )
             )
         {
             let mode = if event.payload["action"] == "manual_compact_failed" {
@@ -638,6 +661,25 @@ fn compaction_projection(
             };
             let reason = event.payload["reason"].as_str();
             let skipped = reason.is_some_and(super::compaction_skipped);
+            if event.payload["action"] == "automatic_compact_skipped"
+                && event.payload["step_id"]
+                    .as_str()
+                    .is_some_and(|id| plan_skips.contains_key(id))
+            {
+                continue;
+            }
+            if skipped
+                && mode == "automatic"
+                && let Some(previous) = history_rows.last_mut()
+                && previous["mode"] == "automatic"
+                && previous["outcome"] == "skipped"
+                && previous["reason"] == event.payload["reason"]
+            {
+                previous["skip_count"] = json!(previous["skip_count"].as_u64().unwrap_or(1) + 1);
+                previous["latest_seq"] = json!(event.seq);
+                previous["latest_created_at"] = json!(event.created_at);
+                continue;
+            }
             history_rows.push(json!({
                 "seq": event.seq, "created_at": event.created_at,
                 "mode": mode, "trigger": mode,
@@ -760,6 +802,10 @@ fn compaction_projection(
             .map(|items| items.len() as u64)
             .or_else(|| summary["l1"]["transforms"].as_u64());
         let l1_replaced_bytes = summary["l1"]["replaced_bytes"].as_u64();
+        // The plan total includes previews consumed by L2. Only the snapshot
+        // can distinguish new and reused previews still visible to the model.
+        let delta = &event.payload["l1_preview_delta"];
+        let previews = delta["added"].as_u64().zip(delta["reused"].as_u64());
         let row_unit = "tokens";
         let trigger = if row_mode == "manual" {
             "manual"
@@ -775,6 +821,9 @@ fn compaction_projection(
                 .map(|transforms| CompactionRunSig::Pv3 {
                     transforms,
                     replaced_bytes: l1_replaced_bytes,
+                    checkpoint: event.payload[crate::projection::CHECKPOINT_FIELD]
+                        .as_str()
+                        .and_then(|id| Uuid::parse_str(id).ok()),
                 })
         } else if !summary_asset.is_empty() {
             Some(CompactionRunSig::Pv4 {
@@ -785,10 +834,35 @@ fn compaction_projection(
         } else {
             None
         };
-        let fold_into_previous = if row_mode == "manual" {
+        let l2_skip = event.payload["step_id"]
+            .as_str()
+            .and_then(|id| plan_skips.remove(id));
+        // Equal byte and transform counts alone can hide swapped previews.
+        // Keep the old signature comparison for snapshots without deltas.
+        let same_previews =
+            previews.is_none_or(|(added, reused)| added == 0 && Some(reused) == last_preview_count);
+        let fold_into_previous = if !same_previews
+            || row_mode == "manual"
+            || history_rows.last().and_then(|row| row["l2_skip"].as_str()) != l2_skip
+        {
             false
         } else {
             match (&sig, &last_compaction_sig) {
+                // The first step after an automatic checkpoint can restore its
+                // exact tail without issuing another summary.
+                (
+                    Some(CompactionRunSig::Pv3 {
+                        checkpoint: Some(id),
+                        ..
+                    }),
+                    Some(CompactionRunSig::Pv4 { .. }),
+                ) => {
+                    previews.is_some()
+                        && plans.last().is_some_and(|(prev_id, _, _)| id == prev_id)
+                        && history_rows
+                            .last()
+                            .is_some_and(|row| row["mode"] == "automatic")
+                }
                 (Some(curr @ CompactionRunSig::Pv3 { .. }), Some(prev)) => curr == prev,
                 (Some(curr @ CompactionRunSig::Pv4 { .. }), Some(prev)) => {
                     l2_reused == Some(true) && curr == prev
@@ -805,7 +879,7 @@ fn compaction_projection(
             prev_row["latest_seq"] = json!(event.seq);
             prev_row["latest_created_at"] = json!(event.created_at);
         } else {
-            history_rows.push(json!({
+            let mut row = json!({
                 "seq": event.seq,
                 "created_at": event.created_at,
                 "projection_version": version,
@@ -820,9 +894,16 @@ fn compaction_projection(
                 "l1_replaced_bytes": l1_replaced_bytes,
                 "l2_covered_count": if version == Some(4) { summary["l2"]["covered"]["count"].as_u64() } else { None },
                 "l2_reused": l2_reused,
-            }));
-            last_compaction_sig = sig;
+                "l2_skip": l2_skip,
+            });
+            if let Some((added, reused)) = previews {
+                row["l1_added"] = json!(added);
+                row["l1_reused"] = json!(reused);
+            }
+            history_rows.push(row);
         }
+        last_compaction_sig = sig;
+        last_preview_count = previews.map(|(added, reused)| added.saturating_add(reused));
         plans.push((event.event_id, summary_asset, plan));
     }
     history_rows.sort_by(|a, b| {

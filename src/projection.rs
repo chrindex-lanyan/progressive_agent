@@ -1362,13 +1362,6 @@ fn project_snapshot_inner(
     {
         crate::providers::continuation::strip_carriers(&mut messages, &config);
     }
-    if checkpoint.is_some()
-        && messages
-            .iter()
-            .any(|m| m.get(crate::images::MESSAGE_FIELD).is_some())
-    {
-        return Err(problem("context checkpoint cannot replace image history"));
-    }
     let mut checkpoint_history = checkpoint.map_or(0, |c| c.projected_len);
     if let Some(value) = p.get("auxiliary_messages_asset") {
         let reference: AssetRef = parse(value.clone())?;
@@ -1664,10 +1657,15 @@ fn apply_l2_context(
     if !crate::compaction::l2_interval_allowed(messages, start, end)
         || (crate::compaction::has_provider_continuation(messages)
             && (source.is_none()
-                || frozen
-                    .get(end - 1)
-                    .is_none_or(|e| e.kind != "model.response")
-                || frozen.get(end).is_none_or(|e| e.kind != "user.message")))
+                || end == 0
+                || end >= frozen.len()
+                || !crate::compaction::protected_l2_boundary(
+                    messages,
+                    end,
+                    &frozen[end - 1].kind,
+                    &frozen[end].kind,
+                    crate::compaction::can_rebase_tool_groups(messages, config),
+                )))
     {
         return Err(problem("invalid checkpoint boundary for protected history"));
     }

@@ -1252,7 +1252,7 @@ fn manual_keeps_oversized_and_uncertain_groups_and_finds_later_history() {
 }
 
 #[test]
-fn automatic_l2_only_moves_past_complete_unknown_groups() {
+fn automatic_l2_only_moves_past_complete_protected_groups() {
     let View {
         mut messages,
         mut sources,
@@ -1260,14 +1260,21 @@ fn automatic_l2_only_moves_past_complete_unknown_groups() {
     } = selectable_view(&big_content());
     messages.insert(4, json!({"role":"user","content":"later history"}));
     sources.insert(3, source("user.message", 4, None));
-    // Oversized results remain an input bound, not a reason to skip a group.
-    assert_eq!(l2_start(&messages, &sources, 2, 1200, false), Ok(0));
+    assert_eq!(
+        l2_start(&messages, &sources, 2, 1200, false),
+        Err("l2_no_new_history")
+    );
     sources[2].tool_result.as_mut().unwrap().effect = "unknown".into();
     assert_eq!(
         l2_start(&messages, &sources, 2, 1200, false),
         Err("l2_no_new_history")
     );
     messages[4]["content"] = json!("later history".repeat(10));
+    assert_eq!(
+        l2_start(&messages, &sources, 2, 1200, false),
+        Err("l2_no_new_history")
+    );
+    messages[4]["content"] = json!("later history".repeat(25));
     assert_eq!(l2_start(&messages, &sources, 2, 1200, false), Ok(3));
     assert_eq!(
         l2_start(&messages, &sources, 3, 1200, false),
@@ -1276,6 +1283,81 @@ fn automatic_l2_only_moves_past_complete_unknown_groups() {
     sources[2].tool_result.as_mut().unwrap().provider_tool_id = "mismatch".into();
     assert_eq!(
         l2_start(&messages, &sources, 2, 1200, false),
+        Err("l2_planning_failed")
+    );
+}
+
+#[test]
+fn oversized_parallel_tool_group_is_kept_whole_for_canonical_and_wire_limits() {
+    let View {
+        mut messages,
+        mut sources,
+        ..
+    } = selectable_view("ok");
+    // This exceeds the marker alone, but not the rendered summary template.
+    messages[1]["content"] = json!("x".repeat(170));
+    let mut second = assistant_call("call-2", "file.write")["tool_calls"][0].take();
+    second["function"]["arguments"] = json!(json!({"text":"\"".repeat(800)}).to_string());
+    messages[2]["tool_calls"]
+        .as_array_mut()
+        .unwrap()
+        .push(second);
+    messages.insert(4, tool_message("call-2", "done"));
+    sources.insert(
+        3,
+        source(
+            "tool.result",
+            4,
+            Some(facts(Uuid::new_v4(), "call-2", "completed", "write")),
+        ),
+    );
+    messages.insert(
+        5,
+        json!({"role":"user","content":"later history".repeat(30)}),
+    );
+    sources.insert(4, source("user.message", 5, None));
+    let group = l2_summary_entries(&messages[2..=4], &sources[1..4]);
+    let size = encode_l2_summary_entries(&group, None).unwrap().len();
+    for manual in [false, true] {
+        // The short user instruction can remain outside the interval.
+        assert_eq!(l2_start(&messages, &sources, 2, size, manual), Ok(1));
+        assert_eq!(l2_start(&messages, &sources, 2, size - 1, manual), Ok(4));
+        assert_eq!(
+            l2_start(&messages, &sources, 3, size - 1, manual),
+            Err("l2_input_limit")
+        );
+        assert_eq!(
+            l2_start_with_fit(
+                &messages,
+                &sources,
+                2,
+                size * 2,
+                manual,
+                &Default::default(),
+                |input| {
+                    let wire = json!({"content":String::from_utf8(input).unwrap()});
+                    Ok(wire.to_string().len() <= size + 500)
+                }
+            ),
+            Ok(4)
+        );
+        assert_eq!(
+            l2_start_with_fit(
+                &messages,
+                &sources,
+                2,
+                size * 2,
+                manual,
+                &Default::default(),
+                |_| Err("l2_summary_request_invalid")
+            ),
+            Err("l2_summary_request_invalid")
+        );
+    }
+    // Missing or mismatched results cannot be treated as a completed group.
+    messages[4]["tool_call_id"] = json!("call-wrong");
+    assert_eq!(
+        l2_start(&messages, &sources, 2, size - 1, false),
         Err("l2_planning_failed")
     );
 }
@@ -1809,7 +1891,7 @@ fn continued_history_extends_a_checkpoint_only_with_a_new_completed_turn() {
 }
 
 #[test]
-fn continuation_and_images_refuse_l1_and_mid_turn_l2_even_after_new_user() {
+fn continuation_refuses_l1_and_mid_turn_l2_with_or_without_images() {
     for image in [false, true] {
         let mut view = selectable_view(&big_content());
         let coverage = plan_l2_coverage(
@@ -1835,10 +1917,9 @@ fn continuation_and_images_refuse_l1_and_mid_turn_l2_even_after_new_user() {
                 height: 3,
             };
             view.messages[1]["image_inputs"] = json!([input.inline(&bytes).unwrap()]);
-        } else {
-            view.messages[2]["provider_continuation"] =
-                json!({"encrypted":"OPAQUE_MUST_NOT_ENTER_SUMMARY"});
         }
+        view.messages[2]["provider_continuation"] =
+            json!({"encrypted":"OPAQUE_MUST_NOT_ENTER_SUMMARY"});
         let before = view.messages.clone();
         assert!(
             plan_l1(
@@ -1882,6 +1963,56 @@ fn continuation_and_images_refuse_l1_and_mid_turn_l2_even_after_new_user() {
             .is_err()
         );
         assert_eq!(view.messages, before);
+    }
+}
+
+#[test]
+fn user_image_stays_outside_tool_previews_and_summary_intervals() {
+    let mut view = selectable_view(&big_content());
+    let original = plan_l2_coverage(
+        &view.messages,
+        &view.sources,
+        2,
+        &[],
+        L2_SUMMARY_INPUT_MAX_BYTES,
+    )
+    .unwrap()
+    .unwrap();
+    view.messages[1]["image_inputs"] = json!([{"data_base64":"PRIVATE_IMAGE"}]);
+    let image = view.messages[1].clone();
+    let draft = plan_l1(
+        &view.messages,
+        &view.sources,
+        &limits(),
+        &BTreeSet::new(),
+        &contract(),
+    )
+    .unwrap()
+    .unwrap();
+    let ids: Vec<_> = view.sources.iter().map(|source| source.event_id).collect();
+    apply_transforms(&mut view.messages, &ids, &draft.transforms, |_| {
+        Ok(draft.replacements[0].content.clone())
+    })
+    .unwrap();
+    assert_eq!(view.messages[1], image);
+    assert!(view.messages[3]["content"].as_str().unwrap().len() < view.total_bytes);
+    assert_eq!(
+        l2_summary_input(&view.messages, &view.sources, &original),
+        Err(PlanError::InvalidPlan)
+    );
+    assert!(!l2_interval_allowed(&view.messages, 0, 1));
+    assert!(l2_interval_allowed(&view.messages, 1, 3));
+    for manual in [false, true] {
+        assert_eq!(
+            l2_start(
+                &view.messages,
+                &view.sources,
+                2,
+                L2_SUMMARY_INPUT_MAX_BYTES,
+                manual
+            ),
+            Ok(1)
+        );
     }
 }
 

@@ -57,19 +57,7 @@ pub(crate) async fn assert_image_evidence(
     }
 }
 
-#[tokio::test]
-async fn image_input_chat_queued_retry_file_change_and_tool_turn_keep_original() {
-    let mut f = fixture(
-        vec![
-            calls(&[("read", "file.read", json!({"path":"source.txt"}))]),
-            text("looked at original"),
-        ],
-        RuntimeSettings {
-            context_budget_tokens: Some(1_048_576),
-            ..Default::default()
-        },
-    )
-    .await;
+async fn enable_vision(f: &mut Fixture) {
     let mut config = f.runtime.provider_config.clone().unwrap();
     config.vision_enabled = true;
     let client = Arc::new(ChatClient::new(config.clone(), "loopback-test-only".into()).unwrap());
@@ -84,6 +72,131 @@ async fn image_input_chat_queued_retry_file_change_and_tool_turn_keep_original()
         events,
     );
     f.runtime.recover().await.unwrap();
+}
+
+#[tokio::test]
+async fn compaction_preserves_the_original_user_image_between_replayable_summaries() {
+    for manual in [false, true] {
+        compact_around_image(manual).await;
+    }
+}
+
+async fn compact_around_image(manual: bool) {
+    let mut f = fixture(
+        vec![
+            calls(&[("read", "file.read", json!({"path":"source.txt"}))]),
+            text("saw the image"),
+            l2_reply("BEFORE IMAGE"),
+            text("first step"),
+            l2_reply("AFTER IMAGE"),
+            text("second step"),
+            text("reopened"),
+        ],
+        RuntimeSettings {
+            context_budget_tokens: Some(128_000),
+            compaction: crate::compaction::CompactionSettings {
+                l1_min_result_bytes: 2048,
+                l1_preview_bytes: 2048,
+                l1_keep_recent_messages: 2,
+                soft_trigger_pct: Some(25),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    enable_vision(&mut f).await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime
+        .append(
+            f.session,
+            "user.message",
+            old_user_payload("first old message ".repeat(550)),
+        )
+        .await
+        .unwrap();
+    let bytes = crate::images::tests::png_bytes(2, 3, false);
+    std::fs::write(f.workspace.join("picture.png"), &bytes).unwrap();
+    std::fs::write(f.workspace.join("source.txt"), "tool source\n".repeat(750)).unwrap();
+    f.runtime.activate();
+    f.runtime
+        .submit_with_images(
+            f.session,
+            Uuid::new_v4(),
+            "describe this picture".into(),
+            vec![ImageSource {
+                path: "picture.png".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    done(&f).await;
+    std::fs::write(f.workspace.join("picture.png"), b"changed").unwrap();
+    for message in [
+        "second old message ".repeat(6700),
+        "recent one".into(),
+        "recent two".into(),
+    ] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(message))
+            .await
+            .unwrap();
+    }
+    for _ in 0..2 {
+        if manual {
+            f.runtime.queue_compact(f.session).await.unwrap();
+        }
+        submit(&f).await;
+        done(&f).await;
+    }
+    reopen_fixture(&mut f).await;
+    submit(&f).await;
+    done(&f).await;
+    let requests = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 7, "manual={manual}");
+    for i in [2, 4] {
+        let summary = requests[i].to_string();
+        assert!(!summary.contains("describe this picture"));
+        assert!(!summary.contains("image_inputs"));
+        assert!(!summary.contains("data:image/"));
+    }
+    let original = &requests[0]["messages"][2];
+    assert!(original["content"][1]["image_url"]["url"].is_string());
+    // Preserve the tool preview on the first pass, then use it in the second summary.
+    for i in [3, 4] {
+        assert!(
+            requests[i]
+                .to_string()
+                .contains(crate::compaction::TRUNCATION_PREFIX)
+        );
+    }
+    for i in [3, 5, 6] {
+        let messages = &requests[i]["messages"];
+        assert!(messages[1].to_string().contains("BEFORE IMAGE"));
+        assert_eq!(&messages[2], original);
+        if i >= 5 {
+            assert!(messages[3].to_string().contains("AFTER IMAGE"));
+            assert!(!messages.to_string().contains("old message"));
+        }
+    }
+    assert_image_evidence(&f.runtime, f.session, &bytes).await;
+}
+
+#[tokio::test]
+async fn image_input_chat_queued_retry_file_change_and_tool_turn_keep_original() {
+    let mut f = fixture(
+        vec![
+            calls(&[("read", "file.read", json!({"path":"source.txt"}))]),
+            text("looked at original"),
+        ],
+        RuntimeSettings {
+            context_budget_tokens: Some(1_048_576),
+            ..Default::default()
+        },
+    )
+    .await;
+    enable_vision(&mut f).await;
     let bytes = crate::images::tests::png_bytes(2, 3, false);
     std::fs::write(f.workspace.join("picture.bin"), &bytes).unwrap();
     std::fs::write(f.workspace.join("source.txt"), "tool source").unwrap();
@@ -248,20 +361,7 @@ async fn image_upload_submit_mixed_sources_keeps_bytes_and_durable_retry() {
         },
     )
     .await;
-    let mut config = f.runtime.provider_config.clone().unwrap();
-    config.vision_enabled = true;
-    let client = Arc::new(ChatClient::new(config.clone(), "loopback-test-only".into()).unwrap());
-    f.runtime.shutdown();
-    let (events, _) = broadcast::channel(256);
-    f.runtime = RuntimeService::new(
-        f.runtime.store.clone(),
-        f.runtime.tools.clone(),
-        Some(client),
-        Some(config),
-        f.runtime.live_settings(),
-        events,
-    );
-    f.runtime.recover().await.unwrap();
+    enable_vision(&mut f).await;
 
     let mut clients = ClientRegistry::new(2);
     let client = clients.open(Uuid::new_v4(), "upload-test").unwrap();

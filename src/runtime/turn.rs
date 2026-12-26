@@ -147,7 +147,7 @@ pub(super) struct PendingCompaction {
     pub(super) summary: Option<Vec<u8>>,
     /// Asset-only application audit appended only after the v4 main snapshot exists.
     pub(super) summary_audit: Option<Value>,
-    continue_manual: bool,
+    next_segment: bool,
     manual_l1_reuse: bool,
     pub(super) prefix: MainPrefix,
 }
@@ -703,16 +703,8 @@ impl RuntimeService {
                 crate::providers::continuation::strip_carriers(msgs, config);
                 true
             };
-            let (mut ids, mut messages, mut flags) = collect(checkpoint.as_ref())?;
+            let (ids, mut messages, mut flags) = collect(checkpoint.as_ref())?;
             flags.pre_stripped_continuation = strip_for_non_continuation(&mut messages);
-            if checkpoint.is_some()
-                && messages
-                    .iter()
-                    .any(|m| m.get(crate::images::MESSAGE_FIELD).is_some())
-            {
-                (ids, messages, flags) = collect(None)?;
-                flags.pre_stripped_continuation = strip_for_non_continuation(&mut messages);
-            }
             drop(live_history);
             Ok((ids, messages, history, flags))
         })
@@ -1221,7 +1213,7 @@ impl RuntimeService {
                 Some(&plan),
             )
             .await?;
-            if !plan.continue_manual {
+            if !plan.next_segment {
                 break;
             }
         }
@@ -1868,7 +1860,18 @@ impl RuntimeService {
         input: Vec<u8>,
         extension: Option<crate::compaction::L2Extension>,
     ) -> Option<L2Input> {
-        let user = crate::compaction::l2_summary_user_message(input).ok()?;
+        let (user, bytes) = Self::summary_wire(step, input).ok()??;
+        Some(L2Input {
+            coverage,
+            user,
+            request_sha256: digest(&bytes),
+            extension,
+        })
+    }
+
+    fn summary_wire(step: &Step, input: Vec<u8>) -> Result<Option<(Value, Vec<u8>)>, &'static str> {
+        let user = crate::compaction::l2_summary_user_message(input)
+            .map_err(|_| "l2_summary_request_invalid")?;
         let config = crate::compaction::l2_summary_provider_config(&step.model.config);
         let (_, bytes, estimate, _) = Self::build_body_with_config(
             &config,
@@ -1878,16 +1881,11 @@ impl RuntimeService {
             ],
             &[],
         )
-        .ok()?;
+        .map_err(|_| "l2_summary_request_invalid")?;
         let input_tokens = Self::body_input_tokens(&config, estimate);
-        Self::context_budget(step)
+        Ok(Self::context_budget(step)
             .summary_wire_fits(bytes.len(), input_tokens)
-            .then(|| L2Input {
-                coverage,
-                user,
-                request_sha256: digest(&bytes),
-                extension,
-            })
+            .then_some((user, bytes)))
     }
 
     fn fit_l2_input(
@@ -2027,6 +2025,9 @@ impl RuntimeService {
             else {
                 continue;
             };
+            if !compaction::l2_interval_allowed(view, 0, count) {
+                continue;
+            }
             let entries = compaction::l2_summary_entries(messages, sources_prefix);
             let config = step.model.config.clone();
             let Some(verified) = self
@@ -2043,13 +2044,14 @@ impl RuntimeService {
                 continue;
             };
             let prior = Some((count, verified.rendered.as_str()));
-            let Some((mut coverage, new_ends)) = compaction::plan_l2_coverage_after(
+            let Some((mut coverage, new_ends)) = compaction::plan_l2_coverage_for_model(
                 view,
                 sources,
                 keep_recent_messages,
                 skipped,
                 max_input,
                 prior,
+                Some(&step.model.config),
             )
             .ok()
             .flatten() else {
@@ -2313,11 +2315,20 @@ impl RuntimeService {
         // provider body limit, which also counts the envelope and escaping.
         let budget = Self::context_budget(step);
         let max_summary_input = budget.summary_input_budget();
+        let fits_wire = |input| Self::summary_wire(step, input).map(|request| request.is_some());
         let mut skip_reason = "l2_no_legal_coverage";
         let start = if (manual || max_summary_input > 0)
             && !crate::compaction::has_provider_continuation(&l1_view)
         {
-            match crate::compaction::l2_start(&l1_view, sources, keep, max_summary_input, manual) {
+            match crate::compaction::l2_start_with_fit(
+                &l1_view,
+                sources,
+                keep,
+                max_summary_input,
+                manual,
+                &step.model.config,
+                fits_wire,
+            ) {
                 Ok(start) => {
                     // A complete group is available. Automatic planning still
                     // has to fit it in the bounded summary input.
@@ -2334,18 +2345,24 @@ impl RuntimeService {
         } else {
             0
         };
-        let (mut coverage, new_ends) = match crate::compaction::plan_l2_coverage_after(
+        let (mut coverage, new_ends) = match crate::compaction::plan_l2_coverage_for_model(
             &l1_view[start..],
             &sources[start..],
             keep,
             &l1.skipped,
             max_summary_input,
             None,
+            Some(&step.model.config),
         ) {
             Ok(Some(coverage)) => coverage,
             Ok(None) => {
                 let reason = if crate::compaction::has_provider_continuation(&l1_view) {
-                    crate::compaction::protected_l2_skip_reason(&l1_view, sources, keep)
+                    crate::compaction::protected_l2_skip_reason_for_model(
+                        &l1_view,
+                        sources,
+                        keep,
+                        Some(&step.model.config),
+                    )
                 } else {
                     skip_reason
                 };
@@ -2677,13 +2694,14 @@ impl RuntimeService {
         if try_extension && after_bytes < before_body_bytes {
             let prior_count = coverage.len();
             let prior_summary = summary.as_str();
-            let extension_plan = crate::compaction::plan_l2_coverage_after(
+            let extension_plan = crate::compaction::plan_l2_coverage_for_model(
                 &l1_view[start..],
                 &sources[start..],
                 keep,
                 &l1.skipped,
                 max_summary_input,
                 Some((prior_count, prior_summary)),
+                Some(&step.model.config),
             )
             .ok()
             .flatten();
@@ -2794,26 +2812,30 @@ impl RuntimeService {
                 }
             }
         }
-        // A closed but unresolvable group prevents a contiguous extension.
-        // Commit the first interval before starting another on its far side.
+        // A gap prevents a contiguous extension. Keep the current interval
+        // as a checkpoint so the next pass can start beyond the gap.
         let end = start + coverage.len();
-        let continue_manual = standalone
-            && first_was_new
-            && max_new_summaries == 2
-            && extension_retry.is_none()
-            && candidate_id == summary_event_candidate
-            && Self::compaction_pressure(
-                step,
-                Self::body_input_tokens(&step.model.config, after_estimate),
-                anchor,
-            )
-            .0
-            && crate::compaction::l2_start(
+        let next_segment = ((!manual && start == 0)
+            || (standalone
+                && first_was_new
+                && max_new_summaries == 2
+                && extension_retry.is_none()
+                && candidate_id == summary_event_candidate
+                && Self::compaction_pressure(
+                    step,
+                    Self::body_input_tokens(&step.model.config, after_estimate),
+                    anchor,
+                )
+                .0))
+            && !crate::compaction::has_provider_continuation(&l1_view)
+            && crate::compaction::l2_start_with_fit(
                 &l1_view[end..],
                 &sources[end..],
                 keep,
                 max_summary_input,
-                true,
+                manual,
+                &step.model.config,
+                fits_wire,
             )
             .is_ok_and(|offset| offset > 0);
         // The retry is decided; the original full view is no longer needed.
@@ -2989,7 +3011,7 @@ impl RuntimeService {
             replacements: l1.replacements.clone(),
             summary: Some(summary_bytes),
             summary_audit: Some(summary_event),
-            continue_manual,
+            next_segment,
             manual_l1_reuse: false,
             prefix: prefix.clone(),
         }))
@@ -3218,7 +3240,7 @@ impl RuntimeService {
             replacements,
             summary: None,
             summary_audit: None,
-            continue_manual: false,
+            next_segment: false,
             manual_l1_reuse: false,
             prefix,
         })
@@ -4039,6 +4061,8 @@ impl RuntimeService {
                 payload["context_summary_candidate_event_id"] = audit["candidate_event_id"].clone();
                 if audit["mode"] == "manual" {
                     payload["manual_compact"] = json!(true);
+                } else if pending.next_segment {
+                    payload["context_summary_segmented"] = json!(true);
                 }
             }
             payload["context_estimate_before_tokens"] =

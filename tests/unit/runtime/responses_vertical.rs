@@ -928,7 +928,11 @@ fn continuation_reply(suffix: &str, tool: bool, encrypted: &str) -> Vec<u8> {
 }
 
 fn metered_reply(id: &str, tokens: u64) -> Vec<u8> {
-    let mut value = String::from_utf8(continuation_reply(id, false, "OPAQUE_TEST")).unwrap();
+    with_input_tokens(continuation_reply(id, false, "OPAQUE_TEST"), tokens)
+}
+
+fn with_input_tokens(reply: Vec<u8>, tokens: u64) -> Vec<u8> {
+    let mut value = String::from_utf8(reply).unwrap();
     value = value
         .replace(
             "\"input_tokens\":12",
@@ -1043,6 +1047,78 @@ async fn responses_protected_checkpoint_resumes_at_the_local_limit_and_replays()
         assert!(!main.contains("older context details"));
         assert!(main.contains("NEW_PROOF"));
         assert_eq!(main.matches("OPAQUE_TEST").count(), 1);
+        assert_eq!(
+            f.runtime.replay(f.session).await.unwrap()["replayable"],
+            true
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_compact_inside_one_tool_loop_preserves_only_the_retained_pair() {
+    for manual in [false, true] {
+        let summary = json!({"goal":"finish inspection","constraints":[],"completed":[],"open":[],"risks":[],"next":[]});
+        let mut frames = vec![
+            continuation_reply("old", true, "OLD_CIPHERTEXT"),
+            with_input_tokens(
+                continuation_reply("live", true, "LIVE_CIPHERTEXT"),
+                if manual { 12 } else { 600_000 },
+            ),
+        ];
+        if !manual {
+            frames.push(text_reply(&summary.to_string()));
+        }
+        frames.push(continuation_reply("final", false, "FINAL_CIPHERTEXT"));
+        if manual {
+            frames.push(text_reply(&summary.to_string()));
+        }
+        frames.push(continuation_reply("later", false, "NEXT_CIPHERTEXT"));
+        let mut f = fixture_with_effort(
+            frames,
+            RuntimeSettings {
+                compaction: crate::compaction::CompactionSettings {
+                    l1_keep_recent_messages: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Some("high"),
+        )
+        .await;
+        million_token_model(&f, "high");
+        std::fs::write(f.workspace.join("source.txt"), "test content").unwrap();
+        submit(&f, &"old context ".repeat(900)).await;
+        done(&f).await;
+        if manual {
+            f.runtime.request_compact(f.session).await.unwrap();
+            done(&f).await;
+        }
+        let requests = f.mock.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 4, "manual={manual}");
+        let summary_input = requests[if manual { 3 } else { 2 }]["input"].to_string();
+        assert!(summary_input.contains("call_old"));
+        assert!(!summary_input.contains("call_live"));
+        assert!(!summary_input.contains("CIPHERTEXT"));
+        if !manual {
+            let resumed = requests[3]["input"].to_string();
+            assert!(resumed.contains("LIVE_CIPHERTEXT"));
+            assert!(!resumed.contains("OLD_CIPHERTEXT"));
+            assert_eq!(resumed.matches("function_call_output").count(), 1);
+        }
+        reopen_continuation_fixture(&mut f).await;
+        million_token_model(&f, "high");
+        submit(&f, "continue").await;
+        done(&f).await;
+        let requests = f.mock.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 5);
+        let tail = requests[4]["input"].to_string();
+        assert!(tail.contains("finish inspection"));
+        assert!(!tail.contains("OLD_CIPHERTEXT"));
+        assert!(!tail.contains("call_old"));
+        assert_eq!(tail.matches("LIVE_CIPHERTEXT").count(), 1);
+        assert_eq!(tail.matches("FINAL_CIPHERTEXT").count(), 1);
+        assert_eq!(tail.matches("function_call_output").count(), 1);
+        assert_eq!(tail.matches("call_live").count(), 2);
         assert_eq!(
             f.runtime.replay(f.session).await.unwrap()["replayable"],
             true

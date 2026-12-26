@@ -19,6 +19,111 @@ async fn manual_skips_a_protected_group_and_replays_both_intervals() {
 }
 
 #[tokio::test]
+async fn automatic_summary_skips_a_parallel_group_too_large_after_wire_escaping() {
+    for prefix in [false, true] {
+        check_oversized_group(prefix).await;
+    }
+}
+
+async fn check_oversized_group(prefix: bool) {
+    let mut replies = Vec::new();
+    if prefix {
+        let mut first = text("first reply");
+        first.1["__mock_usage"] =
+            json!({"prompt_tokens":97_000,"completion_tokens":1,"total_tokens":97_001});
+        replies.extend([l2_reply("FIRST RANGE"), first]);
+    }
+    replies.extend([l2_reply("LATER RANGE"), text("continued"), text("reopened")]);
+    let mut f = fixture(
+        replies,
+        RuntimeSettings {
+            context_budget_tokens: Some(128_000),
+            compaction: crate::compaction::CompactionSettings {
+                l1_enabled: false,
+                l1_keep_recent_messages: 2,
+                soft_trigger_pct: Some(72),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    let session = f.session;
+    f.runtime.hydrate(session).await.unwrap();
+    f.runtime.bind_session_model(session).await.unwrap();
+    f.runtime.activate();
+    if prefix {
+        append_text(&f, &"inspect the files ".repeat(550)).await;
+    } else {
+        append_text(&f, &"inspect ".repeat(10)).await;
+    }
+    let message = calls(&[
+        ("first-read", "file.read", json!({"path":"a"})),
+        ("second-read", "file.read", json!({"path":"b"})),
+    ])
+    .1;
+    let slots = call_slots(&message).unwrap();
+    f.runtime
+        .append(
+            session,
+            "model.response",
+            json!({"purpose":"main","message":message,"call_slots":slots}),
+        )
+        .await
+        .unwrap();
+    // Both results fit together in the canonical input and in the main
+    // request. Embedding them as a JSON string in the summary exceeds 128K.
+    let content = json!({"status":"completed","effect":"read",
+        "result":{"stdout":"\"".repeat(30_000)},"artifacts":[]})
+    .to_string();
+    for slot in &slots {
+        f.runtime
+            .append_id(
+                session,
+                slot.primary_result_event_id,
+                "tool.result",
+                json!({
+                    "call_id":slot.call_id,"primary_result_event_id":slot.primary_result_event_id,
+                    "provider_tool_id":slot.provider_tool_id,"status":"completed","effect":"read",
+                    "tool_layer_failure":false,"format_error":false,
+                    "message":{"role":"tool","tool_call_id":slot.provider_tool_id,"content":content}
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    append_text(&f, &"later text ".repeat(10_000)).await;
+    append_text(&f, "recent one").await;
+    append_text(&f, "recent two").await;
+    for _ in 0..=usize::from(prefix) {
+        submit(&f).await;
+        done(&f).await;
+        assert!(!controls(&f).await.budget_exhausted);
+    }
+    reopen_fixture(&mut f).await;
+    submit(&f).await;
+    done(&f).await;
+    let requests = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), if prefix { 5 } else { 3 });
+    let summary = requests[requests.len() - 3]["messages"].to_string();
+    assert!(summary.contains("later text"));
+    assert!(!summary.contains("first-read") && !summary.contains("second-read"));
+    for main in requests.iter().rev().take(2) {
+        let messages = main["messages"].as_array().unwrap();
+        let tools: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").collect();
+        assert_eq!(tools.len(), 2);
+        for (tool, slot) in tools.iter().zip(&slots) {
+            assert_eq!(tool["tool_call_id"], slot.provider_tool_id);
+            assert!(tool["content"] == content);
+        }
+        let view = main["messages"].to_string();
+        assert!(view.find("second-read").unwrap() < view.find("LATER RANGE").unwrap());
+        assert_eq!(view.contains("FIRST RANGE"), prefix);
+    }
+    assert_eq!(f.runtime.replay(session).await.unwrap()["replayable"], true);
+}
+
+#[tokio::test]
 async fn automatic_compaction_passes_an_acknowledged_parallel_group_and_replays() {
     for prefix in [false, true] {
         let mut replies = Vec::new();

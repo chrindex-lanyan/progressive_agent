@@ -346,11 +346,24 @@ const OUTCOME_LABELS = {applied: '已应用', reused: '复用摘要', skipped: '
 const OUTCOME_TONES = {applied: 'is-ok', reused: 'is-ok', skipped: 'is-warn', failed: 'is-error', rejected: 'is-error', blocked: 'is-error'};
 function compactionOutcomeLabel(row, outKey) {
   if (outKey === 'failed' && row.summary_failure?.extension) return '追加摘要失败';
+  if (outKey === 'applied' && row.projection_version === 3 && row.l1_added === 0
+      && (firstInteger(row.l1_reused) ?? 0) > 0) return '已沿用';
   if (outKey === 'reused') {
     const isL2 = row.projection_version === 4 || (firstInteger(row.l2_covered_count) ?? 0) > 0;
     return isL2 ? '复用摘要' : '沿用 L1';
   }
   return OUTCOME_LABELS[outKey] ?? outKey;
+}
+function compactionPreviews(row) {
+  const added = firstInteger(row.l1_added), reused = firstInteger(row.l1_reused);
+  if (added === null || reused === null) {
+    const total = firstInteger(row.l1_transforms);
+    return total ? `L1 ${total}` : '';
+  }
+  const parts = [];
+  if (added) parts.push(`新增 ${added}`);
+  if (reused) parts.push(`沿用 ${reused}`);
+  return parts.length ? 'L1 ' + parts.join(' · ') : '';
 }
 function compactionClock(raw) {
   const label = formatLocalTime(raw);
@@ -663,8 +676,8 @@ export function createUsageView(state) {
             const detailParts = [];
             const size = compactionSize(row);
             if (size) detailParts.push(size);
-            const l1 = firstInteger(row.l1_transforms);
-            if (l1 !== null && l1 > 0) detailParts.push(`L1 ${l1}`);
+            const previews = compactionPreviews(row);
+            if (previews) detailParts.push(previews);
             const l2 = firstInteger(row.l2_covered_count);
             if (l2 !== null && l2 > 0) detailParts.push(`L2 ${l2} 条`);
             const reusedSteps = firstInteger(row.reused_steps);

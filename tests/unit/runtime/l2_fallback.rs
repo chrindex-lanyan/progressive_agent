@@ -2611,6 +2611,13 @@ async fn l1_only_pv3_reuses_pinned_set_without_mutating_new_tail_until_soft_pres
         .map(|t| t.target_event_id)
         .collect();
     assert_eq!(ids_t5, vec![tool_a_id, tool_b_id]);
+    // Count the actual intersection with the previous main request. The
+    // state window must retain both counts without loading plan assets.
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    let row = &state["usage"]["compaction"]["history"][0];
+    assert_eq!(row["l1_transforms"], 2);
+    assert_eq!(row["l1_added"], 1);
+    assert_eq!(row["l1_reused"], 1);
 }
 
 #[tokio::test]

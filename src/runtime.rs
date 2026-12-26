@@ -1837,6 +1837,7 @@ impl RuntimeService {
                             "context_estimate_tokens",
                             "manual_compact",
                             "manual_l1_reuse",
+                            "l1_preview_delta",
                             "step_id",
                             "selection",
                             crate::projection::CHECKPOINT_FIELD,

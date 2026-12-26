@@ -3809,6 +3809,60 @@ impl RuntimeService {
         .then(|| vec![json!({"role":"user","content":"[checkpoint]"})])
     }
 
+    // A preview folded into the summary is no longer present in the main input.
+    fn visible_l1_previews(plan: &crate::compaction::Plan) -> HashSet<(Uuid, &str)> {
+        let covered: HashSet<_> = plan
+            .l2
+            .iter()
+            .flat_map(|l2| &l2.covered.messages)
+            .map(|m| m.event_id)
+            .collect();
+        plan.l1
+            .transforms
+            .iter()
+            .filter(|t| !covered.contains(&t.target_event_id))
+            .map(|t| (t.target_event_id, t.replacement_asset.sha256.as_str()))
+            .collect()
+    }
+
+    // Compare adjacent main views, including standalone checkpoints and manual
+    // reuse. An intervening raw request resets the baseline, even if an older
+    // plan is still eligible for pinning.
+    async fn l1_preview_delta(
+        &self,
+        history: &[JournalEvent],
+        plan: &crate::compaction::Plan,
+    ) -> Option<Value> {
+        let current = Self::visible_l1_previews(plan);
+        let mut reused = 0;
+        if !current.is_empty()
+            && let Some(last) = history
+                .iter()
+                .rev()
+                .find(|e| crate::projection::is_main_projection(e))
+        {
+            match last.payload["projection_version"].as_u64()? {
+                1 | 2 => {}
+                3 | 4 => {
+                    let reference: crate::journal::AssetRef =
+                        serde_json::from_value(last.payload["context_plan_asset"].clone()).ok()?;
+                    // This comparison is display-only. Missing evidence omits
+                    // the counts without turning an optional read into a storage fault.
+                    let bytes = self
+                        .db(move |store| Ok(store.read_asset(&reference).ok()))
+                        .await
+                        .ok()??;
+                    let prior = crate::compaction::decode_plan(&bytes).ok()?;
+                    reused = current
+                        .intersection(&Self::visible_l1_previews(&prior))
+                        .count();
+                }
+                _ => return None,
+            }
+        }
+        Some(json!({"added": current.len() - reused, "reused": reused}))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn snapshot_with(
         &self,
@@ -3917,6 +3971,12 @@ impl RuntimeService {
             }
         } else {
             None
+        };
+        let preview_delta = match (&main_view, compaction) {
+            (Some((_, _, history, _)), Some(pending)) => {
+                self.l1_preview_delta(history, &pending.plan).await
+            }
+            _ => None,
         };
         let flags = main_view.as_ref().map(|view| view.3).unwrap_or_default();
         let (context_ids, mut messages) = if let Some((ids, context, _history, _)) = main_view {
@@ -4134,6 +4194,9 @@ impl RuntimeService {
             payload["context_plan_sha256"] = json!(plan_asset.sha256);
             payload["context_plan_format_version"] = json!(pending.plan.version);
             payload["context_plan_summary"] = crate::compaction::plan_summary(&pending.plan);
+            if let Some(delta) = preview_delta {
+                payload["l1_preview_delta"] = delta;
+            }
             if pending.manual_l1_reuse {
                 payload["manual_l1_reuse"] = json!(true);
             }

@@ -767,6 +767,7 @@ fn manual_l1_reuse_counts_the_request_without_replacing_the_checkpoint_plan() {
         "request.snapshot",
         json!({
             "purpose":"main", "projection_version":3, "manual_l1_reuse":true,
+            "l1_preview_delta":{"added":0,"reused":1},
             "context_plan_summary":{"l1":{"transforms":1}}
         }),
     );
@@ -1238,6 +1239,61 @@ fn compaction_history_folds_unchanged_pv3_and_reports_pure_input_tokens() {
     assert_eq!(rows[1]["saved_bytes"], 110_000);
     assert_eq!(rows[1]["reused_steps"], 1);
     assert_eq!(rows[1]["latest_seq"], "11");
+    assert_eq!(rows[1]["l1_transforms"], 57);
+    assert!(rows[1].get("l1_added").is_none());
+    assert!(rows[1].get("l1_reused").is_none());
+}
+
+#[test]
+fn compaction_history_tracks_visible_previews_across_a_checkpoint_and_equal_size_swaps() {
+    let checkpoint = event(
+        1,
+        "request.snapshot",
+        json!({
+            "purpose":"main", "projection_version":4,
+            "context_plan_summary":{
+                "l1":{"transforms":64},
+                "l2":{"covered":{"count":69},"summary_asset":{"sha256":"summary"}}
+            },
+            "l1_preview_delta":{"added":51,"reused":0}
+        }),
+    );
+    let id = checkpoint.event_id;
+    let tail = |seq: u64, parent: Uuid, added: u64| {
+        event(
+            seq,
+            "request.snapshot",
+            json!({
+                "purpose":"main", "projection_version":3,
+                (crate::projection::CHECKPOINT_FIELD): parent,
+                "context_plan_summary":{"l1":{"transforms":51,"replaced_bytes":300_000}},
+                "l1_preview_delta":{"added":added,"reused":51-added}
+            }),
+        )
+    };
+    let history = [
+        checkpoint,
+        tail(2, id, 0),
+        tail(3, id, 0),
+        tail(4, id, 3),
+        tail(5, id, 0),
+        tail(6, Uuid::new_v4(), 0),
+    ];
+    let comp = compaction_projection(&history, None);
+    let rows = comp["history"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2]["seq"], "1");
+    assert_eq!(rows[2]["l1_transforms"], 64);
+    assert_eq!(rows[2]["l1_added"], 51);
+    assert_eq!(rows[2]["l1_reused"], 0);
+    assert_eq!(rows[2]["reused_steps"], 2);
+    assert_eq!(rows[1]["seq"], "4");
+    assert_eq!(rows[1]["l1_added"], 3);
+    assert_eq!(rows[1]["l1_reused"], 48);
+    assert_eq!(rows[1]["reused_steps"], 1);
+    assert_eq!(rows[0]["seq"], "6");
+    assert_eq!(rows[0]["l1_added"], 0);
+    assert_eq!(rows[0]["l1_reused"], 51);
 }
 
 #[test]

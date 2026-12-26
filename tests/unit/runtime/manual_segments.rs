@@ -139,6 +139,12 @@ async fn automatic_checkpoint_keeps_only_the_existing_tail_previews_after_restar
             .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
             .unwrap();
         assert_eq!(first.payload["context_plan_summary"]["l1"]["transforms"], 1);
+        let state = f.runtime.state_window(f.session).await.unwrap();
+        let rows = state["usage"]["compaction"]["history"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["l1_added"], 1);
+        assert_eq!(rows[0]["l1_reused"], 0);
+        assert_eq!(rows[0]["reused_steps"], 2);
         if extra > 0 {
             assert!(first.payload["context_estimate_tokens"].as_u64().unwrap() > 32_384);
         }

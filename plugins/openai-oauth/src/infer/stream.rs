@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use pa_plugin_protocol::inference_error::{StreamError, stream_error};
-use pa_plugin_protocol::provider::MAX_EVENT_BYTES;
+use pa_plugin_protocol::provider::MAX_RESPONSES_EVENT_BYTES;
 use pa_plugin_protocol::provider::v2::{Block, Event};
 use pa_plugin_protocol::sse::{Decoder, SseError, SseEvent};
 use reqwest::Response;
@@ -51,7 +51,7 @@ pub(super) async fn read(
     mut response: Response,
     mut emit: impl FnMut(Event),
 ) -> Result<(), &'static str> {
-    let mut decoder = Decoder::new(MAX_EVENT_BYTES);
+    let mut decoder = Decoder::new(MAX_RESPONSES_EVENT_BYTES);
     let mut stream = Stream::default();
     loop {
         let chunk = response.chunk().await.map_err(super::network)?;

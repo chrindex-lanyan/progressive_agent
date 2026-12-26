@@ -25,7 +25,7 @@ fn sse(events: &[Value]) -> String {
         .collect()
 }
 
-async fn mock(status: StatusCode, body: String) -> (Result<(), &'static str>, Vec<Value>) {
+async fn mock(status: StatusCode, body: String) -> (Result<(), Failure>, Vec<Value>) {
     let app = Router::new().route(
         "/responses",
         post(
@@ -43,7 +43,7 @@ async fn mock(status: StatusCode, body: String) -> (Result<(), &'static str>, Ve
                 assert_eq!(payload["store"], false);
                 assert_eq!(payload["stream"], true);
                 assert!(payload.get("max_output_tokens").is_none());
-                (status, body)
+                (status, [("retry-after", "23")], body)
             },
         ),
     );
@@ -61,7 +61,7 @@ async fn mock(status: StatusCode, body: String) -> (Result<(), &'static str>, Ve
         },
     );
     let mut events = Vec::new();
-    let result = send(builder, &request(), |event| {
+    let result = send(builder, &request(), Duration::from_secs(5), |event| {
         if !matches!(event, Event::Progress) {
             events.push(json!(event));
         }
@@ -154,27 +154,98 @@ async fn replay_commentary_and_keep_partial_calls_out() {
         ]),
     )
     .await;
-    assert_eq!(result, Err("missing_done"));
+    assert_eq!(result, Err("missing_done".into()));
     assert!(events.is_empty());
 }
 
 #[tokio::test]
 async fn only_pre_stream_401_can_refresh_and_retry() {
     let (result, events) = mock(StatusCode::UNAUTHORIZED, "private".into()).await;
-    assert_eq!(result, Err("oauth_unauthorized"));
+    assert_eq!(result.unwrap_err().http_status, Some(401));
     assert!(events.is_empty());
     let (result, events) = mock(StatusCode::OK,sse(&[
         json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"private"}}}),
     ])).await;
     assert_eq!(result, Ok(()));
     assert_eq!(events, vec![json!({"type":"error","kind":"server"})]);
+}
+
+#[tokio::test]
+async fn http_errors_preserve_status_retry_and_only_safe_hints() {
+    for (status, code, kind, hint) in [
+        (
+            StatusCode::REQUEST_TIMEOUT,
+            "oauth_request",
+            "timeout",
+            None,
+        ),
+        (
+            StatusCode::BAD_GATEWAY,
+            "oauth_server",
+            "gateway_error",
+            None,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "oauth_rate_limit",
+            "rate_limit_exceeded",
+            None,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "oauth_rate_limit",
+            "usage_limit_reached",
+            Some("insufficient_quota"),
+        ),
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "oauth_request",
+            "context_length_exceeded",
+            Some("context_length_exceeded"),
+        ),
+    ] {
+        let body = json!({"error":{"type":kind, "message":"private"}}).to_string();
+        let (result, events) = mock(status, body).await;
+        let mut expected =
+            json!({"code":code,"http_status":status.as_u16(),"retry_after_ms":23000});
+        if let Some(hint) = hint {
+            expected["inference_code"] = hint.into();
+        }
+        assert_eq!(json!(result.unwrap_err()), expected);
+        assert!(events.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn responses_terminal_snapshot_can_exceed_one_mib() {
+    let reasoning = json!({"type":"reasoning","encrypted_content":"a".repeat(900_000)});
+    let message =
+        json!({"type":"message","content":[{"type":"output_text","text":"b".repeat(200_000)}]});
     let (result, events) = mock(
-        StatusCode::TOO_MANY_REQUESTS,
-        json!({"error":{"type":"usage_limit_reached"}}).to_string(),
+        StatusCode::OK,
+        sse(&[
+            json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+            json!({"type":"response.output_item.done","output_index":1,"item":message}),
+            json!({"type":"response.completed","response":{"output":[reasoning,message]}}),
+        ]),
     )
     .await;
     assert_eq!(result, Ok(()));
-    assert_eq!(events, vec![json!({"type":"error","kind":"quota"})]);
+    assert_eq!(events.len(), 3);
+    assert_eq!(
+        events[0]["block"]["data"]["encrypted_content"]
+            .as_str()
+            .unwrap()
+            .len(),
+        900_000
+    );
+    assert_eq!(events[1]["block"]["text"].as_str().unwrap().len(), 200_000);
+    assert_eq!(events[2]["reason"], "stop");
+
+    let oversized = "x".repeat(pa_plugin_protocol::provider::MAX_RESPONSES_EVENT_BYTES + 1);
+    let (result, events) = mock(StatusCode::OK, format!("data: {oversized}\n\n")).await;
+    assert_eq!(result, Err("sse_event_too_large".into()));
+    assert!(events.is_empty());
 }
 
 #[tokio::test]
@@ -189,7 +260,7 @@ async fn partial_call_never_finishes_successfully() {
         ]),
     )
     .await;
-    assert_eq!(result, Err("missing_done"));
+    assert_eq!(result, Err("missing_done".into()));
     assert!(events.is_empty());
     let (result,events) = mock(StatusCode::OK,sse(&[added,json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}})])).await;
     assert_eq!(result, Ok(()));

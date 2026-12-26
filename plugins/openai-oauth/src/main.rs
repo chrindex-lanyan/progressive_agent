@@ -10,6 +10,8 @@ use pa_plugin_protocol::provider::v2::{self, Event};
 use reqwest::Client;
 use serde_json::{Value, json};
 
+use infer::Failure;
+
 const INVALID: &str = "oauth_invalid_request";
 const EXPIRED: &str = "oauth_session_expired";
 
@@ -32,10 +34,10 @@ async fn run(
     method: &str,
     mut params: Value,
     id: &Value,
-) -> Result<Value, &'static str> {
+) -> Result<Value, Failure> {
     let request = match method {
         "provider.auth" if params["action"] != "models" => {
-            return auth::action(dir, client, &params).await;
+            return auth::action(dir, client, &params).await.map_err(Into::into);
         }
         "provider.auth" => None,
         "provider.infer"
@@ -49,19 +51,20 @@ async fn run(
                     .map_err(|_| INVALID)?,
             )
         }
-        _ => return Err(INVALID),
+        _ => return Err(INVALID.into()),
     };
     let account = params["account_ref"].as_str().ok_or(INVALID)?;
+    let idle = Duration::from_millis(params["idle_timeout_ms"].as_u64().unwrap_or(30_000));
     let mut credentials = auth::credentials(dir, client, account).await?;
     // Only a rejected HTTP request before the stream starts is safe to repeat.
     for attempt in 0..=1 {
         let result = match &request {
-            Some(request) => infer::infer(client, &credentials, request, |e| event(id, e))
+            Some(request) => infer::infer(client, &credentials, request, idle, |e| event(id, e))
                 .await
                 .map(|_| json!({"stream_end":true})),
             None => infer::models(client, &credentials).await,
         };
-        if !matches!(result, Err("oauth_unauthorized")) {
+        if !matches!(&result, Err(e) if e.http_status == Some(401)) {
             return result;
         }
         if attempt == 0 {
@@ -70,10 +73,10 @@ async fn run(
                     .await?;
         }
     }
-    Err(EXPIRED)
+    Err(EXPIRED.into())
 }
 
-async fn dispatch(method: &str, params: Value, id: &Value) -> Result<Value, &'static str> {
+async fn dispatch(method: &str, params: Value, id: &Value) -> Result<Value, Failure> {
     let dir = std::env::var_os("PA_PROVIDER_DATA_DIR")
         .map(PathBuf::from)
         .ok_or("oauth_storage")?;
@@ -109,21 +112,13 @@ async fn main() {
         }
         match dispatch(method, params, &id).await {
             Ok(result) => send(json!({"jsonrpc":"2.0","id":id,"result":result})),
-            Err(EXPIRED) if method == "provider.infer" => {
+            Err(error) if error.code == EXPIRED && method == "provider.infer" => {
                 event(&id, Event::SessionExpired);
                 send(json!({"jsonrpc":"2.0","id":id,"result":{"stream_end":true}}));
             }
-            Err(code) => {
-                let status = match code {
-                    "oauth_forbidden" => Some(403),
-                    "oauth_rate_limit" => Some(429),
-                    "oauth_server" => Some(503),
-                    "oauth_request" => Some(400),
-                    _ => None,
-                };
+            Err(error) => {
                 send(
-                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":code,
-                    "data":{"code":code,"http_status":status}}}),
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":error.code,"data":error}}),
                 );
             }
         }

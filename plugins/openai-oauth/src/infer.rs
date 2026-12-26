@@ -6,7 +6,9 @@ mod tests;
 
 use std::time::Duration;
 
-use pa_plugin_protocol::inference_error::StreamError;
+use pa_plugin_protocol::inference_error::{
+    InferenceCode, StreamError, error_body_timeout, retry_after,
+};
 use pa_plugin_protocol::provider::v2::{Block, Event, InferenceRequest};
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};
@@ -33,13 +35,48 @@ fn network(error: reqwest::Error) -> &'static str {
     }
 }
 
-fn http_error(status: u16) -> &'static str {
-    match status {
+// Only static codes and retry metadata cross the RPC boundary.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Failure {
+    pub code: &'static str,
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inference_code: Option<InferenceCode>,
+}
+
+impl From<&'static str> for Failure {
+    fn from(code: &'static str) -> Self {
+        Self {
+            code,
+            http_status: None,
+            retry_after_ms: None,
+            inference_code: None,
+        }
+    }
+}
+
+fn http_error(response: &Response) -> Failure {
+    let status = response.status().as_u16();
+    let code = match status {
         401 => "oauth_unauthorized",
         403 => "oauth_forbidden",
         429 => "oauth_rate_limit",
         500..=599 => "oauth_server",
         _ => "oauth_request",
+    };
+    let retry_after_ms = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(retry_after)
+        .map(|delay| delay.as_millis() as u64);
+    Failure {
+        code,
+        http_status: Some(status),
+        retry_after_ms,
+        inference_code: None,
     }
 }
 
@@ -54,16 +91,16 @@ async fn read_json(mut response: Response, limit: usize) -> Result<Value, &'stat
     serde_json::from_slice(&bytes).map_err(|_| "invalid_json")
 }
 
-pub async fn models(client: &Client, credentials: &Credentials) -> Result<Value, &'static str> {
+pub async fn models(client: &Client, credentials: &Credentials) -> Result<Value, Failure> {
     let response = authorize(client.get(MODELS), credentials)
         .header("Accept", "application/json")
         .send()
         .await
         .map_err(network)?;
     if !response.status().is_success() {
-        return Err(http_error(response.status().as_u16()));
+        return Err(http_error(&response));
     }
-    catalog(&read_json(response, 4 * 1024 * 1024).await?)
+    catalog(&read_json(response, 4 * 1024 * 1024).await?).map_err(Into::into)
 }
 
 fn catalog(body: &Value) -> Result<Value, &'static str> {
@@ -212,11 +249,13 @@ pub async fn infer(
     client: &Client,
     credentials: &Credentials,
     request: &InferenceRequest,
+    idle: Duration,
     emit: impl FnMut(Event),
-) -> Result<(), &'static str> {
+) -> Result<(), Failure> {
     send(
         authorize(client.post(RESPONSES), credentials),
         request,
+        idle,
         emit,
     )
     .await
@@ -225,8 +264,9 @@ pub async fn infer(
 async fn send(
     builder: RequestBuilder,
     request: &InferenceRequest,
-    mut emit: impl FnMut(Event),
-) -> Result<(), &'static str> {
+    idle: Duration,
+    emit: impl FnMut(Event),
+) -> Result<(), Failure> {
     let response = builder
         .header("Accept", "text/event-stream")
         .header("OpenAI-Beta", "responses=experimental")
@@ -236,17 +276,18 @@ async fn send(
         .map_err(network)?;
     let status = response.status().as_u16();
     if response.status().is_success() {
-        return stream::read(response, emit).await;
+        return stream::read(response, emit).await.map_err(Into::into);
     }
+    let mut failure = http_error(&response);
     if matches!(status, 400 | 413 | 429)
         && let Ok(Ok(error)) =
-            tokio::time::timeout(Duration::from_secs(1), read_json(response, 4096)).await
+            tokio::time::timeout(error_body_timeout(idle), read_json(response, 4096)).await
     {
-        let kind = stream::classify(&error);
-        if matches!(kind, StreamError::Context | StreamError::Quota) {
-            emit(Event::Error { kind });
-            return Ok(());
-        }
+        failure.inference_code = match (status, stream::classify(&error)) {
+            (429, StreamError::Quota) => Some(InferenceCode::InsufficientQuota),
+            (400 | 413, StreamError::Context) => Some(InferenceCode::ContextLengthExceeded),
+            _ => None,
+        };
     }
-    Err(http_error(status))
+    Err(failure)
 }

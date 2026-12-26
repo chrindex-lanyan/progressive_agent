@@ -10,6 +10,8 @@ pub mod v2;
 
 pub const VERSION: u16 = 1;
 pub const MAX_EVENT_BYTES: usize = 1024 * 1024;
+/// Responses terminal events can repeat complete output items, including encrypted reasoning.
+pub const MAX_RESPONSES_EVENT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Core's projected message and function schemas, without vendor HTTP options.
 /// Unspecified thinking must remain distinct from explicitly disabling it.

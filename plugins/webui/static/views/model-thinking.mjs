@@ -45,6 +45,7 @@ export function usableThinkingLevel(policy, id, mapping, maxOutput) {
 }
 
 function thinkingHint(policy) {
+  if (policy.autoSeed === false) return '请按订阅模型实际支持的推理强度手动添加挡位。';
   const seed = '首次开启时预填最多 5 个挡位。如果 high 可用，会设为默认。';
   if (policy.mode !== 'chat_effort' && policy.mode !== 'responses_effort') {
     return '仅添加端点和模型实际支持的选项。' + seed + '保存后由 Core 校验。';
@@ -60,7 +61,7 @@ function thinkingHint(policy) {
 
 function defaultLevelSeed(policy, maxLevels) {
   const limit = Math.max(0, Math.min(5, Number.isSafeInteger(maxLevels) ? maxLevels : 5));
-  if (!limit) return [];
+  if (!limit || policy.autoSeed === false) return [];
   if (policy.mode === 'anthropic_thinking') {
     const preferred = ['low','medium','high','max'].filter(id => policy.efforts.includes(id));
     const ids = preferred.length ? preferred : policy.efforts.slice(0, limit);

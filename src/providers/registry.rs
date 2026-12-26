@@ -355,15 +355,23 @@ impl ProviderRegistry {
                 }
                 if model.thinking
                     && model.thinking_levels.iter().any(|level| {
-                        let retained = prior.is_some_and(|old| {
-                            old.thinking
-                                && old.thinking_levels.contains(level)
-                                && old.thinking_level_map.get(level)
-                                    == model.thinking_level_map.get(level)
-                                && (model.default_thinking_level.as_ref() != Some(level)
-                                    || old.default_thinking_level == model.default_thinking_level)
-                        });
-                        !retained && !caps.is_some_and(|row| row.supports_level(model, level))
+                        let same_target = plugin != crate::plugin_registry::PRESET_CODING_PLANS_ID
+                            || (old.is_some_and(|p| p.base_url == provider.base_url)
+                                && prior.is_some_and(|m| m.wire_model == model.wire_model));
+                        let retained = same_target
+                            && prior.is_some_and(|old| {
+                                old.thinking
+                                    && old.thinking_levels.contains(level)
+                                    && old.thinking_level_map.get(level)
+                                        == model.thinking_level_map.get(level)
+                                    && (model.default_thinking_level.as_ref() != Some(level)
+                                        || old.default_thinking_level
+                                            == model.default_thinking_level)
+                            });
+                        !retained
+                            && !caps.is_some_and(|row| {
+                                row.supports_level(&provider.base_url, model, level)
+                            })
                     })
                 {
                     return Err(configuration_error(fail(
@@ -432,12 +440,16 @@ impl ProviderRegistry {
             if config.vision_enabled && !caps.image_input {
                 return Err(fail("unsupported", "chat_vision_configuration"));
             }
-            if !caps.supports_thinking(config.thinking, config.reasoning_effort.as_deref()) {
+            if !caps.supports_thinking(config.thinking, config.reasoning_effort.as_deref())
+                || config.reasoning_effort.as_deref().is_some_and(|effort| {
+                    !caps.allows_plan_effort(&config.base_url, &config.model, effort)
+                })
+            {
                 return Err(fail("unsupported", "provider_plugin_thinking_level"));
             }
             let model = &self.catalog.providers[&resolved.selection.provider_id].models
                 [&resolved.selection.model_id];
-            caps.project(model, &mut resolved.capabilities);
+            caps.project(&config.base_url, model, &mut resolved.capabilities);
         }
         Ok(())
     }
@@ -455,7 +467,9 @@ impl ProviderRegistry {
                 .iter()
                 .find(|row| &row.id == id && row.profile == provider.profile);
             let model = &provider.models[&selection.model_id];
-            levels.retain(|level| caps.is_some_and(|caps| caps.supports_level(model, level)));
+            levels.retain(|level| {
+                caps.is_some_and(|caps| caps.supports_level(&provider.base_url, model, level))
+            });
         }
         Ok(levels)
     }
@@ -604,7 +618,7 @@ impl ProviderRegistry {
             };
             for model in provider.models.values_mut() {
                 let mut effective = model.capabilities();
-                caps.project(model, &mut effective);
+                caps.project(&provider.base_url, model, &mut effective);
                 // Creating a new session or a team member uses the default.
                 // An existing session can still switch to another valid level.
                 model.enabled &= effective.default_thinking_level == model.default_thinking_level

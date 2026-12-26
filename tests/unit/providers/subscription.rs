@@ -417,6 +417,84 @@ fn bundled_coding_plans_resolve_using_only_the_selected_subscription_key() {
     assert!(catalog.validate().is_err());
 }
 
+#[test]
+fn plan_efforts_are_scoped_to_endpoint_wire_model_and_mapped_value() {
+    let (_dir, plugins, mut catalog, selection) = oauth_preset();
+    let rows = plugins.enabled_provider_plugins();
+    let preset = rows.iter().find(|row| row.id == "coding-plans").unwrap();
+    let plan = preset
+        .plans
+        .iter()
+        .find(|p| p.id == "minimax-m-plan")
+        .unwrap();
+    let registry = |catalog: ProviderCatalog| {
+        let registry =
+            ProviderRegistry::with_test_lookup(catalog, Arc::new(|_| Some("key".into()))).unwrap();
+        registry.set_provider_plugins(&rows);
+        registry
+    };
+    let provider = catalog.providers.get_mut(&selection.provider_id).unwrap();
+    provider.plugin = Some(preset.id.clone());
+    provider.account_ref = None;
+    provider.api_key_env = "TEST_SUBSCRIPTION_KEY".into();
+    provider.base_url = plan.base_url.clone();
+    let model = provider.models.get_mut(&selection.model_id).unwrap();
+    model.wire_model = plan.model.clone();
+    model.thinking = true;
+    model.thinking_levels = vec!["none".into(), "custom".into(), "high".into()];
+    model.thinking_level_map.insert(
+        "custom".into(),
+        crate::providers::catalog::ThinkingLevelMapping {
+            reasoning_effort: Some("none".into()),
+            ..Default::default()
+        },
+    );
+
+    let m4 = registry(catalog.clone());
+    m4.validate_plugin_changes(&catalog, &rows).unwrap();
+    assert!(
+        m4.validate_plugin_changes(&ProviderCatalog::default(), &rows)
+            .is_err()
+    );
+    assert_eq!(m4.selectable_thinking_levels(&selection).unwrap(), ["high"]);
+    assert_eq!(
+        m4.resolve_config(&selection, None)
+            .unwrap()
+            .capabilities
+            .thinking_levels,
+        ["high"]
+    );
+    for level in ["none", "custom"] {
+        assert!(m4.resolve_config(&selection, Some(level)).is_err());
+    }
+    let mut other = catalog.clone();
+    other
+        .providers
+        .get_mut(&selection.provider_id)
+        .unwrap()
+        .models
+        .get_mut(&selection.model_id)
+        .unwrap()
+        .wire_model = "custom".into();
+    assert!(m4.validate_plugin_changes(&other, &rows).is_err());
+    let custom = registry(other);
+    custom.resolve_config(&selection, Some("custom")).unwrap();
+    catalog
+        .providers
+        .get_mut(&selection.provider_id)
+        .unwrap()
+        .base_url = preset
+        .plans
+        .iter()
+        .find(|p| p.id == "qianwen-token-plan")
+        .unwrap()
+        .base_url
+        .clone();
+    registry(catalog)
+        .resolve_config(&selection, Some("none"))
+        .unwrap();
+}
+
 #[tokio::test]
 async fn oauth_route_cannot_mix_api_credentials_hosts_or_disabled_plugins() {
     let (_dir, plugins, catalog, selection) = oauth_preset();

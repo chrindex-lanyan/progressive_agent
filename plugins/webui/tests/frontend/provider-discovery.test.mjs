@@ -192,13 +192,55 @@ const oauthAdapter = {version:1, scope:'adapter_implementation', profiles:[], pl
   id:'openai-oauth', profile:'open_ai', default_base_url:'https://chatgpt.com/backend-api/codex',
   image_input:true, thinking:{mode:'chat_effort', efforts:['low','high'], mapping:{implicit_efforts:['low']}},
 }]};
-test('coding plan presets keep subscription keys isolated and do not probe API model lists', async t => {
+function codingPlanFixture(t) {
   const manifest = JSON.parse(readFileSync(new URL('../../../coding-plans/plugin.json', import.meta.url)));
   const {id, plans, thinking_levels:efforts} = manifest.provides.providers[0];
   const adapters = {...oauthAdapter, plugins:[{id, plans, profile:'open_ai', image_input:true,
     thinking:{mode:'chat_effort', efforts, mapping:{implicit_efforts:efforts}}}]};
   const f = fixture(t, {adapters, capabilities:[...SETTINGS_CAPABILITIES,
     MODEL_DISCOVERY_CAPABILITY, 'provider.settings.credentials']});
+  return {f, id, plans};
+}
+
+test('coding plan effort choices follow the wire model and only seed declared levels', async t => {
+  const {f, plans} = codingPlanFixture(t);
+  const plan = plans.find(row => row.id === 'minimax-m-plan');
+  await f.view.load();
+  f.view.open();
+  f.view.addProviderPreset('plugin:' + plan.id);
+  const provider = f.view.draft().providers.at(-1);
+  const model = provider.models[0];
+  const field = name => descendants(f.node('settings-providers')).find(
+    item => item.id === 'settings-model-' + model.key + '-reasoning-' + name);
+  const options = () => field('preset').childNodes.map(item => item.value).filter(Boolean);
+  assert.deepEqual(options(), []);
+  f.view.updateModelField(provider.key, model.key, 'id', 'local-alias');
+  assert.deepEqual(options(), []);
+  f.view.updateModelField(provider.key, model.key, 'wire_model', 'other-model');
+  assert.deepEqual(options(), ['none']);
+  field('preset').value = 'none';
+  field('add-preset').onclick();
+  f.view.updateModelField(provider.key, model.key, 'wire_model', plan.model);
+  assert.ok(!field('effort-high').childNodes.some(item => item.value === 'none'));
+  await f.view.save();
+  assert.match(f.node('settings-status').textContent, /none/);
+  assert.ok(!f.calls.some(call => call.method === 'provider.settings.save'));
+
+  f.view.addModel(provider.key);
+  const added = f.view.draft().providers.at(-1).models.at(-1);
+  const toggle = () => descendants(f.node('settings-providers')).find(
+    item => item.id === 'settings-model-' + added.key + '-reasoning-thinking');
+  const levels = () => f.view.draft().providers.at(-1).models.at(-1).thinking_levels;
+  toggle().onchange({target:{checked:true}});
+  assert.equal(levels(), '');
+  toggle().onchange({target:{checked:false}});
+  f.view.updateModelField(provider.key, added.key, 'wire_model', plan.model);
+  toggle().onchange({target:{checked:true}});
+  assert.deepEqual(levels().split(', ').sort(), [...plan.thinking_levels].sort());
+});
+
+test('coding plan presets keep subscription keys isolated and do not probe API model lists', async t => {
+  const {f, id, plans} = codingPlanFixture(t);
   await f.view.load();
   f.view.open();
   assert.equal(plans.length, 4);

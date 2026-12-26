@@ -633,6 +633,16 @@ function imageInputAllowed(provider, adapters) {
   if (!row && provider.plugin && adapterPlugins(adapters, provider.profile)) return false;
   return row?.image_input ?? (provider.profile !== 'deep_seek');
 }
+function modelThinkingPolicy(adapters, provider, model) {
+  const policy = adapterThinkingPolicy(adapters, provider.profile, provider.plugin);
+  if (!isCodingPlan(provider) || policy?.mode !== 'chat_effort') return policy;
+  const plan = adapterRoute(adapters, provider.profile, provider.plugin)?.plans?.find(
+    item => item.base_url === provider.base_url && item.model === model.wire_model);
+  // An unlisted model has no known defaults. Keep explicit mappings editable.
+  if (!plan?.thinking_levels?.length) return {...policy, autoSeed:false};
+  const allows = effort => plan.thinking_levels.includes(effort);
+  return {...policy, efforts:policy.efforts.filter(allows), implicit:policy.implicit.filter(allows)};
+}
 function defaultModelError(provider, model, adapters) {
   if (provider.plugin && adapterPlugins(adapters, provider.profile) && !adapterRoute(adapters, provider.profile, provider.plugin)) {
     return '默认模型的预置插件未启用，请先启用插件或选择其他模型。';
@@ -645,7 +655,10 @@ function defaultModelError(provider, model, adapters) {
   let map;
   try { map = parseThinkingMap(model.thinking_level_mapText); } catch { return null; }
   const mapping = Object.hasOwn(map, level) ? map[level] : null;
-  const policy = adapterThinkingPolicy(adapters, provider.profile, provider.plugin);
+  const policy = modelThinkingPolicy(adapters, provider, model);
+  if (isCodingPlan(provider) && policy && !usableThinkingLevel(policy, level, mapping)) {
+    return '当前订阅模型不支持默认思考挡位「' + shown(level) + '」。';
+  }
   if (provider.profile === 'open_ai' && policy?.mode !== 'chat_effort') {
     return '当前 Core 的 OpenAI Chat Completions 不支持配置思考挡位；请清空默认思考挡位或升级 Core。';
   }
@@ -845,7 +858,6 @@ export function validateDraft(draft, limits = null, adapters = null, saved = nul
   for (const provider of draft.providers) {
     const label = '服务商「' + shown(provider.id || provider.name || '未命名') + '」';
     const plugins = adapterPlugins(adapters, provider.profile);
-    const thinkingPolicy = adapterThinkingPolicy(adapters, provider.profile, provider.plugin);
     const previous = saved?.providers.find(item => item.enabled && item.id === provider.id && item.profile === provider.profile);
     const missingPlugin = plugins && provider.plugin && !plugins.some(row => row.id === provider.plugin);
     if (isOpenAiOAuth(provider) && (provider.provider_version !== 2 || !validAccount(provider.account_ref))) {
@@ -901,6 +913,7 @@ export function validateDraft(draft, limits = null, adapters = null, saved = nul
       checkInteger(model.context_window, 1, maxTokens, modelLabel + ' 的 context_window', errors);
       checkInteger(model.max_output_tokens, 1, maxTokens, modelLabel + ' 的 max_output_tokens', errors);
       const extra = model.extra ?? {};
+      const thinkingPolicy = modelThinkingPolicy(adapters, provider, model);
       const pluginModel = plugins && provider.plugin && provider.enabled && model.enabled;
       const original = pluginModel && previous?.plugin === provider.plugin
         ? previous.models.find(item => item.enabled && item.id === model.id) : null;
@@ -985,7 +998,8 @@ export function validateDraft(draft, limits = null, adapters = null, saved = nul
       const checkThinking = plugins && provider.plugin ? pluginModel : thinkingPolicy && thinkingPolicy.mode !== 'unsupported';
       if (map && model.thinking && checkThinking) {
         // A plugin can lose capabilities. Keep untouched levels, and allow individual removals.
-        const existing = original?.thinking ? levelList(original.thinking_levels) : [];
+        const sameTarget = !isCodingPlan(provider) || (previous?.base_url === provider.base_url && original?.wire_model === model.wire_model);
+        const existing = sameTarget && original?.thinking ? levelList(original.thinking_levels) : [];
         const oldMap = original?.thinking ? parseJsonText(original.thinking_level_mapText, {}) : {};
         const incomplete = levels.filter(level => {
           const mapping = Object.hasOwn(map, level) ? map[level] : null;
@@ -2690,26 +2704,29 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
         reportVision(model.extra.vision_enabled && reason ? '检查图片输入' : '');
       };
     }
-    const policy = adapterThinkingPolicy(adapterCapabilities, provider.profile, provider.plugin);
-    let mappings = {};
-    try { mappings = parseThinkingMap(model.thinking_level_mapText); } catch { /* preserve the draft until explicitly edited */ }
-    const thinking = createModelThinkingEditor(doc, {
-      title:isOpenAiOAuth(provider) ? 'OpenAI OAuth 推理强度' : undefined,
-      prefix:fieldId(model,'reasoning'),policy,report:reportThinking,
-      initial:pausedThinking.get(model) ?? {enabled:model.thinking,levels:levelList(model.thinking_levels),map:mappings,defaultLevel:model.default_thinking_level},
-      canEdit:()=>!busy,maxLevels:limitValue(providerLimits,'max_levels')??32,
-      maxOutput:()=>model.extra?.output_tokens??Math.min(Number(model.max_output_tokens),limitValue(providerLimits,'default_output_tokens')??4096),
-      update:value=>{
-        // Turning thinking off sends no levels. Keep the previous choices only
-        // while editing this draft, including through a provider re-render.
-        if (value.enabled) pausedThinking.delete(model); else pausedThinking.set(model,value);
-        model.thinking=value.enabled; model.thinking_levels=value.enabled ? value.levels.join(', ') : '';
-        model.thinking_level_mapText=formatJson(value.enabled ? value.map : {});
-        model.default_thinking_level=value.enabled ? value.defaultLevel : '';
-        refresh();
-        recomputeDirty();
-      },
-    });
+    function buildThinkingEditor() {
+      const policy = modelThinkingPolicy(adapterCapabilities, provider, model);
+      let mappings = {};
+      try { mappings = parseThinkingMap(model.thinking_level_mapText); } catch { /* preserve the draft until explicitly edited */ }
+      return createModelThinkingEditor(doc, {
+        title:isOpenAiOAuth(provider) ? 'OpenAI OAuth 推理强度' : isCodingPlan(provider) ? '订阅模型推理强度' : undefined,
+        prefix:fieldId(model,'reasoning'),policy,report:reportThinking,
+        initial:pausedThinking.get(model) ?? {enabled:model.thinking,levels:levelList(model.thinking_levels),map:mappings,defaultLevel:model.default_thinking_level},
+        canEdit:()=>!busy,maxLevels:limitValue(providerLimits,'max_levels')??32,
+        maxOutput:()=>model.extra?.output_tokens??Math.min(Number(model.max_output_tokens),limitValue(providerLimits,'default_output_tokens')??4096),
+        update:value=>{
+          // Turning thinking off sends no levels. Keep the previous choices only
+          // while editing this draft, including through a provider re-render.
+          if (value.enabled) pausedThinking.delete(model); else pausedThinking.set(model,value);
+          model.thinking=value.enabled; model.thinking_levels=value.enabled ? value.levels.join(', ') : '';
+          model.thinking_level_mapText=formatJson(value.enabled ? value.map : {});
+          model.default_thinking_level=value.enabled ? value.defaultLevel : '';
+          refresh();
+          recomputeDirty();
+        },
+      });
+    }
+    let thinking = buildThinkingEditor();
     panes.thinking.append(thinking.section);
     const advanced = el(doc, 'div', 'settings-model-advanced');
     const responsesOnly = provider.profile !== 'open_ai_responses' &&
@@ -2765,6 +2782,10 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       toggle.setAttribute('aria-label',(body.hidden ? '展开模型 ' : '收起模型 ')+name);
       if (field==='enabled') providerViews.get(provider.key).updateCount();
       syncVision?.();
+      if (field === 'wire_model' && isCodingPlan(provider)) {
+        thinking = buildThinkingEditor();
+        panes.thinking.replaceChildren(thinking.section);
+      }
       if (field==='max_output_tokens' || field==='output_tokens') thinking.sync?.();
     }
     modelViews.set(provider.key + '\u0000' + model.key, {card, body, toggle, setCollapsed, refresh});

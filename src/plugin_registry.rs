@@ -378,8 +378,8 @@ pub struct PluginToolDeclaration {
     pub builtin_backed: bool,
 }
 
-/// Initial model values for the subscription picker. Users can edit models after import.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+/// Preset model values. Nonempty effort lists constrain the exact endpoint and model.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SubscriptionPlan {
     pub id: String,
     pub name: String,

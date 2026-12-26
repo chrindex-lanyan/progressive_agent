@@ -1,10 +1,12 @@
 //! Read-only adapter support, distinct from a model's declared capabilities.
-//! Never consults model names, credentials, discovery or a remote endpoint.
+//! Model-specific limits come only from exact declarations in the bundled manifest.
 
 use serde_json::{Value, json};
 
 use super::chat::Profile;
-use crate::plugin_registry::{PRESET_DEEPSEEK_ID, PluginProviderDeclaration};
+use crate::plugin_registry::{
+    PRESET_CODING_PLANS_ID, PRESET_DEEPSEEK_ID, PluginProviderDeclaration, SubscriptionPlan,
+};
 
 // Wire values accepted by the adapters, not assertions about a given model.
 pub(super) const RESPONSES_EFFORTS: &[&str] =
@@ -24,6 +26,7 @@ pub(crate) struct PluginCapabilities {
     pub program: Option<crate::plugin_registry::ProviderProgram>,
     pub profile: Profile,
     pub efforts: Vec<&'static str>,
+    plans: Vec<SubscriptionPlan>,
     pub image_input: bool,
     pub web_search: bool,
     pub web_extract: bool,
@@ -36,14 +39,25 @@ impl PluginCapabilities {
             && (self.profile == Profile::DeepSeek || provider.plugin.as_ref() == Some(&self.id))
     }
 
+    pub(super) fn allows_plan_effort(&self, base_url: &str, model: &str, effort: &str) -> bool {
+        self.plans
+            .iter()
+            .find(|plan| plan.base_url == base_url && plan.model == model)
+            .is_none_or(|plan| {
+                plan.thinking_levels.is_empty()
+                    || plan.thinking_levels.iter().any(|id| id == effort)
+            })
+    }
+
     pub(super) fn project(
         &self,
+        base_url: &str,
         model: &super::catalog::ModelDefinition,
         caps: &mut super::catalog::ModelCapabilities,
     ) {
         caps.vision &= self.image_input;
         caps.thinking_levels
-            .retain(|level| self.supports_level(model, level));
+            .retain(|level| self.supports_level(base_url, model, level));
         caps.default_thinking_level = caps
             .default_thinking_level
             .take()
@@ -53,6 +67,7 @@ impl PluginCapabilities {
 
     pub(super) fn supports_level(
         &self,
+        base_url: &str,
         model: &super::catalog::ModelDefinition,
         level: &str,
     ) -> bool {
@@ -66,7 +81,10 @@ impl PluginCapabilities {
                 Some(_) => None,
                 None => Some(level),
             };
-            return effort.is_some_and(|value| self.efforts.contains(&value));
+            return effort.is_some_and(|value| {
+                self.efforts.contains(&value)
+                    && self.allows_plan_effort(base_url, &model.wire_model, value)
+            });
         }
         model
             .deepseek_level(level)
@@ -100,6 +118,11 @@ pub(crate) fn effective_plugin(plugin: &PluginProviderDeclaration) -> Option<Plu
         program: plugin.program.clone(),
         profile,
         efforts,
+        plans: if plugin.id == PRESET_CODING_PLANS_ID {
+            plugin.plans.clone()
+        } else {
+            Vec::new()
+        },
         image_input: supports_images(profile) && plugin.supports_image_input.unwrap_or(false),
         web_search: plugin.supports_web_search,
         web_extract: plugin.supports_web_search && plugin.supports_web_extract,
@@ -140,7 +163,7 @@ pub(crate) fn describe_with_plugins(plugins: &[PluginProviderDeclaration]) -> Va
         .filter_map(|plugin| {
             let caps = effective_plugin(plugin)?;
             let mut row = describe_profile(caps.profile);
-            if caps.id == crate::plugin_registry::PRESET_CODING_PLANS_ID {
+            if caps.id == PRESET_CODING_PLANS_ID {
                 row["plans"] = json!(plugin.plans);
             }
             row["id"] = caps.id.into();

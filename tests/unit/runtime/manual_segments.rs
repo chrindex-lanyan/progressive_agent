@@ -11,10 +11,157 @@ async fn append_text(f: &Fixture, content: &str) {
         .unwrap();
 }
 
+async fn append_parallel_reads(f: &Fixture, content: &str) -> Vec<CallSlot> {
+    let session = f.session;
+    let message = calls(&[
+        ("first-read", "file.read", json!({"path":"a"})),
+        ("second-read", "file.read", json!({"path":"b"})),
+    ])
+    .1;
+    let slots = call_slots(&message).unwrap();
+    f.runtime
+        .append(
+            session,
+            "model.response",
+            json!({"purpose":"main","message":message,"call_slots":slots}),
+        )
+        .await
+        .unwrap();
+    for slot in &slots {
+        f.runtime
+            .append_id(
+                session,
+                slot.primary_result_event_id,
+                "tool.result",
+                json!({
+                    "call_id":slot.call_id,"primary_result_event_id":slot.primary_result_event_id,
+                    "provider_tool_id":slot.provider_tool_id,"status":"completed","effect":"read",
+                    "tool_layer_failure":false,"format_error":false,
+                    "message":{"role":"tool","tool_call_id":slot.provider_tool_id,"content":content}
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    slots
+}
+
+async fn append_acknowledged_gap(f: &mut Fixture) {
+    let session = f.session;
+    let slot = f
+        .runtime
+        .db(move |store| {
+            let (mut slots, _) = crate::runtime::management_tests::seed_unknowns(store, session, 1);
+            Ok(slots.remove(0))
+        })
+        .await
+        .unwrap();
+    reopen_fixture(f).await;
+    f.runtime.activate();
+    f.runtime
+        .acknowledge_unknown_effect(
+            f.session,
+            Uuid::new_v4(),
+            slot.call_id,
+            slot.primary_result_event_id,
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn manual_skips_a_protected_group_and_replays_both_intervals() {
     for pressure in [false, true] {
         check_segments(pressure).await;
+    }
+}
+
+#[tokio::test]
+async fn automatic_checkpoint_keeps_only_the_existing_tail_previews_after_restart() {
+    // Exercise a large raw tail, a small raw tail, and a restored tail
+    // whose estimate still exceeds the soft limit despite the 22K meter.
+    for (size, extra) in [(50_000, 0), (10_000, 0), (50_000, 7000)] {
+        let metered = || {
+            let mut response = text("done");
+            if extra > 0 {
+                response.1["__mock_usage"] =
+                    json!({"prompt_tokens":22_000,"completion_tokens":1,"total_tokens":22_001});
+            }
+            response
+        };
+        let mut f = fixture(
+            vec![l2_reply("FIRST RANGE"), metered(), metered(), text("last")],
+            RuntimeSettings {
+                context_budget_tokens: Some(128_000),
+                compaction: crate::compaction::CompactionSettings {
+                    l1_min_result_bytes: 2048,
+                    l1_preview_bytes: 2048,
+                    l1_keep_recent_messages: 3,
+                    soft_trigger_pct: Some(25),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+        f.runtime.hydrate(f.session).await.unwrap();
+        f.runtime.bind_session_model(f.session).await.unwrap();
+        f.runtime.activate();
+        append_text(&f, &"old context ".repeat(11_000)).await;
+        append_acknowledged_gap(&mut f).await;
+        if extra > 0 {
+            append_text(&f, &"detail ".repeat(extra)).await;
+        }
+        let content = json!({"status":"completed","effect":"read",
+            "result":{"stdout":"x".repeat(size)},"artifacts":[]})
+        .to_string();
+        append_parallel_reads(&f, &content).await;
+
+        // The last result is recent for the first request, then becomes
+        // eligible. Replaying the exact tail avoids cropping it gratuitously.
+        for step in 0..3 {
+            if step == 1 {
+                reopen_fixture(&mut f).await;
+            }
+            submit(&f).await;
+            if controls(&f).await.user_stopped {
+                f.runtime.resume(f.session, false).await.unwrap();
+            }
+            done(&f).await;
+        }
+        assert_eq!(
+            f.runtime.replay(f.session).await.unwrap()["replayable"],
+            true
+        );
+        let history = events(&f).await;
+        let first = history
+            .iter()
+            .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+            .unwrap();
+        assert_eq!(first.payload["context_plan_summary"]["l1"]["transforms"], 1);
+        if extra > 0 {
+            assert!(first.payload["context_estimate_tokens"].as_u64().unwrap() > 32_384);
+        }
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4, "size={size}");
+        let mut previews = Vec::new();
+        for (index, main) in requests[1..].iter().enumerate() {
+            let messages = main["messages"].as_array().unwrap();
+            assert!(messages[1].to_string().contains("FIRST RANGE"));
+            let result = |id: &str| {
+                messages.iter().find(|m| m["tool_call_id"] == id).unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+            };
+            let preview = result("first-read");
+            assert!(preview.starts_with(crate::compaction::TRUNCATION_PREFIX));
+            previews.push(preview);
+            assert!(
+                result("second-read") == content,
+                "size={size} index={index}"
+            );
+        }
+        assert!(previews.windows(2).all(|pair| pair[0] == pair[1]));
     }
 }
 
@@ -57,41 +204,12 @@ async fn check_oversized_group(prefix: bool) {
     } else {
         append_text(&f, &"inspect ".repeat(10)).await;
     }
-    let message = calls(&[
-        ("first-read", "file.read", json!({"path":"a"})),
-        ("second-read", "file.read", json!({"path":"b"})),
-    ])
-    .1;
-    let slots = call_slots(&message).unwrap();
-    f.runtime
-        .append(
-            session,
-            "model.response",
-            json!({"purpose":"main","message":message,"call_slots":slots}),
-        )
-        .await
-        .unwrap();
     // Both results fit together in the canonical input and in the main
     // request. Embedding them as a JSON string in the summary exceeds 128K.
     let content = json!({"status":"completed","effect":"read",
         "result":{"stdout":"\"".repeat(30_000)},"artifacts":[]})
     .to_string();
-    for slot in &slots {
-        f.runtime
-            .append_id(
-                session,
-                slot.primary_result_event_id,
-                "tool.result",
-                json!({
-                    "call_id":slot.call_id,"primary_result_event_id":slot.primary_result_event_id,
-                    "provider_tool_id":slot.provider_tool_id,"status":"completed","effect":"read",
-                    "tool_layer_failure":false,"format_error":false,
-                    "message":{"role":"tool","tool_call_id":slot.provider_tool_id,"content":content}
-                }),
-            )
-            .await
-            .unwrap();
-    }
+    let slots = append_parallel_reads(&f, &content).await;
     append_text(&f, &"later text ".repeat(10_000)).await;
     append_text(&f, "recent one").await;
     append_text(&f, "recent two").await;
@@ -242,26 +360,7 @@ async fn check_segments(pressure: bool) {
     f.runtime.bind_session_model(f.session).await.unwrap();
     f.runtime.activate();
     append_text(&f, &"first old message ".repeat(550)).await;
-    let session = f.session;
-    let slot = f
-        .runtime
-        .db(move |store| {
-            let (mut slots, _) = crate::runtime::management_tests::seed_unknowns(store, session, 1);
-            Ok(slots.remove(0))
-        })
-        .await
-        .unwrap();
-    reopen_fixture(&mut f).await;
-    f.runtime.activate();
-    f.runtime
-        .acknowledge_unknown_effect(
-            f.session,
-            Uuid::new_v4(),
-            slot.call_id,
-            slot.primary_result_event_id,
-        )
-        .await
-        .unwrap();
+    append_acknowledged_gap(&mut f).await;
     append_text(
         &f,
         &"second old message ".repeat(if pressure { 6700 } else { 600 }),
@@ -312,4 +411,190 @@ async fn check_segments(pressure: bool) {
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true
     );
+}
+
+#[tokio::test]
+async fn automatic_checkpoint_anchor_carries_the_meter_until_the_first_child_response() {
+    let f = checkpoint_with_low_meter(false).await;
+    let session = f.session;
+    for expected in [3, 5] {
+        submit(&f).await;
+        done(&f).await;
+        assert_eq!(f.mock.requests.lock().unwrap().len(), expected);
+    }
+    let history = events(&f).await;
+    let requests: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .collect();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].payload["projection_version"], 4);
+    assert_eq!(requests[1].payload["projection_version"], 2);
+    assert_eq!(requests[2].payload["projection_version"], 4);
+    for request in &requests[1..] {
+        assert_eq!(
+            request.payload[crate::projection::CHECKPOINT_FIELD],
+            json!(requests[0].event_id)
+        );
+    }
+    assert_eq!(f.runtime.replay(session).await.unwrap()["replayable"], true);
+}
+
+#[tokio::test]
+async fn automatic_checkpoint_low_meter_does_not_relax_the_local_send_limit() {
+    let f = checkpoint_with_low_meter(true).await;
+    // Add ~93K to a tail measured at 22K but estimated above 36K.
+    append_text(&f, &"x".repeat(335_000)).await;
+    submit(&f).await;
+    done(&f).await;
+    assert!(controls(&f).await.budget_exhausted);
+    let history = events(&f).await;
+    check_blocked_input(&history, "script_heuristic");
+}
+
+async fn checkpoint_with_low_meter(invalid_summary: bool) -> Fixture {
+    // 32K soft threshold. The first checkpoint's unmodified tail estimates
+    // above 32K, but the provider measured only 22K. Its first child then
+    // reports real pressure, so the next step should summarize the tail.
+    let metered = |tokens: u64| {
+        let mut reply = text("done");
+        reply.1["__mock_usage"] =
+            json!({"prompt_tokens":tokens,"completion_tokens":1,"total_tokens":tokens + 1});
+        reply
+    };
+    let mut replies = vec![l2_reply("first interval"), metered(22_000)];
+    if invalid_summary {
+        replies.extend([text("invalid summary"), text("invalid retry")]);
+    } else {
+        replies.extend([
+            metered(36_000),
+            l2_reply("second interval"),
+            text("finished"),
+        ]);
+    }
+    let mut f = fixture(
+        replies,
+        RuntimeSettings {
+            context_budget_tokens: Some(128_000),
+            compaction: crate::compaction::CompactionSettings {
+                l1_enabled: false,
+                l1_keep_recent_messages: 2,
+                soft_trigger_pct: Some(25),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    let session = f.session;
+    f.runtime.hydrate(session).await.unwrap();
+    f.runtime.bind_session_model(session).await.unwrap();
+    f.runtime.activate();
+    append_text(&f, &"first ".repeat(1800)).await;
+    append_acknowledged_gap(&mut f).await;
+    append_text(&f, &"later text ".repeat(12_000)).await;
+    append_text(&f, "recent").await;
+    append_text(&f, "newest").await;
+    submit(&f).await;
+    if controls(&f).await.user_stopped {
+        f.runtime.resume(session, false).await.unwrap();
+    }
+    done(&f).await;
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
+    f
+}
+
+#[tokio::test]
+async fn automatic_checkpoint_with_previews_responds_to_high_protocol_pressure() {
+    for (tokens, delayed) in [(36_000, false), (36_000, true), (130_000, false)] {
+        check_high_meter(tokens, delayed).await;
+    }
+}
+
+async fn check_high_meter(tokens: u64, delayed: bool) {
+    let blocked = tokens > 128_000;
+    let mut replies = vec![l2_reply("first interval")];
+    if delayed {
+        replies.push(text("first"));
+    }
+    let mut high = text("measured");
+    high.1["__mock_usage"] =
+        json!({"prompt_tokens":tokens,"completion_tokens":1,"total_tokens":tokens + 1});
+    replies.push(high);
+    if blocked {
+        replies.push(text("invalid summary"));
+        replies.push(text("invalid retry"));
+    } else {
+        replies.extend([l2_reply("second interval"), text("done")]);
+    }
+    let mut f = fixture(
+        replies,
+        RuntimeSettings {
+            context_budget_tokens: Some(128_000),
+            compaction: crate::compaction::CompactionSettings {
+                l1_keep_recent_messages: 2,
+                l1_min_result_bytes: 2048,
+                l1_preview_bytes: 2048,
+                l1_max_transforms: 1,
+                soft_trigger_pct: Some(25),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime.activate();
+    append_text(&f, &"old context ".repeat(11_000)).await;
+    append_acknowledged_gap(&mut f).await;
+    append_text(&f, &"detail ".repeat(8_000)).await;
+    let content = json!({"status":"completed","effect":"read",
+        "result":{"stdout":"x".repeat(10_000)},"artifacts":[]})
+    .to_string();
+    append_parallel_reads(&f, &content).await;
+    for _ in 0..(2 + usize::from(delayed)) {
+        submit(&f).await;
+        if controls(&f).await.user_stopped {
+            f.runtime.resume(f.session, false).await.unwrap();
+        }
+        done(&f).await;
+    }
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    assert_eq!(controls(&f).await.budget_exhausted, blocked);
+    let history = events(&f).await;
+    let mains = history
+        .iter()
+        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .count();
+    assert_eq!(mains, 1 + usize::from(delayed) + usize::from(!blocked));
+    if blocked {
+        check_blocked_input(&history, "protocol_calibrated");
+    } else {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4 + usize::from(delayed));
+        assert!(
+            requests
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("second interval")
+        );
+    }
+}
+
+fn check_blocked_input(history: &[JournalEvent], source: &str) {
+    let audit = history
+        .iter()
+        .find(|e| e.kind == "audit.note" && e.payload["action"] == "context_blocked")
+        .expect("blocked main request");
+    let detail = &audit.payload["detail"];
+    assert!(
+        detail["pressure_input_tokens"].as_u64().unwrap()
+            > detail["input_limit_tokens"].as_u64().unwrap()
+    );
+    assert_eq!(detail["pressure_input_source"], source);
 }

@@ -216,7 +216,7 @@ enum L1PinScope {
     ActivePrefix { allow_l2_pins: bool },
     Pv4All,
     Manual,
-    ManualTail,
+    CheckpointTail,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -913,6 +913,51 @@ impl RuntimeService {
             .map(|snap| snap.payload["projection_version"].as_u64().unwrap_or(2))
     }
 
+    fn protocol_anchor(
+        snapshot: &JournalEvent,
+        step: &Step,
+        prompt_tokens: u64,
+    ) -> Option<crate::compaction::ProtocolTokenAnchor> {
+        let payload = &snapshot.payload;
+        if payload["context_estimator"].as_str() != Some(crate::compaction::ESTIMATOR) {
+            return None;
+        }
+        let reserve = payload["provider_config"]["max_output_tokens"]
+            .as_u64()
+            .unwrap_or(u64::from(step.model.config.max_output_tokens));
+        let body_estimate_tokens = payload["context_estimate_tokens"]
+            .as_u64()?
+            .saturating_sub(reserve)
+            .saturating_sub(256);
+        (prompt_tokens > 0 && body_estimate_tokens > 0).then_some(
+            crate::compaction::ProtocolTokenAnchor {
+                prompt_tokens,
+                body_estimate_tokens,
+            },
+        )
+    }
+
+    // live_checkpoint has already matched the frozen model and configuration.
+    // Only the response to that exact main request measured its projected tail.
+    fn checkpoint_meter(
+        history: &[JournalEvent],
+        step: &Step,
+        index: usize,
+    ) -> Option<crate::compaction::ProtocolTokenAnchor> {
+        let snapshot = &history[index];
+        let id = json!(snapshot.event_id);
+        let response = history[index + 1..].iter().rev().find(|event| {
+            event.kind == "model.response"
+                && event.payload["purpose"] == "main"
+                && event.payload["snapshot_event_id"] == id
+        })?;
+        Self::protocol_anchor(
+            snapshot,
+            step,
+            response.payload["usage"]["prompt_tokens"].as_u64()?,
+        )
+    }
+
     /// Pure synchronous lookup of the newest matching main-model protocol anchor.
     ///
     /// Anchors are scoped by model, protocol, checkpoint and projection version so a
@@ -930,6 +975,10 @@ impl RuntimeService {
         let matches_model = Self::matches_calibration_model(step);
         let mut fallback: Option<crate::compaction::ProtocolTokenAnchor> = None;
         for event in history.iter().rev() {
+            // Older snapshots cannot reference a checkpoint created later.
+            if Some(event.event_id) == checkpoint_id {
+                break;
+            }
             if event.kind != "model.response" || event.payload["purpose"] != "main" {
                 continue;
             }
@@ -957,24 +1006,11 @@ impl RuntimeService {
             };
             if !matches_model(&snapshot.payload)
                 || Self::snapshot_checkpoint_id(snapshot) != checkpoint_id
-                || snapshot.payload["context_estimator"].as_str()
-                    != Some(crate::compaction::ESTIMATOR)
             {
                 continue;
             }
-            let Some(total_est) = snapshot.payload["context_estimate_tokens"].as_u64() else {
+            let Some(candidate) = Self::protocol_anchor(snapshot, step, prompt_tokens) else {
                 continue;
-            };
-            let reserve = snapshot.payload["provider_config"]["max_output_tokens"]
-                .as_u64()
-                .unwrap_or(u64::from(step.model.config.max_output_tokens));
-            let body_est = total_est.saturating_sub(reserve).saturating_sub(256);
-            if body_est == 0 {
-                continue;
-            }
-            let candidate = crate::compaction::ProtocolTokenAnchor {
-                prompt_tokens,
-                body_estimate_tokens: body_est,
             };
             let snap_pv = snapshot.payload["projection_version"].as_u64().unwrap_or(2);
             if target_projection_version.is_none_or(|want| snap_pv == want) {
@@ -1348,13 +1384,45 @@ impl RuntimeService {
                 flags.checkpoint_history,
             )
             .await?;
-        let raw_anchor = Self::scan_protocol_anchor(&history, step, Some(2), checkpoint_id);
+        // A new automatic checkpoint already includes its L2 interval. Only the
+        // uncovered L1 previews are missing from this step's initial view.
+        let checkpoint =
+            checkpoint_id.and_then(|id| history.iter().rposition(|e| e.event_id == id));
+        let manual_checkpoint =
+            checkpoint.is_some_and(|i| history[i].payload["manual_compact"] == true);
+        let fresh_auto = checkpoint.filter(|&i| {
+            !manual_checkpoint
+                && !history[i + 1..]
+                    .iter()
+                    .any(crate::projection::is_main_projection)
+        });
+        let tail = if fresh_auto.is_some() {
+            self.latest_pinned_l1(&history, step, checkpoint_id, L1PinScope::CheckpointTail)
+                .await?
+                .map(|(pins, _)| pins)
+        } else {
+            None
+        };
+        let checkpoint_anchor = fresh_auto.and_then(|i| Self::checkpoint_meter(&history, step, i));
         let body_input_tokens = Self::body_input_tokens(&step.model.config, estimate);
-        let gate = Self::gate_failure(step, body_bytes, body_input_tokens, raw_anchor);
-        let non_blocking = gate.is_none() || overflow_recovery || standalone;
+        let raw_anchor = if tail.as_ref().is_some_and(|pins| pins.is_empty()) {
+            checkpoint_anchor
+        } else {
+            Self::scan_protocol_anchor(&history, step, Some(2), checkpoint_id)
+        };
         let budget = Self::context_budget(step);
         let (under_pressure, threshold, calibrated_input, calibrated_source) =
             Self::compaction_pressure(step, body_input_tokens, raw_anchor);
+        // A new checkpoint's lower meter can defer soft work, but must not
+        // loosen either the hard trigger or the original send limit.
+        let (gate_input, gate_source) =
+            if fresh_auto.is_some() && body_input_tokens > calibrated_input {
+                (body_input_tokens, "script_heuristic")
+            } else {
+                (calibrated_input, calibrated_source)
+            };
+        let gate = Self::gate_failure(step, body_bytes, gate_input, None);
+        let mut non_blocking = gate.is_none() || overflow_recovery || standalone;
         if protected_image {
             if under_pressure && gate.is_none() {
                 self.automatic_compact_skipped(
@@ -1367,38 +1435,34 @@ impl RuntimeService {
             return Ok(None);
         }
         // Maintain the existing pressure policy independently of admission.
-        let raw_below_trigger = gate.is_none() && calibrated_input <= budget.hard_trigger_limit();
+        let raw_below_trigger = gate.is_none() && gate_input <= budget.hard_trigger_limit();
         let effective_soft_limit = budget.soft_pressure_token_limit();
         let prev_main_pv = Self::last_main_snapshot_pv(&history, step, checkpoint_id);
         let stay_compacted = matches!(prev_main_pv, Some(3 | 4))
             && effective_soft_limit > 0
             && calibrated_input >= effective_soft_limit.saturating_mul(95) / 100;
         let stay_l2 = prev_main_pv == Some(4) && stay_compacted;
-        // Below the automatic threshold only keep the manual checkpoint's
-        // existing replacements. Never promote newer results into L1 here.
-        let reuse_only = raw_below_trigger
+        // Below threshold, preserve existing previews without adding any.
+        let mut reuse_only = raw_below_trigger
             && !manual
             && !under_pressure
             && !stay_compacted
             && !overflow_recovery;
-        if reuse_only {
-            let manual_l1 = checkpoint_id
-                .and_then(|id| history.iter().rev().find(|e| e.event_id == id))
-                .filter(|e| e.payload["manual_compact"] == true)
-                .and_then(|e| e.payload["context_plan_summary"]["l1"]["transforms"].as_u64());
-            if !settings.l1_enabled || manual_l1.unwrap_or(0) == 0 {
-                return Ok(None);
-            }
+        let inherit_tail = tail.as_ref().is_some_and(|pins| !pins.is_empty());
+        let manual_tail = reuse_only && manual_checkpoint;
+        let reuse_pv3 = prev_main_pv == Some(3) && (!reuse_only || checkpoint.is_some());
+        if reuse_only && (!settings.l1_enabled || !(inherit_tail || manual_tail || reuse_pv3)) {
+            return Ok(None);
         }
-        let failure = gate.unwrap_or(GateFailure::Budget);
-        let base_detail = json!({
+        let mut failure = gate.unwrap_or(GateFailure::Budget);
+        let mut base_detail = json!({
             "run_id": run,
             "step_id": step.id,
             "mode": if manual { "manual" } else { "automatic" },
             "before_body_bytes": body_bytes as u64,
             "before_estimate_tokens": estimate as u64,
-            "pressure_input_tokens": calibrated_input,
-            "pressure_input_source": calibrated_source,
+            "pressure_input_tokens": gate_input,
+            "pressure_input_source": gate_source,
             "pressure_threshold_tokens": threshold,
             "input_estimate_tokens": body_input_tokens.saturating_add(256),
             "input_budget_tokens": budget.input_budget_tokens(),
@@ -1487,33 +1551,40 @@ impl RuntimeService {
         let l1_anchor = Self::scan_protocol_anchor(&history, step, Some(3), checkpoint_id);
         let (base_sources, base_verified) = self.build_l1_inputs(session, &ids, &history).await?;
         let mut cached_l1_inputs = Some((base_sources, base_verified));
-        // Sticky L1 fast path: when the previous main step was L1-only (`pv=3`),
-        // reuse its exact pinned transform set without mutating newer tail tool
-        // outputs as long as the reused request stays admissible and below soft
-        // pressure. This keeps the prompt prefix byte-identical for KV caching
-        // instead of busting cache on every step as new tool results age out.
-        if (reuse_only || prev_main_pv == Some(3))
-            && !manual
-            && !overflow_recovery
-            && let Some((ref sources, ref verified)) = cached_l1_inputs
-            && let Some(sticky_draft) = self
-                .l1_plan_sticky(
-                    step,
-                    &ids,
-                    &history,
-                    &view,
-                    sources,
-                    verified,
-                    settings,
-                    keep_recent_messages,
-                    if reuse_only {
-                        L1PinScope::ManualTail
-                    } else {
-                        L1PinScope::Pv3Only
-                    },
-                )
+        // Only compare the checkpoint meter with its exact restored view.
+        // Ordinary planning and changed preview sets keep their own anchors.
+        let sticky_pins = if manual || overflow_recovery {
+            None
+        } else if inherit_tail {
+            tail
+        } else if manual_tail || reuse_pv3 {
+            let scope = if manual_tail {
+                L1PinScope::CheckpointTail
+            } else {
+                L1PinScope::Pv3Only
+            };
+            self.latest_pinned_l1(&history, step, checkpoint_id, scope)
                 .await?
+                .map(|(pins, _)| pins)
+        } else {
+            None
+        };
+        if let Some(pins) = sticky_pins.as_ref()
+            && let Some((ref sources, ref verified)) = cached_l1_inputs
+            && let Some(sticky_draft) = Self::l1_plan_sticky(
+                &view,
+                sources,
+                verified,
+                settings,
+                keep_recent_messages,
+                pins,
+            )
         {
+            let sticky_anchor = if inherit_tail {
+                checkpoint_anchor
+            } else {
+                l1_anchor
+            };
             let mut sticky_view = view.clone();
             if sticky_draft.apply(&mut sticky_view, &ids).is_ok()
                 && let Ok((after_bytes, after_estimate)) = self
@@ -1528,13 +1599,21 @@ impl RuntimeService {
             {
                 let after_input_tokens =
                     Self::body_input_tokens(&step.model.config, after_estimate);
-                let sticky_ok = after_bytes < body_bytes
+                // A high measured input can require work even when the raw
+                // estimate alone was below the threshold. A failed gate on
+                // this smaller view also rules out falling back to raw.
+                let (pressure, _, input, source) =
+                    Self::compaction_pressure(step, after_input_tokens, sticky_anchor);
+                if let Some(block) = Self::gate_failure(step, after_bytes, input, None) {
+                    base_detail["pressure_input_tokens"] = json!(input);
+                    base_detail["pressure_input_source"] = json!(source);
+                    failure = block;
+                    non_blocking = false;
+                    reuse_only = false;
+                } else if pressure || after_input_tokens > budget.hard_trigger_limit() {
+                    reuse_only = false;
+                } else if after_bytes < body_bytes
                     && after_estimate < estimate
-                    && Self::gate_failure(step, after_bytes, after_input_tokens, l1_anchor)
-                        .is_none()
-                    && after_input_tokens <= budget.hard_trigger_limit()
-                    && !Self::compaction_pressure(step, after_input_tokens, l1_anchor).0;
-                if sticky_ok
                     && let Ok(mut pending) = Self::finalize_l1_only_plan(
                         sticky_draft,
                         budget,
@@ -1545,7 +1624,7 @@ impl RuntimeService {
                         prefix.clone(),
                     )
                 {
-                    pending.manual_l1_reuse = reuse_only;
+                    pending.manual_l1_reuse = manual_tail;
                     return Ok(Some(pending));
                 }
             }
@@ -1701,8 +1780,23 @@ impl RuntimeService {
                 if let Some((after_bytes, after_estimate)) = measured {
                     let after_input_tokens =
                         Self::body_input_tokens(&step.model.config, after_estimate);
+                    // A normal pass may reproduce the exact same previews.
+                    // Keep their meter only if every target and replacement matches.
+                    let same_tail = inherit_tail
+                        && sticky_pins.as_ref().is_some_and(|pins| {
+                            pins.len() == l1.transforms.len()
+                                && l1.transforms.iter().all(|t| {
+                                    pins.get(&t.target_event_id)
+                                        == Some(&t.replacement_asset.sha256)
+                                })
+                        });
+                    let anchor = if same_tail {
+                        checkpoint_anchor
+                    } else {
+                        l1_anchor
+                    };
                     let (l1_under_pressure, _, calibrated_l1, _) =
-                        Self::compaction_pressure(step, after_input_tokens, l1_anchor);
+                        Self::compaction_pressure(step, after_input_tokens, anchor);
                     let l1_input = after_input_tokens.max(calibrated_l1);
                     let l1_needs_l2 = Self::gate_failure(step, after_bytes, l1_input, None)
                         .is_some()
@@ -3028,7 +3122,7 @@ impl RuntimeService {
     /// * `L1PinScope::Pv4All` matches `pv=4` only and pins ALL L1 transforms
     ///   (both L2-covered and uncovered tail) for cache-stable sticky reuse.
     /// * `Manual` keeps existing L1 pins from either version before adding
-    ///   new candidates. `ManualTail` restores only the manual checkpoint's
+    ///   new candidates. `CheckpointTail` restores only the checkpoint's
     ///   replacements outside its summarized range.
     async fn latest_pinned_l1(
         &self,
@@ -3041,14 +3135,19 @@ impl RuntimeService {
         let summary_config = json!(crate::compaction::l2_summary_provider_config(
             &step.model.config
         ));
+        let mut newer_main = false;
         let Some(latest_compacted) = history.iter().rev().find(|event| {
             // The checkpoint itself names its parent. It cannot match the
             // child snapshot lookup below, even when its tail is still live.
             if Some(event.event_id) == checkpoint_id {
-                return event.payload["manual_compact"] == true
+                // A manual checkpoint persists. An automatic checkpoint hands
+                // its tail to the next main request only, then that request
+                // owns the previews (or explicitly returned to raw history).
+                return (!newer_main || event.payload["manual_compact"] == true)
                     && !matches!(scope, L1PinScope::Pv3Only | L1PinScope::Pv4All);
             }
-            scope != L1PinScope::ManualTail
+            newer_main |= crate::projection::is_main_projection(event);
+            scope != L1PinScope::CheckpointTail
                 && event.kind == "request.snapshot"
                 && event.payload["purpose"] == "main"
                 && event.payload["selection"] == selection
@@ -3081,7 +3180,7 @@ impl RuntimeService {
                     )
                     .ok()
                     .filter(|cfg| {
-                        // live_checkpoint already checked the manual checkpoint
+                        // live_checkpoint already checked the checkpoint
                         // owning this tail. Other plans require a full match.
                         checkpoint_tail
                             || json!(crate::compaction::l2_summary_provider_config(cfg))
@@ -3331,41 +3430,22 @@ impl RuntimeService {
         Ok((sources, verified))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn l1_plan_sticky(
-        &self,
-        step: &Step,
-        ids: &[Uuid],
-        history: &[JournalEvent],
+    fn l1_plan_sticky(
         view: &[Value],
         sources: &[crate::compaction::MessageSource],
         verified: &std::collections::BTreeSet<Uuid>,
         settings: &crate::compaction::CompactionSettings,
         keep_recent_messages: usize,
-        scope: L1PinScope,
-    ) -> Result<Option<crate::compaction::L1Draft>, RpcError> {
-        let checkpoint_id = Self::checkpoint_id_for_view(ids, history);
-        let Some((pinned, None)) = self
-            .latest_pinned_l1(history, step, checkpoint_id, scope)
-            .await?
-        else {
-            return Ok(None);
-        };
-        if pinned.is_empty() {
-            return Ok(None);
-        }
+        pinned: &std::collections::BTreeMap<Uuid, String>,
+    ) -> Option<crate::compaction::L1Draft> {
         let contract = crate::compaction::chat_completions_v1();
         let mut limits = settings.l1_limits();
         limits.keep_recent_messages = keep_recent_messages;
-        let Ok(Some(draft)) = crate::compaction::plan_l1_pinned_only(
-            view, sources, &limits, verified, &contract, &pinned,
-        ) else {
-            return Ok(None);
-        };
-        if draft.transforms.len() != pinned.len() {
-            return Ok(None);
-        }
-        Ok(Some(draft))
+        let draft = crate::compaction::plan_l1_pinned_only(
+            view, sources, &limits, verified, &contract, pinned,
+        )
+        .ok()??;
+        (draft.transforms.len() == pinned.len()).then_some(draft)
     }
 
     #[allow(clippy::too_many_arguments)]

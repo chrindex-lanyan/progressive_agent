@@ -430,23 +430,21 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
         started.elapsed()
     );
 
-    // 3. Background job start -> read -> cancel.
+    // 3. Cancel and timeout must remain distinct over the same SSH session.
+    let job = JobStartParams {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), "echo job_boot; sleep 20".into()],
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout_ms: None,
+        read_only: true,
+        allow_network: false,
+    };
     let job_start = rpc(
         &rt,
         6,
         METHOD_JOB_START,
-        env_params(
-            "proc-box",
-            &workspace,
-            JobStartParams {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into(), "echo job_boot; sleep 20".into()],
-                cwd: None,
-                env: BTreeMap::new(),
-                read_only: true,
-                allow_network: false,
-            },
-        ),
+        env_params("proc-box", &workspace, &job),
     )
     .await;
     let job_id = job_start["result"]["job_id"].as_str().unwrap().to_string();
@@ -484,6 +482,41 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
     )
     .await;
     assert_eq!(job_cancel["result"]["cancelled"], true);
+
+    let timeout_job = rpc(
+        &rt,
+        10,
+        METHOD_JOB_START,
+        env_params(
+            "proc-box",
+            &workspace,
+            JobStartParams {
+                timeout_ms: Some(750),
+                ..job
+            },
+        ),
+    )
+    .await;
+    assert_eq!(timeout_job["result"]["state"], "running", "{timeout_job}");
+    let read = env_params(
+        "proc-box",
+        &workspace,
+        json!({"job_id":timeout_job["result"]["job_id"]}),
+    );
+    let finished = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let reply = rpc(&rt, 11, METHOD_JOB_READ, read.clone()).await;
+            if reply["result"]["state"] != "running" {
+                break reply;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("job must time out before sleep exits");
+    assert_eq!(finished["result"]["state"], "failed", "{finished}");
+    assert_eq!(finished["result"]["reason"], "timeout");
+    assert_eq!(finished["result"]["output"], "job_boot\n");
 
     // 4. Mid-exec helper kill surfaces structured effect: "unknown" (never auto-retried).
     let rt_kill = Arc::clone(&rt);
@@ -674,6 +707,7 @@ async fn missing_bwrap_keeps_fs_working_and_fails_closed_for_proc_and_jobs() {
                 args: vec!["-c".into(), "echo should_not_run".into()],
                 cwd: None,
                 env: BTreeMap::new(),
+                timeout_ms: Some(750),
                 read_only: false,
                 allow_network: false,
             },

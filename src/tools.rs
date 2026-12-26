@@ -31,7 +31,7 @@ pub struct ExecutorSpec {
 }
 
 pub(crate) const MAX_TIMEOUT_MS: u64 = 300_000;
-pub(crate) const MAX_JOB_TIMEOUT_MS: u64 = 1_800_000;
+pub(crate) use pa_plugin_protocol::workspace::MAX_JOB_TIMEOUT_MS;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -52,7 +52,7 @@ impl Default for ToolSettings {
         Self {
             executors: BTreeMap::new(),
             document_python: None,
-            timeout_ms: 30_000,
+            timeout_ms: pa_plugin_protocol::workspace::DEFAULT_JOB_TIMEOUT_MS,
             preview_bytes: 65_536,
             max_output_bytes: 1_048_576,
             max_file_bytes: 8_388_608,

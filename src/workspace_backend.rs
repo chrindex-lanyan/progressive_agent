@@ -682,6 +682,7 @@ impl WorkspaceBackend for LocalBackend {
 pub struct PluginWorkspaceBackend {
     location: WorkspaceLocation,
     plugin_id: String,
+    job_default_timeout_ms: u64,
     handshake: RwLock<HandshakeResult>,
     connection_state: RwLock<RemoteConnectionState>,
     remote_diagnostic: RwLock<Option<(RemoteWorkspaceState, Option<String>)>>,
@@ -699,6 +700,7 @@ impl PluginWorkspaceBackend {
         plugin_id: String,
         handshake: HandshakeResult,
         supervisor: Arc<PluginSupervisor>,
+        settings: &ToolSettings,
     ) -> Self {
         let initial_state = if handshake.has_capability("fs") {
             RemoteConnectionState::Connected
@@ -708,6 +710,7 @@ impl PluginWorkspaceBackend {
         Self {
             location,
             plugin_id,
+            job_default_timeout_ms: settings.timeout_ms,
             handshake: RwLock::new(handshake),
             connection_state: RwLock::new(initial_state),
             remote_diagnostic: RwLock::new(None),
@@ -1417,7 +1420,7 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
 
     fn definitions(&self) -> Vec<Value> {
         let hs = self.handshake_snapshot();
-        remote_tools::remote_tool_definitions(&hs)
+        remote_tools::remote_tool_definitions(&hs, self.job_default_timeout_ms)
     }
 
     fn executor_info(&self) -> Vec<Value> {
@@ -1614,19 +1617,27 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
     ) -> Option<Result<RemoteToolPlan, ToolError>> {
         let hs = self.handshake_snapshot();
         Some(
-            remote_tools::prepare_remote_tool(&hs, &self.location, call_id, name, arguments, mode)
-                .map_err(|error| {
-                    // A disconnected helper clears its capabilities. Preserve actual
-                    // capability errors and tools that need no helper (e.g. system time).
-                    if matches!(
-                        error.code,
-                        "remote_helper_unavailable" | "remote_exec_unavailable"
-                    ) && let Some(code) = self.remote_unavailability()
-                    {
-                        return ToolError::new(code, false);
-                    }
-                    error
-                }),
+            remote_tools::prepare_remote_tool(
+                &hs,
+                &self.location,
+                call_id,
+                name,
+                arguments,
+                mode,
+                self.job_default_timeout_ms,
+            )
+            .map_err(|error| {
+                // A disconnected helper clears its capabilities. Preserve actual
+                // capability errors and tools that need no helper (e.g. system time).
+                if matches!(
+                    error.code,
+                    "remote_helper_unavailable" | "remote_exec_unavailable"
+                ) && let Some(code) = self.remote_unavailability()
+                {
+                    return ToolError::new(code, false);
+                }
+                error
+            }),
         )
     }
 
@@ -1756,6 +1767,7 @@ impl BackendResolver {
                     plugin_id,
                     handshake,
                     Arc::clone(supervisor),
+                    &settings,
                 )))
             }
         }
@@ -2306,6 +2318,7 @@ for raw in sys.stdin:
                 capabilities: Vec::new(),
             },
             supervisor,
+            &ToolSettings::default(),
         );
         assert_eq!(backend.remote_diagnostic(), None);
         let prepare = |name| {

@@ -1508,7 +1508,9 @@ impl Engine {
                 let outcome = self
                     .model
                     .client
-                    .complete_with_admission(
+                    .complete_for(
+                        chat::CompletionMode::Conversation,
+                        Some(self.member_id),
                         request.clone(),
                         self.token.clone(),
                         None,

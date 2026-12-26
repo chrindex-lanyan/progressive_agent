@@ -38,6 +38,10 @@ const OPENAI_OAUTH_PLUGIN_REL: &str = "plugins/openai-oauth/pa-provider-openai-o
 #[cfg(windows)]
 const OPENAI_OAUTH_PLUGIN_REL: &str = "plugins/openai-oauth/pa-provider-openai-oauth.exe";
 #[cfg(not(windows))]
+const CODING_PLANS_PLUGIN_REL: &str = "plugins/coding-plans/pa-provider-coding-plans";
+#[cfg(windows)]
+const CODING_PLANS_PLUGIN_REL: &str = "plugins/coding-plans/pa-provider-coding-plans.exe";
+#[cfg(not(windows))]
 const BROWSER_PLUGIN_REL: &str = "plugins/browser/pa-browser";
 #[cfg(windows)]
 const BROWSER_PLUGIN_REL: &str = "plugins/browser/pa-browser.exe";
@@ -45,6 +49,7 @@ const PLUGIN_BINARIES: &[&str] = &[
     SSH_PLUGIN_REL,
     DEEPSEEK_PLUGIN_REL,
     OPENAI_OAUTH_PLUGIN_REL,
+    CODING_PLANS_PLUGIN_REL,
     BROWSER_PLUGIN_REL,
 ];
 const MANIFEST_SCHEMA: u32 = 1;
@@ -644,7 +649,11 @@ mod tests {
         let helper_x64 = source.path().join("plugins/ssh/helpers/x86_64/pa-helper");
         let deepseek_bin = source.path().join(DEEPSEEK_PLUGIN_REL);
         let deepseek_manifest = source.path().join("plugins/deepseek/plugin.json");
-        for rel in [BROWSER_PLUGIN_REL, OPENAI_OAUTH_PLUGIN_REL] {
+        for rel in [
+            BROWSER_PLUGIN_REL,
+            OPENAI_OAUTH_PLUGIN_REL,
+            CODING_PLANS_PLUGIN_REL,
+        ] {
             let plugin = source.path().join(rel);
             fs::create_dir_all(plugin.parent().unwrap()).unwrap();
             fs::write(&plugin, b"plugin-bin").unwrap();
@@ -726,6 +735,7 @@ mod tests {
         );
         assert!(is_executable(&prepared.root.join(BROWSER_PLUGIN_REL)));
         assert!(is_executable(&prepared.root.join(OPENAI_OAUTH_PLUGIN_REL)));
+        assert!(is_executable(&prepared.root.join(CODING_PLANS_PLUGIN_REL)));
         assert_eq!(
             fs::metadata(prepared.root.join("plugins/deepseek/plugin.json"))
                 .unwrap()

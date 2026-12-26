@@ -1,0 +1,51 @@
+{
+  "id": "coding-plans",
+  "name": "coding-plans",
+  "title": "编程订阅",
+  "version": "0.2.4",
+  "kind": "provider",
+  "lifecycle": "oneshot",
+  "description": "使用 MiniMax M Plan、千问 Token Plan、Kimi Code 或 OpenCode Go 的个人订阅密钥。",
+  "platform": ["linux", "windows"],
+  "command": "pa-provider-coding-plans",
+  "args": [],
+  "env_allowlist": [],
+  "capabilities": ["provider.infer", "provider.session_id"],
+  "provides": {
+    "display_aware": false,
+    "media_types": [],
+    "tools": [],
+    "providers": [{
+      "id": "coding-plans",
+      "protocol": "open_ai",
+      "thinking_levels": ["none", "low", "medium", "high", "xhigh", "max"],
+      "supports_image_input": true,
+      "plans": [
+        {
+          "id": "minimax-m-plan", "name": "MiniMax M Plan",
+          "base_url": "https://api.minimax.cn/anthropic/v1",
+          "model": "MiniMax-M4", "context_window": 1000000, "vision": true,
+          "thinking_levels": ["low", "medium", "high", "xhigh", "max"]
+        },
+        {
+          "id": "qianwen-token-plan", "name": "千问 Token Plan",
+          "base_url": "https://token-plan.maas.qianwenaiapi.com/apps/anthropic/v1",
+          "model": "qwen4-max", "context_window": 1000000, "vision": true,
+          "thinking_levels": ["none", "low", "high", "xhigh"]
+        },
+        {
+          "id": "kimi-code", "name": "Kimi Code",
+          "base_url": "https://api.kimi.com/coding/v1",
+          "model": "k3.2-flash", "context_window": 1000000, "vision": true,
+          "thinking_levels": ["low", "high", "max"]
+        },
+        {
+          "id": "opencode-go", "name": "OpenCode Go",
+          "base_url": "https://opencode.ai/inference/go/anthropic/v1",
+          "model": "kimi-k3", "context_window": 131072, "vision": false,
+          "thinking_levels": []
+        }
+      ]
+    }]
+  }
+}

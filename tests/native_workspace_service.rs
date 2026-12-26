@@ -236,6 +236,72 @@ impl Client {
 }
 
 #[tokio::test]
+async fn coding_plan_presets_and_managed_keys_round_trip_through_a_workspace() {
+    let f = Fixture::new("http://127.0.0.1:9");
+    let plugins = progressive_agent::plugin_registry::PluginRegistry::new(f.state.clone());
+    let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins");
+    assert!(plugins.ensure_preset_plugins(Some(&bundled)).is_empty());
+    let service = f.start().await;
+    let mut client = Client::connect(&service).await;
+    let initial = client
+        .success(None, "workbench.provider.settings.get", json!({}))
+        .await;
+    let plans = initial["adapter_capabilities"]["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "coding-plans")
+        .unwrap()["plans"]
+        .as_array()
+        .unwrap();
+    assert_eq!(plans.len(), 4);
+    let mut catalog = initial["catalog"].clone();
+    let mut credentials = json!({});
+    for plan in plans {
+        let id = plan["id"].as_str().unwrap();
+        let model = plan["model"].as_str().unwrap();
+        catalog["providers"][id] = json!({
+            "name":plan["name"],"profile":"open_ai","plugin":"coding-plans","provider_version":2,
+            "base_url":plan["base_url"],"api_key_env":"",
+            "models":{(model):{"wire_model":model,"context_window":plan["context_window"],
+                "vision":plan["vision"],"thinking":!plan["thinking_levels"].as_array().unwrap().is_empty(),
+                "thinking_levels":plan["thinking_levels"]}}
+        });
+        credentials[id] = format!("synthetic-key-{id}").into();
+    }
+    client
+        .success(
+            None,
+            "workbench.provider.settings.save",
+            json!({
+                "catalog":catalog,"expected_revision":initial["revision"],"credentials":credentials
+            }),
+        )
+        .await;
+    let workspace = client
+        .success(None, "workbench.add", json!({"directory":f.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let saved = client
+        .success(Some(&workspace), "provider.settings.get", json!({}))
+        .await;
+    assert!(!saved.to_string().contains("synthetic-key-"));
+    assert_eq!(
+        saved["catalog"]["providers"]["local"],
+        initial["catalog"]["providers"]["local"]
+    );
+    for plan in plans {
+        let id = plan["id"].as_str().unwrap();
+        assert_eq!(saved["credential_state"][id], "configured");
+        assert_eq!(
+            saved["catalog"]["providers"][id]["base_url"],
+            plan["base_url"]
+        );
+    }
+    service.close().await;
+}
+
+#[tokio::test]
 #[ignore = "build pa-provider-openai-oauth first"]
 async fn oauth_account_is_shared_by_host_and_workspace_without_changing_api_settings() {
     let f = Fixture::new("http://127.0.0.1:9");

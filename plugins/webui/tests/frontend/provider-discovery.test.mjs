@@ -192,6 +192,46 @@ const oauthAdapter = {version:1, scope:'adapter_implementation', profiles:[], pl
   id:'openai-oauth', profile:'open_ai', default_base_url:'https://chatgpt.com/backend-api/codex',
   image_input:true, thinking:{mode:'chat_effort', efforts:['low','high'], mapping:{implicit_efforts:['low']}},
 }]};
+test('coding plan presets keep subscription keys isolated and do not probe API model lists', async t => {
+  const manifest = JSON.parse(readFileSync(new URL('../../../coding-plans/plugin.json', import.meta.url)));
+  const {id, plans, thinking_levels:efforts} = manifest.provides.providers[0];
+  const adapters = {...oauthAdapter, plugins:[{id, plans, profile:'open_ai', image_input:true,
+    thinking:{mode:'chat_effort', efforts, mapping:{implicit_efforts:efforts}}}]};
+  const f = fixture(t, {adapters, capabilities:[...SETTINGS_CAPABILITIES,
+    MODEL_DISCOVERY_CAPABILITY, 'provider.settings.credentials']});
+  await f.view.load();
+  f.view.open();
+  assert.equal(plans.length, 4);
+  for (const plan of plans) {
+    f.view.addProviderPreset('plugin:' + plan.id);
+    for (const field of ['base_url', 'profile', 'plugin', 'headersText', 'proxyText', 'discover']) {
+      assert.equal(oauthControl(f, field), undefined, field);
+    }
+    const input = oauthControl(f, 'api-key');
+    assert.equal(input.value, '');
+    input.value = 'test-secret-' + plan.id;
+    input.oninput({target:input, inputType:'insertFromPaste'});
+    await flush();
+  }
+  assert.equal(discoverCalls(f).length, 0);
+  await f.view.save();
+  const params = f.calls.find(call => call.method === 'provider.settings.save')?.params;
+  assert.ok(params, f.node('settings-status').textContent);
+  assert.deepEqual(params.catalog.default, editable.default);
+  assert.deepEqual(params.catalog.providers.legacy, editable.providers.legacy);
+  assert.doesNotMatch(JSON.stringify(params.catalog), /test-secret/);
+  for (const plan of plans) {
+    const saved = params.catalog.providers[plan.id];
+    assert.equal(saved.provider_version, 2);
+    assert.equal(saved.plugin, id);
+    assert.equal(saved.base_url, plan.base_url);
+    assert.equal(saved.api_key_env, '');
+    assert.equal(params.credentials[plan.id], 'test-secret-' + plan.id);
+    assert.deepEqual(saved.models[plan.model].thinking_levels, plan.thinking_levels);
+    assert.equal(saved.models[plan.model].context_window, plan.context_window);
+  }
+});
+
 const pendingLogin = {state:'pending', login_id:'c'.repeat(32), user_code:'ABCD-1234',
   interval_seconds:1, verification_url:'https://auth.openai.com/codex/device'};
 const loggedIn = {state:'connected', account_ref:'oa-' + 'e'.repeat(32)};

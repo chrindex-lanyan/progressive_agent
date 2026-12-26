@@ -4,7 +4,7 @@ and a SHA-256 runtime-manifest.json for the Desktop shell (Windows & Linux).
 
 Usage:
   python desktop/scripts/stage-runtime.py [--core PATH] [--webui PATH]
-      [--ssh-plugin PATH] [--deepseek-plugin PATH] [--openai-oauth-plugin PATH] [--browser-plugin PATH]
+      [--ssh-plugin PATH] [--deepseek-plugin PATH] [--openai-oauth-plugin PATH] [--coding-plans-plugin PATH] [--browser-plugin PATH]
       [--helper-x86-64 PATH] [--helper-aarch64 PATH]
       [--dest DIR] [--version VERSION]
 """
@@ -117,6 +117,7 @@ def stage_runtime(
     ssh_plugin: Path | None = None,
     deepseek_plugin: Path | None = None,
     openai_oauth_plugin: Path | None = None,
+    coding_plans_plugin: Path | None = None,
     browser_plugin: Path | None = None,
     helper_x86_64: Path | None = None,
     helper_aarch64: Path | None = None,
@@ -170,6 +171,7 @@ def stage_runtime(
     for name, command, explicit in (
         ("deepseek", "pa-provider-deepseek", deepseek_plugin),
         ("openai-oauth", "pa-provider-openai-oauth", openai_oauth_plugin),
+        ("coding-plans", "pa-provider-coding-plans", coding_plans_plugin),
         ("browser", "pa-browser", browser_plugin),
     ):
         binary = explicit or core.parent / f"{command}{exe_suffix}"
@@ -269,6 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ssh-plugin", type=Path, default=None)
     parser.add_argument("--deepseek-plugin", type=Path, default=None)
     parser.add_argument("--openai-oauth-plugin", type=Path, default=None)
+    parser.add_argument("--coding-plans-plugin", type=Path, default=None)
     parser.add_argument("--browser-plugin", type=Path, default=None)
     parser.add_argument("--helper-x86-64", type=Path, default=None)
     parser.add_argument("--helper-aarch64", type=Path, default=None)
@@ -286,6 +289,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     openai_oauth_plugin = args.openai_oauth_plugin or (
         Path(os.environ["PA_OPENAI_OAUTH_PLUGIN"]) if os.environ.get("PA_OPENAI_OAUTH_PLUGIN") else None
+    )
+    coding_plans_plugin = args.coding_plans_plugin or (
+        Path(os.environ["PA_CODING_PLANS_PLUGIN"]) if os.environ.get("PA_CODING_PLANS_PLUGIN") else None
     )
     browser_plugin = args.browser_plugin or (
         Path(os.environ["PA_BROWSER_PLUGIN"]) if os.environ.get("PA_BROWSER_PLUGIN") else None
@@ -314,6 +320,7 @@ def main(argv: list[str] | None = None) -> int:
             ssh_plugin=ssh_plugin,
             deepseek_plugin=deepseek_plugin,
             openai_oauth_plugin=openai_oauth_plugin,
+            coding_plans_plugin=coding_plans_plugin,
             browser_plugin=browser_plugin,
             helper_x86_64=helper_x64,
             helper_aarch64=helper_arm64,

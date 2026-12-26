@@ -647,6 +647,14 @@ impl ProviderCatalog {
             {
                 return Err(fail("configuration", "invalid_provider_account"));
             }
+            if provider.plugin.as_deref() == Some(crate::plugin_registry::PRESET_CODING_PLANS_ID)
+                && (provider.provider_version != Some(2)
+                    || provider.account_ref.is_some()
+                    || !provider.headers.is_empty()
+                    || provider.proxy.is_some())
+            {
+                return Err(fail("configuration", "invalid_provider_account"));
+            }
             if provider.plugin.as_deref() == Some(crate::plugin_registry::PRESET_OPENAI_OAUTH_ID)
                 && (provider.account_ref.is_none()
                     || !provider.api_key_env.is_empty()

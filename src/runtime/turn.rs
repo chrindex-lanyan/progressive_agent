@@ -4391,6 +4391,7 @@ impl RuntimeService {
             };
             let completion = provider.complete_for(
                 mode,
+                Some(session),
                 snapshot.1.clone(),
                 cancel.clone(),
                 preview_tx,

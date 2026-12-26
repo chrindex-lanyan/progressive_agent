@@ -1,0 +1,15 @@
+[package]
+name = "pa-provider-coding-plans"
+version = "0.2.4"
+edition = "2024"
+rust-version = "1.95.0"
+license = "MIT"
+
+[dependencies]
+pa-plugin-protocol = { path = "../../crates/plugin-protocol", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+
+[dev-dependencies]
+axum = "0.8"

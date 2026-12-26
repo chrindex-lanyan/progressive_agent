@@ -131,6 +131,7 @@ async fn infer_out_of_context(
         TITLE_INFER_TIMEOUT,
         aux_client.complete_for(
             chat::CompletionMode::StandaloneText,
+            Some(session),
             body,
             cancel,
             None,

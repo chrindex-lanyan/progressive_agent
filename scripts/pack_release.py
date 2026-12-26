@@ -52,6 +52,10 @@ BIN_PACKAGES = {
         "plugins/openai-oauth/Cargo.toml",
         "plugins/openai-oauth/pa-provider-openai-oauth",
     ),
+    "pa-provider-coding-plans": (
+        "plugins/coding-plans/Cargo.toml",
+        "plugins/coding-plans/pa-provider-coding-plans",
+    ),
 }
 EXPECTED_BINS = tuple(BIN_PACKAGES)
 SSH_PLUGIN_MANIFEST = "plugins/ssh/plugin.json"
@@ -1081,7 +1085,7 @@ def _collect_package_sources(
     cargo_lock_sha256 = files["Cargo.lock"].expected_sha256
     if cargo_lock_sha256 is None:
         raise PackError("internal error: Cargo.lock digest was not recorded")
-    for plugin in ("deepseek", "openai-oauth", "browser"):
+    for plugin in ("deepseek", "openai-oauth", "coding-plans", "browser"):
         rel = f"plugins/{plugin}/plugin.json"
         manifest = _regular_source(root, rel, root, f"{plugin} preset plugin manifest")
         _record_source(files, rel, manifest, _sha256_file(manifest))
@@ -1655,6 +1659,7 @@ def _stage_desktop_runtime(
         "PA_SSH_PLUGIN",
         "PA_DEEPSEEK_PLUGIN",
         "PA_OPENAI_OAUTH_PLUGIN",
+        "PA_CODING_PLANS_PLUGIN",
         "PA_BROWSER_PLUGIN",
         "PA_HELPER_X86_64",
         "PA_HELPER_AARCH64",
@@ -1663,6 +1668,7 @@ def _stage_desktop_runtime(
     env["PA_STAGE_NO_FALLBACK_HELPERS"] = "1"
     env["PA_DEEPSEEK_PLUGIN"] = str(binary_paths["pa-provider-deepseek"])
     env["PA_OPENAI_OAUTH_PLUGIN"] = str(binary_paths["pa-provider-openai-oauth"])
+    env["PA_CODING_PLANS_PLUGIN"] = str(binary_paths["pa-provider-coding-plans"])
     env["PA_BROWSER_PLUGIN"] = str(binary_paths["pa-browser"])
 
     if ssh_plugin_path is not None:
@@ -2169,6 +2175,7 @@ def _stage_package(ctx: BuildContext) -> dict[str, StagedFile]:
         if rel in (
             "plugins/deepseek/plugin.json",
             "plugins/openai-oauth/plugin.json",
+            "plugins/coding-plans/plugin.json",
             "plugins/browser/plugin.json",
             SSH_PLUGIN_MANIFEST,
         ):
@@ -2300,6 +2307,7 @@ def _readme_text(ctx: BuildContext) -> str:
 - progressive-agent：核心宿主进程。
 - plugins/deepseek/ 下的 pa-provider-deepseek 使用已有 API Key，支持模型对话流、网页搜索和网页提取。
 - plugins/openai-oauth/ 下的 pa-provider-openai-oauth 支持通过设备码登录 ChatGPT，使用账号可用的 Codex 模型。
+- plugins/coding-plans/ 下的 pa-provider-coding-plans 使用编程订阅密钥连接套餐服务。
 - plugins/browser/ 下的 pa-browser 使用本机安装的 Chrome、Edge 或 Chromium。需要浏览器自动化时，请先启用该插件。
 - plugins/ssh/：原生 Rust SSH 远程工作区预置插件（pa-workspace-ssh），完整携带 Linux `x86_64` 与 `aarch64` 静态 musl `pa-helper`（位于 `plugins/ssh/helpers/{{x86_64,aarch64}}/pa-helper`）。
 - PDF、DOCX、XLSX、PPTX 支持在 WebUI 文件面板内进行零外部依赖的只读预览（内嵌纯 Rust/JS 预览组件），也可点“下载到本机打开”由浏览器下载到当前设备用本机默认应用打开。
@@ -2328,7 +2336,7 @@ WebUI 无需 Python、venv 或额外依赖。在解压目录执行：
 2. 到右上角「设置 → 服务商与模型」添加服务商、Base URL 和模型，指定凭据并保存默认模型。凭据可引用环境变量或权限为 0600 的文件，也可在页面输入并保存在 Core 的 0600 权限的明文托管文件中（未加密）。显式“发现模型”读取可选模型，加入草稿并保存后才会使用。模型配置前可以浏览工作台。
 3. 在会话里发送第一个开发任务。默认权限是工作区可写；有审批请求时在聊天区核对并选择。终端按 Ctrl+C 关闭工作台。
 
-需要自定义 TOML 时可修改 `config/default.toml`，或复制 `config/example.toml` 为另一份本地配置并通过 `--config` 指定。其中 `data_dir` 是显式位置，要接着使用已有工作台时填入同一数据目录的绝对路径。支持 OpenAI Chat、OpenAI Responses、OpenAI OAuth、Anthropic Messages 和 DeepSeek。上下文超预算时默认启用 L1+L2 压缩，保留原始事件与可回放的快照 v4。
+需要自定义 TOML 时可修改 `config/default.toml`，或复制 `config/example.toml` 为另一份本地配置并通过 `--config` 指定。其中 `data_dir` 是显式位置，要接着使用已有工作台时填入同一数据目录的绝对路径。支持 OpenAI Chat、OpenAI Responses、OpenAI OAuth、编程订阅、Anthropic Messages 和 DeepSeek。上下文超预算时默认启用 L1+L2 压缩，保留原始事件与可回放的快照 v4。
 
 默认绑定 127.0.0.1:8787，仅本机可访问；需要局域网访问时把 [ingress.config] 的 bind 改为 0.0.0.0（表示所有 IPv4 接口），并由部署层提供 TLS、防火墙与访问控制。服务端本身不实现 TLS。
 
@@ -2344,7 +2352,7 @@ python3 scripts/license_inventory.py
 python3 scripts/license_inventory.py --export target/third-party-licenses.tar.gz
 ~~~
 
-Core 与 Rust 预置插件（WebUI、DeepSeek、OpenAI OAuth、浏览器、SSH）的依赖统一由 Cargo.lock 锁定；WebUI 内嵌 `KaTeX v0.16.47`、`@xterm/xterm v5.5.0`、`@xterm/addon-fit v0.10.0`、`pdfjs-dist v4.10.38`、`JSZip v3.10.1`、`docx-preview v0.4.0`、`@aiden0z/pptx-renderer v1.2.4`（含打包的 `Apache ECharts v6`、`ZRender`、`pako` 与 `tslib`；源文件见 `plugins/webui/static/vendor/`）以及未修改的 `HarmonyOS Sans SC` 与 `Noto Sans Mono` 字体（见 `plugins/webui/fonts/`，各组件适用 MIT / Apache-2.0 / BSD-3-Clause / 0BSD / HarmonyOS Sans / SIL OFL 1.1 许可，详见 `THIRD_PARTY_NOTICES.md`）；DeepSeek 插件是原生 Rust 预置插件（`plugins/deepseek/pa-provider-deepseek`），运行时不依赖 Python 3 或虚拟环境。
+Core 与 Rust 预置插件（WebUI、DeepSeek、OpenAI OAuth、编程订阅、浏览器、SSH）的依赖统一由 Cargo.lock 锁定；WebUI 内嵌 `KaTeX v0.16.47`、`@xterm/xterm v5.5.0`、`@xterm/addon-fit v0.10.0`、`pdfjs-dist v4.10.38`、`JSZip v3.10.1`、`docx-preview v0.4.0`、`@aiden0z/pptx-renderer v1.2.4`（含打包的 `Apache ECharts v6`、`ZRender`、`pako` 与 `tslib`；源文件见 `plugins/webui/static/vendor/`）以及未修改的 `HarmonyOS Sans SC` 与 `Noto Sans Mono` 字体（见 `plugins/webui/fonts/`，各组件适用 MIT / Apache-2.0 / BSD-3-Clause / 0BSD / HarmonyOS Sans / SIL OFL 1.1 许可，详见 `THIRD_PARTY_NOTICES.md`）；DeepSeek 插件是原生 Rust 预置插件（`plugins/deepseek/pa-provider-deepseek`），运行时不依赖 Python 3 或虚拟环境。
 
 ## 配置检查
 

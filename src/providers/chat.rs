@@ -1580,6 +1580,7 @@ impl ChatClient {
     ) -> Result<Completion, ProviderError> {
         self.complete_for(
             CompletionMode::Conversation,
+            None,
             body,
             cancel,
             deltas,
@@ -1591,6 +1592,7 @@ impl ChatClient {
     pub(crate) async fn complete_for(
         &self,
         mode: CompletionMode,
+        session: Option<uuid::Uuid>,
         body: Value,
         cancel: CancellationToken,
         deltas: Option<Sender<Value>>,
@@ -1616,7 +1618,7 @@ impl ChatClient {
         }
         if let Some(route) = &self.plugin {
             return self
-                .complete_with_plugin(route, body, cancel, deltas, deadline, admission)
+                .complete_with_plugin((route, session), body, cancel, deltas, deadline, admission)
                 .await;
         }
         let request = self
@@ -1698,7 +1700,7 @@ impl ChatClient {
 
     async fn complete_with_plugin(
         &self,
-        route: &super::plugin::Route,
+        (route, session): (&super::plugin::Route, Option<uuid::Uuid>),
         body: Value,
         cancel: CancellationToken,
         deltas: Option<Sender<Value>>,
@@ -1720,6 +1722,7 @@ impl ChatClient {
             (
                 route,
                 super::plugin::Operation::Inference {
+                    session,
                     config: &self.config,
                     body,
                 },

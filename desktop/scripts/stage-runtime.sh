@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage Core, WebUI, optional preset SSH, DeepSeek, OpenAI OAuth, browser plugins + pa-helper assets,
+# Stage Core, WebUI, optional preset SSH, DeepSeek, OpenAI OAuth, coding plans, browser plugins + pa-helper assets,
 # and a SHA-256 digest manifest for the Tauri bundle.
 #
 # Usage:
@@ -10,6 +10,7 @@
 #   PA_SSH_PLUGIN       Path to pa-workspace-ssh binary (default: sibling of CORE)
 #   PA_DEEPSEEK_PLUGIN  Path to pa-provider-deepseek binary (default: sibling of CORE)
 #   PA_OPENAI_OAUTH_PLUGIN Path to pa-provider-openai-oauth binary (default: sibling of CORE)
+#   PA_CODING_PLANS_PLUGIN Path to pa-provider-coding-plans binary (default: sibling of CORE)
 #   PA_BROWSER_PLUGIN   Path to pa-browser binary (default: sibling of CORE)
 #   PA_HELPER_X86_64    Path to linux/x86_64 pa-helper binary
 #   PA_HELPER_AARCH64   Path to linux/aarch64 pa-helper binary
@@ -86,6 +87,10 @@ if [[ -n "${PA_OPENAI_OAUTH_PLUGIN:-}" && ( ! -f "$PA_OPENAI_OAUTH_PLUGIN" || ! 
     printf 'error: PA_OPENAI_OAUTH_PLUGIN is missing or not executable: %s\n' "$PA_OPENAI_OAUTH_PLUGIN" >&2
     exit 1
 fi
+if [[ -n "${PA_CODING_PLANS_PLUGIN:-}" && ( ! -f "$PA_CODING_PLANS_PLUGIN" || ! -x "$PA_CODING_PLANS_PLUGIN" ) ]]; then
+    printf 'error: PA_CODING_PLANS_PLUGIN is missing or not executable: %s\n' "$PA_CODING_PLANS_PLUGIN" >&2
+    exit 1
+fi
 if [[ -n "${PA_BROWSER_PLUGIN:-}" && ( ! -f "$PA_BROWSER_PLUGIN" || ! -x "$PA_BROWSER_PLUGIN" ) ]]; then
     printf 'error: PA_BROWSER_PLUGIN is missing or not executable: %s\n' "$PA_BROWSER_PLUGIN" >&2
     exit 1
@@ -111,11 +116,13 @@ if [[ -f "$ssh_plugin" && -x "$ssh_plugin" ]]; then
 fi
 deepseek_plugin=${PA_DEEPSEEK_PLUGIN:-"$core_dir/pa-provider-deepseek"}
 openai_oauth_plugin=${PA_OPENAI_OAUTH_PLUGIN:-"$core_dir/pa-provider-openai-oauth"}
+coding_plans_plugin=${PA_CODING_PLANS_PLUGIN:-"$core_dir/pa-provider-coding-plans"}
 browser_plugin=${PA_BROWSER_PLUGIN:-"$core_dir/pa-browser"}
-for plugin in deepseek openai-oauth browser; do
+for plugin in deepseek openai-oauth coding-plans browser; do
     case "$plugin" in
         deepseek) binary="$deepseek_plugin" ;;
         openai-oauth) binary="$openai_oauth_plugin" ;;
+        coding-plans) binary="$coding_plans_plugin" ;;
         browser) binary="$browser_plugin" ;;
     esac
     if [[ -f "$binary" && -x "$binary" && ! -f "$repo_dir/plugins/$plugin/plugin.json" ]]; then
@@ -212,6 +219,7 @@ PY
 }
 stage_preset_plugin deepseek "$deepseek_plugin" pa-provider-deepseek
 stage_preset_plugin openai-oauth "$openai_oauth_plugin" pa-provider-openai-oauth
+stage_preset_plugin coding-plans "$coding_plans_plugin" pa-provider-coding-plans
 stage_preset_plugin browser "$browser_plugin" pa-browser
 
 tmp_manifest=$(mktemp "$dest/.runtime-manifest.json.XXXXXX")

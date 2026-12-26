@@ -66,7 +66,9 @@ REQUIRED_FILES = (
     "plugins/deepseek/pa-provider-deepseek",
     "plugins/deepseek/plugin.json",
     "plugins/openai-oauth/pa-provider-openai-oauth",
+    "plugins/coding-plans/pa-provider-coding-plans",
     "plugins/openai-oauth/plugin.json",
+    "plugins/coding-plans/plugin.json",
     "plugins/browser/pa-browser",
     "plugins/browser/plugin.json",
     "plugins/ssh/pa-workspace-ssh",
@@ -79,6 +81,7 @@ EXECUTABLE_FILES = frozenset({
     "plugins/webui/webui",
     "plugins/deepseek/pa-provider-deepseek",
     "plugins/openai-oauth/pa-provider-openai-oauth",
+    "plugins/coding-plans/pa-provider-coding-plans",
     "plugins/browser/pa-browser",
     "plugins/ssh/pa-workspace-ssh",
 })

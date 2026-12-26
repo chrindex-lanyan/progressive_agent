@@ -140,6 +140,9 @@ pub(crate) fn describe_with_plugins(plugins: &[PluginProviderDeclaration]) -> Va
         .filter_map(|plugin| {
             let caps = effective_plugin(plugin)?;
             let mut row = describe_profile(caps.profile);
+            if caps.id == crate::plugin_registry::PRESET_CODING_PLANS_ID {
+                row["plans"] = json!(plugin.plans);
+            }
             row["id"] = caps.id.into();
             row["default_base_url"] = json!(plugin.default_base_url);
             row["image_input"] = caps.image_input.into();

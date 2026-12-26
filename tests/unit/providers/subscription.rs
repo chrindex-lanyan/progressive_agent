@@ -373,6 +373,50 @@ fn oauth_preset() -> (
     (dir, plugins, catalog, selection)
 }
 
+#[test]
+fn bundled_coding_plans_resolve_using_only_the_selected_subscription_key() {
+    let (_dir, plugins, mut catalog, selection) = oauth_preset();
+    let rows = plugins.enabled_provider_plugins();
+    let preset = rows.iter().find(|row| row.id == "coding-plans").unwrap();
+    assert_eq!(preset.plans.len(), 4);
+    for plan in &preset.plans {
+        let provider = catalog.providers.get_mut(&selection.provider_id).unwrap();
+        provider.plugin = Some(preset.id.clone());
+        provider.account_ref = None;
+        provider.api_key_env = "TEST_SUBSCRIPTION_KEY".into();
+        provider.base_url = plan.base_url.clone();
+        let model = provider.models.get_mut(&selection.model_id).unwrap();
+        model.wire_model = plan.model.clone();
+        model.vision = plan.vision;
+        model.thinking = !plan.thinking_levels.is_empty();
+        model.thinking_levels = plan.thinking_levels.clone();
+        model.default_thinking_level = model.thinking.then(|| "high".into());
+        let registry = ProviderRegistry::with_test_lookup(
+            catalog.clone(),
+            Arc::new(|name| {
+                assert_eq!(name, "TEST_SUBSCRIPTION_KEY");
+                Some("test-key".into())
+            }),
+        )
+        .unwrap();
+        registry
+            .validate_plugin_changes(&ProviderCatalog::default(), &rows)
+            .unwrap();
+        registry.set_provider_plugins(&rows);
+        let active = registry.resolve(&selection).unwrap();
+        assert_eq!(
+            active.config.provider_v2.as_ref().unwrap().plugin,
+            preset.id
+        );
+    }
+    catalog
+        .providers
+        .get_mut(&selection.provider_id)
+        .unwrap()
+        .provider_version = None;
+    assert!(catalog.validate().is_err());
+}
+
 #[tokio::test]
 async fn oauth_route_cannot_mix_api_credentials_hosts_or_disabled_plugins() {
     let (_dir, plugins, catalog, selection) = oauth_preset();

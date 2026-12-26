@@ -7,8 +7,8 @@ license = "MIT"
 default-run = "progressive-agent"
 
 [workspace]
-members = ["crates/plugin-protocol", "crates/pa-remote-helper", "plugins/webui", "plugins/ssh", "plugins/deepseek", "plugins/deepseek/projection", "plugins/browser"]
-default-members = [".", "crates/plugin-protocol", "crates/pa-remote-helper", "plugins/webui", "plugins/ssh", "plugins/deepseek", "plugins/deepseek/projection", "plugins/browser"]
+members = ["crates/plugin-protocol", "crates/pa-remote-helper", "plugins/webui", "plugins/ssh", "plugins/deepseek", "plugins/deepseek/projection", "plugins/browser", "plugins/openai-oauth"]
+default-members = [".", "crates/plugin-protocol", "crates/pa-remote-helper", "plugins/webui", "plugins/ssh", "plugins/deepseek", "plugins/deepseek/projection", "plugins/browser", "plugins/openai-oauth"]
 resolver = "3"
 
 [[bin]]

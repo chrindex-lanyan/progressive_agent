@@ -65,6 +65,8 @@ REQUIRED_FILES = (
     "plugins/webui/webui",
     "plugins/deepseek/pa-provider-deepseek",
     "plugins/deepseek/plugin.json",
+    "plugins/openai-oauth/pa-provider-openai-oauth",
+    "plugins/openai-oauth/plugin.json",
     "plugins/browser/pa-browser",
     "plugins/browser/plugin.json",
     "plugins/ssh/pa-workspace-ssh",
@@ -76,6 +78,7 @@ EXECUTABLE_FILES = frozenset({
     "progressive-agent",
     "plugins/webui/webui",
     "plugins/deepseek/pa-provider-deepseek",
+    "plugins/openai-oauth/pa-provider-openai-oauth",
     "plugins/browser/pa-browser",
     "plugins/ssh/pa-workspace-ssh",
 })

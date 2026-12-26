@@ -1,0 +1,132 @@
+//! A PA oneshot provider. Only this process reads or rotates OAuth tokens.
+mod auth;
+mod infer;
+
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use pa_plugin_protocol::provider::v2::{self, Event};
+use reqwest::Client;
+use serde_json::{Value, json};
+
+const INVALID: &str = "oauth_invalid_request";
+const EXPIRED: &str = "oauth_session_expired";
+
+fn send(frame: Value) {
+    let mut out = io::stdout().lock();
+    if writeln!(out, "{frame}").and_then(|_| out.flush()).is_err() {
+        std::process::exit(1);
+    }
+}
+
+fn event(id: &Value, event: Event) {
+    send(
+        json!({"jsonrpc":"2.0","method":"provider.event","params":{"request_id":id,"event":event}}),
+    );
+}
+
+async fn run(
+    dir: &Path,
+    client: &Client,
+    method: &str,
+    mut params: Value,
+    id: &Value,
+) -> Result<Value, &'static str> {
+    let request = match method {
+        "provider.auth" if params["action"] != "models" => {
+            return auth::action(dir, client, &params).await;
+        }
+        "provider.auth" => None,
+        "provider.infer"
+            if params["base_url"] == "https://chatgpt.com/backend-api/codex"
+                && params.get("api_key").is_none()
+                && params["proxy"].is_null()
+                && params["headers"].as_object().is_none_or(|h| h.is_empty()) =>
+        {
+            Some(
+                serde_json::from_value::<v2::InferenceRequest>(params["request"].take())
+                    .map_err(|_| INVALID)?,
+            )
+        }
+        _ => return Err(INVALID),
+    };
+    let account = params["account_ref"].as_str().ok_or(INVALID)?;
+    let mut credentials = auth::credentials(dir, client, account).await?;
+    // Only a rejected HTTP request before the stream starts is safe to repeat.
+    for attempt in 0..=1 {
+        let result = match &request {
+            Some(request) => infer::infer(client, &credentials, request, |e| event(id, e))
+                .await
+                .map(|_| json!({"stream_end":true})),
+            None => infer::models(client, &credentials).await,
+        };
+        if !matches!(result, Err("oauth_unauthorized")) {
+            return result;
+        }
+        if attempt == 0 {
+            credentials =
+                auth::refresh_after_unauthorized(dir, client, account, &credentials.access_token)
+                    .await?;
+        }
+    }
+    Err(EXPIRED)
+}
+
+async fn dispatch(method: &str, params: Value, id: &Value) -> Result<Value, &'static str> {
+    let dir = std::env::var_os("PA_PROVIDER_DATA_DIR")
+        .map(PathBuf::from)
+        .ok_or("oauth_storage")?;
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(
+            params["connect_timeout_ms"].as_u64().unwrap_or(10000),
+        ))
+        .user_agent(concat!("PA-Harness/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|_| "oauth_network")?;
+    run(&dir, &client, method, params, id).await
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    for line in io::stdin().lock().lines().map_while(Result::ok) {
+        let Ok(mut frame) = serde_json::from_str::<Value>(&line) else {
+            return;
+        };
+        let id = frame["id"].take();
+        let params = frame["params"].take();
+        let Some(method) = frame["method"].as_str() else {
+            return;
+        };
+        if method == "initialize" {
+            send(json!({"jsonrpc":"2.0","id":id,"result":{
+                "protocol_version":1,"provider_version":v2::VERSION,"name":"openai-oauth",
+                "capabilities":["provider.infer","provider.auth"]
+            }}));
+            continue;
+        }
+        match dispatch(method, params, &id).await {
+            Ok(result) => send(json!({"jsonrpc":"2.0","id":id,"result":result})),
+            Err(EXPIRED) if method == "provider.infer" => {
+                event(&id, Event::SessionExpired);
+                send(json!({"jsonrpc":"2.0","id":id,"result":{"stream_end":true}}));
+            }
+            Err(code) => {
+                let status = match code {
+                    "oauth_forbidden" => Some(403),
+                    "oauth_rate_limit" => Some(429),
+                    "oauth_server" => Some(503),
+                    "oauth_request" => Some(400),
+                    _ => None,
+                };
+                send(
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":code,
+                    "data":{"code":code,"http_status":status}}}),
+                );
+            }
+        }
+        break;
+    }
+}

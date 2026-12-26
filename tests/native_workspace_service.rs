@@ -236,6 +236,66 @@ impl Client {
 }
 
 #[tokio::test]
+#[ignore = "build pa-provider-openai-oauth first"]
+async fn oauth_account_is_shared_by_host_and_workspace_without_changing_api_settings() {
+    let f = Fixture::new("http://127.0.0.1:9");
+    let plugins = progressive_agent::plugin_registry::PluginRegistry::new(f.state.clone());
+    let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins");
+    assert!(plugins.ensure_preset_plugins(Some(&bundled)).is_empty());
+    let service = f.start().await;
+    let mut client = Client::connect(&service).await;
+    let status = json!({"plugin":"openai-oauth","action":"status"});
+    let disconnected = json!({"state":"disconnected"});
+    assert_eq!(
+        client
+            .success(None, "workbench.provider.auth", status.clone())
+            .await,
+        disconnected
+    );
+    let workspace = client
+        .success(None, "workbench.add", json!({"directory":f.a}))
+        .await["workspace"]["id"]
+        .clone();
+    let scope = Some(&workspace);
+    assert_eq!(
+        client.success(scope, "provider.auth", status).await,
+        disconnected
+    );
+    let initial = client
+        .success(None, "workbench.provider.settings.get", json!({}))
+        .await;
+    let mut catalog = initial["catalog"].clone();
+    let account = format!("oa-{}", "a".repeat(32));
+    catalog["providers"]["subscription"] = json!({
+        "profile":"open_ai", "plugin":"openai-oauth", "provider_version":2,
+        "base_url":"https://chatgpt.com/backend-api/codex", "account_ref":account,
+        "api_key_env":"", "models":{"test":{"wire_model":"test"}}
+    });
+    client
+        .success(
+            None,
+            "workbench.provider.settings.save",
+            json!({
+                "catalog":catalog,"expected_revision":initial["revision"]
+            }),
+        )
+        .await;
+    let saved = client
+        .success(scope, "provider.settings.get", json!({}))
+        .await;
+    assert_eq!(
+        saved["catalog"]["providers"]["local"],
+        initial["catalog"]["providers"]["local"]
+    );
+    assert_eq!(
+        saved["catalog"]["providers"]["subscription"]["account_ref"],
+        account
+    );
+    assert_eq!(saved["credential_state"]["subscription"], "plugin_account");
+    service.close().await;
+}
+
+#[tokio::test]
 async fn shared_workers_use_the_supervisors_initial_credential_reservations() {
     let f = Fixture::new("http://127.0.0.1:9");
     let shared = f.base.join("shared-provider-data");

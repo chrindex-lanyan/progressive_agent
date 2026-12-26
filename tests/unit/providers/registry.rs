@@ -116,6 +116,7 @@ async fn v2_account_lives_on_the_plugin_route_and_skips_http_management() {
     }))
     .unwrap();
     plugin.program = Some(crate::plugin_registry::ProviderProgram {
+        auth_dir: None,
         id: "fixture".into(),
         directory: Default::default(),
         command: "never_launched".into(),

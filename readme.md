@@ -105,6 +105,14 @@ cargo build --workspace --locked --target x86_64-pc-windows-msvc --bins
    - **外部密钥文件**：填写权限 `0600`、非符号链接的绝对路径。
 3. 选定默认服务商与模型并保存，点击「测试连接」验证接口连通性（配置写入 `<data_dir>/provider-catalog.json`，优先级高于 TOML，可随时恢复服务端配置）。
 
+### 使用 ChatGPT 账号
+
+在 **服务商与模型 → 快速添加 → OpenAI OAuth** 中选择「登录 ChatGPT」。打开 [OpenAI 设备授权页](https://auth.openai.com/codex/device)，输入本次登录显示的设备码。登录后点击「发现模型」，选择模型并保存。若未看到入口，请检查「插件管理」中是否已启用 OpenAI OAuth。
+
+- 需要账号具备 Codex 访问权限。若设备登录不可用，请检查 ChatGPT 安全设置或工作区管理员的策略，见 [OpenAI 登录说明](https://developers.openai.com/codex/auth/)。
+- 凭据由 PA 主机上的插件保管。SSH 工作区也使用该主机的登录状态。退出登录会移除本机该账号的凭据，所有引用它的服务商都需重新登录。删除服务商配置不会注销账号。
+- 此插件使用 Codex Responses 流式接口。模型目录和账号权限以服务端为准，当前未接入 Responses Lite。原有 OpenAI API 密钥配置可继续使用。
+
 ### 支持的模型协议
 
 | 协议 `profile` | 接口路径 | 能力与说明 |

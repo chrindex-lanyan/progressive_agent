@@ -1,0 +1,28 @@
+{
+  "id": "openai-oauth",
+  "name": "openai-oauth",
+  "title": "OpenAI OAuth",
+  "version": "0.2.4",
+  "kind": "provider",
+  "lifecycle": "oneshot",
+  "description": "通过设备码登录 ChatGPT，使用账号可用的 Codex 模型。",
+  "platform": ["linux", "windows"],
+  "command": "pa-provider-openai-oauth",
+  "args": [],
+  "env_allowlist": [],
+  "capabilities": ["provider.infer", "provider.auth"],
+  "provides": {
+    "display_aware": false,
+    "media_types": [],
+    "tools": [],
+    "providers": [
+      {
+        "id": "openai-oauth",
+        "protocol": "open_ai",
+        "default_base_url": "https://chatgpt.com/backend-api/codex",
+        "thinking_levels": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+        "supports_image_input": true
+      }
+    ]
+  }
+}

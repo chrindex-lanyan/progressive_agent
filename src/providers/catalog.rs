@@ -647,6 +647,15 @@ impl ProviderCatalog {
             {
                 return Err(fail("configuration", "invalid_provider_account"));
             }
+            if provider.plugin.as_deref() == Some(crate::plugin_registry::PRESET_OPENAI_OAUTH_ID)
+                && (provider.account_ref.is_none()
+                    || !provider.api_key_env.is_empty()
+                    || !provider.headers.is_empty()
+                    || provider.proxy.is_some()
+                    || provider.base_url != "https://chatgpt.com/backend-api/codex")
+            {
+                return Err(fail("configuration", "invalid_provider_account"));
+            }
             let config = provider.config(&ModelDefinition::default());
             config.validate()?;
             if let Some(policy) = &provider.web_search_policy {

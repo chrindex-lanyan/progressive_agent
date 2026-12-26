@@ -189,6 +189,14 @@ class PackTests(unittest.TestCase):
             '{"id":"browser","version":"99.88.77","kind":"tool","command":"pa-browser"}\n',
         )
         self.write(
+            "plugins/openai-oauth/Cargo.toml",
+            '[package]\nname="pa-provider-openai-oauth"\nversion="99.88.77"\n',
+        )
+        self.write(
+            "plugins/openai-oauth/plugin.json",
+            '{"id":"openai-oauth","version":"99.88.77","kind":"provider","command":"pa-provider-openai-oauth"}\n',
+        )
+        self.write(
             "plugins/deepseek/Cargo.toml",
             '[package]\nname="pa-provider-deepseek"\nversion="99.88.77"\n',
         )
@@ -307,7 +315,7 @@ if 'metadata' in args:
    }))
    raise SystemExit(0)
  packages=[]
- for name,manifest,binary in [('progressive_agent','Cargo.toml','progressive-agent'),('pa-webui','plugins/webui/Cargo.toml','webui'),('pa-provider-deepseek','plugins/deepseek/Cargo.toml','pa-provider-deepseek'),('pa-browser','plugins/browser/Cargo.toml','pa-browser')]:
+ for name,manifest,binary in [('progressive_agent','Cargo.toml','progressive-agent'),('pa-webui','plugins/webui/Cargo.toml','webui'),('pa-provider-deepseek','plugins/deepseek/Cargo.toml','pa-provider-deepseek'),('pa-provider-openai-oauth','plugins/openai-oauth/Cargo.toml','pa-provider-openai-oauth'),('pa-browser','plugins/browser/Cargo.toml','pa-browser')]:
   packages.append({'name':name,'version':'99.88.77','id':name,'manifest_path':str(root/manifest),'targets':[{'name':binary,'kind':['bin']}]})
  if os.environ.get('FAKE_CORE_OWNS_PLUGIN'):
   packages[0]['targets'].append(packages[1]['targets'].pop())
@@ -324,7 +332,7 @@ elif 'build' in args:
  if '-p' in args and 'pa-remote-helper' in args:
   p=out/'pa-helper';p.write_bytes(('fixture binary '+profile+' pa-helper '+triple).encode());p.chmod(0o755)
   raise SystemExit(0)
- names=['progressive-agent'] if os.environ.get('FAKE_MISSING_WEBUI') else ['progressive-agent','webui','pa-provider-deepseek','pa-browser']
+ names=['progressive-agent'] if os.environ.get('FAKE_MISSING_WEBUI') else ['progressive-agent','webui','pa-provider-deepseek','pa-provider-openai-oauth','pa-browser']
  if os.environ.get('FAKE_WITH_SSH_HELPER'):
   names.extend(['pa-workspace-ssh','pa-helper'])
  for name in names:
@@ -597,6 +605,10 @@ raise SystemExit(0)
             self.sha(release / "plugins/deepseek/pa-provider-deepseek"),
         )
         self.assertIn("plugins/deepseek/plugin.json", runtime_files)
+        for rel in ("plugins/openai-oauth/pa-provider-openai-oauth", "plugins/openai-oauth/plugin.json"):
+            self.assertEqual(runtime_files[rel], self.sha(release / rel))
+        self.assertEqual(json.loads((release / "plugins/openai-oauth/plugin.json").read_text())["version"], "1.2.3")
+        self.assertEqual((release / "plugins/openai-oauth/pa-provider-openai-oauth").stat().st_mode & 0o777, 0o755)
         for rel in ("plugins/browser/pa-browser", "plugins/browser/plugin.json"):
             self.assertEqual(runtime_files[rel], self.sha(release / rel))
         self.assertEqual(json.loads((release / "plugins/browser/plugin.json").read_text())["version"], "1.2.3")

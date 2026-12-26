@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage Core, WebUI, optional preset SSH, DeepSeek, browser plugins + pa-helper assets,
+# Stage Core, WebUI, optional preset SSH, DeepSeek, OpenAI OAuth, browser plugins + pa-helper assets,
 # and a SHA-256 digest manifest for the Tauri bundle.
 #
 # Usage:
@@ -9,6 +9,7 @@
 #   PA_STAGE_DEST       Override staging destination (default: desktop/runtime)
 #   PA_SSH_PLUGIN       Path to pa-workspace-ssh binary (default: sibling of CORE)
 #   PA_DEEPSEEK_PLUGIN  Path to pa-provider-deepseek binary (default: sibling of CORE)
+#   PA_OPENAI_OAUTH_PLUGIN Path to pa-provider-openai-oauth binary (default: sibling of CORE)
 #   PA_BROWSER_PLUGIN   Path to pa-browser binary (default: sibling of CORE)
 #   PA_HELPER_X86_64    Path to linux/x86_64 pa-helper binary
 #   PA_HELPER_AARCH64   Path to linux/aarch64 pa-helper binary
@@ -81,6 +82,10 @@ if [[ -n "${PA_DEEPSEEK_PLUGIN:-}" && ( ! -f "$PA_DEEPSEEK_PLUGIN" || ! -x "$PA_
     printf 'error: PA_DEEPSEEK_PLUGIN is missing or not executable: %s\n' "$PA_DEEPSEEK_PLUGIN" >&2
     exit 1
 fi
+if [[ -n "${PA_OPENAI_OAUTH_PLUGIN:-}" && ( ! -f "$PA_OPENAI_OAUTH_PLUGIN" || ! -x "$PA_OPENAI_OAUTH_PLUGIN" ) ]]; then
+    printf 'error: PA_OPENAI_OAUTH_PLUGIN is missing or not executable: %s\n' "$PA_OPENAI_OAUTH_PLUGIN" >&2
+    exit 1
+fi
 if [[ -n "${PA_BROWSER_PLUGIN:-}" && ( ! -f "$PA_BROWSER_PLUGIN" || ! -x "$PA_BROWSER_PLUGIN" ) ]]; then
     printf 'error: PA_BROWSER_PLUGIN is missing or not executable: %s\n' "$PA_BROWSER_PLUGIN" >&2
     exit 1
@@ -105,10 +110,14 @@ if [[ -f "$ssh_plugin" && -x "$ssh_plugin" ]]; then
     stage_ssh=1
 fi
 deepseek_plugin=${PA_DEEPSEEK_PLUGIN:-"$core_dir/pa-provider-deepseek"}
+openai_oauth_plugin=${PA_OPENAI_OAUTH_PLUGIN:-"$core_dir/pa-provider-openai-oauth"}
 browser_plugin=${PA_BROWSER_PLUGIN:-"$core_dir/pa-browser"}
-for plugin in deepseek browser; do
-    binary="$deepseek_plugin"
-    if [[ "$plugin" == "browser" ]]; then binary="$browser_plugin"; fi
+for plugin in deepseek openai-oauth browser; do
+    case "$plugin" in
+        deepseek) binary="$deepseek_plugin" ;;
+        openai-oauth) binary="$openai_oauth_plugin" ;;
+        browser) binary="$browser_plugin" ;;
+    esac
     if [[ -f "$binary" && -x "$binary" && ! -f "$repo_dir/plugins/$plugin/plugin.json" ]]; then
         printf 'error: plugin manifest is missing: %s\n' "$repo_dir/plugins/$plugin/plugin.json" >&2
         exit 1
@@ -202,6 +211,7 @@ PY
     staged_paths+=("$dir/$command" "$dir/plugin.json")
 }
 stage_preset_plugin deepseek "$deepseek_plugin" pa-provider-deepseek
+stage_preset_plugin openai-oauth "$openai_oauth_plugin" pa-provider-openai-oauth
 stage_preset_plugin browser "$browser_plugin" pa-browser
 
 tmp_manifest=$(mktemp "$dest/.runtime-manifest.json.XXXXXX")

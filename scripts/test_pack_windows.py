@@ -50,6 +50,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
         webui.write_bytes(b"fake-webui-exe")
         ssh.write_bytes(b"fake-ssh-exe")
         deepseek.write_bytes(b"fake-deepseek-exe")
+        (bin_dir / "pa-provider-openai-oauth.exe").write_bytes(b"fake-oauth-exe")
         (bin_dir / "pa-browser.exe").write_bytes(b"fake-browser-exe")
         return core, webui, ssh, deepseek
 
@@ -92,6 +93,13 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             self.assertIn("plugins/ssh/helpers/aarch64/pa-helper", paths)
             self.assertIn("plugins/deepseek/pa-provider-deepseek.exe", paths)
             self.assertIn("plugins/deepseek/plugin.json", paths)
+            self.assertEqual(
+                paths["plugins/openai-oauth/pa-provider-openai-oauth.exe"],
+                hashlib.sha256(b"fake-oauth-exe").hexdigest(),
+            )
+            oauth = json.loads((dest / "plugins/openai-oauth/plugin.json").read_text(encoding="utf-8"))
+            self.assertEqual(oauth["version"], "0.2.5")
+            self.assertIn("provider.auth", oauth["capabilities"])
             self.assertEqual(
                 paths["plugins/browser/pa-browser.exe"],
                 hashlib.sha256(b"fake-browser-exe").hexdigest(),
@@ -158,6 +166,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             (bin_dir / "progressive-agent.exe").write_bytes(b"core-bin")
             (bin_dir / "webui.exe").write_bytes(b"webui-bin")
             (bin_dir / "pa-provider-deepseek.exe").write_bytes(b"deepseek-bin")
+            (bin_dir / "pa-provider-openai-oauth.exe").write_bytes(b"oauth-bin")
             (bin_dir / "pa-browser.exe").write_bytes(b"browser-bin")
             (bin_dir / "pa-workspace-ssh.exe").write_bytes(b"ssh-bin")
             helper_x86, helper_aarch64 = self._fixture_helpers(tmp_path)
@@ -206,6 +215,8 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             )
             self.assertIn("release-v0.2.5-progressive_agent/plugins/deepseek/pa-provider-deepseek.exe", names)
             self.assertIn("release-v0.2.5-progressive_agent/plugins/deepseek/plugin.json", names)
+            self.assertIn("release-v0.2.5-progressive_agent/plugins/openai-oauth/pa-provider-openai-oauth.exe", names)
+            self.assertIn("release-v0.2.5-progressive_agent/plugins/openai-oauth/plugin.json", names)
             self.assertIn("release-v0.2.5-progressive_agent/plugins/browser/pa-browser.exe", names)
             self.assertIn("release-v0.2.5-progressive_agent/plugins/browser/plugin.json", names)
             self.assertIn("release-v0.2.5-progressive_agent/MANIFEST.json", names)
@@ -243,6 +254,8 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             self.assertIn(f"{prefix}/runtime/plugins/webui/webui.exe", dnames)
             self.assertIn(f"{prefix}/runtime/plugins/deepseek/pa-provider-deepseek.exe", dnames)
             self.assertIn(f"{prefix}/runtime/plugins/deepseek/plugin.json", dnames)
+            self.assertIn(f"{prefix}/runtime/plugins/openai-oauth/pa-provider-openai-oauth.exe", dnames)
+            self.assertIn(f"{prefix}/runtime/plugins/openai-oauth/plugin.json", dnames)
             self.assertIn(f"{prefix}/runtime/plugins/browser/pa-browser.exe", dnames)
             self.assertIn(f"{prefix}/runtime/plugins/browser/plugin.json", dnames)
             self.assertIn(f"{prefix}/runtime/plugins/ssh/helpers/x86_64/pa-helper", dnames)
@@ -259,6 +272,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
                 "progressive-agent.exe",
                 "webui.exe",
                 "pa-provider-deepseek.exe",
+                "pa-provider-openai-oauth.exe",
                 "pa-browser.exe",
                 "pa-workspace-ssh.exe",
             ):
@@ -329,6 +343,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
                 "progressive-agent.exe",
                 "webui.exe",
                 "pa-provider-deepseek.exe",
+                "pa-provider-openai-oauth.exe",
                 "pa-browser.exe",
                 "pa-workspace-ssh.exe",
             ):
@@ -419,6 +434,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
                 "progressive-agent.exe",
                 "webui.exe",
                 "pa-provider-deepseek.exe",
+                "pa-provider-openai-oauth.exe",
                 "pa-browser.exe",
                 "pa-workspace-ssh.exe",
             ):
@@ -531,6 +547,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
                 "progressive-agent.exe",
                 "webui.exe",
                 "pa-provider-deepseek.exe",
+                "pa-provider-openai-oauth.exe",
                 "pa-browser.exe",
                 "pa-workspace-ssh.exe",
             ):
@@ -568,6 +585,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             ambient = {
                 "PA_SSH_PLUGIN": str(root / "bogus-ssh"),
                 "PA_DEEPSEEK_PLUGIN": str(root / "bogus-deepseek"),
+                "PA_OPENAI_OAUTH_PLUGIN": str(root / "bogus-oauth"),
                 "PA_BROWSER_PLUGIN": str(root / "bogus-browser"),
                 "PA_HELPER_X86_64": str(root / "bogus-helper"),
                 "PA_HELPER_AARCH64": str(root / "bogus-helper-arm"),
@@ -599,6 +617,8 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             self.assertIn(str(helper_aarch64), stage_cmd)
             self.assertIn("--deepseek-plugin", stage_cmd)
             self.assertIn(str(bin_dir / "pa-provider-deepseek.exe"), stage_cmd)
+            self.assertIn("--openai-oauth-plugin", stage_cmd)
+            self.assertIn(str(bin_dir / "pa-provider-openai-oauth.exe"), stage_cmd)
             self.assertIn("--browser-plugin", stage_cmd)
             self.assertIn(str(bin_dir / "pa-browser.exe"), stage_cmd)
 

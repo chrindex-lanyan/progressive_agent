@@ -1106,6 +1106,21 @@ impl RuntimeService {
         Ok(())
     }
 
+    async fn automatic_compact_skipped(
+        &self,
+        session: Uuid,
+        step_id: Value,
+        reason: &str,
+    ) -> Result<(), RpcError> {
+        self.append(
+            session,
+            "audit.note",
+            json!({"action":"automatic_compact_skipped", "step_id":step_id, "reason":reason}),
+        )
+        .await?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn l2_failure(
         &self,
@@ -1128,6 +1143,9 @@ impl RuntimeService {
         if fallback_raw {
             if manual || !compaction_skipped(reason) {
                 self.record_compaction_failure(session, manual, reason, detail)
+                    .await?;
+            } else {
+                self.automatic_compact_skipped(session, detail["step_id"].clone(), reason)
                     .await?;
             }
             Ok(None)
@@ -1312,14 +1330,12 @@ impl RuntimeService {
             // snapshot itself gates, flags and returns the legacy M1 error.
             return Ok(None);
         };
-        if history
+        let protected_image = history
             .iter()
-            .any(|event| event.payload.get("root_image").is_some())
-        {
-            if manual {
-                self.manual_compact_failed(session, "root_image_context_protected", json!({}))
-                    .await?;
-            }
+            .any(|event| event.payload.get("root_image").is_some());
+        if protected_image && manual {
+            self.manual_compact_failed(session, "root_image_context_protected", json!({}))
+                .await?;
             return Ok(None);
         }
         let boundary = Self::checkpoint_boundary(standalone, &step.model.config, &context);
@@ -1347,6 +1363,17 @@ impl RuntimeService {
         let budget = Self::context_budget(step);
         let (under_pressure, threshold, calibrated_input, calibrated_source) =
             Self::compaction_pressure(step, body_input_tokens, raw_anchor);
+        if protected_image {
+            if under_pressure && gate.is_none() {
+                self.automatic_compact_skipped(
+                    session,
+                    json!(step.id),
+                    "root_image_context_protected",
+                )
+                .await?;
+            }
+            return Ok(None);
+        }
         // Maintain the existing pressure policy independently of admission.
         let raw_below_trigger = gate.is_none() && calibrated_input <= budget.hard_trigger_limit();
         let effective_soft_limit = budget.soft_pressure_token_limit();
@@ -1374,6 +1401,7 @@ impl RuntimeService {
         let failure = gate.unwrap_or(GateFailure::Budget);
         let base_detail = json!({
             "run_id": run,
+            "step_id": step.id,
             "mode": if manual { "manual" } else { "automatic" },
             "before_body_bytes": body_bytes as u64,
             "before_estimate_tokens": estimate as u64,
@@ -1407,6 +1435,10 @@ impl RuntimeService {
                 return self
                     .block_context_with_reason(session, failure, "l2_disabled", detail)
                     .await;
+            }
+            if under_pressure && gate.is_none() {
+                self.automatic_compact_skipped(session, json!(step.id), "l2_disabled")
+                    .await?;
             }
             return Ok(None);
         }
@@ -1677,9 +1709,9 @@ impl RuntimeService {
                 if let Some((after_bytes, after_estimate)) = measured {
                     let after_input_tokens =
                         Self::body_input_tokens(&step.model.config, after_estimate);
-                    let l1_input = after_input_tokens.max(
-                        crate::compaction::calibrate_input_tokens(after_input_tokens, l1_anchor).0,
-                    );
+                    let (l1_under_pressure, _, calibrated_l1, _) =
+                        Self::compaction_pressure(step, after_input_tokens, l1_anchor);
+                    let l1_input = after_input_tokens.max(calibrated_l1);
                     let l1_needs_l2 = Self::gate_failure(step, after_bytes, l1_input, None)
                         .is_some()
                         || after_bytes >= body_bytes
@@ -1728,18 +1760,14 @@ impl RuntimeService {
                         }
                     } else {
                         let mut skip_l1_only = false;
+                        // Judge remaining pressure on the L1 view even when the
+                        // original request crossed the hard trigger.
                         if settings.l2_enabled
                             && (manual
                                 || overflow_recovery
                                 || l1_input > budget.hard_trigger_limit()
-                                || (raw_below_trigger
-                                    && (stay_l2
-                                        || Self::compaction_pressure(
-                                            step,
-                                            after_input_tokens,
-                                            l1_anchor,
-                                        )
-                                        .0)))
+                                || l1_under_pressure
+                                || (raw_below_trigger && stay_l2))
                         {
                             let pending = self
                                 .prepare_l2(
@@ -1813,6 +1841,10 @@ impl RuntimeService {
                 return Ok(Some(pending));
             }
             let Some((next_history, next_view)) = saved_for_unpinned else {
+                if !manual && !settings.l2_enabled && under_pressure && gate.is_none() {
+                    self.automatic_compact_skipped(session, json!(step.id), "l2_disabled")
+                        .await?;
+                }
                 return Ok(None);
             };
             let spent_pass1 = self
@@ -2037,36 +2069,43 @@ impl RuntimeService {
                             Self::l2_input(step, truncated, verified.input.clone(), extension)
                         })
                         .is_none();
-                let should_advance =
-                    if (fallback_raw && (manual || force_advance)) || needs_wire_extension {
-                        true
+                // Without an admissible raw/L1 request, keep a sendable cached
+                // prefix as the baseline for the bounded extension below.
+                let keep_cached = same_transport && !fallback_raw;
+                let should_advance = if (!keep_cached && (manual || force_advance))
+                    || needs_wire_extension
+                {
+                    true
+                } else {
+                    let mut previous_view = compaction::view_with_l2_summary(
+                        view,
+                        count,
+                        &verified.rendered,
+                        blackboard_hint,
+                        &step.model.config,
+                    );
+                    let (previous_bytes, previous_estimate) = self
+                        .measure_main_body(
+                            step,
+                            &mut previous_view,
+                            &prefix.tools,
+                            auxiliary,
+                            sources.len() - count + 1,
+                        )
+                        .await?;
+                    let previous_input =
+                        Self::body_input_tokens(&step.model.config, previous_estimate);
+                    if keep_cached {
+                        Self::l2_admission(step, previous_bytes, previous_input, anchor).is_err()
                     } else {
-                        let mut previous_view = compaction::view_with_l2_summary(
-                            view,
-                            count,
-                            &verified.rendered,
-                            blackboard_hint,
-                            &step.model.config,
-                        );
-                        let (previous_bytes, previous_estimate) = self
-                            .measure_main_body(
-                                step,
-                                &mut previous_view,
-                                &prefix.tools,
-                                auxiliary,
-                                sources.len() - count + 1,
-                            )
-                            .await?;
-                        let previous_input =
-                            Self::body_input_tokens(&step.model.config, previous_estimate);
-                        let calibrated =
-                            crate::compaction::calibrate_input_tokens(previous_input, anchor).0;
+                        let (pressure, _, calibrated, _) =
+                            Self::compaction_pressure(step, previous_input, anchor);
                         previous_bytes as u64 > crate::compaction::MAX_MAIN_REQUEST_WIRE_BYTES
                             || previous_input.max(calibrated)
                                 > Self::context_budget(step).hard_trigger_limit()
-                            || (fallback_raw
-                                && Self::compaction_pressure(step, previous_input, anchor).0)
-                    };
+                            || pressure
+                    }
+                };
                 if should_advance
                     && let Ok(Some(next)) = Self::fit_l2_input(
                         step,
@@ -2275,9 +2314,18 @@ impl RuntimeService {
         let budget = Self::context_budget(step);
         let max_summary_input = budget.summary_input_budget();
         let mut skip_reason = "l2_no_legal_coverage";
-        let start = if manual && !crate::compaction::has_provider_continuation(&l1_view) {
-            match crate::compaction::manual_l2_start(&l1_view, sources, keep, max_summary_input) {
-                Ok(start) => start,
+        let start = if (manual || max_summary_input > 0)
+            && !crate::compaction::has_provider_continuation(&l1_view)
+        {
+            match crate::compaction::l2_start(&l1_view, sources, keep, max_summary_input, manual) {
+                Ok(start) => {
+                    // A complete group is available. Automatic planning still
+                    // has to fit it in the bounded summary input.
+                    if !manual {
+                        skip_reason = "l2_input_limit";
+                    }
+                    start
+                }
                 Err(reason) => {
                     skip_reason = reason;
                     sources.len()
@@ -2612,19 +2660,21 @@ impl RuntimeService {
                     .await;
             }
         };
-        // Automatic continuation still requires hard pressure. An
-        // explicit command may spend its second request under soft pressure.
+        // A reused summary costs no request. If raw/L1 cannot be sent, try
+        // advancing from this fallback once under soft pressure or on /compact.
+        // A freshly generated summary still needs hard pressure for a second
+        // automatic request.
         let mut extension_retry: Option<Value> = None;
         let after_input = Self::body_input_tokens(&step.model.config, after_estimate);
+        let (pressure, _, calibrated, _) = Self::compaction_pressure(step, after_input, anchor);
         let needs_extension = after_bytes as u64 > crate::compaction::MAX_MAIN_REQUEST_WIRE_BYTES
-            || after_input.max(crate::compaction::calibrate_input_tokens(after_input, anchor).0)
-                > budget.hard_trigger_limit();
-        if first_was_new
-            && max_new_summaries >= 2
-            && (needs_extension
-                || (manual && Self::compaction_pressure(step, after_input, anchor).0))
-            && after_bytes < before_body_bytes
-        {
+            || after_input.max(calibrated) > budget.hard_trigger_limit();
+        let try_extension = if first_was_new {
+            max_new_summaries >= 2 && (needs_extension || (manual && pressure))
+        } else {
+            !fallback_raw && max_new_summaries > 0 && (manual || pressure || needs_extension)
+        };
+        if try_extension && after_bytes < before_body_bytes {
             let prior_count = coverage.len();
             let prior_summary = summary.as_str();
             let extension_plan = crate::compaction::plan_l2_coverage_after(
@@ -2686,6 +2736,7 @@ impl RuntimeService {
                         {
                             Ok((second_bytes, second_estimate))
                                 if second_bytes < after_bytes
+                                    && second_estimate < before_estimate
                                     && Self::l2_admission(
                                         step,
                                         second_bytes,
@@ -2757,11 +2808,12 @@ impl RuntimeService {
                 anchor,
             )
             .0
-            && crate::compaction::manual_l2_start(
+            && crate::compaction::l2_start(
                 &l1_view[end..],
                 &sources[end..],
                 keep,
                 max_summary_input,
+                true,
             )
             .is_ok_and(|offset| offset > 0);
         // The retry is decided; the original full view is no longer needed.
@@ -2788,6 +2840,17 @@ impl RuntimeService {
                     deferred_failure.filter(|_| defer_block),
                 )
                 .await;
+        }
+        if !manual
+            && !defer_block
+            && !overflow_recovery
+            && pressure
+            && !first_was_new
+            && candidate_id == summary_event_candidate
+            && extension_retry.is_none()
+        {
+            self.automatic_compact_skipped(session, json!(step.id), "l2_no_new_history")
+                .await?;
         }
         let summary_bytes = summary.into_bytes();
         let summary_asset = self.asset(summary_bytes.clone()).await?;
@@ -3232,6 +3295,10 @@ impl RuntimeService {
             .db(move |s| s.list_verifications(session))
             .await?
             .into_iter()
+            // Acknowledgement allows the session to continue without resolving the effect.
+            .filter(|record| {
+                record.resolution != crate::journal::VerificationResolution::AcknowledgedUnknown
+            })
             .map(|record| record.call_id)
             .collect();
         for source in &mut sources {

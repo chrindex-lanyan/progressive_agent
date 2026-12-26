@@ -50,14 +50,13 @@ async fn queued_compaction_preserves_tool_previews_above_trigger_when_raw_fits()
     }
 }
 
-async fn assert_tool_preview_fallback(output: u32, manual: bool, l2_enabled: bool) {
+async fn tool_preview_fixture(output: u32, summary: Option<(u16, Value)>) -> Fixture {
     let mut replies = vec![
         calls(&[("big_list", "file.list", json!({"path":"big","limit":256}))]),
         text("listed"),
     ];
-    if l2_enabled {
-        replies.push((503, Value::Null));
-    }
+    let l2_enabled = summary.is_some();
+    replies.extend(summary);
     replies.push(text("accepted previews"));
     let mut f = fixture(
         replies,
@@ -82,16 +81,66 @@ async fn assert_tool_preview_fallback(output: u32, manual: bool, l2_enabled: boo
     install_declared_window_with_tools(&mut f, WINDOW, output).await;
     f.runtime.activate();
     context_turn(&f, "list big", false).await;
+    f
+}
+
+#[tokio::test]
+async fn automatic_summary_follows_l1_when_raw_crossed_hard_and_previews_still_exceed_soft() {
+    let output = 4_096;
+    let budget = crate::compaction::ContextBudget::new(WINDOW, output, None);
+    let hard = budget.hard_trigger_limit();
+    let soft = budget.soft_pressure_token_limit();
+    for (reply, expected_version) in [(l2_reply("smaller"), 4), ((503, Value::Null), 3)] {
+        let f = tool_preview_fixture(output, Some(reply)).await;
+        // Pad relative to the actual tool schema so raw exceeds hard by less
+        // than the savings from replacing the directory listing with a preview.
+        let listed = req_tokens(f.mock.requests.lock().unwrap().last().unwrap());
+        pad_tool_preview_history(&f, (hard as usize + 3_000 - listed) / 3).await;
+        context_turn(&f, "continue", false).await;
+        let history = events(&f).await;
+        let main = history
+            .iter()
+            .rfind(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+            .unwrap();
+        let plan = &main.payload["context_plan_summary"];
+        let reserve = u64::from(output) + 256;
+        assert!(plan["before_estimate_tokens"].as_u64().unwrap() - reserve > hard);
+        assert_eq!(plan["l1"]["transforms"], 1);
+        assert_eq!(
+            context_events(&history, "request.snapshot")
+                .filter(|e| e.payload["purpose"] == "context_summary")
+                .count(),
+            1
+        );
+        assert_eq!(main.payload["projection_version"], expected_version);
+        if expected_version == 3 {
+            let preview = plan["after_estimate_tokens"].as_u64().unwrap() - reserve;
+            assert!((soft..=hard).contains(&preview), "L1 input {preview}");
+        }
+        assert!(!controls(&f).await.budget_exhausted);
+        assert_eq!(
+            f.runtime.replay(f.session).await.unwrap()["replayable"],
+            true
+        );
+    }
+}
+
+async fn pad_tool_preview_history(f: &Fixture, per_message: usize) {
     for _ in 0..3 {
         f.runtime
             .append(
                 f.session,
                 "user.message",
-                old_user_payload("中".repeat(cjk_chars_for_tokens(74_000))),
+                old_user_payload("中".repeat(cjk_chars_for_tokens(per_message))),
             )
             .await
             .unwrap();
     }
+}
+
+async fn assert_tool_preview_fallback(output: u32, manual: bool, l2_enabled: bool) {
+    let f = tool_preview_fixture(output, l2_enabled.then_some((503, Value::Null))).await;
+    pad_tool_preview_history(&f, 74_000).await;
     context_turn(&f, "continue", manual).await;
     let history = events(&f).await;
     let main = history
@@ -297,7 +346,15 @@ async fn automatic_pressure_with_only_recent_history_is_not_a_failure() {
     context_turn(&f, "continue", false).await;
     assert_no_summary_admission(&f, 1).await;
     let state = f.runtime.state_window(f.session).await.unwrap();
-    assert_eq!(state["usage"]["compaction"]["history"], json!([]));
+    let history = &state["usage"]["compaction"]["history"];
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert_eq!(history[0]["mode"], "automatic");
+    assert_eq!(history[0]["outcome"], "skipped");
+    assert_eq!(history[0]["reason"], "l2_recent_window");
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
 }
 
 #[tokio::test]
@@ -537,6 +594,52 @@ async fn manual_extends_under_soft_pressure_while_automatic_keeps_the_first_fitt
             f.mock.requests.lock().unwrap().len(),
             if manual { 3 } else { 2 }
         );
+        assert_eq!(
+            f.runtime.replay(f.session).await.unwrap()["replayable"],
+            true
+        );
+    }
+}
+
+#[tokio::test]
+async fn cached_prefix_outside_raw_send_limit_can_advance_without_losing_its_fallback() {
+    // A 220K window gives a 149.6K soft trigger and a 176K hard trigger.
+    // The first 132K plus 102K exceeds both the raw send limit and the
+    // bounded summary input. Only the first message fits the initial summary.
+    for (manual, tail, extension, advances) in [
+        (false, 58_000, Some(l2_reply("advanced")), true),
+        (true, 20_000, Some(l2_reply("advanced")), true),
+        (false, 58_000, Some((503, Value::Null)), false),
+        (false, 20_000, None, false),
+    ] {
+        let mut replies = vec![l2_reply("seed"), text("first main")];
+        let expected_requests = if extension.is_some() { 4 } else { 3 };
+        replies.extend(extension);
+        replies.push(text("second main"));
+        let f = l2_extension_retry_fixture(replies, &[132_000, 102_000, tail, 1_000, 1_000]).await;
+        context_turn(&f, "seed", false).await;
+        context_turn(&f, "continue", manual).await;
+        assert!(!controls(&f).await.budget_exhausted);
+        let history = events(&f).await;
+        let summaries: Vec<_> = context_events(&history, "context.summary").collect();
+        assert_eq!(summaries.len(), 2);
+        let first = &summaries[0].payload;
+        let second = &summaries[1].payload;
+        assert_eq!(first["covered_count"], 1);
+        assert_eq!(second["reused"], !advances);
+        if advances {
+            assert!(second["covered_count"].as_u64().unwrap() > 1);
+            let newest = context_events(&history, crate::compaction::L2_CANDIDATE_EVENT)
+                .last()
+                .unwrap();
+            assert_eq!(
+                newest.payload["extension"]["previous_candidate_id"],
+                first["candidate_event_id"]
+            );
+        } else {
+            assert_eq!(second["candidate_event_id"], first["candidate_event_id"]);
+        }
+        assert_eq!(f.mock.requests.lock().unwrap().len(), expected_requests);
         assert_eq!(
             f.runtime.replay(f.session).await.unwrap()["replayable"],
             true
@@ -1301,6 +1404,7 @@ async fn l1_pins_transforms_inside_l2_prefix_against_larger_tail_outputs() {
             )]),
             text("large listed"),
             t4_reused,
+            l2_reply("extended prefix retaining the small listing"),
             text("turn5 pinned under pressure"),
         ],
         RuntimeSettings {
@@ -1369,8 +1473,16 @@ async fn l1_pins_transforms_inside_l2_prefix_against_larger_tail_outputs() {
         .await
         .unwrap();
     context_turn(&f, "after-2", false).await;
+    assert_eq!(
+        context_events(&events(&f).await, "request.snapshot")
+            .filter(|e| e.payload["purpose"] == "context_summary")
+            .count(),
+        1,
+        "larger tail tool result B must not invalidate the L2 prefix"
+    );
     // Turn 5 runs after Turn 4 seeded pv=4 anchor above soft pressure so it
-    // falls through sticky pv=4 into ActivePrefix top-K competition.
+    // falls through sticky pv=4 into ActivePrefix top-K competition. This
+    // additional request must extend the pinned prefix, not rebuild it.
     context_turn(&f, "after-3", false).await;
 
     let history = events(&f).await;
@@ -1378,21 +1490,39 @@ async fn l1_pins_transforms_inside_l2_prefix_against_larger_tail_outputs() {
         .iter()
         .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary")
         .collect();
+    assert_eq!(summary_snapshots.len(), 2);
+    let candidates: Vec<_> =
+        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).collect();
+    assert_eq!(candidates.len(), 2);
+    let extension = &candidates[1].payload["extension"];
     assert_eq!(
-        summary_snapshots.len(),
-        1,
-        "larger tail tool result B must not evict pinned L1 transform A and bust the L2 cache"
+        extension["previous_candidate_id"],
+        json!(candidates[0].event_id)
     );
-    let summaries: Vec<_> = history
-        .iter()
-        .filter(|e| e.kind == "context.summary")
-        .collect();
+    let summaries: Vec<_> = context_events(&history, "context.summary").collect();
     assert!(
-        summaries.len() >= 2,
-        "expected initial L2 summary plus cached reuse"
+        summaries.len() >= 3,
+        "expected initial summary, reuse and extension"
     );
-    assert_eq!(summaries[0].payload["reused"], false);
-    assert_eq!(summaries.last().unwrap().payload["reused"], true);
+    let first = summaries[0];
+    let last = summaries.last().unwrap();
+    let reused = &summaries[1..summaries.len() - 1];
+    assert_eq!(first.payload["reused"], false);
+    assert!(reused.iter().all(|e| e.payload["reused"] == true
+        && e.payload["candidate_event_id"] == json!(candidates[0].event_id)));
+    assert_eq!(last.payload["reused"], false);
+    assert_eq!(
+        last.payload["candidate_event_id"],
+        json!(candidates[1].event_id)
+    );
+    assert_eq!(
+        extension["previous_covered"],
+        first.payload["covered_count"]
+    );
+    assert!(
+        last.payload["covered_count"].as_u64().unwrap()
+            > first.payload["covered_count"].as_u64().unwrap()
+    );
 
     let last_main = history
         .iter()

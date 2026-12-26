@@ -1221,12 +1221,12 @@ fn manual_keeps_oversized_and_uncertain_groups_and_finds_later_history() {
     sources[0].kind = crate::projection::CHECKPOINT_KIND.into();
     let keep = sources.len() - 3;
     assert_eq!(
-        manual_l2_start(&messages, &sources, keep, 1200),
+        l2_start(&messages, &sources, keep, 1200, true),
         Err("l2_input_limit")
     );
     sources[2].tool_result.as_mut().unwrap().effect = "unknown".into();
     assert_eq!(
-        manual_l2_start(&messages, &sources, keep, L2_SUMMARY_INPUT_MAX_BYTES),
+        l2_start(&messages, &sources, keep, L2_SUMMARY_INPUT_MAX_BYTES, true),
         Err("l2_protected_tool")
     );
     messages.insert(4, json!({"role":"user","content":"later history"}));
@@ -1235,19 +1235,48 @@ fn manual_keeps_oversized_and_uncertain_groups_and_finds_later_history() {
     // even the fixed summary marker. Do not let it starve the suffix.
     sources[0].kind = "user.message".into();
     assert_eq!(
-        manual_l2_start(&messages, &sources, keep, L2_SUMMARY_INPUT_MAX_BYTES),
+        l2_start(&messages, &sources, keep, L2_SUMMARY_INPUT_MAX_BYTES, true),
         Ok(3)
     );
     sources[0].kind = crate::projection::CHECKPOINT_KIND.into();
     assert_eq!(
-        manual_l2_start(&messages, &sources, keep, L2_SUMMARY_INPUT_MAX_BYTES),
+        l2_start(&messages, &sources, keep, L2_SUMMARY_INPUT_MAX_BYTES, true),
         Ok(3)
     );
     sources[2].tool_result.as_mut().unwrap().effect = "none".into();
-    assert_eq!(manual_l2_start(&messages, &sources, keep, 1200), Ok(3));
+    assert_eq!(l2_start(&messages, &sources, keep, 1200, true), Ok(3));
     assert_eq!(
-        manual_l2_start(&messages, &sources, keep, L2_SUMMARY_INPUT_MAX_BYTES),
+        l2_start(&messages, &sources, keep, L2_SUMMARY_INPUT_MAX_BYTES, true),
         Ok(0)
+    );
+}
+
+#[test]
+fn automatic_l2_only_moves_past_complete_unknown_groups() {
+    let View {
+        mut messages,
+        mut sources,
+        ..
+    } = selectable_view(&big_content());
+    messages.insert(4, json!({"role":"user","content":"later history"}));
+    sources.insert(3, source("user.message", 4, None));
+    // Oversized results remain an input bound, not a reason to skip a group.
+    assert_eq!(l2_start(&messages, &sources, 2, 1200, false), Ok(0));
+    sources[2].tool_result.as_mut().unwrap().effect = "unknown".into();
+    assert_eq!(
+        l2_start(&messages, &sources, 2, 1200, false),
+        Err("l2_no_new_history")
+    );
+    messages[4]["content"] = json!("later history".repeat(10));
+    assert_eq!(l2_start(&messages, &sources, 2, 1200, false), Ok(3));
+    assert_eq!(
+        l2_start(&messages, &sources, 3, 1200, false),
+        Err("l2_protected_tool")
+    );
+    sources[2].tool_result.as_mut().unwrap().provider_tool_id = "mismatch".into();
+    assert_eq!(
+        l2_start(&messages, &sources, 2, 1200, false),
+        Err("l2_planning_failed")
     );
 }
 

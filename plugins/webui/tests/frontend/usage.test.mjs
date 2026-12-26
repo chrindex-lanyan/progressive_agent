@@ -847,7 +847,7 @@ test('compaction history distinguishes L1 reuse from L2 summary reuse and shows 
         {
           seq: '50', created_at: '2026-12-23T01:57:00Z',
           projection_version: 3, mode: 'automatic', trigger: 'soft_pressure', outcome: 'applied',
-          unit: 'tokens', before_bytes: 590_000, after_bytes: 430_000, l1_transforms: 56, reused_steps: 5,
+          unit: 'tokens', before_bytes: 590_000, after_bytes: 430_000, l1_transforms: 56, reused_steps: 5, l2_skip: 'l2_protected_tool',
         },
         {
           seq: '42', created_at: '2026-12-23T01:55:00Z',
@@ -866,7 +866,21 @@ test('compaction history distinguishes L1 reuse from L2 summary reuse and shows 
   assert.equal(items.length, 3);
   assert.match(items[0].textContent, /已应用/);
   assert.match(items[0].textContent, /后续沿用 5 步/);
+  assert.match(items[0].textContent, /L2 已跳过.*工具执行结果尚未确定/);
   assert.match(items[1].textContent, /沿用 L1/);
   assert.doesNotMatch(items[1].textContent, /复用摘要/);
   assert.match(items[2].textContent, /复用摘要/);
+});
+
+
+test('repeated automatic skips show a single reason and count without a failure toast', t => {
+  const f = fixture(t, {usage: {
+    requests: 3, budget: {}, compaction: {summary_requests: 0, history: [
+      {seq: '4', mode: 'automatic', outcome: 'skipped', reason: 'l2_recent_window', skip_count: 3},
+    ]},
+  }});
+  const rows = f.node('usage-compaction-history-list').children;
+  assert.equal(rows.length, 1);
+  assert.match(rows[0].textContent, /已跳过.*连续 3 次.*近期保护/);
+  assert.doesNotMatch(rows[0].textContent, /失败/);
 });

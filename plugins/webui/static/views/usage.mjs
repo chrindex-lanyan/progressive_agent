@@ -669,8 +669,12 @@ export function createUsageView(state) {
             if (l2 !== null && l2 > 0) detailParts.push(`L2 ${l2} 条`);
             const reusedSteps = firstInteger(row.reused_steps);
             if (reusedSteps !== null && reusedSteps > 0) detailParts.push(`后续沿用 ${reusedSteps} 步`);
+            const skips = firstInteger(row.skip_count);
+            if (skips !== null && skips > 1) detailParts.push(`连续 ${skips} 次`);
             const reason = compactionReason(row);
             if (reason) detailParts.push(reason);
+            const skip = compactionReason({reason: row.l2_skip});
+            if (skip) detailParts.push('L2 已跳过 · ' + skip);
             if (detailParts.length) {
               const meta = document.createElement('p');
               meta.className = 'compaction-history-meta';

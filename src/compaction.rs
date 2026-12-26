@@ -1438,13 +1438,14 @@ pub fn plan_l2_coverage(
     .map(|draft| draft.map(|(coverage, _)| coverage))
 }
 
-/// A manual pass can leave a whole tool group verbatim and start a later
-/// interval. Keep every earlier summary in place unless this interval extends it.
-pub(crate) fn manual_l2_start(
+/// Leave closed groups with unresolved effects verbatim. Only a manual
+/// operation may also move past groups too large for a summary request.
+pub(crate) fn l2_start(
     messages: &[Value],
     sources: &[MessageSource],
     keep: usize,
     max_input: usize,
+    manual: bool,
 ) -> Result<usize, &'static str> {
     let checkpoint = sources
         .iter()
@@ -1460,12 +1461,10 @@ pub(crate) fn manual_l2_start(
     }
     let mut reason = "l2_recent_window";
     let mut candidate = None;
+    let mut candidate_bytes = 0usize;
     while start < limit {
-        let end = start
-            + 1
-            + messages[start + 1]["tool_calls"]
-                .as_array()
-                .map_or(0, Vec::len);
+        let calls = messages[start + 1]["tool_calls"].as_array();
+        let end = start + 1 + calls.map_or(0, Vec::len);
         if end > limit {
             break;
         }
@@ -1475,6 +1474,23 @@ pub(crate) fn manual_l2_start(
                 .as_ref()
                 .is_some_and(|t| !l2_outcome_is_resolved(&t.status, &t.effect))
         }) {
+            // The coverage planner only validates the suffix. Do not move
+            // its start past a partial or mismatched parallel call group.
+            let mut pending: BTreeSet<_> = calls
+                .into_iter()
+                .flatten()
+                .filter_map(|call| call["id"].as_str())
+                .collect();
+            if pending.is_empty()
+                || !group[1..].iter().all(|s| {
+                    s.tool_result
+                        .as_ref()
+                        .is_some_and(|t| pending.remove(t.provider_tool_id.as_str()))
+                })
+                || !pending.is_empty()
+            {
+                return Err("l2_planning_failed");
+            }
             reason = "l2_protected_tool";
         } else {
             let fits = |from: usize| {
@@ -1483,24 +1499,27 @@ pub(crate) fn manual_l2_start(
                     .map(|input| input.len() <= max_input)
                     .map_err(|_| "l2_planning_failed")
             };
-            if fits(start)? {
+            // Automatic coverage is measured by plan_l2_coverage_after.
+            if !manual || fits(start)? {
                 let first = *candidate.get_or_insert(start);
                 // A short instruction just before a protected call can be
                 // smaller than the summary marker alone. Keep it verbatim
                 // if the following group forces a new interval.
-                if end == start + 1
-                    && messages[first + 1..=end]
-                        .iter()
-                        .map(|m| m.to_string().len())
-                        .sum::<usize>()
-                        < L2_SUMMARY_PREFIX.len()
-                {
-                    start = end;
-                    continue;
+                if end == start + 1 {
+                    let message = &messages[end];
+                    candidate_bytes += if manual {
+                        message.to_string().len()
+                    } else {
+                        message["content"].as_str().map_or(0, str::len)
+                    };
+                    if candidate_bytes < L2_SUMMARY_PREFIX.len() {
+                        start = end;
+                        continue;
+                    }
                 }
                 if let Some(i) = checkpoint
                     && first == i + 1
-                    && fits(i)?
+                    && (!manual || fits(i)?)
                 {
                     return Ok(i);
                 }
@@ -1509,7 +1528,13 @@ pub(crate) fn manual_l2_start(
             reason = "l2_input_limit";
         }
         candidate = None;
+        candidate_bytes = 0;
         start = end;
+    }
+    // Do not spend an automatic request re-summarizing a checkpoint or
+    // replacing a tail shorter than the summary marker itself.
+    if !manual && candidate.is_some() && (checkpoint.is_some() || reason == "l2_protected_tool") {
+        return Err("l2_no_new_history");
     }
     candidate.ok_or(reason)
 }

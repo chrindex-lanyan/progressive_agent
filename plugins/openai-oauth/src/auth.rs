@@ -54,6 +54,8 @@ struct Grant {
 struct Store {
     accounts: BTreeMap<String, Account>,
     recent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    starting: Option<String>,
     pending: Option<Grant>,
 }
 
@@ -235,6 +237,15 @@ impl OAuth<'_> {
     }
 
     async fn begin(&self) -> Result<Value> {
+        // Reserve the single login slot in start order across plugin processes.
+        // The device-code request itself must not block cancellation or refresh.
+        let login_id = Uuid::new_v4().simple().to_string();
+        {
+            let (_guard, mut store) = Store::locked(self.dir).await?;
+            store.starting = Some(login_id.clone());
+            store.pending = None;
+            store.save(self.dir)?;
+        }
         let response = self
             .client
             .post(format!("{}/api/accounts/deviceauth/usercode", self.issuer))
@@ -247,7 +258,7 @@ impl OAuth<'_> {
         }
         let data: Value = response.json().await.map_err(|_| INVALID)?;
         let grant = Grant {
-            login_id: Uuid::new_v4().simple().to_string(),
+            login_id,
             device_auth_id: nonempty(&data["device_auth_id"]).ok_or(INVALID)?.into(),
             user_code: nonempty(&data["user_code"])
                 .or_else(|| nonempty(&data["usercode"]))
@@ -261,6 +272,10 @@ impl OAuth<'_> {
             "interval_seconds":grant.interval, "verification_url":"https://auth.openai.com/codex/device"
         });
         let (_guard, mut store) = Store::locked(self.dir).await?;
+        if store.starting.as_deref() != Some(&grant.login_id) {
+            return Err(LOGIN_EXPIRED);
+        }
+        store.starting = None;
         store.pending = Some(grant);
         store.save(self.dir)?;
         Ok(view)

@@ -171,6 +171,73 @@ async fn login_rotate_once_across_clients_and_expire() {
 }
 
 #[tokio::test]
+async fn delayed_device_code_cannot_replace_a_newer_login_or_undo_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Client::builder().no_proxy().build().unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let slow = server(Router::new().route(
+        "/api/accounts/deviceauth/usercode",
+        post({
+            let entered = entered.clone();
+            let release = release.clone();
+            move || async move {
+                entered.notify_one();
+                release.notified().await;
+                Json(json!({"device_auth_id":"slow","user_code":"OLD"}))
+            }
+        }),
+    ))
+    .await;
+    let fast = server(Router::new().route(
+        "/api/accounts/deviceauth/usercode",
+        post(|| async { Json(json!({"device_auth_id":"fast","user_code":"NEW"})) }),
+    ))
+    .await;
+    let slow_login = OAuth {
+        dir: dir.path(),
+        client: &client,
+        issuer: &slow,
+    };
+    let fast_login = OAuth {
+        issuer: &fast,
+        ..slow_login
+    };
+    for cancel in [false, true] {
+        let stale = fast_login.begin().await.unwrap();
+        let (late, current) = tokio::join!(slow_login.begin(), async {
+            entered.notified().await;
+            let active = fast_login.begin().await.unwrap();
+            fast_login
+                .action(&json!({"action":"cancel","login_id":stale["login_id"]}))
+                .await
+                .unwrap();
+            if cancel {
+                fast_login
+                    .action(&json!({"action":"cancel","login_id":active["login_id"]}))
+                    .await
+                    .unwrap();
+            }
+            release.notify_one();
+            active
+        });
+        assert_eq!(late.unwrap_err(), LOGIN_EXPIRED);
+        let store = Store::load(dir.path()).unwrap();
+        if cancel {
+            assert!(store.pending.is_none());
+        } else {
+            assert_eq!(
+                store
+                    .grant(current["login_id"].as_str().unwrap())
+                    .unwrap()
+                    .user_code,
+                "NEW"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn cancellation_during_exchange_does_not_reconnect() {
     let dir = tempfile::tempdir().unwrap();
     let client = Client::builder().no_proxy().build().unwrap();
@@ -231,7 +298,7 @@ async fn expiring_session_rejects_a_different_subject_on_refresh() {
     Store {
         accounts: BTreeMap::from([(key.clone(), account)]),
         recent: Some(key.clone()),
-        pending: None,
+        ..Store::default()
     }
     .save(dir.path())
     .unwrap();
@@ -267,6 +334,7 @@ async fn distinct_workspace_members_logout_and_expired_grants() {
     Store {
         accounts: BTreeMap::from([(a.clone(), first), (b.clone(), second)]),
         recent: Some(b.clone()),
+        starting: None,
         pending: Some(Grant {
             login_id: "old".into(),
             device_auth_id: "device".into(),

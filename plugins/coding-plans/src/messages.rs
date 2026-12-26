@@ -57,7 +57,12 @@ pub(super) fn payload(plan: &str, request: &InferenceRequest) -> Result<Value, &
                         arguments,
                     },
                 ) => {
-                    let input: Value = serde_json::from_str(arguments).map_err(|_| INVALID)?;
+                    // Old streams could commit broken JSON. Preserve the raw
+                    // input and its paired result in the wire history only.
+                    let input = serde_json::from_str::<Value>(arguments)
+                        .ok()
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| json!({"_pa_invalid_arguments":arguments}));
                     json!({"type":"tool_use","id":id,"name":name,"input":input})
                 }
                 ("tool", Block::ToolResult { id, content }) => {

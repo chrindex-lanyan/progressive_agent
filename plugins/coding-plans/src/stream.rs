@@ -1,4 +1,4 @@
-use pa_plugin_protocol::inference_error::stream_error;
+use pa_plugin_protocol::inference_error::{StreamError, stream_error};
 use pa_plugin_protocol::provider::{
     MAX_EVENT_BYTES,
     v2::{Block, Event},
@@ -12,8 +12,33 @@ struct Tool {
     id: String,
     name: String,
     initial: Value,
-    arguments: String,
+    arguments: Option<String>,
 }
+
+impl Tool {
+    fn into_block(self) -> Option<Block> {
+        let arguments = match self.arguments {
+            Some(raw) => {
+                let parsed: Value = serde_json::from_str(&raw).ok()?;
+                // An empty start object is a placeholder for the deltas.
+                let placeholder = self.initial.is_null()
+                    || self.initial.as_object().is_some_and(|o| o.is_empty());
+                if !parsed.is_object() || (!placeholder && self.initial != parsed) {
+                    return None;
+                }
+                raw
+            }
+            None if self.initial.is_object() => self.initial.to_string(),
+            None => return None,
+        };
+        Some(Block::ToolCall {
+            id: self.id,
+            name: self.name,
+            arguments,
+        })
+    }
+}
+
 enum Part {
     Text,
     Thinking {
@@ -27,6 +52,7 @@ enum Part {
 #[derive(Default)]
 struct Stream {
     open: Option<(u64, Part)>,
+    invalid_tool: bool,
     usage: serde_json::Map<String, Value>,
     stop: Option<String>,
 }
@@ -160,7 +186,7 @@ impl Stream {
                         id: string(&item["id"])?,
                         name: string(&item["name"])?,
                         initial: item["input"].clone(),
-                        arguments: String::new(),
+                        arguments: None,
                     }),
                     _ => return Err(INVALID),
                 };
@@ -196,6 +222,7 @@ impl Stream {
                     }
                     (Part::Tool(t), Some("input_json_delta")) => {
                         t.arguments
+                            .get_or_insert_default()
                             .push_str(d["partial_json"].as_str().ok_or(INVALID)?);
                         emit(Event::Progress);
                     }
@@ -208,21 +235,11 @@ impl Stream {
                     return Err(INVALID);
                 }
                 match part {
-                    Part::Tool(t) => {
-                        let arguments = if t.arguments.is_empty() {
-                            if !t.initial.is_object() {
-                                return Err(INVALID);
-                            }
-                            t.initial.to_string()
-                        } else {
-                            t.arguments
-                        };
-                        block(Block::ToolCall {
-                            id: t.id,
-                            name: t.name,
-                            arguments,
-                        });
-                    }
+                    Part::Tool(t) => match t.into_block() {
+                        Some(call) => block(call),
+                        // A later stop_reason can explain a truncated tool input.
+                        None => self.invalid_tool = true,
+                    },
                     Part::Thinking {
                         signature,
                         has_text: true,
@@ -246,20 +263,24 @@ impl Stream {
                 if self.open.is_some() {
                     return Err("missing_done");
                 }
-                let reason = match self.stop.as_deref() {
-                    Some("end_turn" | "stop_sequence") => "stop",
-                    Some("tool_use") => "tool_calls",
-                    Some("max_tokens" | "model_context_window_exceeded") => "length",
-                    Some("refusal") => "refusal",
-                    _ => return Err("invalid_finish_reason"),
-                };
                 if !self.usage.is_empty() {
                     emit(Event::Usage {
                         usage: self.usage(),
                     });
                 }
-                emit(Event::Finish {
+                let finish = |reason: &str| Event::Finish {
                     reason: reason.into(),
+                };
+                emit(match self.stop.as_deref() {
+                    Some("model_context_window_exceeded") => Event::Error {
+                        kind: StreamError::Context,
+                    },
+                    Some("max_tokens") => finish("length"),
+                    Some("refusal") => finish("refusal"),
+                    _ if self.invalid_tool => return Err(INVALID),
+                    Some("end_turn" | "stop_sequence") => finish("stop"),
+                    Some("tool_use") => finish("tool_calls"),
+                    _ => return Err("invalid_finish_reason"),
                 });
                 return Ok(true);
             }

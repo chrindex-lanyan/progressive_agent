@@ -256,3 +256,128 @@ async fn opaque_thinking_is_replayed_without_displaying_the_payload() {
         ])
     );
 }
+
+fn tool_stream(initial: Value, delta: Option<&str>, stop: &str) -> String {
+    let mut frames = vec![
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"read","input":initial}}),
+    ];
+    if let Some(raw) = delta {
+        frames.push(json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":raw}}));
+    }
+    frames.extend([
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":7}}),
+        json!({"type":"message_stop"}),
+    ]);
+    sse(&frames)
+}
+
+#[tokio::test]
+async fn context_exhaustion_and_output_limit_explain_truncated_tool_input() {
+    use pa_plugin_protocol::inference_error::StreamError;
+
+    for reason in ["model_context_window_exceeded", "max_tokens"] {
+        let body = tool_stream(json!({}), Some(r#"{"path":"#), reason);
+        let mut events = Vec::new();
+        send(mock(200, body).await, Duration::from_secs(2), |event| {
+            if !matches!(event, Event::Progress) {
+                events.push(event);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[0], Event::Usage { usage } if usage["completion_tokens"] == 7));
+        if reason == "max_tokens" {
+            assert!(matches!(&events[1], Event::Finish { reason } if reason == "length"));
+        } else {
+            assert!(matches!(
+                events[1],
+                Event::Error {
+                    kind: StreamError::Context
+                }
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn new_tool_calls_require_complete_consistent_objects() {
+    for (initial, delta) in [
+        (json!({}), Some(r#"{"path":"#)),
+        (json!({}), Some("")),
+        (json!({}), Some("[]")),
+        (json!({"path":"a"}), Some(r#"{"path":"b"}"#)),
+        (json!([]), None),
+    ] {
+        let body = tool_stream(initial, delta, "tool_use");
+        let err = send(mock(200, body).await, Duration::from_secs(2), |event| {
+            assert!(matches!(event, Event::Progress | Event::Usage { .. }));
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err["code"], "invalid_messages_stream");
+    }
+    for delta in [None, Some(r#"{ "path": "a" }"#)] {
+        let body = tool_stream(json!({"path":"a"}), delta, "tool_use");
+        let mut calls = Vec::new();
+        send(mock(200, body).await, Duration::from_secs(2), |event| {
+            if let Event::Block {
+                block: Block::ToolCall { arguments, .. },
+            } = event
+            {
+                calls.push(arguments);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, [delta.unwrap_or(r#"{"path":"a"}"#)]);
+    }
+}
+
+#[test]
+fn legacy_broken_calls_keep_raw_arguments_and_their_own_results() {
+    let mut req = input();
+    let bad = r#"{"path":"#;
+    req.messages.push(Message {
+        role: "assistant".into(),
+        blocks: [("a", bad), ("b", r#"{"path":"ok"}"#), ("c", "[]")]
+            .into_iter()
+            .map(|(id, arguments)| Block::ToolCall {
+                id: id.into(),
+                name: "read".into(),
+                arguments: arguments.into(),
+            })
+            .collect(),
+    });
+    for (id, content) in [
+        ("a", "invalid_arguments_json"),
+        ("b", "ok"),
+        ("c", "wrong_type"),
+    ] {
+        req.messages.push(Message {
+            role: "tool".into(),
+            blocks: vec![Block::ToolResult {
+                id: id.into(),
+                content: content.into(),
+            }],
+        });
+    }
+    let body = messages::payload("minimax-m-plan", &req).unwrap();
+    assert_eq!(
+        body["messages"][1]["content"],
+        json!([
+            {"type":"tool_use","name":"read","id":"a","input":{"_pa_invalid_arguments":bad}},
+            {"type":"tool_use","name":"read","id":"b","input":{"path":"ok"}},
+            {"type":"tool_use","name":"read","id":"c","input":{"_pa_invalid_arguments":"[]"}},
+        ])
+    );
+    assert_eq!(
+        body["messages"][2]["content"],
+        json!([
+            {"type":"tool_result","tool_use_id":"a","content":"invalid_arguments_json"},
+            {"type":"tool_result","tool_use_id":"b","content":"ok"},
+            {"type":"tool_result","tool_use_id":"c","content":"wrong_type"},
+        ])
+    );
+}

@@ -17,9 +17,10 @@ use pa_plugin_protocol::{
         FsGlobPage, FsGlobParams, FsGlobResult, FsListParams, FsListResult, FsReadEncoding,
         FsReadParams, FsReadResult, FsSearchPage, FsSearchParams, FsSearchResult, FsWriteEncoding,
         FsWriteParams, FsWriteResult, HandshakeResult, JobReadParams, JobReadResult,
-        JobStartParams, JobStartResult, METHOD_FS_GLOB, METHOD_FS_LIST, METHOD_FS_READ,
-        METHOD_FS_SEARCH, METHOD_FS_WRITE, METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL,
-        METHOD_PROC_EXEC, ProcCancelParams, ProcExecParams, ProcExecResult, RemoteEffect,
+        JobStartParams, JobStartResult, MAX_JOB_TIMEOUT_MS, METHOD_FS_GLOB, METHOD_FS_LIST,
+        METHOD_FS_READ, METHOD_FS_SEARCH, METHOD_FS_WRITE, METHOD_JOB_READ, METHOD_JOB_START,
+        METHOD_PROC_CANCEL, METHOD_PROC_EXEC, ProcCancelParams, ProcExecParams, ProcExecResult,
+        RemoteEffect,
     },
 };
 use serde::Deserialize;
@@ -60,7 +61,6 @@ const MAX_ARG_BYTES: usize = 131_072;
 const MAX_ENV: usize = 64;
 const MAX_ENV_BYTES: usize = 32_768;
 const MAX_TIMEOUT_MS: u64 = 300_000;
-const MAX_JOB_TIMEOUT_MS: u64 = 1_800_000;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_JOB_READ_WAIT_MS: u64 = 30_000;
 const REMOTE_FS_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -420,7 +420,10 @@ impl std::fmt::Debug for RemoteToolPlan {
     }
 }
 
-pub fn remote_tool_definitions(handshake: &HandshakeResult) -> Vec<Value> {
+pub fn remote_tool_definitions(
+    handshake: &HandshakeResult,
+    job_default_timeout_ms: u64,
+) -> Vec<Value> {
     let path = json!({"type":"string","minLength":1,"maxLength":MAX_PATH});
     let mut directory_path = path.clone();
     directory_path["default"] = json!(".");
@@ -625,7 +628,7 @@ pub fn remote_tool_definitions(handshake: &HandshakeResult) -> Vec<Value> {
                     "properties": {
                         "description": {"type": "string", "minLength": 1, "maxLength": 80},
                         "scripts": {"type": "array", "minItems": 1, "maxItems": 1, "items": job_script_schema},
-                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_JOB_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS},
+                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_JOB_TIMEOUT_MS, "default": job_default_timeout_ms, "description": "Job execution limit. A per-script limit can only shorten it."},
                         "escalate": {
                             "type": "string",
                             "enum": ["network"],
@@ -686,7 +689,7 @@ pub fn remote_tool_definitions(handshake: &HandshakeResult) -> Vec<Value> {
 
 fn prepare_scripts(
     args: CommandArgs,
-    single_only: bool,
+    job_default_timeout_ms: Option<u64>,
 ) -> Result<
     (
         Vec<PreparedScript>,
@@ -707,12 +710,11 @@ fn prepare_scripts(
     {
         return Err(plain_err("remote_host_escalation_unsupported"));
     }
-    let max_timeout = if single_only {
-        MAX_JOB_TIMEOUT_MS
-    } else {
-        MAX_TIMEOUT_MS
+    let (default_timeout, max_timeout) = match job_default_timeout_ms {
+        Some(default) => (default, MAX_JOB_TIMEOUT_MS),
+        None => (DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS),
     };
-    let batch_timeout = args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+    let batch_timeout = args.timeout_ms.unwrap_or(default_timeout);
     if args.scripts.is_empty()
         || args.scripts.len() > MAX_SCRIPTS
         || batch_timeout == 0
@@ -720,7 +722,7 @@ fn prepare_scripts(
     {
         return Err(format_err("invalid_batch"));
     }
-    if single_only && args.scripts.len() != 1 {
+    if job_default_timeout_ms.is_some() && args.scripts.len() != 1 {
         return Err(format_err("remote_job_single_script_only"));
     }
 
@@ -789,6 +791,7 @@ pub fn prepare_remote_tool(
     name: &str,
     arguments: Value,
     mode: PermissionMode,
+    job_default_timeout_ms: u64,
 ) -> Result<RemoteToolPlan, ToolError> {
     let require_fs = || -> Result<(), ToolError> {
         if handshake.has_capability("fs") {
@@ -1102,7 +1105,7 @@ pub fn prepare_remote_tool(
         "command.execute" => {
             require_exec()?;
             let a: CommandArgs = decode(&arguments)?;
-            let (scripts, batch_timeout_ms, escalation) = prepare_scripts(a, false)?;
+            let (scripts, batch_timeout_ms, escalation) = prepare_scripts(a, None)?;
             let read_only = mode == PermissionMode::ReadOnly;
             let allow_network = escalation.is_some();
             let summary = if allow_network {
@@ -1148,23 +1151,24 @@ pub fn prepare_remote_tool(
         "job.start" => {
             require_exec()?;
             let a: CommandArgs = decode(&arguments)?;
-            let (mut scripts, _, escalation) = prepare_scripts(a, true)?;
-            let script = scripts.remove(0);
+            let (mut scripts, batch_timeout_ms, escalation) =
+                prepare_scripts(a, Some(job_default_timeout_ms))?;
+            let mut script = scripts.remove(0);
+            // The helper supervises one script. Freeze the earlier limit before approval.
+            script.timeout_ms = script.timeout_ms.min(batch_timeout_ms);
             let read_only = mode == PermissionMode::ReadOnly;
             let allow_network = escalation.is_some();
-            let summary = if allow_network {
-                format!(
-                    "Start remote background job {} in bwrap sandbox ({}, one-shot network escalation; requires human approval)",
-                    script.program,
-                    if read_only { "read-only" } else { "writable" }
-                )
-            } else {
-                format!(
-                    "Start remote background job {} in bwrap sandbox ({})",
-                    script.program,
-                    if read_only { "read-only" } else { "writable" }
-                )
-            };
+            let summary = format!(
+                "Start remote background job {} in bwrap sandbox ({}, timeout {} ms{})",
+                script.program,
+                if read_only { "read-only" } else { "writable" },
+                script.timeout_ms,
+                if allow_network {
+                    ", one-shot network escalation; requires human approval"
+                } else {
+                    ""
+                }
+            );
             let (risk, confined, risk_reasons) = match &escalation {
                 Some(esc) => (
                     Risk::Manual,
@@ -1274,14 +1278,18 @@ pub fn prepare_remote_tool(
         _ => (Vec::new(), Vec::new(), Vec::new()),
     };
 
-    let digest_input = serde_json::to_vec(&json!({
+    let mut digest_fields = json!({
         "name": name,
         "arguments": arguments,
         "location": location.display_path(),
         "command_escalation": command_escalation,
         "command_network_access": command_network_access,
-    }))
-    .map_err(|_| plain_err("plan_encoding_failed"))?;
+    });
+    if let RemoteAction::JobStart { script, .. } = &action {
+        digest_fields["job_timeout_ms"] = json!(script.timeout_ms);
+    }
+    let digest_input =
+        serde_json::to_vec(&digest_fields).map_err(|_| plain_err("plan_encoding_failed"))?;
     let digest = format!("{:x}", Sha256::digest(digest_input));
 
     Ok(RemoteToolPlan {
@@ -2250,6 +2258,7 @@ pub async fn execute_remote_tool(
                 args: script.args,
                 cwd: script.cwd,
                 env: script.env,
+                timeout_ms: Some(script.timeout_ms),
                 read_only,
                 allow_network,
             };
@@ -2336,20 +2345,24 @@ pub async fn execute_remote_tool(
                                     _ = tokio::time::sleep(sleep_for) => continue,
                                 }
                             }
+                            let mut result = json!({
+                                "job_id": res.job_id,
+                                "state": res.state,
+                                "exit_code": res.exit_code,
+                                "signal": res.signal,
+                                "offset": res.offset,
+                                "next_offset": res.next_offset,
+                                "lossy": res.lossy,
+                                "output": res.output,
+                                "has_more": res.has_more,
+                            });
+                            if let Some(reason) = res.reason {
+                                result["reason"] = json!(reason);
+                            }
                             return ToolOutcome {
                                 status: "completed".into(),
                                 effect: "read".into(),
-                                result: json!({
-                                    "job_id": res.job_id,
-                                    "state": res.state,
-                                    "exit_code": res.exit_code,
-                                    "signal": res.signal,
-                                    "offset": res.offset,
-                                    "next_offset": res.next_offset,
-                                    "lossy": res.lossy,
-                                    "output": res.output,
-                                    "has_more": res.has_more,
-                                }),
+                                result,
                                 artifacts: Vec::new(),
                             };
                         }
@@ -2378,6 +2391,7 @@ mod tests {
     use crate::tools::ToolSettings;
     #[cfg(unix)]
     use crate::workspace_backend::BackendResolver;
+    use pa_plugin_protocol::workspace::DEFAULT_JOB_TIMEOUT_MS;
     #[cfg(unix)]
     use std::sync::Arc;
 
@@ -2392,9 +2406,10 @@ mod tests {
 
     #[test]
     fn remote_definitions_respect_capabilities_and_contain_zero_legacy_tools() {
-        let full = remote_tool_definitions(&handshake(&[
-            "fs", "search", "exec", "job", "sandbox", "shell",
-        ]));
+        let full = remote_tool_definitions(
+            &handshake(&["fs", "search", "exec", "job", "sandbox", "shell"]),
+            DEFAULT_JOB_TIMEOUT_MS,
+        );
         let names: Vec<&str> = full
             .iter()
             .filter_map(|d| d["function"]["name"].as_str())
@@ -2421,7 +2436,8 @@ mod tests {
             );
         }
 
-        let fs_only = remote_tool_definitions(&handshake(&["fs", "search"]));
+        let fs_only =
+            remote_tool_definitions(&handshake(&["fs", "search"]), DEFAULT_JOB_TIMEOUT_MS);
         let fs_names: Vec<&str> = fs_only
             .iter()
             .filter_map(|d| d["function"]["name"].as_str())
@@ -2435,7 +2451,7 @@ mod tests {
     fn remote_preview_guidance_matches_the_network_approval_boundary() {
         let hs = handshake(&["exec", "job", "sandbox"]);
         let tools = crate::runtime::wire_definitions_with_version(
-            remote_tool_definitions(&hs),
+            remote_tool_definitions(&hs, DEFAULT_JOB_TIMEOUT_MS),
             crate::runtime::tool_description::Version::OptionalV2,
         );
         let job = tools
@@ -2461,6 +2477,7 @@ mod tests {
                 "job.start",
                 args,
                 PermissionMode::WorkspaceWrite,
+                DEFAULT_JOB_TIMEOUT_MS,
             )
         };
         let mut args = json!({"scripts":[{"executor":"bash","args":["-lc","python3 -m http.server 18080 --bind 127.0.0.1"]}]});
@@ -2478,6 +2495,59 @@ mod tests {
     }
 
     #[test]
+    fn remote_job_approval_freezes_the_earlier_execution_limit() {
+        let loc = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
+        let hs = handshake(&["exec", "job", "sandbox"]);
+        let call_id = Uuid::new_v4();
+        let prepare = |top: Option<u64>, item: Option<u64>, default| {
+            let mut args = json!({"scripts":[{"executor":"sh","args":["-c","true"]}]});
+            if let Some(timeout) = top {
+                args["timeout_ms"] = json!(timeout);
+            }
+            if let Some(timeout) = item {
+                args["scripts"][0]["timeout_ms"] = json!(timeout);
+            }
+            prepare_remote_tool(
+                &hs,
+                &loc,
+                call_id,
+                "job.start",
+                args,
+                PermissionMode::ReadOnly,
+                default,
+            )
+        };
+        for (top, item, expected) in [
+            (None, None, 42_123),
+            (None, Some(90_000), 42_123),
+            (Some(1), Some(200), 1),
+            (Some(200), Some(1), 1),
+            (Some(MAX_JOB_TIMEOUT_MS), None, MAX_JOB_TIMEOUT_MS),
+        ] {
+            let plan = prepare(top, item, 42_123).unwrap();
+            let RemoteAction::JobStart { script, .. } = plan.action else {
+                panic!()
+            };
+            assert_eq!(script.timeout_ms, expected);
+            assert!(plan.summary.contains(&format!("timeout {expected} ms")));
+        }
+        for invalid in [0, MAX_JOB_TIMEOUT_MS + 1] {
+            assert_eq!(
+                prepare(None, Some(invalid), 42_123).unwrap_err().code,
+                "invalid_item_timeout"
+            );
+            assert_eq!(
+                prepare(Some(invalid), None, 42_123).unwrap_err().code,
+                "invalid_batch"
+            );
+        }
+        assert_ne!(
+            prepare(None, None, 42_123).unwrap().digest,
+            prepare(None, None, 30_000).unwrap().digest
+        );
+    }
+
+    #[test]
     fn prepare_remote_tool_enforces_strict_validation_and_capability_gates() {
         let loc = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
         let hs = handshake(&["fs", "search", "exec", "job", "sandbox"]);
@@ -2491,6 +2561,7 @@ mod tests {
             "file.read",
             json!({"path": "../etc/passwd"}),
             PermissionMode::WorkspaceWrite,
+            DEFAULT_JOB_TIMEOUT_MS,
         )
         .unwrap_err();
         assert_eq!(err.code, "invalid_path");
@@ -2508,6 +2579,7 @@ mod tests {
                 "expected_sha256": "0".repeat(64)
             }),
             PermissionMode::WorkspaceWrite,
+            DEFAULT_JOB_TIMEOUT_MS,
         )
         .unwrap_err();
         assert_eq!(err.code, "create_with_version");
@@ -2524,6 +2596,7 @@ mod tests {
                     "scripts": [{"executor": "sh", "args": ["-c", "true"], "env": {bad_env: "1"}}]
                 }),
                 PermissionMode::WorkspaceWrite,
+                DEFAULT_JOB_TIMEOUT_MS,
             )
             .unwrap_err();
             assert_eq!(err.code, "invalid_environment", "must reject {bad_env}");
@@ -2543,6 +2616,7 @@ mod tests {
                 ]
             }),
             PermissionMode::WorkspaceWrite,
+            DEFAULT_JOB_TIMEOUT_MS,
         )
         .unwrap_err();
         assert_eq!(err.code, "remote_job_single_script_only");
@@ -2556,6 +2630,7 @@ mod tests {
                 "command.execute",
                 json!({"description": "long build", "timeout_ms": 120_000, "scripts": [{"executor": "sh", "args": ["-c", "true"]}]}),
                 PermissionMode::WorkspaceWrite,
+                DEFAULT_JOB_TIMEOUT_MS,
             )
             .is_ok()
         );
@@ -2566,6 +2641,7 @@ mod tests {
             "command.execute",
             json!({"description": "too long", "timeout_ms": 300_001, "scripts": [{"executor": "sh", "args": ["-c", "true"]}]}),
             PermissionMode::WorkspaceWrite,
+            DEFAULT_JOB_TIMEOUT_MS,
         )
         .unwrap_err();
         assert_eq!(err.code, "invalid_batch");
@@ -2577,6 +2653,7 @@ mod tests {
                 "job.start",
                 json!({"description": "bg build", "timeout_ms": 1_200_000, "scripts": [{"executor": "sh", "args": ["-c", "true"]}]}),
                 PermissionMode::WorkspaceWrite,
+                DEFAULT_JOB_TIMEOUT_MS,
             )
             .is_ok()
         );
@@ -2587,6 +2664,7 @@ mod tests {
             "job.start",
             json!({"description": "too long bg", "timeout_ms": 1_800_001, "scripts": [{"executor": "sh", "args": ["-c", "true"]}]}),
             PermissionMode::WorkspaceWrite,
+            DEFAULT_JOB_TIMEOUT_MS,
         )
         .unwrap_err();
         assert_eq!(err.code, "invalid_batch");
@@ -2603,6 +2681,7 @@ mod tests {
                 "scripts": [{"executor": "echo", "args": ["hi"]}]
             }),
             PermissionMode::WorkspaceWrite,
+            DEFAULT_JOB_TIMEOUT_MS,
         )
         .unwrap_err();
         assert_eq!(err.code, "remote_exec_unavailable");
@@ -2815,7 +2894,12 @@ for raw in sys.stdin:
         reply(rid, {"exec_id": p["exec_id"], "cancelled": True})
     elif method == "job.start":
         jid = str(uuid.uuid4())
-        jobs[jid] = {"state": "exited", "exit_code": 0, "output": "job-done\n"}
+        if p["program"] == "timed-out":
+            assert p["timeout_ms"] == 150 and p["allow_network"] and not p["read_only"]
+            jobs[jid] = {"state": "failed", "reason": "timeout", "exit_code": None, "output": "partial\n"}
+        else:
+            assert p["timeout_ms"] == 42123 and not p["allow_network"]
+            jobs[jid] = {"state": "exited", "exit_code": 0, "output": "job-done\n"}
         reply(rid, {"job_id": jid, "state": "running", "sandbox": "bwrap", "effect": "applied"})
     elif method == "job.read":
         jid = p["job_id"]
@@ -2825,6 +2909,7 @@ for raw in sys.stdin:
         reply(rid, {
             "job_id": jid,
             "state": j["state"],
+            "reason": j.get("reason"),
             "exit_code": j["exit_code"],
             "signal": None,
             "offset": off,
@@ -2881,10 +2966,25 @@ for raw in sys.stdin:
         let supervisor = PluginSupervisor::new(registry);
 
         let loc = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
-        let backend =
-            BackendResolver::resolve_with_plugins(&loc, ToolSettings::default(), &supervisor)
-                .await
+        let settings = ToolSettings {
+            timeout_ms: 42_123,
+            ..Default::default()
+        };
+        let backend = BackendResolver::resolve_with_plugins(&loc, settings, &supervisor)
+            .await
+            .unwrap();
+        let defs = backend.definitions();
+        let declared_timeout = |name: &str| {
+            let def = defs
+                .iter()
+                .find(|tool| tool["function"]["name"] == name)
                 .unwrap();
+            def["function"]["parameters"]["properties"]["timeout_ms"]["default"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(declared_timeout("job.start"), 42_123);
+        assert_eq!(declared_timeout("command.execute"), DEFAULT_TIMEOUT_MS);
 
         let run_tool = |name: &str, args: Value, mode: PermissionMode| {
             let backend = Arc::clone(&backend);
@@ -3232,6 +3332,26 @@ for raw in sys.stdin:
         .await;
         assert_eq!(read_job.status, "completed");
         assert_eq!(read_job.result["output"], "job-done\n");
+        assert!(read_job.result.get("reason").is_none());
+
+        // The background deadline is independent of the read's polling wait.
+        let started = run_tool(
+            "job.start",
+            json!({"timeout_ms":300, "scripts":[{"executor":"timed-out","args":[],"timeout_ms":150}],
+                "escalate":"network", "justification":"test a preview server"}),
+            PermissionMode::WorkspaceWrite,
+        ).await;
+        assert_eq!(started.result["code"], "job_accepted");
+        let read = run_tool(
+            "job.read",
+            json!({"job_id":started.result["job"]["job_id"],"timeout_ms":1}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(read.status, "completed");
+        assert_eq!(read.result["state"], "failed");
+        assert_eq!(read.result["reason"], "timeout");
+        assert_eq!(read.result["output"], "partial\n");
 
         // 6b. live cancel interrupts in-flight command.execute with unknown effect
         let cancel_plan = backend
@@ -3287,9 +3407,6 @@ for raw in sys.stdin:
 
         // 8. Remote command escalation contract: advertises network only, rejects host,
         // forces Risk::Manual + non-confined on network escalation, and binds justification in digest.
-        let defs = remote_tool_definitions(&handshake(&[
-            "fs", "search", "exec", "job", "sandbox", "shell",
-        ]));
         let cmd_def = defs
             .iter()
             .find(|d| d["function"]["name"] == "command.execute")

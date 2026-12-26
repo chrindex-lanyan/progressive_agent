@@ -16,7 +16,10 @@ pub const WORKSPACE_PROTOCOL_MAJOR: u16 = 1;
 pub const WORKSPACE_PROTOCOL_MINOR: u16 = 0;
 
 pub const HELPER_PROTOCOL_MAJOR: u16 = 1;
-pub const HELPER_PROTOCOL_MINOR: u16 = 1;
+pub const HELPER_PROTOCOL_MINOR: u16 = 2;
+
+pub const DEFAULT_JOB_TIMEOUT_MS: u64 = 30_000;
+pub const MAX_JOB_TIMEOUT_MS: u64 = 1_800_000;
 
 pub const VALID_WORKSPACE_CAPABILITIES: &[&str] =
     &["fs", "search", "exec", "job", "sandbox", "shell"];
@@ -605,8 +608,8 @@ impl HelperHandshakeResult {
         if self.protocol.major != HELPER_PROTOCOL_MAJOR {
             return Err("unsupported_helper_protocol");
         }
-        // Same-version development builds can predate paged fs.search.
-        // A 1.0 helper rejects the page field even when the app version matches.
+        // Same-version development builds may predate paged fs.search (1.1)
+        // or reject job.start's execution timeout (1.2).
         if self.helper_version != expected_version || self.protocol.minor < HELPER_PROTOCOL_MINOR {
             return Err("helper_version_mismatch");
         }
@@ -1043,6 +1046,9 @@ pub struct JobStartParams {
     pub cwd: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Execution budget in the helper, independent of the start RPC and read waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub read_only: bool,
     #[serde(default)]
@@ -1073,6 +1079,9 @@ pub struct JobReadParams {
 pub struct JobReadResult {
     pub job_id: String,
     pub state: String,
+    /// A job that exceeded its execution budget reports failed with reason timeout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1273,8 +1282,10 @@ mod tests {
         assert!(ok_bwrap.validate("0.1.0").is_ok());
         assert_eq!(ok_bwrap.validate("0.2.0"), Err("helper_version_mismatch"));
         let mut old_helper = ok_bwrap.clone();
-        old_helper.protocol.minor = 0;
-        assert_eq!(old_helper.validate("0.1.0"), Err("helper_version_mismatch"));
+        for minor in [0, 1] {
+            old_helper.protocol.minor = minor;
+            assert_eq!(old_helper.validate("0.1.0"), Err("helper_version_mismatch"));
+        }
         old_helper.protocol.minor = HELPER_PROTOCOL_MINOR + 1;
         assert!(old_helper.validate("0.1.0").is_ok());
 
@@ -1364,6 +1375,32 @@ mod tests {
 
         let bad = r#"{"job_id":"j1","extra":true}"#;
         assert!(serde_json::from_str::<JobCancelParams>(bad).is_err());
+    }
+
+    #[test]
+    fn job_timeout_fields_are_optional_on_legacy_messages() {
+        let mut start: JobStartParams = serde_json::from_str(r#"{"program":"sh"}"#).unwrap();
+        assert!(start.timeout_ms.is_none());
+        assert!(
+            serde_json::to_value(&start)
+                .unwrap()
+                .get("timeout_ms")
+                .is_none()
+        );
+        start.timeout_ms = Some(400);
+        assert_eq!(serde_json::to_value(&start).unwrap()["timeout_ms"], 400);
+
+        let mut read: JobReadResult = serde_json::from_str(
+            r#"{"job_id":"j","state":"running","offset":0,"next_offset":0,"lossy":false,"output":"","has_more":false}"#,
+        )
+        .unwrap();
+        assert!(read.reason.is_none());
+        assert!(serde_json::to_value(&read).unwrap().get("reason").is_none());
+        read.state = "failed".into();
+        read.reason = Some("timeout".into());
+        let wire = serde_json::to_value(&read).unwrap();
+        assert_eq!(wire["reason"], "timeout");
+        assert_eq!(serde_json::from_value::<JobReadResult>(wire).unwrap(), read);
     }
 
     #[test]

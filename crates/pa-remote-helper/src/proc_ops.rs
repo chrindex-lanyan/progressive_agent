@@ -27,9 +27,9 @@ use std::{
 use pa_plugin_protocol::{
     CONFLICT, NOT_FOUND, NOT_READY, RpcError,
     workspace::{
-        JobCancelParams, JobCancelResult, JobReadParams, JobReadResult, JobStartParams,
-        JobStartResult, ProcCancelParams, ProcCancelResult, ProcExecParams, ProcExecResult,
-        RemoteEffect,
+        DEFAULT_JOB_TIMEOUT_MS, JobCancelParams, JobCancelResult, JobReadParams, JobReadResult,
+        JobStartParams, JobStartResult, MAX_JOB_TIMEOUT_MS, ProcCancelParams, ProcCancelResult,
+        ProcExecParams, ProcExecResult, RemoteEffect,
     },
 };
 use uuid::Uuid;
@@ -863,6 +863,7 @@ impl BoundedRing {
 struct JobEntry {
     ring: BoundedRing,
     state: String,
+    reason: Option<String>,
     exit_code: Option<i32>,
     signal: Option<i32>,
     finished_at: Option<Instant>,
@@ -1075,6 +1076,10 @@ impl ProcManager {
         params: JobStartParams,
     ) -> Result<JobStartResult, RpcError> {
         let bwrap_bin = self.require_bwrap()?;
+        let timeout_ms = params.timeout_ms.unwrap_or(DEFAULT_JOB_TIMEOUT_MS);
+        if !(1..=MAX_JOB_TIMEOUT_MS).contains(&timeout_ms) {
+            return Err(RpcError::invalid_params("invalid job timeout_ms"));
+        }
         let sandbox_cwd = validate_command_inputs(
             root_canon,
             &params.program,
@@ -1123,6 +1128,7 @@ impl ProcManager {
             read_only: params.read_only,
             allow_network: params.allow_network,
         });
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut child = cmd.spawn().map_err(|err| {
             coded_error(
                 NOT_READY,
@@ -1135,6 +1141,7 @@ impl ProcManager {
         let inner = Arc::new(Mutex::new(JobEntry {
             ring: BoundedRing::new(JOB_RING_CAPACITY),
             state: "running".to_string(),
+            reason: None,
             exit_code: None,
             signal: None,
             finished_at: None,
@@ -1150,34 +1157,35 @@ impl ProcManager {
         let wait_cancel = Arc::clone(&cancel);
         let wait_inner = Arc::clone(&inner);
         thread::spawn(move || {
-            let mut was_cancelled = false;
-            let status = loop {
-                match child.try_wait() {
-                    Ok(Some(st)) => break Some(st),
+            let (status, state, reason) = loop {
+                let (state, reason) = match child.try_wait() {
+                    Ok(Some(st)) => break (Some(st), "exited", None),
+                    Ok(None) if wait_cancel.load(Ordering::Acquire) => ("cancelled", None),
                     Ok(None) => {
-                        if wait_cancel.load(Ordering::Acquire) {
-                            was_cancelled = true;
-                            let _ = child.kill();
-                            break child.wait().ok();
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if !remaining.is_zero() {
+                            thread::sleep(POLL_INTERVAL.min(remaining));
+                            continue;
                         }
-                        thread::sleep(POLL_INTERVAL);
+                        ("failed", Some("timeout"))
                     }
-                    Err(_) => {
-                        let _ = child.kill();
-                        break child.wait().ok();
-                    }
-                }
+                    Err(_) => ("failed", Some("wait_failed")),
+                };
+                // bwrap owns the PID namespace. Stop it, reap it, and drain
+                // both output streams before publishing a terminal state.
+                let _ = child.kill();
+                break match child.wait() {
+                    Ok(st) => (Some(st), state, reason),
+                    Err(_) => (None, "failed", Some("wait_failed")),
+                };
             };
             let _ = out_thread.join();
             let _ = err_thread.join();
             if let Ok(mut entry) = wait_inner.lock() {
                 entry.exit_code = status.and_then(|s| s.code());
                 entry.signal = status.and_then(|s| s.signal());
-                entry.state = if was_cancelled {
-                    "cancelled".to_string()
-                } else {
-                    "exited".to_string()
-                };
+                entry.state = state.to_owned();
+                entry.reason = reason.map(str::to_owned);
                 entry.finished_at = Some(Instant::now());
             }
         });
@@ -1236,6 +1244,7 @@ impl ProcManager {
         Ok(JobReadResult {
             job_id: params.job_id,
             state: entry.state.clone(),
+            reason: entry.reason.clone(),
             exit_code: entry.exit_code,
             signal: entry.signal,
             offset,
@@ -1428,6 +1437,7 @@ mod tests {
                     args: vec!["-c".into(), "echo hi".into()],
                     cwd: None,
                     env: BTreeMap::new(),
+                    timeout_ms: None,
                     read_only: false,
                     allow_network: false,
                 },
@@ -1530,6 +1540,7 @@ mod tests {
                     args: vec!["-c".into(), "echo line1; sleep 10".into()],
                     cwd: None,
                     env: BTreeMap::new(),
+                    timeout_ms: Some(5_000),
                     read_only: true,
                     allow_network: false,
                 },
@@ -1548,11 +1559,89 @@ mod tests {
 
         let cancelled = mgr
             .cancel_job(JobCancelParams {
-                job_id: started.job_id,
+                job_id: started.job_id.clone(),
             })
             .unwrap();
         assert!(cancelled.cancelled);
         assert_eq!(cancelled.state, "cancelled");
+        let result = read_finished_job(&mgr, &started.job_id);
+        assert_eq!(result.state, "cancelled");
+        assert_eq!(result.reason, None);
+    }
+
+    fn read_finished_job(mgr: &ProcManager, job_id: &str) -> JobReadResult {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let result = mgr
+                .read_job(JobReadParams {
+                    job_id: job_id.to_owned(),
+                    offset: 0,
+                    max_bytes: None,
+                })
+                .unwrap();
+            if result.state != "running" {
+                return result;
+            }
+            assert!(Instant::now() < deadline, "job still running: {result:?}");
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn bwrap_job_timeout_reaps_descendants_and_preserves_output() {
+        let Some(bwrap_bin) = probe_bwrap() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let mgr = ProcManager::new(Some(bwrap_bin));
+        let mut params = JobStartParams {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo done".into()],
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout_ms: None,
+            read_only: true,
+            allow_network: false,
+        };
+        let normal = mgr.start_job(&root, params.clone()).unwrap();
+        let result = read_finished_job(&mgr, &normal.job_id);
+        assert_eq!(result.state, "exited");
+        assert_eq!(result.reason, None);
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(result.output, "done\n");
+
+        for timeout in [0, MAX_JOB_TIMEOUT_MS + 1] {
+            params.timeout_ms = Some(timeout);
+            assert!(mgr.start_job(&root, params.clone()).is_err());
+        }
+
+        // The child inherits both pipes. If it survives the timeout, neither
+        // output pump can finish before the 5s test deadline.
+        let limit_ms = 750;
+        params.timeout_ms = Some(limit_ms);
+        params.args = vec![
+            "-c".into(),
+            "readlink /proc/self/ns/net; sleep 30 & echo started >&2; wait".into(),
+        ];
+        let before = Instant::now();
+        let started = mgr.start_job(&root, params).unwrap();
+        let result = read_finished_job(&mgr, &started.job_id);
+        assert!(before.elapsed() >= Duration::from_millis(limit_ms));
+        assert_eq!(result.state, "failed");
+        assert_eq!(result.reason.as_deref(), Some("timeout"));
+        assert_eq!(result.signal, Some(libc::SIGKILL));
+        assert!(result.output.contains("started"));
+        assert!(result.output.contains("net:["));
+        let host_net = fs::read_link("/proc/self/ns/net").unwrap();
+        assert!(!result.output.contains(host_net.to_str().unwrap()));
+        let late = mgr
+            .cancel_job(JobCancelParams {
+                job_id: started.job_id.clone(),
+            })
+            .unwrap();
+        assert!(!late.cancelled);
+        assert_eq!(read_finished_job(&mgr, &started.job_id), result);
     }
 
     #[test]

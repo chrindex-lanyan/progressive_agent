@@ -626,6 +626,7 @@ async fn run(arguments: Arguments) -> Result<()> {
                 plugin_id,
                 handshake,
                 plugin_supervisor,
+                &harness_effective.tools,
             )
             .with_ssh_target(ssh_target)
             .with_connection_state(

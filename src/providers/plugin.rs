@@ -68,6 +68,9 @@ impl Route {
                     &program.directory,
                     &program.command,
                 );
+                if program.auth_dir.is_some() && !path.is_absolute() {
+                    return Err(fail("configuration", "preset_plugin_missing"));
+                }
                 let mut command = Command::new(path);
                 command.current_dir(&program.directory).args(&program.args);
                 Ok(command)
@@ -94,6 +97,7 @@ pub(super) enum Operation<'a> {
     },
     Search,
     Extract,
+    Auth,
 }
 
 pub(super) enum Chunk<'a> {
@@ -106,7 +110,9 @@ pub(super) enum Chunk<'a> {
 impl Operation<'_> {
     fn initialize(&self) -> Value {
         let mut params = json!({"protocol_version":1});
-        if let Self::Inference { config, .. } = self {
+        if matches!(self, Self::Auth) {
+            params["provider_versions"] = json!([v2::VERSION]);
+        } else if let Self::Inference { config, .. } = self {
             params["provider_versions"] = if config.provider_v2.is_some() {
                 json!([v2::VERSION])
             } else {
@@ -137,7 +143,12 @@ impl Operation<'_> {
         let capabilities = result["capabilities"].as_array().ok_or_else(invalid)?;
         let has = |method: &str| capabilities.iter().any(|v| v == method);
         let Self::Inference { config, mut body } = self else {
-            let method = if matches!(self, Self::Extract) {
+            let method = if matches!(self, Self::Auth) {
+                if result["provider_version"] != v2::VERSION {
+                    return Err(invalid());
+                }
+                "provider.auth"
+            } else if matches!(self, Self::Extract) {
                 "web.extract"
             } else {
                 "web.search"
@@ -215,6 +226,16 @@ where
         .kill_on_drop(true);
     crate::platform::configure_no_window_tokio(&mut command);
     crate::platform::inherit_windows_baseline_env_tokio(&mut command);
+    if let Route::Installed(program) = route
+        && let Some(dir) = &program.auth_dir
+    {
+        crate::settings_file::ensure_private_dir(dir)
+            .map_err(|_| fail("configuration", "oauth_storage"))?;
+        command.env(
+            "PA_PROVIDER_DATA_DIR",
+            std::path::absolute(dir).map_err(|_| fail("configuration", "oauth_storage"))?,
+        );
+    }
     let mut child = command
         .spawn()
         .map_err(|_| fail("configuration", "preset_plugin_unavailable"))?;
@@ -346,9 +367,105 @@ async fn next_frame<R: tokio::io::AsyncRead + Unpin>(
     serde_json::from_str(&line).map_err(|_| fail("protocol", "plugin_frame"))
 }
 
+// Only static error codes cross the plugin boundary. In particular, never
+// surface an OAuth server response or the plugin's free-form error message.
+const AUTH_ERRORS: &[&str] = &[
+    "oauth_login_expired",
+    "oauth_device_unavailable",
+    "oauth_exchange_failed",
+    "oauth_network",
+    "oauth_invalid_response",
+    "oauth_invalid_request",
+    "oauth_storage",
+    "oauth_session_expired",
+    "oauth_models_empty",
+];
+
+pub(crate) async fn provider_auth(
+    registry: &crate::plugin_registry::PluginRegistry,
+    params: Value,
+    cancel: CancellationToken,
+) -> Result<Value, crate::wire::RpcError> {
+    use crate::plugin_registry::PRESET_OPENAI_OAUTH_ID;
+    use crate::wire::{NOT_READY, RpcError};
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Auth {
+        plugin: String,
+        action: String,
+        account_ref: Option<String>,
+        login_id: Option<String>,
+    }
+    let invalid = || RpcError::invalid_params("oauth_invalid_request");
+    let args: Auth = serde_json::from_value(params).map_err(|_| invalid())?;
+    if args.plugin != PRESET_OPENAI_OAUTH_ID {
+        return Err(invalid());
+    }
+    let mut request = json!({"action":args.action});
+    match args.action.as_str() {
+        "begin" => (),
+        "poll" | "cancel" => request["login_id"] = args.login_id.ok_or_else(invalid)?.into(),
+        "status" | "models" | "logout" => {
+            if let Some(account) = args.account_ref {
+                request["account_ref"] = account.into();
+            } else if args.action != "status" {
+                return Err(invalid());
+            }
+        }
+        _ => return Err(invalid()),
+    }
+    let error = |code: &'static str| RpcError::new(NOT_READY, code).with_data(json!({"code":code}));
+    let program = registry
+        .enabled_provider_plugins()
+        .into_iter()
+        .find(|p| p.id == args.plugin)
+        .and_then(|p| p.program)
+        .filter(|p| p.auth_dir.is_some())
+        .ok_or_else(|| error("oauth_plugin_unavailable"))?;
+    let timeout = Duration::from_secs(20);
+    call(
+        (&Route::Installed(program), Operation::Auth),
+        request,
+        timeout,
+        Instant::now() + timeout,
+        cancel,
+        None,
+        |_| Ok(false),
+    )
+    .await
+    .map_err(|e| {
+        if e.http_status() == Some(403) {
+            return error("oauth_forbidden");
+        }
+        if e.http_status() == Some(429) {
+            return error("oauth_rate_limit");
+        }
+        error(match e.code() {
+            "preset_plugin_unavailable" | "preset_plugin_missing" => "oauth_plugin_unavailable",
+            "plugin_idle" | "total_deadline" | "plugin_timeout" | "plugin_transport" => {
+                "oauth_network"
+            }
+            code => code,
+        })
+    })
+}
+
 fn plugin_error(error: &Value) -> ProviderError {
     use pa_plugin_protocol::inference_error::InferenceCode;
 
+    if let Some(code) = AUTH_ERRORS
+        .iter()
+        .find(|code| error["data"]["code"] == **code)
+    {
+        return fail(
+            if *code == "oauth_network" {
+                "transport"
+            } else {
+                "configuration"
+            },
+            code,
+        );
+    }
     if let Some(status) = error["data"]["http_status"]
         .as_u64()
         .filter(|v| (100..=599).contains(v))
@@ -377,6 +494,7 @@ fn plugin_error(error: &Value) -> ProviderError {
         Some("multiple_choices") => fail("unsupported", "multiple_choices"),
         Some("choice_index") => fail("unsupported", "choice_index"),
         Some("sse_event_type") => fail("unsupported", "sse_event_type"),
+        Some("duplicate_output_item") => fail("protocol", "duplicate_output_item"),
         Some("invalid_json") => fail("protocol", "invalid_json"),
         Some("invalid_sse_utf8") => fail("protocol", "invalid_sse_utf8"),
         Some("sse_event_too_large") => fail("protocol", "sse_event_too_large"),
@@ -427,6 +545,7 @@ mod tests {
         );
         assert_eq!(params, json!({"body":body}));
         let other = Route::Installed(crate::plugin_registry::ProviderProgram {
+            auth_dir: None,
             id: "second".into(),
             directory: PathBuf::new(),
             command: "fixture".into(),

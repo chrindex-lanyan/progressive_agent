@@ -47,6 +47,9 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 function fixture(t, {
   capabilities = [...SETTINGS_CAPABILITIES, MODEL_DISCOVERY_CAPABILITY],
   discover = () => success(),
+  auth = null,
+  adapters = null,
+  host = null,
   getResult = null,
   saveResult = null,
   resetResult = null,
@@ -112,12 +115,13 @@ function fixture(t, {
   let currentCatalog = clone(baseCatalog);
   let revision = 'a'.repeat(64);
   const calls = [], errors = [], refreshed = [];
-  const rpc = {async call(method, params) {
+  const rpc = {host, async call(method, params) {
     calls.push({method, params: clone(params)});
     if (method === 'provider.settings.get') {
       if (getResult) return getResult({calls, revision});
       const result = {catalog: clone(currentCatalog), source: 'config', settings_file: 'provider-catalog.json',
         revision};
+      if (adapters) result.adapter_capabilities = clone(adapters);
       if (defaults) result.defaults = clone(defaults);
       if (limits) result.limits = clone(limits);
       return result;
@@ -141,6 +145,7 @@ function fixture(t, {
       return result;
     }
     if (method === 'provider.models.discover') return discover(params, calls);
+    if (method === 'provider.auth' && auth) return auth(params);
     if (method === 'provider.test') throw new Error('provider.test must never be used for discovery');
     throw new Error('Unexpected RPC ' + method);
   }};
@@ -182,6 +187,175 @@ function allDomText(f) {
   }
   return text;
 }
+
+const oauthAdapter = {version:1, scope:'adapter_implementation', profiles:[], plugins:[{
+  id:'openai-oauth', profile:'open_ai', default_base_url:'https://chatgpt.com/backend-api/codex',
+  image_input:true, thinking:{mode:'chat_effort', efforts:['low','high'], mapping:{implicit_efforts:['low']}},
+}]};
+const pendingLogin = {state:'pending', login_id:'c'.repeat(32), user_code:'ABCD-1234',
+  interval_seconds:1, verification_url:'https://auth.openai.com/codex/device'};
+const loggedIn = {state:'connected', account_ref:'oa-' + 'e'.repeat(32)};
+const loggedOut = {state:'disconnected'};
+function oauthControl(f, action) {
+  const id = 'settings-provider-' + f.view.draft().providers.at(-1).key + '-' + action;
+  return descendants(f.node('settings-providers')).find(node => node.id === id);
+}
+async function openOAuth(t, auth) {
+  const f = fixture(t, {capabilities:[...SETTINGS_CAPABILITIES, 'provider.auth'], adapters:oauthAdapter, auth});
+  await f.view.load();
+  f.view.open();
+  f.view.addProviderPreset('plugin:openai-oauth');
+  await flush();
+  return f;
+}
+
+test('OpenAI OAuth device login, discovery and save preserve legacy API models and never save device credentials', async t => {
+  let account = loggedOut;
+  const poll = deferred();
+  const f = await openOAuth(t, args => {
+    switch (args.action) {
+    case 'status': return account;
+    case 'begin': return pendingLogin;
+    case 'poll': poll.resolve(args); return account = loggedIn;
+    case 'models': return {models:[{id:'gpt-test', context_window:192000,
+      thinking_levels:['low','high','other'], supports_image_input:true}]};
+    case 'logout': return account = loggedOut;
+    }
+    throw new Error('unexpected auth action');
+  });
+  const provider = f.view.draft().providers.at(-1);
+  for (const id of ['base_url','api-key','api_key_env','api_key_file','profile','plugin','headersText','proxyText','discover']) {
+    assert.equal(oauthControl(f,id), undefined, id);
+  }
+  assert.equal(f.view.openDiscovery(provider.key), false);
+  await f.view.save();
+  assert.match(f.node('settings-status').textContent,/登录 ChatGPT/);
+  assert.ok(!f.calls.some(call => call.method === 'provider.settings.save'));
+  oauthControl(f,'login').onclick();
+  await flush();
+  assert.match(allDomText(f), /ABCD-1234/);
+  assert.ok(descendants(f.node('settings-providers')).some(node => node.href === pendingLogin.verification_url));
+  assert.deepEqual(await poll.promise, {plugin:'openai-oauth', action:'poll', login_id:pendingLogin.login_id});
+  await flush();
+  assert.doesNotMatch(allDomText(f), /ABCD-1234/);
+  oauthControl(f,'discover').onclick();
+  assert.ok(discoveryNodes(f).keyWrap.hidden);
+  await f.view.startDiscovery();
+  assert.equal(discoverCalls(f).length, 0);
+  select(boxes(f)[0]);
+  assert.equal(f.view.addDiscoverySelection(), true);
+  await f.view.save();
+  const params = f.calls.find(call => call.method === 'provider.settings.save')?.params;
+  assert.ok(params, f.node('settings-status').textContent);
+  assert.doesNotMatch(JSON.stringify(params), /login_id|user_code|ABCD-1234|access_token|refresh_token/);
+  assert.deepEqual(params.catalog.default, editable.default);
+  assert.deepEqual(params.catalog.providers.legacy, editable.providers.legacy);
+  const saved = params.catalog.providers['openai-oauth'];
+  assert.equal(saved.provider_version, 2);
+  assert.equal(saved.account_ref, loggedIn.account_ref);
+  assert.equal(saved.api_key_env, '');
+  assert.equal(saved.base_url, oauthAdapter.plugins[0].default_base_url);
+  const model = saved.models['gpt-test'];
+  assert.deepEqual(model.thinking_levels, ['low','high']);
+  assert.deepEqual(model.thinking_level_map, {high:{reasoning_effort:'high'}});
+  assert.equal(model.context_window,192000);
+  assert.equal(model.vision,true);
+  await flush();
+  globalThis.confirm = () => true;
+  oauthControl(f,'logout').onclick();
+  await flush();
+  assert.deepEqual(f.calls.at(-1).params, {plugin:'openai-oauth', action:'logout', account_ref:loggedIn.account_ref});
+  assert.equal(oauthControl(f,'discover'), undefined);
+  assert.equal(oauthControl(f,'login').textContent, '重新登录');
+  assert.equal(f.view.draft().providers.at(-1).account_ref, loggedIn.account_ref);
+});
+
+test('OpenAI OAuth can reuse a recent account only after user selection and never displays raw errors', async t => {
+  const f = await openOAuth(t, ({action}) => {
+    if (action === 'status') return loggedIn;
+    throw Object.assign(new Error('internal secret'), {data:{code:'oauth_session_expired'}});
+  });
+  const provider = f.view.draft().providers.at(-1);
+  assert.equal(provider.account_ref, undefined);
+  oauthControl(f,'bind').onclick();
+  assert.equal(provider.account_ref, loggedIn.account_ref);
+  oauthControl(f,'discover').onclick();
+  await f.view.startDiscovery();
+  assert.match(discoveryNodes(f).status.textContent,/重新登录/);
+  assert.equal(oauthControl(f,'discover'), undefined);
+  assert.equal(oauthControl(f,'login').textContent, '重新登录');
+  assert.equal(provider.account_ref, loggedIn.account_ref);
+  assert.equal(f.node('settings-discovery-start').disabled, true);
+  assert.doesNotMatch(allDomText(f),/internal secret/);
+});
+
+test('OpenAI OAuth cancel and close discard pending codes, including a late begin response', async t => {
+  const late = deferred();
+  let started = false;
+  const f = await openOAuth(t, ({action}) => {
+    if (action !== 'begin') return loggedOut;
+    if (started) return late.promise;
+    started = true;
+    return pendingLogin;
+  });
+  oauthControl(f,'login').onclick();
+  await flush();
+  oauthControl(f,'cancel-login').onclick();
+  await flush();
+  assert.doesNotMatch(allDomText(f), /ABCD-1234/);
+  oauthControl(f,'login').onclick();
+  f.view.close();
+  late.resolve({...pendingLogin, login_id:'b'.repeat(32)});
+  await flush();
+  assert.deepEqual(f.calls.filter(call => call.params?.action === 'cancel').map(call => call.params.login_id),
+    [pendingLogin.login_id, 'b'.repeat(32)]);
+  assert.doesNotMatch(allDomText(f), /ABCD-1234/);
+  assert.equal(f.view.draft().providers.at(-1).account_ref, undefined);
+});
+
+test('old Core and ordinary API selector do not offer the OAuth adapter without auth capability', async t => {
+  const f = fixture(t, {adapters:oauthAdapter});
+  await f.view.load();
+  f.view.addProviderPreset('plugin:openai-oauth');
+  assert.equal(f.view.draft().providers.length,1);
+  assert.doesNotMatch(allDomText(f), /openai-oauth|OpenAI OAuth/);
+});
+
+test('removing an unfinished OpenAI OAuth draft leaves unrelated edits saveable', async t => {
+  const f = await openOAuth(t, ({action}) => action === 'begin' ? pendingLogin : loggedOut);
+  f.view.updateProviderField(providerKey(f), 'name', 'Edited');
+  oauthControl(f, 'login').onclick();
+  await flush();
+  assert.equal(f.node('settings-save').disabled, true);
+  oauthControl(f, 'cancel').onclick();
+  assert.equal(f.node('settings-save').disabled, false);
+  assert.equal(f.calls.at(-1).params.action, 'cancel');
+});
+
+test('workbench uses host provider.auth and a connection change discards late login on the old Core', async t => {
+  const seen = [], reply = deferred();
+  const f = fixture(t, {adapters:oauthAdapter, host:async (method, args) => {
+    seen.push({method, args});
+    return args.action === 'status' ? loggedOut : reply.promise;
+  }});
+  f.state.workbench = true;
+  f.state.workspaceId = 'workspace-1';
+  f.state.hostCapabilities = new Set(['workbench.provider.auth']);
+  f.state.connectionEpoch = 3;
+  await f.view.load();
+  f.view.open();
+  f.view.addProviderPreset('plugin:openai-oauth');
+  await flush();
+  oauthControl(f,'login').onclick();
+  f.state.connectionEpoch++;
+  f.view.sync();
+  reply.resolve(pendingLogin);
+  await flush();
+  assert.deepEqual(seen.map(call => call.args.action), ['status','begin']);
+  assert.ok(seen.every(call => call.method === 'workbench.provider.auth'));
+  assert.doesNotMatch(allDomText(f), /ABCD-1234/);
+  assert.equal(f.view.draft().providers.at(-1).account_ref, undefined);
+});
 
 test('old Core disables only discovery; provider settings keep saving', async t => {
   const f = fixture(t, {capabilities: [...SETTINGS_CAPABILITIES]});

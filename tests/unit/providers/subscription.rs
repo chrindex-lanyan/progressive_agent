@@ -334,3 +334,129 @@ async fn subscription_refuses_v1_before_admission() {
         .unwrap();
     assert_eq!(error.code(), "plugin_handshake");
 }
+
+fn oauth_preset() -> (
+    tempfile::TempDir,
+    PluginRegistry,
+    ProviderCatalog,
+    ModelSelection,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let plugins = PluginRegistry::new(dir.path().into());
+    let bundled = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins");
+    let warnings = plugins.ensure_preset_plugins(Some(&bundled));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let selection = ModelSelection {
+        provider_id: "subscription".into(),
+        model_id: "model".into(),
+    };
+    let mut catalog = ProviderCatalog::default();
+    catalog.providers.insert(
+        selection.provider_id.clone(),
+        ProviderDefinition {
+            profile: Profile::OpenAi,
+            plugin: Some("openai-oauth".into()),
+            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            api_key_env: String::new(),
+            account_ref: Some(format!("oa-{}", "a".repeat(32))),
+            provider_version: Some(2),
+            models: BTreeMap::from([(
+                selection.model_id.clone(),
+                ModelDefinition {
+                    wire_model: "model".into(),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        },
+    );
+    (dir, plugins, catalog, selection)
+}
+
+#[tokio::test]
+async fn oauth_route_cannot_mix_api_credentials_hosts_or_disabled_plugins() {
+    let (_dir, plugins, catalog, selection) = oauth_preset();
+    let rows = plugins.enabled_provider_plugins();
+    let preset = rows.iter().find(|p| p.id == "openai-oauth").unwrap();
+    assert!(preset.program.as_ref().unwrap().auth_dir.is_some());
+    catalog.validate().unwrap();
+    let provider = || {
+        catalog
+            .providers
+            .get(&selection.provider_id)
+            .unwrap()
+            .clone()
+    };
+    for invalid in [
+        ProviderDefinition {
+            api_key_env: "KEY".into(),
+            ..provider()
+        },
+        ProviderDefinition {
+            base_url: "https://example.org".into(),
+            ..provider()
+        },
+        ProviderDefinition {
+            account_ref: None,
+            ..provider()
+        },
+    ] {
+        let mut draft = catalog.clone();
+        draft
+            .providers
+            .insert(selection.provider_id.clone(), invalid);
+        assert!(draft.validate().is_err());
+    }
+    let cancel = CancellationToken::new();
+    let auth = crate::providers::plugin::provider_auth;
+    let invalid =
+        json!({"plugin":"openai-oauth","action":"begin","base_url":"https://example.org"});
+    assert!(auth(&plugins, invalid, cancel.clone()).await.is_err());
+    plugins
+        .dispatch_rpc(
+            "plugin.disable",
+            json!({"id":"openai-oauth","expected_revision":1}),
+            &crate::plugin_registry::RuntimeSnapshot::default(),
+        )
+        .unwrap();
+    let status = json!({"plugin":"openai-oauth","action":"status"});
+    assert_eq!(
+        auth(&plugins, status, cancel).await.unwrap_err().message,
+        "oauth_plugin_unavailable"
+    );
+    // Stored settings remain readable even while the preset is disabled.
+    catalog.validate().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "build pa-provider-openai-oauth first"]
+async fn oauth_preset_stdio_uses_private_store_and_expired_account_never_falls_back() {
+    let (_dir, plugins, catalog, selection) = oauth_preset();
+    let auth = crate::providers::plugin::provider_auth;
+    let status = json!({"plugin":"openai-oauth","action":"status"});
+    assert_eq!(
+        auth(&plugins, status, CancellationToken::new())
+            .await
+            .unwrap(),
+        json!({"state":"disconnected"})
+    );
+    let registry =
+        ProviderRegistry::with_test_lookup(catalog, Arc::new(|_| panic!("API key lookup")))
+            .unwrap();
+    let rows = plugins.enabled_provider_plugins();
+    registry
+        .validate_plugin_changes(&ProviderCatalog::default(), &rows)
+        .unwrap();
+    registry.set_provider_plugins(&rows);
+    let client = registry.resolve(&selection).unwrap().client;
+    let request = client
+        .build_request(&[json!({"role":"user","content":"test"})], &tools())
+        .unwrap();
+    let error = client
+        .complete(request, CancellationToken::new(), None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), "plugin_session_expired");
+    assert_eq!(error.retry_policy(), RetryPolicy::Never);
+}

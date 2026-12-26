@@ -89,7 +89,7 @@ function defaultLevelSeed(policy, maxLevels) {
   }));
 }
 
-export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit, update, maxLevels, maxOutput, report}) {
+export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit, update, maxLevels, maxOutput, report, title}) {
   function el(tag, className, text) {
     const node = doc.createElement(tag);
     if (className) node.className = className;
@@ -98,7 +98,7 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
   }
   const section = el('section', 'settings-thinking-mapping');
   section.id = prefix;
-  const heading = el('h5', '', policy && Object.hasOwn(LABELS, policy.mode) ? LABELS[policy.mode] : '思考与推理');
+  const heading = el('h5', '', title ?? (policy && Object.hasOwn(LABELS, policy.mode) ? LABELS[policy.mode] : '思考与推理'));
   section.append(heading);
   const status = el('p','hint'); status.id = prefix+'-status'; status.setAttribute('role','status');
   if (!policy || policy.mode === 'unsupported') {

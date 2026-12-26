@@ -612,6 +612,7 @@ impl Host {
             "workbench.info",
             "workbench.settings.get",
             "workbench.settings.save",
+            "workbench.provider.auth",
             "workbench.provider.settings.get",
             "workbench.provider.settings.save",
             "workbench.provider.settings.reset",
@@ -1068,6 +1069,14 @@ impl Host {
             return self.host_plugin_rpc(change, params).await;
         }
         match method {
+            "provider.auth" => {
+                crate::providers::plugin::provider_auth(
+                    self.plugin_supervisor.registry(),
+                    params,
+                    client.closed.clone(),
+                )
+                .await
+            }
             "provider.settings.get" => {
                 parse::<Empty>(params)?;
                 self.host_provider_settings_get().await
@@ -1835,7 +1844,8 @@ fn is_shared_settings_method(method: &str) -> bool {
     crate::plugin_registry::manifest_change(method).is_some()
         || matches!(
             method,
-            "provider.settings.get"
+            "provider.auth"
+                | "provider.settings.get"
                 | "provider.settings.save"
                 | "provider.settings.reset"
                 | "provider.models.discover"

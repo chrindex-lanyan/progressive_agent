@@ -8,6 +8,7 @@ import {callGlobalOrScopedRpc,humanizeError,isRevisionConflict} from '../rpc.mjs
 import {createWorkspaceLifecycle,workspaceLifecycleSupported,createWorkspaceArchive} from './workspace-lifecycle.mjs';
 import {searchRoutes,adapterPlugins,adapterRoute,renderAdapterCapabilities} from './provider-capabilities.mjs';
 import {adapterThinkingPolicy,createModelThinkingEditor,usableThinkingLevel} from './model-thinking.mjs';
+import {OPENAI_OAUTH,createOpenAiOAuth,isOpenAiOAuth,oauthError,validAccount} from './openai-oauth.mjs';
 import {bindDialogFocusTrap} from '../dialog-focus.mjs';
 
 export const SETTINGS_CAPABILITIES = Object.freeze([
@@ -844,6 +845,9 @@ export function validateDraft(draft, limits = null, adapters = null, saved = nul
     const thinkingPolicy = adapterThinkingPolicy(adapters, provider.profile, provider.plugin);
     const previous = saved?.providers.find(item => item.enabled && item.id === provider.id && item.profile === provider.profile);
     const missingPlugin = plugins && provider.plugin && !plugins.some(row => row.id === provider.plugin);
+    if (isOpenAiOAuth(provider) && (provider.provider_version !== 2 || !validAccount(provider.account_ref))) {
+      errors.push(label + ' 请先登录 ChatGPT 并选择账号');
+    }
     if (typeof provider.id !== 'string' || !provider.id) errors.push('服务商 ID 不能为空');
     else if (!ID_PATTERN.test(provider.id)) errors.push(label + '的服务商 ID 只能包含字母、数字、点、下划线或连字符');
     else if (maxIdBytes !== null && bytes(provider.id) > maxIdBytes) errors.push(label + '的服务商 ID 超过 Core 上限 ' + maxIdBytes + ' 字节');
@@ -1103,6 +1107,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
   let searchPolicySupported = false;
   let discovery = null, discoveryGeneration = 0, autoDiscoveryGeneration = 0;
   let lastDiscoveryCapability = modelDiscoverySupported(state);
+  let lastAuthCapability = hasGlobalOrScopedCapability(state, 'provider.auth');
   let lastMcpRefreshCapability = mcpRefreshSupported(state);
   let lastConnectionEpoch = Number.isSafeInteger(state.connectionEpoch) ? state.connectionEpoch : 0;
   let lastSystemSignature = null;
@@ -1115,6 +1120,16 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
   const doc = globalThis.document;
   const settingsScrollBody = () => doc?.querySelector?.('#settings-dialog > .settings-body');
   const callGlobalOrScoped = (method, params, timeout) => callGlobalOrScopedRpc(state, rpc, method, params, timeout, SETTINGS_CAPABILITIES);
+  const oauth = createOpenAiOAuth({doc, state, rpc, discover: openDiscovery, busy: () => !!busy,
+    changed(provider) { syncCredentialDot(provider); recomputeDirty(); }});
+  function oauthAvailable() {
+    return hasGlobalOrScopedCapability(state, 'provider.auth')
+      && adapterPlugins(adapterCapabilities, 'open_ai')?.some(row => row.id === OPENAI_OAUTH);
+  }
+  function canDiscover(provider) {
+    return isOpenAiOAuth(provider) ? oauthAvailable() && oauth.connected(provider)
+      : provider?.provider_version !== 2 && modelDiscoverySupported(state);
+  }
   function systemRenderSignature() {
     const workspaceDir = typeof state.workspaceLifecycle?.workspace_dir === 'string'
       ? state.workspaceLifecycle.workspace_dir : '';
@@ -1283,7 +1298,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
         enabled = busy === null;
         if (operation !== 'get') enabled = enabled && loaded && !!draft && !providerRefreshRequired;
         // The warned recovery writes can change persisted state even with an unchanged catalog.
-        if (operation === 'save') enabled = enabled && (dirty || providerWarnings.includes('provider_settings_file_invalid')
+        if (operation === 'save') enabled = enabled && !oauth.updating() && (dirty || providerWarnings.includes('provider_settings_file_invalid')
           || providerWarnings.includes('provider_key_cleanup_pending'));
       } else if (useMcp && mcp) {
         enabled = !mcp.isBusy();
@@ -1359,6 +1374,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
   // credential; anything that might differ requires an explicit one-time key.
   // Core still performs the authoritative normalization and credential check.
   function providerNeedsDiscoveryKey(provider) {
+    if (isOpenAiOAuth(provider)) return false;
     if (providerRefreshRequired || newProviderKeys.has(provider.key)) return true;
     const saved = savedTargetFor(provider);
     if (!saved) return true;
@@ -1366,16 +1382,15 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
   }
   function discoveryTargetIsCurrent(provider) {
     return !!discovery && !!provider && provider.id === discovery.providerId
+      && discovery.accountRef === provider.account_ref && canDiscover(provider)
       && discoveryTargetKey(provider.profile, provider.base_url) === discovery.targetKey;
   }
   function discoveryIsCurrent(token) {
-    if (!discovery || discovery.generation !== token.generation || !state.authenticated
-        || !modelDiscoverySupported(state)) return false;
+    if (!discovery || discovery.generation !== token.generation || !state.authenticated) return false;
     const dialog = $('settings-discovery-dialog');
     if (!dialog || dialog.open !== true) return false;
     const provider = draft?.providers?.find(item => item.key === token.providerKey);
-    return !!provider && provider.id === token.providerId
-      && discoveryTargetKey(provider.profile, provider.base_url) === token.targetKey;
+    return discoveryTargetIsCurrent(provider);
   }
   function redactedDiscoveryError(error, oneTimeKey) {
     const message = String(error?.message ?? error).slice(0, 700);
@@ -1410,7 +1425,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     const busyNow = discovery?.busy === true;
     const start = $('settings-discovery-start');
     if (start) {
-      start.disabled = !discovery || busyNow;
+      start.disabled = !discovery || busyNow || !!discovery.expired;
       start.textContent = busyNow ? '正在发现…' : '开始发现';
     }
     const cancel = $('settings-discovery-cancel');
@@ -1427,7 +1442,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       add.textContent = selected > 0 ? '加入草稿（' + selected + '）' : '加入草稿';
     }
     const note = $('settings-discovery-add-note');
-    if (note) note.textContent = templateReady
+    if (note) note.textContent = templateReady && discovery?.accountRef
+      ? '随模型导入上下文窗口、图片输入和思考档位，保存后生效。' : templateReady
       ? '加入后使用默认模型模板，不会自动保存。'
       : 'Core 未提供默认模型模板；不能加入草稿。已发现候选仍可查看，不会写入任何草稿。';
   }
@@ -1459,7 +1475,15 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
         label.append(box, doc.createTextNode(' '), el(doc, 'span', 'settings-discovery-name', row.display_name));
         item.append(label);
         const fact = el(doc, 'p', 'settings-discovery-fact');
-        fact.append(doc.createTextNode('wire_model：'), el(doc, 'code', '', row.wire_model),
+        if (row.subscription) {
+          const {context_window, thinking_levels, supports_image_input} = row.subscription;
+          const facts = [];
+          if (context_window) facts.push(context_window.toLocaleString() + ' tok');
+          if (supports_image_input) facts.push('图片输入');
+          if (thinking_levels.length) facts.push(thinking_levels.join(' / '));
+          fact.textContent = facts.join(' · ');
+          fact.hidden = !facts.length;
+        } else fact.append(doc.createTextNode('wire_model：'), el(doc, 'code', '', row.wire_model),
           doc.createTextNode(' · 建议 ID：'), el(doc, 'code', '', row.suggested_id));
         item.append(fact);
         if (duplicate) item.append(el(doc, 'span', 'badge', '已在草稿中'));
@@ -1490,32 +1514,33 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
   }
   function openDiscovery(providerKey) {
     if (!loaded || !draft || busy) return false;
-    if (!modelDiscoverySupported(state)) {
+    const provider = draft.providers.find(item => item.key === providerKey);
+    if (!canDiscover(provider)) {
       status('settings-status', '服务端不支持发现模型；服务商设置仍可保存。', 'is-error');
       return false;
     }
-    const provider = draft.providers.find(item => item.key === providerKey);
     const dialog = $('settings-discovery-dialog');
-    if (!provider || provider.provider_version === 2 || !dialog) return false;
+    if (!provider || !dialog) return false;
     cancelAutoDiscovery();
     discoveryGeneration += 1;
     clearDiscoveryKey();
     const needsKey = providerNeedsDiscoveryKey(provider);
-    discovery = {providerKey, providerId: provider.id, profile: provider.profile,
+    discovery = {providerKey, providerId: provider.id, profile: provider.profile, accountRef: provider.account_ref,
       base_url: provider.base_url, targetKey: discoveryTargetKey(provider.profile, provider.base_url),
       needsKey, generation: discoveryGeneration, busy: false, started: false, failed: false,
       models: [], selected: new Set(), truncated: false, pages: null, invalidRows: 0, responseProfile: ''};
     const title = $('settings-discovery-title');
     if (title) title.textContent = '发现模型 · ' + (provider.name || provider.id || '未命名');
     const target = $('settings-discovery-target');
-    if (target) target.textContent = '目标：服务商 ' + (provider.id || '（未填写）')
+    if (target) target.textContent = isOpenAiOAuth(provider) ? 'ChatGPT · ' + provider.account_ref.slice(-6)
+      : '目标：服务商 ' + (provider.id || '（未填写）')
       + ' · 协议 ' + (provider.profile || '（未选择）') + ' · 接口地址 ' + (provider.base_url || '（未填写）');
     const keyWrap = $('settings-discovery-key-wrap');
     if (keyWrap) keyWrap.hidden = !needsKey;
     const keyInput = discoveryKeyInput();
     if (keyInput) { keyInput.value = ''; keyInput.disabled = false; }
     const targetNote = $('settings-discovery-target-note');
-    if (targetNote) targetNote.textContent = needsKey
+    if (targetNote) targetNote.textContent = isOpenAiOAuth(provider) ? '' : needsKey
       ? '新或变更目标：开始前需输入一次性 API 密钥，不会保存。'
       : '目标与已保存的服务商完全一致：复用已保存凭据。';
     const list = $('settings-discovery-list');
@@ -1536,11 +1561,11 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
   }
   async function startDiscovery() {
     if (!discovery || discovery.busy) return false;
-    if (!modelDiscoverySupported(state)) {
-      setDiscoveryStatus('服务端未声明 provider.models.discover 能力；未发送请求。', 'is-error');
+    const provider = draft?.providers?.find(item => item.key === discovery.providerKey);
+    if (!canDiscover(provider)) {
+      setDiscoveryStatus('当前服务商无法发现模型，请检查插件与账号状态。', 'is-error');
       return false;
     }
-    const provider = draft?.providers?.find(item => item.key === discovery.providerKey);
     if (!provider) {
       closeDiscovery({silent: true});
       status('settings-status', '服务商草稿已不存在；模型发现请求未发送。', 'is-error');
@@ -1574,8 +1599,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       if (keyProblem) { setDiscoveryStatus(keyProblem, 'is-error'); return false; }
     }
     const token = {generation: ++discoveryGeneration, providerKey: discovery.providerKey,
-      providerId: provider.id, profile: provider.profile,
-      targetKey: discoveryTargetKey(provider.profile, provider.base_url)};
+      providerId: provider.id, profile: provider.profile};
     discovery.generation = token.generation;
     discovery.busy = true;
     discovery.started = true;
@@ -1596,16 +1620,34 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       ? {provider_id: provider.id, profile: provider.profile, base_url: provider.base_url, api_key: oneTimeKey}
       : {provider_id: provider.id};
     try {
-      const result = await callGlobalOrScopedRpc(state, rpc, 'provider.models.discover', params, DISCOVERY_RPC_TIMEOUT_MS);
+      const result = isOpenAiOAuth(provider) ? await oauth.models(provider)
+        : await callGlobalOrScopedRpc(state, rpc, 'provider.models.discover', params, DISCOVERY_RPC_TIMEOUT_MS);
       if (!discoveryIsCurrent(token)) return true;
       let normalized;
       try {
-        normalized = normalizeDiscoveryResult(result,
+        const subscription = isOpenAiOAuth(provider) && Array.isArray(result?.models);
+        if (isOpenAiOAuth(provider) && !subscription) throw new Error('oauth_invalid_response');
+        normalized = normalizeDiscoveryResult(subscription ? {provider_id: token.providerId, profile: token.profile,
+          models: result.models.map(row => ({wire_model:row?.id, suggested_id:row?.id}))} : result,
           {maxIdBytes: limitValue(providerLimits, 'max_id_bytes') ?? 128});
+        if (subscription) {
+          const policy = adapterThinkingPolicy(adapterCapabilities, provider.profile, provider.plugin);
+          const metadata = new Map(result.models.map(row => [row?.id, row]));
+          for (const row of normalized.models) {
+            const {context_window, supports_image_input, thinking_levels} = metadata.get(row.wire_model) ?? {};
+            row.subscription = {
+              context_window: Number.isSafeInteger(context_window) && context_window > 0 ? context_window : null,
+              supports_image_input: supports_image_input === true && imageInputAllowed(provider, adapterCapabilities),
+              thinking_levels: Array.isArray(thinking_levels)
+                ? [...new Set(thinking_levels.filter(level => policy?.efforts?.includes(level)))] : [],
+            };
+          }
+        }
       } catch (error) {
         discovery.busy = false;
         discovery.failed = true;
-        setDiscoveryStatus('模型发现失败：' + redactedDiscoveryError(error, oneTimeKey).slice(0, 500) + '；没有自动重试。', 'is-error');
+        setDiscoveryStatus(isOpenAiOAuth(provider) ? 'OpenAI 模型列表无效。'
+          : '模型发现失败：' + redactedDiscoveryError(error, oneTimeKey).slice(0, 500) + '；没有自动重试。', 'is-error');
         renderDiscoveryResults();
         return false;
       }
@@ -1633,7 +1675,12 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       if (discoveryIsCurrent(token)) {
         discovery.busy = false;
         discovery.failed = true;
-        setDiscoveryStatus('模型发现失败：' + redactedDiscoveryError(error, oneTimeKey) + '；没有自动重试。', 'is-error');
+        if (isOpenAiOAuth(provider) && error?.data?.code === 'oauth_session_expired') {
+          discovery.expired = true;
+          oauth.disconnect(provider.account_ref);
+        }
+        setDiscoveryStatus(isOpenAiOAuth(provider) ? oauthError(error)
+          : '模型发现失败：' + redactedDiscoveryError(error, oneTimeKey) + '；没有自动重试。', 'is-error');
         renderDiscoveryResults();
       }
       return false;
@@ -1820,6 +1867,17 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       const model = emptyModelDraft(providerDefaults.model, id, nextKey('m'));
       model.wire_model = row.wire_model;
       model.label = row.display_name;
+      if (row.subscription) {
+        const {context_window, supports_image_input, thinking_levels:levels} = row.subscription;
+        if (context_window) model.context_window = String(context_window);
+        model.vision = supports_image_input;
+        const policy = adapterThinkingPolicy(adapterCapabilities, provider.profile, provider.plugin);
+        model.thinking = levels.length > 0;
+        model.thinking_levels = levels.join(', ');
+        model.default_thinking_level = '';
+        model.thinking_level_mapText = formatJson(Object.fromEntries(levels
+          .filter(level => !policy?.implicit?.includes(level)).map(level => [level, {reasoning_effort:level}])));
+      }
       provider.models.push(model);
       existing.add(row.wire_model);
       added += 1;
@@ -1898,6 +1956,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     } catch { return false; }
   }
   function credentialIndicator(provider) {
+    if (isOpenAiOAuth(provider)) return oauth.connected(provider)
+      ? {tone:'is-ok', label:'ChatGPT 已登录'} : {tone:'is-warn', label:'ChatGPT 未连接'};
     if (provider.account_ref) return {tone:'is-ok',label:'插件账号 · ' + provider.account_ref};
     const env = typeof provider.api_key_env === 'string' ? provider.api_key_env.trim() : '';
     const file = typeof provider.api_key_file === 'string' ? provider.api_key_file.trim() : '';
@@ -2052,6 +2112,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     if (busy) return;
     const provider = draft?.providers?.find(item => item.key === providerKey);
     if (!provider || !PROVIDER_TEXT_FIELDS.has(field)) return;
+    if (field === 'plugin' && value === OPENAI_OAUTH) return;
+    if (isOpenAiOAuth(provider) && !['id','name','enabled','connect_timeout_ms','idle_timeout_ms','total_timeout_ms'].includes(field)) return;
     const previous = provider[field];
     if (field === 'profile' && previous !== value
         && (provider.plugin || provider.web_search)
@@ -2216,7 +2278,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     }
   }
   function providerNode(provider, {canEditCredentials, canDiscoverModels}) {
-    const protocolV2 = provider.provider_version === 2;
+    const subscription = isOpenAiOAuth(provider);
+    const protocolV2 = subscription || provider.provider_version === 2;
     canDiscoverModels = canDiscoverModels && !protocolV2;
     const card = el(doc, 'section', 'settings-provider' + (provider.key === railProviderKey ? ' is-active' : ''));
     card.dataset.providerKey = provider.key;
@@ -2238,7 +2301,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     const badges = el(doc, 'div', 'settings-provider-badges');
     const disabledBadge = el(doc, 'span', 'badge is-warn', '已停用');
     badges.append(disabledBadge);
-    const profileTag = protocolV2 ? 'PA v2' : PROFILE_SHORT_LABELS[provider.profile];
+    const profileTag = subscription ? 'OpenAI OAuth' : protocolV2 ? 'PA v2' : PROFILE_SHORT_LABELS[provider.profile];
     const profileBadge = el(doc, 'span', 'badge', profileTag);
     const modelJump = el(doc, 'select', 'settings-model-jump');
     modelJump.setAttribute('aria-label','定位模型');
@@ -2316,7 +2379,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       remove.onclick = () => deleteProvider(provider.key);
       actions.append(remove);
     }
-    if (canEditCredentials && !provider.account_ref) {
+    if (canEditCredentials && !subscription && !provider.account_ref) {
       const clear = el(doc, 'button', 'settings-clear-credentials', clearCredentialKeys.has(provider.key) ? '保存时清除密钥' : '清除已保存密钥');
       clear.type = 'button'; clear.id = fieldId(provider, 'clear-credentials');
       clear.onclick = () => clearProviderCredentials(provider.key);
@@ -2338,17 +2401,23 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     if (provider.profile && !profileChoices.some(([value]) => value === provider.profile)) {
       profileChoices.push([provider.profile, '未知协议（原值：' + provider.profile + '）']);
     }
-    if (protocolV2) {
+    if (subscription) {
+      const panel = el(doc, 'div', 'settings-oauth');
+      panel.setAttribute('aria-live', 'polite');
+      if (!oauthAvailable()) panel.append(el(doc, 'span', 'hint', 'OpenAI OAuth 不可用，请检查插件与服务端版本。'));
+      else if (activeTab === 'provider' && isOpen()) oauth.mount(provider, panel);
+      setup.append(panel);
+    } else if (protocolV2) {
       grid.append(el(doc, 'span', 'badge', 'PA v2 · ' + provider.plugin));
     } else selectField(grid, fieldId(provider, 'profile'), '协议类型', provider.profile,
       profileChoices, value => updateProviderField(provider.key, 'profile', value));
-    textField(grid, fieldId(provider, 'base_url'), '接口地址', provider.base_url,
+    if (!subscription) textField(grid, fieldId(provider, 'base_url'), '接口地址', provider.base_url,
       value => updateProviderField(provider.key, 'base_url', value),
       {placeholder: 'https://api.example.com/v1', maxLength: limitValue(providerLimits, 'max_base_url_bytes'),
        hint: 'Anthropic 可只填域名；自定义网关填完整路径。'});
-    if (provider.account_ref) {
+    if (provider.account_ref && !subscription) {
       grid.append(el(doc, 'span', 'badge', '插件账号 · ' + provider.account_ref));
-    } else renderApiKey(grid, provider, canEditCredentials, canDiscoverModels);
+    } else if (!subscription) renderApiKey(grid, provider, canEditCredentials, canDiscoverModels);
     // Provider switches are one coherent block instead of loose grid cells.
     const behaviors = el(doc, 'div', 'settings-toggle-group');
     const behaviorsTitle = el(doc, 'p', 'settings-toggle-group-title', '行为与开关');
@@ -2357,7 +2426,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       checked => updateProviderField(provider.key, 'enabled', checked),
       {help: '停用后不可用于新会话。'});
     const plugins = adapterPlugins(adapterCapabilities, provider.profile);
-    const routes = plugins ?? (provider.profile === 'deep_seek' && providerDefaults?.preset_plugins?.includes('deepseek')
+    const routes = plugins?.filter(row => row.id !== OPENAI_OAUTH) ?? (provider.profile === 'deep_seek' && providerDefaults?.preset_plugins?.includes('deepseek')
       ? [{id:'deepseek', web_search:true}] : []);
     if (!protocolV2 && (routes.length || provider.plugin)) {
       const pluginLabel = id => id === 'deepseek' ? 'DeepSeek 预置插件' : id + ' 插件';
@@ -2370,7 +2439,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     }
     const searchPlugins = searchRoutes(routes, provider.profile, provider.plugin);
     const searchable = searchPlugins.some(row => row.web_search === true);
-    if (!provider.account_ref && (searchable || provider.web_search)) {
+    if (!subscription && !provider.account_ref && (searchable || provider.web_search)) {
       const extract = searchPlugins.some(row => row.web_search === true && row.web_extract === true);
       const help = extract ? '搜索和网页提取共用该服务商。提取时将完整网址交给该服务商，每次单独审批。搜索授权仅适用于搜索。'
         : '允许通过该服务商搜索网页。';
@@ -2389,7 +2458,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     }
     setup.append(grid, behaviors);
     const advanced = el(doc, 'details', 'settings-advanced');
-    advanced.append(el(doc, 'summary', '', '高级：超时与凭据来源'));
+    advanced.append(el(doc, 'summary', '', subscription ? '高级：超时' : '高级：超时与凭据来源'));
     const timeoutGrid = el(doc, 'div', 'settings-grid');
     for (const [field, label] of [['connect_timeout_ms', '连接超时（毫秒）'],
       ['idle_timeout_ms', '空闲超时（毫秒）'], ['total_timeout_ms', '总超时（毫秒）']]) {
@@ -2414,7 +2483,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     textareaField(credentialAdvanced, fieldId(provider, 'proxyText'), '代理 JSON', provider.proxyText,
       value => updateProviderField(provider.key, 'proxyText', value),
       '支持 url 或 url_env；null 表示不用代理。');
-    advanced.append(credentialAdvanced);
+    if (!subscription) advanced.append(credentialAdvanced);
     setup.append(advanced);
     const support = renderAdapterCapabilities(doc, adapterCapabilities, provider.profile, provider.plugin);
     if (support) setup.append(support);
@@ -2619,6 +2688,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     let mappings = {};
     try { mappings = parseThinkingMap(model.thinking_level_mapText); } catch { /* preserve the draft until explicitly edited */ }
     const thinking = createModelThinkingEditor(doc, {
+      title:isOpenAiOAuth(provider) ? 'OpenAI OAuth 推理强度' : undefined,
       prefix:fieldId(model,'reasoning'),policy,report:reportThinking,
       initial:pausedThinking.get(model) ?? {enabled:model.thinking,levels:levelList(model.thinking_levels),map:mappings,defaultLevel:model.default_thinking_level},
       canEdit:()=>!busy,maxLevels:limitValue(providerLimits,'max_levels')??32,
@@ -2725,7 +2795,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     clearCredentialKeys.delete(providerKey);
     collapsedProviders.delete(providerKey);
     if (draft.default?.provider_id === removed.id) draft.default = meta?.defaultBefore ?? null;
-    recomputeDirty(); renderProviders(); renderDefaults();
+    renderProviders(); recomputeDirty(); renderDefaults();
     status('settings-status', '已取消新增；未写入服务端。', 'is-ok');
   }
   function clearProviderCredentials(providerKey) {
@@ -2773,8 +2843,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     if (active && rail.scrollHeight > rail.clientHeight) rail.scrollTop = active.offsetTop - 4;
   }
   function pluginPresets() {
-    return (adapterPlugins(adapterCapabilities, 'open_ai') ?? []).map(row => ({
-      key:'plugin:' + row.id, id:row.id, name:row.id, profile:row.profile,
+    return (adapterPlugins(adapterCapabilities, 'open_ai') ?? []).filter(row => row.id !== OPENAI_OAUTH || oauthAvailable()).map(row => ({
+      key:'plugin:' + row.id, id:row.id, name:row.id === OPENAI_OAUTH ? 'OpenAI OAuth' : row.id, profile:row.profile,
       plugin:row.id, base_url:textOf(row.default_base_url),
     }));
   }
@@ -2793,6 +2863,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     }
   }
   function renderProviders() {
+    oauth.retain(oauthAvailable() && activeTab === 'provider' && isOpen() ? draft?.providers : []);
     renderPluginPresets();
     clearPasteTimers();
     const host = $('settings-providers');
@@ -2886,6 +2957,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
   function addProviderPreset(presetKey) {
     if (busy || !draft) return;
     const preset = [...PROVIDER_PRESETS, ...pluginPresets()].find(item => item.key === presetKey);
+    if (!preset && presetKey === 'plugin:' + OPENAI_OAUTH) return;
     if (!preset) return addProvider();
     if (!plain(providerDefaults?.provider) || !plain(providerDefaults?.model)) {
       status('settings-status', 'Core 未提供默认模板；禁止新建服务商，请升级 Core 或重新读取。', 'is-error');
@@ -2897,11 +2969,20 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     provider.profile = preset.profile;
     provider.plugin = preset.plugin ?? '';
     provider.base_url = preset.base_url;
+    if (isOpenAiOAuth(provider)) Object.assign(provider, {
+      provider_version: 2, base_url: 'https://chatgpt.com/backend-api/codex', web_search: false,
+      api_key_env: '', api_key_file: '', headersText: '{}', proxyText: 'null',
+    });
     newProviderKeys.set(provider.key, {defaultBefore: draft.default ? {...draft.default} : null});
     collapsedProviders.delete(provider.key);
     railProviderKey = provider.key;
     draft.providers.push(provider);
     recomputeDirty(); renderProviders(); renderDefaults();
+    if (isOpenAiOAuth(provider)) {
+      status('settings-status', '登录 ChatGPT 后，可发现模型或手动添加。');
+      $(fieldId(provider,'toggle'))?.focus?.();
+      return;
+    }
     const focusTarget = preset.local
       ? $('settings-provider-' + provider.key + '-base_url')
       : ($('settings-provider-' + provider.key + '-api-key') ?? $('settings-provider-' + provider.key + '-base_url'));
@@ -2966,7 +3047,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     }
     newProviderKeys.delete(providerKey); pendingKeys.delete(providerKey); clearCredentialKeys.delete(providerKey); collapsedProviders.delete(providerKey); probeStates.delete(providerKey);
     if (defaultWas) draft.default = null;
-    recomputeDirty(); renderProviders(); renderDefaults(); renderUndoBanner();
+    renderProviders(); recomputeDirty(); renderDefaults(); renderUndoBanner();
   }
   function deleteModel(providerKey, modelKey) {
     if (busy || !draft) return;
@@ -3154,7 +3235,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     }
   }
   async function saveProvider() {
-    if (!ensureSupported() || busy) return;
+    if (!ensureSupported() || busy || oauth.updating()) return;
     cancelAutoDiscovery();
     if (discovery) closeDiscovery({silent: true});
     if (providerRefreshRequired) { status('settings-status', '服务商保存结果或目录尚未确认；请先“重新读取”再写入。', 'is-error'); return; }
@@ -3341,6 +3422,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
   let returnFocus = 'app-menu-btn';
   function close(force = false) {
     const dialog = $('settings-dialog'); if (!dialog) return true;
+    oauth.retain();
     cancelAutoDiscovery();
     if (discovery) closeDiscovery({silent: true});
     if (dialog.open === true && typeof dialog.close === 'function') dialog.close();
@@ -3488,6 +3570,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       return globalSettings.activate();
     } else if (tab === 'provider') {
       if ((!loaded || providerRefreshRequired) && busy === null) void loadProvider();
+      else if (draft?.providers.some(isOpenAiOAuth)) renderProviders();
     } else if (tab === 'mcp') {
       return withVisiblePanel(tab, () => {
         mcp.render();
@@ -3528,6 +3611,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
   }
   function selectTab(tab) {
     if (tab === activeTab || !availableTabs().includes(tab)) return;
+    oauth.retain();
     if (activeTab === 'provider') cancelAutoDiscovery();
     activeTab = tab;
     status('settings-status', '');
@@ -3556,7 +3640,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     if (tab) activeTab = tab;
     else if (!hasOpened && supported()) activeTab = 'provider';
     hasOpened = true;
-    if (activeTab === 'provider') renderProviders();
+    if (activeTab === 'provider' && !draft?.providers.some(isOpenAiOAuth)) renderProviders();
+    else if (activeTab !== 'provider') oauth.retain();
     renderTabs();
     const pending = activateTab(activeTab);
     renderDirty();
@@ -3583,11 +3668,17 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
   }
   function sync() {
     workspaceLifecycle.sync(); archive.sync(); globalSettings.sync();
+    const authCapability = hasGlobalOrScopedCapability(state, 'provider.auth');
+    if (lastAuthCapability !== authCapability) {
+      lastAuthCapability = authCapability;
+      if (discovery?.accountRef) closeDiscovery({silent:true});
+      if (draft) renderProviders();
+    }
     const discoveryCapability = modelDiscoverySupported(state);
     let discoveryCapabilityChanged = false;
     if (lastDiscoveryCapability !== null && lastDiscoveryCapability !== discoveryCapability) {
       discoveryCapabilityChanged = true;
-      if (!discoveryCapability) {
+      if (!discoveryCapability && !discovery?.accountRef) {
         cancelAutoDiscovery({clearStatus: true});
         const hadDiscovery = !!discovery;
         closeDiscovery({silent: true});
@@ -3601,6 +3692,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     const connectionEpoch = providerEpoch();
     const connectionChanged = lastConnectionEpoch !== null && lastConnectionEpoch !== connectionEpoch;
     if (connectionChanged) {
+      oauth.retain();
       cancelAutoDiscovery();
       harness?.lockRuntime();
       mcp?.invalidate();
@@ -3633,6 +3725,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       return;
     }
     if (!tabs.includes('provider')) {
+      oauth.retain();
       cancelAutoDiscovery();
       // Provider capabilities can disappear alone after a Core restart/rollback
       // while harness/ingress remain available. Provider defaults/limits and the

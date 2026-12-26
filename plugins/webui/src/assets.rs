@@ -297,6 +297,11 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/views/settings.mjs"),
     },
     StaticAsset {
+        path: "/static/views/openai-oauth.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/views/openai-oauth.mjs"),
+    },
+    StaticAsset {
         path: "/static/views/model-thinking.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/views/model-thinking.mjs"),

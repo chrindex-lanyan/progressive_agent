@@ -34,10 +34,19 @@ pub const DEEPSEEK_PLUGIN_REL: &str = "plugins/deepseek/pa-provider-deepseek";
 #[cfg(windows)]
 pub const DEEPSEEK_PLUGIN_REL: &str = "plugins/deepseek/pa-provider-deepseek.exe";
 #[cfg(not(windows))]
+const OPENAI_OAUTH_PLUGIN_REL: &str = "plugins/openai-oauth/pa-provider-openai-oauth";
+#[cfg(windows)]
+const OPENAI_OAUTH_PLUGIN_REL: &str = "plugins/openai-oauth/pa-provider-openai-oauth.exe";
+#[cfg(not(windows))]
 const BROWSER_PLUGIN_REL: &str = "plugins/browser/pa-browser";
 #[cfg(windows)]
 const BROWSER_PLUGIN_REL: &str = "plugins/browser/pa-browser.exe";
-const PLUGIN_BINARIES: &[&str] = &[SSH_PLUGIN_REL, DEEPSEEK_PLUGIN_REL, BROWSER_PLUGIN_REL];
+const PLUGIN_BINARIES: &[&str] = &[
+    SSH_PLUGIN_REL,
+    DEEPSEEK_PLUGIN_REL,
+    OPENAI_OAUTH_PLUGIN_REL,
+    BROWSER_PLUGIN_REL,
+];
 const MANIFEST_SCHEMA: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
@@ -635,14 +644,16 @@ mod tests {
         let helper_x64 = source.path().join("plugins/ssh/helpers/x86_64/pa-helper");
         let deepseek_bin = source.path().join(DEEPSEEK_PLUGIN_REL);
         let deepseek_manifest = source.path().join("plugins/deepseek/plugin.json");
-        let browser = source.path().join(BROWSER_PLUGIN_REL);
-        fs::create_dir_all(browser.parent().unwrap()).unwrap();
-        fs::write(&browser, b"browser-plugin-bin").unwrap();
-        chmod(&browser, 0o644);
-        manifest.files.push(RuntimeFile {
-            path: BROWSER_PLUGIN_REL.into(),
-            sha256: sha256_file(&browser).unwrap(),
-        });
+        for rel in [BROWSER_PLUGIN_REL, OPENAI_OAUTH_PLUGIN_REL] {
+            let plugin = source.path().join(rel);
+            fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+            fs::write(&plugin, b"plugin-bin").unwrap();
+            chmod(&plugin, 0o644);
+            manifest.files.push(RuntimeFile {
+                path: rel.into(),
+                sha256: sha256_file(&plugin).unwrap(),
+            });
+        }
         fs::create_dir_all(helper_x64.parent().unwrap()).unwrap();
         fs::create_dir_all(deepseek_bin.parent().unwrap()).unwrap();
         fs::write(&ssh_bin, b"ssh-plugin-bin").unwrap();
@@ -714,6 +725,7 @@ mod tests {
             0o755
         );
         assert!(is_executable(&prepared.root.join(BROWSER_PLUGIN_REL)));
+        assert!(is_executable(&prepared.root.join(OPENAI_OAUTH_PLUGIN_REL)));
         assert_eq!(
             fs::metadata(prepared.root.join("plugins/deepseek/plugin.json"))
                 .unwrap()

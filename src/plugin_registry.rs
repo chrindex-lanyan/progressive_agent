@@ -33,6 +33,7 @@ pub const REGISTRY_VERSION: u32 = 1;
 pub const CONFIG_VERSION: u32 = 1;
 pub const BUILTIN_WEBUI_ID: &str = "webui";
 pub const PRESET_SSH_ID: &str = "ssh";
+pub const PRESET_OPENAI_OAUTH_ID: &str = "openai-oauth";
 pub const PRESET_DEEPSEEK_ID: &str = "deepseek";
 pub const PRESET_BROWSER_ID: &str = "browser";
 
@@ -54,6 +55,7 @@ pub(crate) fn manifest_change(method: &str) -> Option<&'static str> {
 const PRESET_PLUGIN_SPECS: &[(&str, bool)] = &[
     (PRESET_SSH_ID, true),
     (PRESET_DEEPSEEK_ID, false),
+    (PRESET_OPENAI_OAUTH_ID, false),
     (PRESET_BROWSER_ID, false),
 ];
 
@@ -377,6 +379,7 @@ pub struct PluginToolDeclaration {
 /// Populated only from an installed manifest. Catalog entries cannot supply a command.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ProviderProgram {
+    pub auth_dir: Option<PathBuf>,
     pub id: String,
     pub directory: PathBuf,
     pub command: String,
@@ -992,7 +995,24 @@ impl PluginRegistry {
                     continue;
                 }
                 if provider.id != PRESET_DEEPSEEK_ID {
+                    let auth_dir = if provider.id == PRESET_OPENAI_OAUTH_ID {
+                        // Account storage belongs to the bundled provider, never a
+                        // user-installed manifest claiming the same route.
+                        if record.origin != InstalledOrigin::Preset
+                            || !record
+                                .manifest
+                                .capabilities
+                                .iter()
+                                .any(|c| c == "provider.auth")
+                        {
+                            continue;
+                        }
+                        Some(self.plugin_dir(&provider.id).join("accounts"))
+                    } else {
+                        None
+                    };
                     provider.program = Some(ProviderProgram {
+                        auth_dir,
                         id: provider.id.clone(),
                         directory: PathBuf::from(&record.source_path),
                         command: record.manifest.command.clone(),

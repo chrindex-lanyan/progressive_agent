@@ -2554,6 +2554,9 @@ impl Core {
                 }
                 if self.plugin_registry.get().is_some() {
                     capabilities.extend(crate::plugin_registry::CAPABILITIES);
+                    if operator {
+                        capabilities.push("provider.auth");
+                    }
                 }
                 if self.plugin_supervisor.get().is_some() {
                     capabilities.extend(crate::plugin_registry::SUPERVISOR_CAPABILITIES);
@@ -3020,6 +3023,18 @@ impl Core {
             "workspace.settings.reset" => {
                 let args: ResetWorkspaceSettings = object(params)?;
                 self.workspace_settings_reset(args.expected_revision).await
+            }
+            "provider.auth" if operator => {
+                let registry = self
+                    .plugin_registry
+                    .get()
+                    .ok_or_else(|| RpcError::new(wire::NOT_READY, "oauth_plugin_unavailable"))?;
+                crate::providers::plugin::provider_auth(
+                    registry,
+                    params,
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await
             }
             "provider.settings.get" => {
                 object::<Empty>(params)?;

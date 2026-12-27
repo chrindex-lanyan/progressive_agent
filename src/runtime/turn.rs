@@ -1464,7 +1464,15 @@ impl RuntimeService {
         let inherit_tail = tail.is_some_and(|pins| !pins.is_empty());
         let manual_tail = reuse_only && previews.manual_checkpoint;
         let reuse_pv3 = prev_main_pv == Some(3) && (!reuse_only || checkpoint_id.is_some());
-        if reuse_only && (!settings.l1_enabled || !(inherit_tail || manual_tail || reuse_pv3)) {
+        // Lower pressure stops new work, but does not invalidate a short L2
+        // summary that is still represented by a verified candidate.
+        let reuse_summary = prev_main_pv == Some(4)
+            && settings.l2_enabled
+            && (!settings.l1_enabled || previews.prior_summary_bytes.is_some());
+        if reuse_only
+            && !reuse_summary
+            && (!settings.l1_enabled || !(inherit_tail || manual_tail || reuse_pv3))
+        {
             return Ok(None);
         }
         let mut failure = gate.unwrap_or(GateFailure::Budget);
@@ -1546,10 +1554,10 @@ impl RuntimeService {
                     failure,
                     manual,
                     non_blocking,
-                    false,
+                    reuse_only,
                     overflow_recovery,
-                    2,
-                    None,
+                    if reuse_only { 0 } else { 2 },
+                    Some(&mut None),
                 )
                 .await;
         }
@@ -1563,12 +1571,6 @@ impl RuntimeService {
         let mut limits = settings.l1_limits();
         limits.keep_recent_messages = keep_recent_messages;
         let contract = crate::compaction::chat_completions_v1();
-        // Restore one verified view. Only an uncheckpointed L2 interval needs
-        // its original covered previews as well as the visible tail.
-        let reuse_summary = !reuse_only
-            && prev_main_pv == Some(4)
-            && settings.l2_enabled
-            && previews.prior_summary_bytes.is_some();
         // A later child may have compacted more of the tail. If new limits
         // invalidate that set, the original manual previews may still fit.
         let child = (reuse_summary || (reuse_pv3 && previews.prior_summary_bytes.is_none()))
@@ -1577,27 +1579,36 @@ impl RuntimeService {
             .checkpoint_tail
             .as_ref()
             .filter(|_| inherit_tail || manual_tail);
-        let restored = [child, checkpoint.filter(|pins| Some(*pins) != child)]
-            .into_iter()
-            .flatten()
-            .filter(|pins| !manual && !overflow_recovery && pins.len() <= limits.max_transforms)
-            .find_map(|pins| {
-                let restore = if reuse_summary {
-                    crate::compaction::plan_l1_pinned_for_l2
-                } else {
-                    crate::compaction::plan_l1_pinned_only
-                };
-                let draft =
-                    restore(&view, &sources, &limits, &verified, &contract, pins).ok()??;
-                if draft.transforms.len() != pins.len() {
-                    return None;
-                }
-                let mut restored = view.clone();
-                draft.apply(&mut restored, &ids).ok()?;
-                Some((draft, restored, Some(pins) == checkpoint))
-            });
-        if let Some((draft, mut restored, same_checkpoint)) = restored {
-            if reuse_summary {
+        let alternatives = [
+            (child, reuse_summary),
+            (
+                checkpoint.filter(|pins| reuse_summary || Some(*pins) != child),
+                false,
+            ),
+        ];
+        for (pins, with_summary) in alternatives {
+            let Some(pins) = pins.filter(|pins| {
+                !manual && !overflow_recovery && pins.len() <= limits.max_transforms
+            }) else {
+                continue;
+            };
+            let restore = if with_summary {
+                crate::compaction::plan_l1_pinned_for_l2
+            } else {
+                crate::compaction::plan_l1_pinned_only
+            };
+            let Ok(Some(draft)) = restore(&view, &sources, &limits, &verified, &contract, pins)
+            else {
+                continue;
+            };
+            if draft.transforms.len() != pins.len() {
+                continue;
+            }
+            let mut restored = view.clone();
+            if draft.apply(&mut restored, &ids).is_err() {
+                continue;
+            }
+            if with_summary {
                 // No model call on a cache lookup. On a miss proceed
                 // with the same source facts and normal call budget.
                 if let Some(pending) = self
@@ -1656,8 +1667,10 @@ impl RuntimeService {
                     failure = block;
                     non_blocking = false;
                     reuse_only = false;
+                    break;
                 } else if pressure || estimated > budget.hard_trigger_limit() {
                     reuse_only = false;
+                    break;
                 } else if after_bytes < body_bytes
                     && after_estimate < estimate
                     && let Ok(mut pending) = Self::finalize_l1_only_plan(
@@ -1670,7 +1683,7 @@ impl RuntimeService {
                         prefix.clone(),
                     )
                 {
-                    pending.manual_l1_reuse = manual_tail && same_checkpoint;
+                    pending.manual_l1_reuse = manual_tail && Some(pins) == checkpoint;
                     return Ok(Some(pending));
                 }
             }

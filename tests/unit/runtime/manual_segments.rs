@@ -169,6 +169,52 @@ async fn check_nonshrinking_range(manual: bool, format_retry: bool) {
 }
 
 #[tokio::test]
+async fn lower_pressure_keeps_the_automatic_summary_over_a_manual_checkpoint() {
+    check_lower_pressure(true).await;
+    check_lower_pressure(false).await;
+}
+
+async fn check_lower_pressure(l1_enabled: bool) {
+    let f = super::manual_l1::tool_history(true, l2_reply("manual listing goal")).await;
+    let mut settings = f.runtime.live_settings();
+    settings.compaction.l1_enabled = l1_enabled;
+    let mut relaxed = settings.clone();
+    settings.context_budget_tokens = Some(96_000);
+    settings.compaction.soft_trigger_pct = Some(25);
+    f.runtime.install_runtime_settings(settings);
+    append_text(&f, &"oldhistory".repeat(9600)).await;
+    append_text(&f, "latest input").await;
+    f.mock
+        .replies
+        .lock()
+        .unwrap()
+        .push_front(l2_reply("auto listing goal"));
+    submit(&f).await;
+    done(&f).await;
+    // Relax only one limit. Neither change should regenerate the summary.
+    if !l1_enabled {
+        relaxed.context_budget_tokens = Some(96_000);
+        relaxed.compaction.soft_trigger_pct = Some(60);
+    }
+    f.runtime.install_runtime_settings(relaxed);
+    submit(&f).await;
+    done(&f).await;
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 8);
+    for request in &requests[6..] {
+        let body = request.to_string();
+        assert!(body.contains("auto listing goal"));
+        assert!(!body.contains("manual listing goal"));
+        assert!(!body.contains("oldhistory"));
+        assert!(body.contains("latest input"));
+    }
+}
+
+#[tokio::test]
 async fn manual_compaction_can_need_both_intervals_to_fit() {
     check_both_required(false).await;
     check_both_required(true).await;

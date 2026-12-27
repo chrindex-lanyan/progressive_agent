@@ -33,6 +33,10 @@ pub(crate) struct PluginCapabilities {
 }
 
 impl PluginCapabilities {
+    pub(super) fn supports_endpoint(&self, url: &str) -> bool {
+        self.id != PRESET_CODING_PLANS_ID || self.plans.iter().any(|plan| plan.base_url == url)
+    }
+
     pub(super) fn search_for(&self, provider: &super::catalog::ProviderDefinition) -> bool {
         self.web_search
             && self.profile == provider.profile
@@ -42,7 +46,11 @@ impl PluginCapabilities {
     pub(super) fn allows_plan_effort(&self, base_url: &str, model: &str, effort: &str) -> bool {
         self.plans
             .iter()
-            .find(|plan| plan.base_url == base_url && plan.model == model)
+            .find(|plan| {
+                plan.base_url == base_url
+                    && (plan.model == model
+                        || plan.shared_thinking_models.iter().any(|m| m == model))
+            })
             .is_none_or(|plan| {
                 plan.thinking_levels.is_empty()
                     || plan.thinking_levels.iter().any(|id| id == effort)

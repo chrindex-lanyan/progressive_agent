@@ -387,6 +387,9 @@ pub struct SubscriptionPlan {
     pub model: String,
     pub context_window: u32,
     pub vision: bool,
+    /// Additional wire models sharing only the preset's thinking levels.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_thinking_models: Vec<String>,
     pub thinking_levels: Vec<String>,
 }
 

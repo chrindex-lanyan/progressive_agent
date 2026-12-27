@@ -20,7 +20,7 @@ use super::discovery::{self, DiscoverModelsParams, DiscoveryReport};
 use super::plugin::Route;
 use super::search::{PluginSearch, SearchPolicyReview, SearchProvider};
 use crate::journal::ModelSelection;
-use crate::plugin_registry::PluginProviderDeclaration;
+use crate::plugin_registry::{PRESET_CODING_PLANS_ID, PluginProviderDeclaration};
 use crate::wire::{CONFLICT, NOT_FOUND, NOT_READY, RpcError};
 
 #[derive(Clone)]
@@ -210,8 +210,15 @@ impl ProviderRegistry {
         Self::with_lookup(catalog, Arc::new(|name| std::env::var(name).ok()))
     }
 
-    fn with_lookup(catalog: ProviderCatalog, key_lookup: KeyLookup) -> Result<Self, RpcError> {
+    fn with_lookup(mut catalog: ProviderCatalog, key_lookup: KeyLookup) -> Result<Self, RpcError> {
         catalog.validate().map_err(configuration_error)?;
+        // The plan URL identifies a fixed route, including for capability lookup and replay.
+        for provider in catalog.providers.values_mut() {
+            if provider.plugin.as_deref() == Some(PRESET_CODING_PLANS_ID) {
+                let url = &mut provider.base_url;
+                url.truncate(url.trim_end_matches('/').len());
+            }
+        }
         Ok(Self {
             catalog,
             plugins: OnceLock::new(),
@@ -334,6 +341,15 @@ impl ProviderRegistry {
             if caps.is_none() && old.is_none() {
                 return Err(unavailable());
             }
+            if plugin == PRESET_CODING_PLANS_ID
+                && old.is_none_or(|p| p.base_url != provider.base_url)
+                && !caps.is_some_and(|c| c.supports_endpoint(&provider.base_url))
+            {
+                return Err(configuration_error(fail(
+                    "configuration",
+                    "invalid_plan_endpoint",
+                )));
+            }
             for (key, model) in &provider.models {
                 if !model.enabled {
                     continue;
@@ -355,7 +371,7 @@ impl ProviderRegistry {
                 }
                 if model.thinking
                     && model.thinking_levels.iter().any(|level| {
-                        let same_target = plugin != crate::plugin_registry::PRESET_CODING_PLANS_ID
+                        let same_target = plugin != PRESET_CODING_PLANS_ID
                             || (old.is_some_and(|p| p.base_url == provider.base_url)
                                 && prior.is_some_and(|m| m.wire_model == model.wire_model));
                         let retained = same_target
@@ -398,12 +414,32 @@ impl ProviderRegistry {
     /// Loading a historical TOML catalog keeps the looser validation semantics,
     /// but an online save must never create a catalog whose default is disabled,
     /// unknown, or unsupported for the next turn.
-    pub fn require_runnable_default(&self) -> Result<(), RpcError> {
+    pub fn require_runnable_default(&self, previous: &ProviderCatalog) -> Result<(), RpcError> {
         if let Some(selection) = &self.catalog.default {
-            self.catalog
+            let current = self
+                .catalog
                 .resolve(selection)
-                .map(|_| ())
-                .map_err(configuration_error)?;
+                .map_err(configuration_error)?
+                .config;
+            // Check references after applying pending key edits. Staged files do not exist yet.
+            let provider = &self.catalog.providers[&selection.provider_id];
+            if provider.plugin.as_deref() == Some(PRESET_CODING_PLANS_ID)
+                && provider.api_key_env.is_empty()
+                && provider.api_key_file.is_empty()
+                // Only grandfather an unchanged, previously enabled default. The v2
+                // route includes its credential references, never the key value.
+                && (previous.default != self.catalog.default
+                    || !previous.resolve(selection).is_ok_and(|old| {
+                        old.config.provider_v2 == current.provider_v2
+                            && old.config.base_url == current.base_url
+                            && old.config.model == current.model
+                    }))
+            {
+                return Err(configuration_error(fail(
+                    "configuration",
+                    "missing_plan_key",
+                )));
+            }
         }
         Ok(())
     }
@@ -437,6 +473,9 @@ impl ProviderRegistry {
                 .iter()
                 .find(|row| &row.id == id && row.profile == config.profile)
                 .ok_or_else(|| fail("configuration", "provider_plugin_unavailable"))?;
+            if !caps.supports_endpoint(&config.base_url) {
+                return Err(fail("configuration", "invalid_plan_endpoint"));
+            }
             if config.vision_enabled && !caps.image_input {
                 return Err(fail("unsupported", "chat_vision_configuration"));
             }
@@ -609,10 +648,11 @@ impl ProviderRegistry {
             let Some(plugin) = &provider.plugin else {
                 continue;
             };
-            let Some(caps) = plugins
-                .iter()
-                .find(|p| &p.id == plugin && p.profile == provider.profile)
-            else {
+            let Some(caps) = plugins.iter().find(|p| {
+                &p.id == plugin
+                    && p.profile == provider.profile
+                    && p.supports_endpoint(&provider.base_url)
+            }) else {
                 provider.enabled = false;
                 continue;
             };

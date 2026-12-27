@@ -41,7 +41,6 @@ fn subscription_addresses_are_exact_and_keys_use_the_correct_header() {
         if row["id"] == "kimi-code" {
             assert_eq!(req.headers()["x-api-key"], "test-key");
             assert!(!req.headers().contains_key("authorization"));
-            assert_eq!(body["thinking"]["type"], "enabled");
         } else {
             assert_eq!(req.headers()["authorization"], "Bearer test-key");
         }
@@ -51,6 +50,12 @@ fn subscription_addresses_are_exact_and_keys_use_the_correct_header() {
             params["session_id"] = Value::Null;
             assert!(request(&client, &params, &input).is_err());
         } else {
+            let mode = if row["id"] == "minimax-m-plan" {
+                "adaptive"
+            } else {
+                "enabled"
+            };
+            assert_eq!(body["thinking"]["type"], mode);
             assert_eq!(body["output_config"]["effort"], "high");
             assert!(!req.headers().contains_key("x-opencode-session"));
         }

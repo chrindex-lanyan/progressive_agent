@@ -118,7 +118,11 @@ pub(super) fn payload(plan: &str, request: &InferenceRequest) -> Result<Value, &
         if effort == "none" {
             body["thinking"] = json!({"type":"disabled"});
         } else {
-            body["thinking"] = json!({"type":if matches!(plan,"kimi-code"|"glm-coding-plan") {"enabled"} else {"adaptive"}});
+            let mode = match plan {
+                "qianwen-token-plan" | "kimi-code" | "glm-coding-plan" => "enabled",
+                _ => "adaptive",
+            };
+            body["thinking"] = json!({"type":mode});
             body["output_config"] = json!({"effort":effort});
         }
     }

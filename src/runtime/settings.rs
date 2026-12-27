@@ -568,7 +568,7 @@ impl RuntimeService {
         // Save must not persist a default that every new turn would reject.
         // Empty/no-default and fully disabled catalogs remain saveable as long
         // as they do not claim an unusable default.
-        registry.require_runnable_default()?;
+        registry.require_runnable_default(live_catalog)?;
         if let Some(plugins) = plugins {
             registry.validate_plugin_changes(live_catalog, plugins)?;
         }

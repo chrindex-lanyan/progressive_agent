@@ -454,7 +454,7 @@ fn bundled_coding_plans_resolve_using_only_the_selected_subscription_key() {
         provider.plugin = Some(preset.id.clone());
         provider.account_ref = None;
         provider.api_key_env = "TEST_SUBSCRIPTION_KEY".into();
-        provider.base_url = plan.base_url.clone();
+        provider.base_url = format!("{}/", plan.base_url);
         let model = provider.models.get_mut(&selection.model_id).unwrap();
         model.wire_model = plan.model.clone();
         model.vision = plan.vision;
@@ -474,6 +474,7 @@ fn bundled_coding_plans_resolve_using_only_the_selected_subscription_key() {
             .unwrap();
         registry.set_provider_plugins(&rows);
         let active = registry.resolve(&selection).unwrap();
+        assert_eq!(active.config.base_url, plan.base_url);
         assert_eq!(
             active.config.provider_v2.as_ref().unwrap().plugin,
             preset.id
@@ -485,6 +486,71 @@ fn bundled_coding_plans_resolve_using_only_the_selected_subscription_key() {
         .unwrap()
         .provider_version = None;
     assert!(catalog.validate().is_err());
+}
+
+#[test]
+fn only_unchanged_live_defaults_can_keep_a_missing_subscription_key() {
+    let (_dir, plugins, mut catalog, selection) = oauth_preset();
+    let rows = plugins.enabled_provider_plugins();
+    let plans = &rows
+        .iter()
+        .find(|row| row.id == "coding-plans")
+        .unwrap()
+        .plans;
+    catalog.default = Some(selection.clone());
+    let provider = catalog.providers.get_mut(&selection.provider_id).unwrap();
+    provider.plugin = Some("coding-plans".into());
+    provider.base_url = plans[0].base_url.clone();
+    provider.account_ref = None;
+    let current = ProviderRegistry::new(catalog.clone()).unwrap();
+    let mut previous = catalog.clone();
+    previous
+        .providers
+        .get_mut(&selection.provider_id)
+        .unwrap()
+        .name = "Old".into();
+    current.require_runnable_default(&previous).unwrap();
+    for change in ["disabled", "model", "url", "key"] {
+        let mut previous = catalog.clone();
+        let old = previous.providers.get_mut(&selection.provider_id).unwrap();
+        match change {
+            "disabled" => old.enabled = false,
+            "model" => old.models.get_mut(&selection.model_id).unwrap().wire_model = "other".into(),
+            "url" => old.base_url = plans[1].base_url.clone(),
+            _ => old.api_key_env = "PREVIOUS_KEY".into(),
+        }
+        assert!(
+            current.require_runnable_default(&previous).is_err(),
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn unknown_plan_endpoint_stays_editable_but_is_never_routed() {
+    let (_dir, plugins, mut catalog, selection) = oauth_preset();
+    let rows = plugins.enabled_provider_plugins();
+    let provider = catalog.providers.get_mut(&selection.provider_id).unwrap();
+    provider.plugin = Some("coding-plans".into());
+    provider.account_ref = None;
+    provider.base_url = "https://example.org/anthropic/v1".into();
+    let registry = ProviderRegistry::new(catalog.clone()).unwrap();
+    registry.set_provider_plugins(&rows);
+    assert!(
+        registry
+            .validate_plugin_changes(&ProviderCatalog::default(), &rows)
+            .is_err()
+    );
+    registry.validate_plugin_changes(&catalog, &rows).unwrap();
+    assert!(!registry.available_catalog().providers[&selection.provider_id].enabled);
+    assert_eq!(
+        registry
+            .resolve_config(&selection, None)
+            .err()
+            .unwrap()
+            .code(),
+        "invalid_plan_endpoint"
+    );
 }
 
 #[test]
@@ -549,17 +615,35 @@ fn plan_efforts_are_scoped_to_endpoint_wire_model_and_mapped_value() {
     assert!(m4.validate_plugin_changes(&other, &rows).is_err());
     let custom = registry(other);
     custom.resolve_config(&selection, Some("custom")).unwrap();
-    catalog
-        .providers
-        .get_mut(&selection.provider_id)
-        .unwrap()
-        .base_url = preset
+    let kimi = preset.plans.iter().find(|p| p.id == "kimi-code").unwrap();
+    for wire_model in ["k3.1-pro", "k3.1-pro-highspeed"] {
+        let mut config = catalog.clone();
+        let provider = config.providers.get_mut(&selection.provider_id).unwrap();
+        provider.base_url = kimi.base_url.clone();
+        let model = provider.models.get_mut(&selection.model_id).unwrap();
+        model.wire_model = wire_model.into();
+        let registry = registry(config);
+        assert_eq!(
+            registry.selectable_thinking_levels(&selection).unwrap(),
+            ["high"]
+        );
+        for level in ["none", "custom"] {
+            assert!(registry.resolve_config(&selection, Some(level)).is_err());
+        }
+        registry.resolve_config(&selection, Some("high")).unwrap();
+    }
+    let qianwen = preset
         .plans
         .iter()
         .find(|p| p.id == "qianwen-token-plan")
+        .unwrap();
+    let provider = catalog.providers.get_mut(&selection.provider_id).unwrap();
+    provider.base_url = qianwen.base_url.clone();
+    provider
+        .models
+        .get_mut(&selection.model_id)
         .unwrap()
-        .base_url
-        .clone();
+        .wire_model = qianwen.model.clone();
     registry(catalog)
         .resolve_config(&selection, Some("none"))
         .unwrap();

@@ -192,12 +192,12 @@ const oauthAdapter = {version:1, scope:'adapter_implementation', profiles:[], pl
   id:'openai-oauth', profile:'open_ai', default_base_url:'https://chatgpt.com/backend-api/codex',
   image_input:true, thinking:{mode:'chat_effort', efforts:['low','high'], mapping:{implicit_efforts:['low']}},
 }]};
-function codingPlanFixture(t) {
+function codingPlanFixture(t, catalog = editable) {
   const manifest = JSON.parse(readFileSync(new URL('../../../coding-plans/plugin.json', import.meta.url)));
   const {id, plans, thinking_levels:efforts} = manifest.provides.providers[0];
   const adapters = {...oauthAdapter, plugins:[{id, plans, profile:'open_ai', image_input:true,
     thinking:{mode:'chat_effort', efforts, mapping:{implicit_efforts:efforts}}}]};
-  const f = fixture(t, {adapters, capabilities:[...SETTINGS_CAPABILITIES,
+  const f = fixture(t, {catalog, adapters, capabilities:[...SETTINGS_CAPABILITIES,
     MODEL_DISCOVERY_CAPABILITY, 'provider.settings.credentials']});
   return {f, id, plans};
 }
@@ -237,6 +237,39 @@ test('coding plan effort choices follow the wire model and only seed declared le
   f.view.updateModelField(provider.key, added.key, 'wire_model', plan.model);
   toggle().onchange({target:{checked:true}});
   assert.deepEqual(levels().split(', ').sort(), [...plan.thinking_levels].sort());
+});
+
+test('Kimi Pro models share the preset efforts without restricting other wire models', async t => {
+  const {f} = codingPlanFixture(t);
+  await f.view.load();
+  f.view.open();
+  f.view.addProviderPreset('plugin:kimi-code');
+  const provider = f.view.draft().providers.at(-1);
+  const model = provider.models[0];
+  const allowsOff = () => descendants(f.node('settings-providers')).find(
+    item => item.id === 'settings-model-' + model.key + '-reasoning-effort-high'
+  ).childNodes.some(item => item.value === 'none');
+  for (const id of ['k3.1-pro', 'k3.1-pro-highspeed']) {
+    f.view.updateModelField(provider.key, model.key, 'wire_model', id);
+    assert.equal(allowsOff(), false);
+  }
+  f.view.updateModelField(provider.key, model.key, 'wire_model', 'other-model');
+  assert.equal(allowsOff(), true);
+});
+
+test('automatic default skips an unkeyed subscription and recognizes a pending key', async t => {
+  const {f} = codingPlanFixture(t, {default:null, providers:{}});
+  await f.view.load();
+  f.view.open();
+  f.view.addProviderPreset('plugin:minimax-m-plan');
+  f.view.addProviderPreset('plugin:kimi-code');
+  const input = oauthControl(f, 'api-key');
+  input.value = 'synthetic-test';
+  input.oninput({target:input});
+  await f.view.save();
+  const saved = f.calls.find(call => call.method === 'provider.settings.save')?.params.catalog;
+  assert.ok(saved?.providers['minimax-m-plan'], f.node('settings-status').textContent);
+  assert.equal(saved.default.provider_id, 'kimi-code');
 });
 
 test('coding plan presets keep subscription keys isolated and do not probe API model lists', async t => {

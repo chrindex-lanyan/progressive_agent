@@ -269,6 +269,15 @@ async fn coding_plan_presets_and_managed_keys_round_trip_through_a_workspace() {
         });
         credentials[id] = format!("synthetic-key-{id}").into();
     }
+    catalog["default"] = json!({"provider_id":"minimax-m-plan","model_id":"MiniMax-M4"});
+    let missing = client
+        .call(
+            None,
+            "workbench.provider.settings.save",
+            json!({"catalog":catalog,"expected_revision":initial["revision"]}),
+        )
+        .await;
+    assert_eq!(missing["error"]["data"]["code"], "missing_plan_key");
     client
         .success(
             None,
@@ -286,6 +295,16 @@ async fn coding_plan_presets_and_managed_keys_round_trip_through_a_workspace() {
         .success(Some(&workspace), "provider.settings.get", json!({}))
         .await;
     assert!(!saved.to_string().contains("synthetic-key-"));
+    assert_eq!(saved["catalog"]["default"], catalog["default"]);
+    let cleared = client
+        .call(
+            None,
+            "workbench.provider.settings.save",
+            json!({"catalog":saved["catalog"],"expected_revision":saved["revision"],
+                "clear_credentials":["minimax-m-plan"]}),
+        )
+        .await;
+    assert_eq!(cleared["error"]["data"]["code"], "missing_plan_key");
     assert_eq!(
         saved["catalog"]["providers"]["local"],
         initial["catalog"]["providers"]["local"]

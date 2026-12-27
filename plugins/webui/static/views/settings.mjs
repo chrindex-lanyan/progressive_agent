@@ -637,7 +637,8 @@ function modelThinkingPolicy(adapters, provider, model) {
   const policy = adapterThinkingPolicy(adapters, provider.profile, provider.plugin);
   if (!isCodingPlan(provider) || policy?.mode !== 'chat_effort') return policy;
   const plan = adapterRoute(adapters, provider.profile, provider.plugin)?.plans?.find(
-    item => item.base_url === provider.base_url && item.model === model.wire_model);
+    item => item.base_url === provider.base_url
+      && (item.model === model.wire_model || item.shared_thinking_models?.includes(model.wire_model)));
   // An unlisted model has no known defaults. Keep explicit mappings editable.
   if (!plan?.thinking_levels?.length) return {...policy, autoSeed:false};
   const allows = effort => plan.thinking_levels.includes(effort);
@@ -677,9 +678,15 @@ function defaultModelError(provider, model, adapters) {
   }
   return null;
 }
-function firstEnabledDefault(currentDraft, adapters) {
+function firstEnabledDefault(currentDraft, adapters, pendingKeys, clearCredentialKeys) {
   for (const provider of currentDraft?.providers ?? []) {
     if (provider.enabled === false || !textOf(provider.id).trim()) continue;
+    if (isCodingPlan(provider)) {
+      const plans = adapterRoute(adapters, provider.profile, provider.plugin)?.plans;
+      if (!plans?.some(plan => plan.base_url === provider.base_url)) continue;
+      if (!pendingKeys.has(provider.key) && !provider.api_key_env
+          && (!provider.api_key_file || clearCredentialKeys.has(provider.key))) continue;
+    }
     const model = (provider.models ?? []).find(item => item.enabled !== false
       && textOf(item.id).trim()
       && !defaultModelError(provider, item, adapters));
@@ -1065,6 +1072,8 @@ function providerSaveError(error) {
       unknown_model: '默认模型引用的模型不存在，请重新选择',
       chat_vision_configuration: '模型启用了当前调用方式不支持的视觉输入，请关闭视觉激活或更换默认模型',
       provider_plugin_unavailable: '预置插件当前不可用，请启用插件或切回内置适配',
+      invalid_plan_endpoint: '订阅地址与套餐不匹配，请重新选择编程订阅',
+      missing_plan_key: '请为默认模型填写订阅密钥，或更换默认模型',
       provider_plugin_web_search: '当前协议没有可用的网页搜索插件，请检查插件或关闭网页搜索',
       provider_plugin_thinking_level: '插件不支持所选思考挡位，请检查挡位映射和默认挡位',
       openai_reasoning_configuration: 'Chat Completions 只接受受支持的推理强度，请修正默认挡位的映射。',
@@ -3286,7 +3295,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     if (providerRefreshRequired) { status('settings-status', '服务商保存结果或目录尚未确认；请先“重新读取”再写入。', 'is-error'); return; }
     if (!loaded || !draft) { status('settings-status', '请先读取服务商设置再保存。', 'is-error'); return; }
     const hasDefault = Boolean(textOf(draft.default?.provider_id).trim() || textOf(draft.default?.model_id).trim());
-    const autoDefault = hasDefault ? null : firstEnabledDefault(draft, adapterCapabilities);
+    const autoDefault = hasDefault ? null : firstEnabledDefault(draft, adapterCapabilities, pendingKeys, clearCredentialKeys);
     const draftToSave = autoDefault ? {...draft, default: autoDefault} : draft;
     const saved = adapterCapabilities?.plugins && baseline ? JSON.parse(baseline) : null;
     const errors = validateDraft(draftToSave, providerLimits, adapterCapabilities, saved);

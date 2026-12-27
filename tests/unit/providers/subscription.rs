@@ -156,6 +156,39 @@ fn checkpoint_excludes_system_and_preserves_new_tool_continuation() {
     follow_up(&config, view, checkpoint_history);
 }
 
+#[test]
+fn checkpoint_preserves_active_tool_continuation_through_a_reminder() {
+    let config = subscription("demo");
+    let mut view = vec![
+        json!({"role":"system","content":"system"}),
+        crate::compaction::l2_summary_message("summary", &config),
+        json!({"role":"user","content":"read"}),
+    ];
+    let first = build_request(&config, &view, &tools()).unwrap();
+    view.push(assistant(&first, "active-cursor", true));
+    view.push(json!({"role":"tool","tool_call_id":"call1","content":"file data"}));
+    view.push(json!({"role":"user","content":"repeat reminder"}));
+    let checkpoint_history = semantic_v2::checkpoint_prefix(&view, &config);
+    assert_eq!(checkpoint_history, 2);
+    let projected = build_request_for_snapshot(
+        &config,
+        &view,
+        &tools(),
+        true,
+        crate::providers::responses::ProjectionOptions {
+            checkpoint_history,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(projected.to_string().contains("active-cursor"));
+    view.push(json!({"role":"assistant","content":"done"}));
+    assert_eq!(
+        semantic_v2::checkpoint_prefix(&view, &config),
+        view.len() - 1
+    );
+}
+
 async fn first_turn(client: &ChatClient, prompt: &str) -> Vec<Value> {
     let user = json!({"role":"user","content":prompt});
     let body = client

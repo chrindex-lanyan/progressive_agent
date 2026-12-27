@@ -40,6 +40,32 @@ for await (const line of createInterface({input:process.stdin})) {
   assert.equal(params.request.account_ref, undefined);
   const {model, messages, tools} = params.request;
   assert.equal(model, 'alpha');
+  if (params.account_ref === 'compact') {
+    if (!tools.length) {
+      assert.ok(line.includes('old details'));
+      assert.ok(!line.includes(cursor.channel));
+      assert.ok(!line.includes('outcome_unknown'));
+      const summary = {goal:'saved progress',constraints:[],completed:[],open:[],risks:[],next:[]};
+      emit({type:'block',block:block(['say',JSON.stringify(summary)])});
+      emit({type:'finish',reason:'stop'});
+    } else if (!line.includes('saved progress')) {
+      assert.ok(line.includes('old details'));
+      const args = {path:'source.txt'};
+      for (const packet of [['summary','checking'],['resume',cursor],['invoke','read-current','file_read',args]])
+        emit({type:'block',block:block(packet)});
+      emit({type:'usage',usage:{prompt_tokens:60000,completion_tokens:20,total_tokens:60020}});
+      emit({type:'finish',reason:'tool_calls'});
+    } else {
+      assert.ok(!line.includes('old details'));
+      assert.equal(messages.filter(m => m.role === 'tool' && m.blocks[0].id === 'read-current').length,1);
+      const active = messages.find(m => m.blocks.some(b => b.type === 'tool_call' && b.id === 'read-current'));
+      assert.deepEqual(active.blocks[1],block(['resume',cursor]));
+      emit({type:'block',block:block(['say','resumed'])});
+      emit({type:'finish',reason:'stop'});
+    }
+    send({id,result:{stream_end:true}});
+    break;
+  }
   if (params.account_ref === 'runtime') {
     const results = messages.filter(m => m.role === 'tool');
     if (!results.length) {

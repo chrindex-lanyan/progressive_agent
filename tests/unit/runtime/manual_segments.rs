@@ -46,7 +46,7 @@ async fn append_parallel_reads(f: &Fixture, content: &str) -> Vec<CallSlot> {
     slots
 }
 
-async fn append_acknowledged_gap(f: &mut Fixture) {
+pub(super) async fn append_acknowledged_gap(f: &mut Fixture) {
     let session = f.session;
     let slot = f
         .runtime
@@ -123,6 +123,30 @@ async fn automatic_checkpoint_keeps_only_the_existing_tail_previews_after_restar
             if step == 1 {
                 reopen_fixture(&mut f).await;
             }
+            if step == 2 && size == 10_000 {
+                // After a v3 child has taken over the previews, switching
+                // below soft pressure must not expand the old result.
+                let mut catalog = f.runtime.registry().catalog().clone();
+                let mut provider = catalog.providers["legacy"].clone();
+                provider.models.get_mut("default").unwrap().wire_model = "other".into();
+                catalog.providers.insert("other".into(), provider);
+                let registry =
+                    ProviderRegistry::with_test_lookup(catalog, Arc::new(|_| Some("fake".into())))
+                        .unwrap();
+                f.runtime
+                    .install_catalog(Arc::new(registry), CatalogSource::Config);
+                f.runtime
+                    .select_model(
+                        f.session,
+                        Uuid::new_v4(),
+                        ModelSelection {
+                            provider_id: "other".into(),
+                            model_id: "default".into(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
             submit(&f).await;
             if controls(&f).await.user_stopped {
                 f.runtime.resume(f.session, false).await.unwrap();
@@ -150,6 +174,9 @@ async fn automatic_checkpoint_keeps_only_the_existing_tail_previews_after_restar
         }
         let requests = f.mock.requests.lock().unwrap();
         assert_eq!(requests.len(), 4, "size={size}");
+        if size == 10_000 {
+            assert_eq!(requests[3]["model"], "other");
+        }
         let mut previews = Vec::new();
         for (index, main) in requests[1..].iter().enumerate() {
             let messages = main["messages"].as_array().unwrap();

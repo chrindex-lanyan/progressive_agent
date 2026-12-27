@@ -120,6 +120,38 @@ pub(crate) fn has_carrier(message: &Value) -> bool {
     message[FIELD]["contract"] == CONTRACT
 }
 
+/// On a route change only history through the last incompatible carrier is stale.
+pub(crate) fn stale_prefix(messages: &[Value], config: &ProviderConfig) -> usize {
+    messages
+        .iter()
+        .rposition(|m| m.get(FIELD).is_some() && validate_config(m, config).is_err())
+        .map_or(0, |i| i + 1)
+}
+
+/// After an L2 rewrite, reset completed turns but keep the ordered assistant
+/// blocks of the tool exchange that the model is still answering. The system
+/// message is not counted. The inserted summary is always a boundary.
+pub(crate) fn checkpoint_prefix(messages: &[Value], config: &ProviderConfig) -> usize {
+    let full = messages.len() - 1;
+    if config.provider_v2.is_none() {
+        return full;
+    }
+    // A reminder can look like a user message between calls. Only a final
+    // assistant reply (including the inserted summary) closes the exchange.
+    let mut prefix = full;
+    for (index, message) in messages.iter().enumerate().rev() {
+        if message["role"] == "assistant" {
+            if message.get("tool_calls").is_none() {
+                break;
+            }
+            if has_carrier(message) {
+                prefix = index - 1;
+            }
+        }
+    }
+    prefix
+}
+
 pub(crate) fn validate_config(
     message: &Value,
     config: &ProviderConfig,

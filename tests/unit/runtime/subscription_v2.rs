@@ -1,28 +1,105 @@
 use super::*;
 
+fn install_route(f: &Fixture, plugins: Arc<crate::plugin_registry::PluginRegistry>, account: &str) {
+    let catalog = serde_json::from_value(json!({
+        "default":{"provider_id":"legacy","model_id":"default"},
+        "providers":{"legacy":{"profile":"open_ai","provider_version":2,
+            "plugin":"fixture","account_ref":account,"base_url":"https://example.org/api",
+            "api_key_env":"","models":{"default":{"wire_model":"alpha","max_output_tokens":4096}}}}
+    }))
+    .unwrap();
+    let registry = ProviderRegistry::with_test_lookup(
+        catalog,
+        Arc::new(|_| panic!("unexpected credential lookup")),
+    )
+    .unwrap();
+    f.runtime
+        .install_catalog(Arc::new(registry), CatalogSource::Settings);
+    f.runtime.configure_plugin_registry(plugins);
+}
+
+#[tokio::test]
+#[ignore = "requires Node.js for the independent subscription plugin"]
+async fn compaction_keeps_v2_tool_tail_and_skips_an_acknowledged_unknown() {
+    let (_tmp, plugins) = crate::providers::subscription_fixture::install("v2");
+    let plugins = Arc::new(plugins);
+    let mut f = fixture_profile(
+        vec![],
+        RuntimeSettings {
+            context_budget_tokens: Some(128_000),
+            compaction: crate::compaction::CompactionSettings {
+                l1_keep_recent_messages: 2,
+                soft_trigger_pct: Some(25),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Profile::OpenAi,
+    )
+    .await;
+    install_route(&f, plugins.clone(), "compact");
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    manual_segments::append_acknowledged_gap(&mut f).await;
+    install_route(&f, plugins.clone(), "compact");
+    std::fs::write(f.workspace.join("source.txt"), "ok").unwrap();
+    f.runtime
+        .append(
+            f.session,
+            "user.message",
+            old_user_payload("old details ".repeat(4000)),
+        )
+        .await
+        .unwrap();
+    submit(&f).await;
+    if controls(&f).await.user_stopped {
+        f.runtime.resume(f.session, false).await.unwrap();
+    }
+    done(&f).await;
+    let history = events(&f).await;
+    let snapshot = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .unwrap();
+    assert!(
+        snapshot.payload["context_plan_summary"]["l2"]["insertion_index"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2,
+        "{}",
+        snapshot.seq
+    );
+    assert!(snapshot.payload["context_v2_reset_prefix"].is_number());
+    assert_eq!(history.last().unwrap().payload["status"], "completed");
+    reopen_fixture(&mut f).await;
+    install_route(&f, plugins, "compact");
+    submit(&f).await;
+    done(&f).await;
+    let history = events(&f).await;
+    assert_eq!(history.last().unwrap().payload["status"], "completed");
+    assert_eq!(
+        history
+            .iter()
+            .filter(
+                |e| e.kind == "tool.started" && e.payload["run_id"] == snapshot.payload["run_id"]
+            )
+            .count(),
+        1
+    );
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires Node.js for the independent subscription plugin"]
 async fn subscription_v2_resumes_approved_write_once_and_replays_offline() {
     let (_tmp, plugins) = crate::providers::subscription_fixture::install("v2");
     let plugins = Arc::new(plugins);
     let mut f = fixture_profile(vec![], RuntimeSettings::default(), Profile::OpenAi).await;
-    let install = |f: &Fixture| {
-        let catalog = serde_json::from_value(json!({
-            "default":{"provider_id":"legacy","model_id":"default"},
-            "providers":{"legacy":{"profile":"open_ai","provider_version":2,
-                "plugin":"fixture","account_ref":"runtime","base_url":"https://example.org/api",
-                "api_key_env":"","models":{"default":{"wire_model":"alpha"}}}}
-        }))
-        .unwrap();
-        let registry = ProviderRegistry::with_test_lookup(
-            catalog,
-            Arc::new(|_| panic!("unexpected credential lookup")),
-        )
-        .unwrap();
-        f.runtime
-            .install_catalog(Arc::new(registry), CatalogSource::Settings);
-        f.runtime.configure_plugin_registry(plugins.clone());
-    };
+    let install = |f: &Fixture| install_route(f, plugins.clone(), "runtime");
     install(&f);
     set_fixture_read_only(&f).await;
     submit(&f).await;

@@ -75,8 +75,7 @@ fn segmented_checkpoint(last: &JournalEvent, prior: &[JournalEvent]) -> bool {
         })
 }
 
-/// Transport deadlines do not change the context represented by a committed
-/// checkpoint. Keep the full frozen configuration for replay and L2 evidence.
+/// Transport deadlines do not affect a checkpoint's token measurements.
 pub(crate) fn checkpoint_config_matches(frozen: &Value, current: &Value) -> bool {
     let (Some(frozen), Some(current)) = (frozen.as_object(), current.as_object()) else {
         return false;
@@ -93,11 +92,6 @@ pub(crate) fn checkpoint_config_matches(frozen: &Value, current: &Value) -> bool
         })
 }
 
-fn compatible(anchor: &JournalEvent, selection: &Value, config: &Value) -> bool {
-    anchor.payload["selection"] == *selection
-        && checkpoint_config_matches(&anchor.payload["provider_config"], config)
-}
-
 pub(crate) fn live_checkpoint(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     history: &[JournalEvent],
@@ -109,14 +103,15 @@ pub(crate) fn live_checkpoint(
         return Ok(None);
     };
     let last = &history[index];
-    if !compatible(last, selection, &json!(config)) {
-        return Ok(None);
-    }
-    // This selects a base for a new request only. Replay follows the frozen
-    // CHECKPOINT_FIELD on each historical request.
+    // A committed summary is visible history. Resolve it under the original
+    // request's configuration, then render the text for the current route.
+    // Across routes even a short summary must travel as a checkpoint:
+    // reusing the old route's pending candidate is not an option.
     let anchor = if checkpoint_source(last)
         && (last.payload["manual_compact"] == true
             || crate::providers::continuation::enabled(config)
+            || last.payload["selection"] != *selection
+            || !checkpoint_config_matches(&last.payload["provider_config"], &json!(config))
             || last.payload["context_plan_summary"]["l2"]["covered"]["count"]
                 .as_u64()
                 .is_some_and(|count| {
@@ -129,11 +124,7 @@ pub(crate) fn live_checkpoint(
         let id: Uuid = parse(value.clone())?;
         history[..index]
             .iter()
-            .rposition(|e| {
-                e.event_id == id
-                    && e.session_id == last.session_id
-                    && compatible(e, selection, &last.payload["provider_config"])
-            })
+            .rposition(|e| e.event_id == id && e.session_id == last.session_id)
             .ok_or_else(|| problem("missing earlier context checkpoint"))?
     } else {
         return Ok(None);
@@ -164,12 +155,8 @@ pub(crate) fn context_checkpoint(
         &history[..history.partition_point(|e| e.seq.parse::<u64>().is_ok_and(|n| n < seq))];
     let index = prior
         .iter()
-        .position(|e| {
-            e.event_id == id
-                && e.session_id == snapshot.session_id
-                && compatible(e, &p["selection"], &p["provider_config"])
-        })
-        .ok_or_else(|| problem("missing compatible earlier context checkpoint"))?;
+        .position(|e| e.event_id == id && e.session_id == snapshot.session_id)
+        .ok_or_else(|| problem("missing earlier context checkpoint"))?;
     let base = resolve(read, prior, index, false)?
         .ok_or_else(|| problem("context checkpoint history changed"))?;
     verify_suffix(prior, snapshot, &base)?;
@@ -254,6 +241,18 @@ fn stored_summary(
     Ok(matches.then_some(summary))
 }
 
+/// Older snapshots reset the full projected history, including any tool tail.
+pub(super) fn reset_prefix(p: &Value, full: usize) -> Result<usize, RpcError> {
+    let Some(value) = p.get("context_v2_reset_prefix") else {
+        return Ok(full);
+    };
+    let prefix: usize = parse(value.clone())?;
+    if !(1..full).contains(&prefix) || !p["provider_config"]["provider_v2"].is_object() {
+        return Err(problem("invalid v2 checkpoint prefix"));
+    }
+    Ok(prefix)
+}
+
 /// Rebuild each frozen interval in order, retaining events outside its coverage.
 pub(super) fn resolve(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
@@ -274,15 +273,7 @@ pub(super) fn resolve(
         let id: Uuid = parse(parent.clone())?;
         index = history[..index]
             .iter()
-            .rposition(|e| {
-                e.event_id == id
-                    && e.session_id == row.session_id
-                    && compatible(
-                        e,
-                        &row.payload["selection"],
-                        &row.payload["provider_config"],
-                    )
-            })
+            .rposition(|e| e.event_id == id && e.session_id == row.session_id)
             .ok_or_else(|| problem("missing earlier context checkpoint"))?;
     }
     let live = live_model_history(history);
@@ -358,7 +349,10 @@ pub(super) fn resolve(
         summaries.insert(row.event_id, (last_seq.clone(), text));
         checkpoint = Some(ContextCheckpoint {
             snapshot_id: row.event_id,
-            projected_len: p["context_event_ids"].as_array().unwrap().len() - count + 1,
+            projected_len: reset_prefix(
+                p,
+                p["context_event_ids"].as_array().unwrap().len() - count + 1,
+            )?,
             last_seq,
             prefix,
             summaries,

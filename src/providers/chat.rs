@@ -1149,13 +1149,7 @@ pub(crate) fn build_request_for_snapshot(
         // A checkpoint replaces only its old prefix. Likewise, after a route
         // change, only history through the last incompatible turn is stale.
         let reset = if config.provider_v2.is_some() {
-            let changed = messages
-                .iter()
-                .rposition(|m| {
-                    m.get(super::continuation::FIELD).is_some()
-                        && semantic_v2::validate_config(m, config).is_err()
-                })
-                .map_or(0, |i| i + 1);
+            let changed = semantic_v2::stale_prefix(messages, config);
             // checkpoint_history counts projected history after the system prompt.
             let history = responses_options.checkpoint_history;
             let system = history > 0 && messages.first().is_some_and(|m| m["role"] == "system");

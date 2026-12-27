@@ -9,7 +9,7 @@ async fn send(f: &Fixture, content: &str) {
     done(f).await;
 }
 
-async fn compacted(standalone: bool, notes: Option<&'static str>) -> Fixture {
+pub(super) async fn compacted(standalone: bool, notes: Option<&'static str>) -> Fixture {
     let mut replies = vec![
         text("first reply"),
         text("second reply"),
@@ -233,7 +233,7 @@ async fn newer_manual_checkpoint_keeps_the_original_cutoff_chain_after_reopen() 
 }
 
 #[tokio::test]
-async fn manual_checkpoint_respects_legacy_threshold_selection_and_candidate_proof() {
+async fn manual_checkpoint_preserves_candidate_proof_and_legacy_threshold_across_models() {
     let f = compacted(true, None).await;
     let mut history = events(&f).await;
     let index = history
@@ -245,22 +245,19 @@ async fn manual_checkpoint_respects_legacy_threshold_selection_and_candidate_pro
     let selection = p["selection"].clone();
     let store = f.runtime.store.lock().unwrap();
     let read = |r: &crate::journal::AssetRef| store.read_asset(r);
-    assert!(
-        live_checkpoint(&read, &history, &json!({"model_id":"other"}), &config, true)
-            .unwrap()
-            .is_none()
-    );
     let mut changed = config.clone();
     changed.model = "different-wire-model".into();
-    assert!(
+    assert_eq!(
         live_checkpoint(&read, &history, &selection, &changed, true)
             .unwrap()
-            .is_none()
+            .unwrap()
+            .snapshot_id,
+        history[index].event_id
     );
     // Even a matching stored request copy is not evidence of a standalone summary.
     let mut bad = history.clone();
     bad[index].payload["context_summary_candidate_event_id"] = json!(Uuid::new_v4());
-    assert!(live_checkpoint(&read, &bad, &selection, &config, true).is_err());
+    assert!(live_checkpoint(&read, &bad, &selection, &changed, true).is_err());
     assert!(crate::projection::replay_events(f.session, &bad, &read).is_err());
     // An old, unmarked v4 snapshot with a short prefix still follows the automatic threshold.
     history[index].kind = "request.snapshot".into();
@@ -273,5 +270,15 @@ async fn manual_checkpoint_respects_legacy_threshold_selection_and_candidate_pro
         live_checkpoint(&read, &history, &selection, &config, true)
             .unwrap()
             .is_none()
+    );
+    // A new route cannot use the old candidate cache. Even a short committed
+    // summary survives when switching back to a non-continuation model.
+    let other = json!({"provider_id":"other","model_id":"default"});
+    assert_eq!(
+        live_checkpoint(&read, &history, &other, &config, true)
+            .unwrap()
+            .unwrap()
+            .snapshot_id,
+        history[index].event_id
     );
 }

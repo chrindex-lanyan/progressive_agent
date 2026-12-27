@@ -1336,10 +1336,21 @@ impl L2Coverage {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn has_provider_continuation(messages: &[Value]) -> bool {
     messages
         .iter()
         .any(|message| message.get(crate::providers::continuation::FIELD).is_some())
+}
+
+/// PA v2 replays the ordered blocks of an individual assistant message. Its
+/// request digest binds the original response, not later history projections.
+/// Other carriers keep their existing prefix and boundary requirements.
+pub(crate) fn has_prefix_bound_continuation(messages: &[Value]) -> bool {
+    messages.iter().any(|message| {
+        message.get(crate::providers::continuation::FIELD).is_some()
+            && !crate::providers::chat::semantic_v2::has_carrier(message)
+    })
 }
 
 fn has_image_input(messages: &[Value]) -> bool {
@@ -1455,7 +1466,7 @@ pub(crate) fn protected_l2_skip_reason_for_model(
 /// Structural check. Planning and replay additionally verify event kinds
 /// and whether the frozen model can rebase the retained tool groups.
 pub(crate) fn l2_interval_allowed(messages: &[Value], start: usize, end: usize) -> bool {
-    if !has_provider_continuation(messages) {
+    if !has_prefix_bound_continuation(messages) {
         return messages
             .get(1..)
             .and_then(|history| history.get(start..end))
@@ -1664,7 +1675,7 @@ pub(crate) fn plan_l2_coverage_for_model(
     prior: Option<(usize, &str)>,
     config: Option<&crate::providers::chat::ProviderConfig>,
 ) -> Result<Option<(L2Coverage, Vec<usize>)>, PlanError> {
-    let continuation = has_provider_continuation(messages);
+    let continuation = has_prefix_bound_continuation(messages);
     if continuation && has_image_input(messages) {
         return Ok(None);
     }
@@ -2094,7 +2105,7 @@ fn plan_l1_inner(
     pinned_only: bool,
     allow_empty: bool,
 ) -> Result<Option<(L1Draft, bool)>, PlanError> {
-    if has_provider_continuation(messages) || !contract.allows(KIND_TOOL_RESULT_REPLACE) {
+    if has_prefix_bound_continuation(messages) || !contract.allows(KIND_TOOL_RESULT_REPLACE) {
         return Ok(None);
     }
     if limits.preview_bytes == 0 || limits.max_transforms == 0 {
@@ -2366,7 +2377,7 @@ pub fn apply_transforms(
     transforms: &[PlanTransform],
     mut replacement: impl FnMut(&AssetRef) -> Result<Vec<u8>, PlanError>,
 ) -> Result<(), PlanError> {
-    if !transforms.is_empty() && has_provider_continuation(messages) {
+    if !transforms.is_empty() && has_prefix_bound_continuation(messages) {
         return Err(PlanError::InvalidPlan);
     }
     for transform in transforms {

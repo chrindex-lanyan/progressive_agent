@@ -609,10 +609,7 @@ impl RuntimeService {
         });
         let protected_prefix = boundary
             .is_some_and(|(_, step)| crate::providers::continuation::enabled(&step.model.config));
-        let non_continuation_config = boundary.and_then(|(_, step)| {
-            (!crate::providers::continuation::enabled(&step.model.config))
-                .then(|| step.model.config.clone())
-        });
+        let projection_config = boundary.map(|(_, step)| step.model.config.clone());
         let standalone =
             boundary.is_some_and(|(run, _)| self.is_standalone_compaction(session, run));
         let boundary = boundary.map(|(run, step)| (run, step.id, step.clock.clone()));
@@ -690,21 +687,11 @@ impl RuntimeService {
                     }
                     Ok((ids, messages, flags))
                 };
-            let strip_for_non_continuation = |msgs: &mut [Value]| -> bool {
-                let Some(config) = &non_continuation_config else {
-                    return false;
-                };
-                if !msgs
-                    .iter()
-                    .any(|m| m.get(crate::providers::continuation::FIELD).is_some())
-                {
-                    return false;
-                }
-                crate::providers::continuation::strip_carriers(msgs, config);
-                true
-            };
             let (ids, mut messages, mut flags) = collect(checkpoint.as_ref())?;
-            flags.pre_stripped_continuation = strip_for_non_continuation(&mut messages);
+            if let Some(config) = projection_config {
+                flags.pre_stripped_continuation =
+                    crate::providers::continuation::strip_stale_history(&mut messages, &config);
+            }
             drop(live_history);
             Ok((ids, messages, history, flags))
         })
@@ -895,6 +882,12 @@ impl RuntimeService {
         move |snapshot| usage::calibration_model(snapshot) == (&selection, &profile, &model)
     }
 
+    // A v3 child pins only preview hashes to source event IDs. Its measured
+    // token count still belongs to the original model.
+    fn portable_preview(event: &JournalEvent, checkpoint_id: Option<Uuid>) -> bool {
+        checkpoint_id.is_some() && event.payload["projection_version"] == 3
+    }
+
     fn last_main_snapshot_pv(
         history: &[JournalEvent],
         step: &Step,
@@ -907,8 +900,8 @@ impl RuntimeService {
             .find(|e| {
                 e.kind == "request.snapshot"
                     && e.payload["purpose"] == "main"
-                    && matches_model(&e.payload)
                     && Self::snapshot_checkpoint_id(e) == checkpoint_id
+                    && (matches_model(&e.payload) || Self::portable_preview(e, checkpoint_id))
             })
             .map(|snap| snap.payload["projection_version"].as_u64().unwrap_or(2))
     }
@@ -937,14 +930,22 @@ impl RuntimeService {
         )
     }
 
-    // live_checkpoint has already matched the frozen model and configuration.
-    // Only the response to that exact main request measured its projected tail.
+    // A summary can outlive its route. Its token meter belongs to the
+    // original model and request configuration only.
     fn checkpoint_meter(
         history: &[JournalEvent],
         step: &Step,
         index: usize,
     ) -> Option<crate::compaction::ProtocolTokenAnchor> {
         let snapshot = &history[index];
+        if snapshot.payload["selection"] != json!(step.model.selection)
+            || !crate::projection::checkpoint_config_matches(
+                &snapshot.payload["provider_config"],
+                &json!(step.model.config),
+            )
+        {
+            return None;
+        }
         let id = json!(snapshot.event_id);
         let response = history[index + 1..].iter().rev().find(|event| {
             event.kind == "model.response"
@@ -2180,13 +2181,15 @@ impl RuntimeService {
                         blackboard_hint,
                         &step.model.config,
                     );
+                    let reset =
+                        chat::semantic_v2::checkpoint_prefix(&previous_view, &step.model.config);
                     let (previous_bytes, previous_estimate) = self
                         .measure_main_body(
                             step,
                             &mut previous_view,
                             &prefix.tools,
                             auxiliary,
-                            sources.len() - count + 1,
+                            reset,
                         )
                         .await?;
                     let previous_input =
@@ -2412,7 +2415,7 @@ impl RuntimeService {
         let fits_wire = |input| Self::summary_wire(step, input).map(|request| request.is_some());
         let mut skip_reason = "l2_no_legal_coverage";
         let start = if (manual || max_summary_input > 0)
-            && !crate::compaction::has_provider_continuation(&l1_view)
+            && !crate::compaction::has_prefix_bound_continuation(&l1_view)
         {
             match crate::compaction::l2_start_with_fit(
                 &l1_view,
@@ -2450,7 +2453,7 @@ impl RuntimeService {
         ) {
             Ok(Some(coverage)) => coverage,
             Ok(None) => {
-                let reason = if crate::compaction::has_provider_continuation(&l1_view) {
+                let reason = if crate::compaction::has_prefix_bound_continuation(&l1_view) {
                     crate::compaction::protected_l2_skip_reason_for_model(
                         &l1_view,
                         sources,
@@ -2744,14 +2747,9 @@ impl RuntimeService {
             view
         };
         let mut applied_view = apply(coverage.len(), &summary);
+        let reset = chat::semantic_v2::checkpoint_prefix(&applied_view, &step.model.config);
         let (mut after_bytes, mut after_estimate) = match self
-            .measure_main_body(
-                step,
-                &mut applied_view,
-                &prefix.tools,
-                auxiliary,
-                ids.len() - coverage.len() + 1,
-            )
+            .measure_main_body(step, &mut applied_view, &prefix.tools, auxiliary, reset)
             .await
         {
             Ok(value) => value,
@@ -2836,13 +2834,15 @@ impl RuntimeService {
                 {
                     Ok(second) => {
                         let mut second_view = apply(next_coverage.len(), &second.summary);
+                        let reset =
+                            chat::semantic_v2::checkpoint_prefix(&second_view, &step.model.config);
                         match self
                             .measure_main_body(
                                 step,
                                 &mut second_view,
                                 &prefix.tools,
                                 auxiliary,
-                                ids.len() - next_coverage.len() + 1,
+                                reset,
                             )
                             .await
                         {
@@ -2921,7 +2921,7 @@ impl RuntimeService {
                     anchor,
                 )
                 .0))
-            && !crate::compaction::has_provider_continuation(&l1_view)
+            && !crate::compaction::has_prefix_bound_continuation(&l1_view)
             && crate::compaction::l2_start_with_fit(
                 &l1_view[end..],
                 &sources[end..],
@@ -3150,8 +3150,9 @@ impl RuntimeService {
             scope != L1PinScope::CheckpointTail
                 && event.kind == "request.snapshot"
                 && event.payload["purpose"] == "main"
-                && event.payload["selection"] == selection
                 && Self::snapshot_checkpoint_id(event) == checkpoint_id
+                && (event.payload["selection"] == selection
+                    || Self::portable_preview(event, checkpoint_id))
                 && matches!(event.payload["projection_version"].as_u64(), Some(3 | 4))
         }) else {
             return Ok(None);
@@ -3180,8 +3181,8 @@ impl RuntimeService {
                     )
                     .ok()
                     .filter(|cfg| {
-                        // live_checkpoint already checked the checkpoint
-                        // owning this tail. Other plans require a full match.
+                        // A committed tail pins only preview hashes by event
+                        // ID. Other plans require the same summary settings.
                         checkpoint_tail
                             || json!(crate::compaction::l2_summary_provider_config(cfg))
                                 == summary_config
@@ -4033,9 +4034,11 @@ impl RuntimeService {
                 &messages,
             )
         });
-        let checkpoint_history = compaction
+        let new_prefix = compaction
             .and_then(|c| c.plan.l2.as_ref())
-            .map_or(flags.checkpoint_history, |_| messages.len() - 1);
+            .map(|_| chat::semantic_v2::checkpoint_prefix(&messages, &config));
+        let checkpoint_history = new_prefix.unwrap_or(flags.checkpoint_history);
+        let retained_tail = new_prefix.is_some_and(|n| n < messages.len() - 1);
         if let Some(extra) = &auxiliary {
             messages.extend(extra.clone());
         }
@@ -4221,6 +4224,12 @@ impl RuntimeService {
         }
         if continuation_reset {
             payload["continuation_reset"] = json!(true);
+        }
+        if retained_tail {
+            payload["context_v2_reset_prefix"] = json!(checkpoint_history);
+        }
+        if config.provider_v2.is_some() && flags.pre_stripped_continuation {
+            payload["context_v2_strip_stale"] = json!(true);
         }
         let snapshot = if purpose == "main" && self.is_standalone_compaction(session, run) {
             self.wait_control(session, run, step.id).await?;

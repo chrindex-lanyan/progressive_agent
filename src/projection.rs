@@ -1355,12 +1355,10 @@ fn project_snapshot_inner(
     }
     let continuation_reset = p.get("continuation_reset") == Some(&json!(true));
     if continuation_reset
-        && !crate::providers::continuation::enabled(&config)
-        && messages
-            .iter()
-            .any(|m| m.get(crate::providers::continuation::FIELD).is_some())
+        && (!crate::providers::continuation::enabled(&config)
+            || p["context_v2_strip_stale"] == true)
     {
-        crate::providers::continuation::strip_carriers(&mut messages, &config);
+        crate::providers::continuation::strip_stale_history(&mut messages, &config);
     }
     let mut checkpoint_history = checkpoint.map_or(0, |c| c.projected_len);
     if let Some(value) = p.get("auxiliary_messages_asset") {
@@ -1431,7 +1429,8 @@ fn project_snapshot_inner(
                 &config,
                 (source.as_deref(), checkpoint),
             )?;
-            checkpoint_history = ids.len() - l2.covered.messages.len() + 1;
+            checkpoint_history =
+                checkpoint::reset_prefix(p, ids.len() - l2.covered.messages.len() + 1)?;
         }
         Some(plan)
     } else {
@@ -1655,7 +1654,7 @@ fn apply_l2_context(
         .filter(|end| *end <= ids.len())
         .ok_or_else(|| problem("L2 coverage is outside the frozen view"))?;
     if !crate::compaction::l2_interval_allowed(messages, start, end)
-        || (crate::compaction::has_provider_continuation(messages)
+        || (crate::compaction::has_prefix_bound_continuation(messages)
             && (source.is_none()
                 || end == 0
                 || end >= frozen.len()

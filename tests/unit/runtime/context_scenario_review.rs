@@ -209,13 +209,75 @@ async fn switch_protocol_compact_reopen_and_continue_with_a_protected_tool_pair(
 }
 
 #[tokio::test]
-async fn switching_after_compaction_restores_full_history_and_uses_the_new_protocol_budget() {
+async fn switching_after_compaction_keeps_the_summary_and_uses_the_new_protocol_budget() {
     verify_protocol_switch_after_compaction("responses").await;
 }
 
 #[tokio::test]
 async fn editing_the_provider_in_place_after_compaction_resets_calibration() {
     verify_protocol_switch_after_compaction("legacy").await;
+}
+
+#[tokio::test]
+async fn checkpoint_chain_survives_compacting_with_a_second_provider_and_switching_back() {
+    let mut f = super::manual_checkpoint::compacted(true, None).await;
+    let session = f.session;
+    let (target, server) = add_responses(&f, "responses").await;
+    f.runtime
+        .select_model(session, Uuid::new_v4(), target)
+        .await
+        .unwrap();
+    f.mock.replies.lock().unwrap().extend([
+        l2_reply("second provider goal"),
+        text("back on original provider"),
+    ]);
+    f.runtime
+        .submit(
+            session,
+            Uuid::new_v4(),
+            "second provider notes ".repeat(700),
+        )
+        .await
+        .unwrap();
+    done(&f).await;
+    submit(&f).await;
+    done(&f).await;
+    f.runtime.request_compact(session).await.unwrap();
+    done(&f).await;
+    server.abort();
+
+    let history = events(&f).await;
+    let checkpoints: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == crate::projection::CHECKPOINT_KIND)
+        .collect();
+    assert_eq!(checkpoints.len(), 2);
+    assert_eq!(
+        checkpoints[1].payload[crate::projection::CHECKPOINT_FIELD],
+        json!(checkpoints[0].event_id)
+    );
+    reopen_with_catalog(&mut f).await;
+    let original = ModelSelection {
+        provider_id: "legacy".into(),
+        model_id: "default".into(),
+    };
+    f.runtime
+        .select_model(session, Uuid::new_v4(), original)
+        .await
+        .unwrap();
+    submit(&f).await;
+    done(&f).await;
+    assert_eq!(f.runtime.replay(session).await.unwrap()["replayable"], true);
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 7);
+    let summary_request = requests[5]["input"].to_string();
+    assert!(summary_request.contains("persistent goal"));
+    assert!(!summary_request.contains("early-raw-history"));
+    let final_request = requests[6]["messages"].to_string();
+    assert_eq!(final_request.matches("second provider goal").count(), 1);
+    assert!(!final_request.contains("early-raw-history"));
+    assert!(!final_request.contains("second provider notes"));
+    assert!(final_request.contains("second followup"));
 }
 
 async fn verify_protocol_switch_after_compaction(provider_id: &str) {
@@ -286,6 +348,7 @@ async fn verify_protocol_switch_after_compaction(provider_id: &str) {
         100_000 - current
     );
 
+    reopen_with_catalog(&mut f).await;
     submit(&f).await;
     done(&f).await;
     server.abort();
@@ -308,9 +371,9 @@ async fn verify_protocol_switch_after_compaction(provider_id: &str) {
     for request in &requests[3..] {
         assert_eq!(request["model"], "responses-wire");
         let input = request["input"].to_string();
-        assert_eq!(input.matches("original task").count(), 1);
+        assert!(!input.contains("original task"));
         assert!(input.contains("prior answer"));
-        assert!(!input.contains("old provider summary"));
+        assert_eq!(input.matches("old provider summary").count(), 1);
     }
     assert!(
         requests[4]["input"]

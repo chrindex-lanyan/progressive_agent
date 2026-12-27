@@ -151,6 +151,13 @@ impl Stream {
                     for (k, n) in usage.iter().filter(|(_, n)| n.is_u64()) {
                         self.usage.insert(k.clone(), n.clone());
                     }
+                    // Core replaces the previous snapshot. A failed stream may
+                    // never reach message_stop, even after reporting usage.
+                    if !self.usage.is_empty() {
+                        emit(Event::Usage {
+                            usage: self.usage(),
+                        });
+                    }
                 }
                 if let Some(reason) = data["delta"]["stop_reason"].as_str() {
                     self.stop = Some(reason.to_owned());
@@ -262,11 +269,6 @@ impl Stream {
             "message_stop" => {
                 if self.open.is_some() {
                     return Err("missing_done");
-                }
-                if !self.usage.is_empty() {
-                    emit(Event::Usage {
-                        usage: self.usage(),
-                    });
                 }
                 let finish = |reason: &str| Event::Finish {
                     reason: reason.into(),

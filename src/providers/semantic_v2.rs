@@ -300,7 +300,12 @@ impl Output {
             .is_none_or(|s| s.trim().is_empty())
             && completion.message.get("tool_calls").is_none()
         {
-            return Err(fail("incomplete", "continuation_missing_visible_output"));
+            return Err(fail("incomplete", "continuation_missing_visible_output")
+                .with_attached_partial(json!({
+                    "usage": completion.usage,
+                    "finish_reason": completion.finish_reason,
+                    "audit_only": true,
+                })));
         }
         // Ordinary text followed by calls already round-trips through the PA
         // message. Protect only opaque data or interleaving lost in that view.

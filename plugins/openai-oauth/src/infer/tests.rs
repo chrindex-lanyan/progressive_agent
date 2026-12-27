@@ -171,6 +171,23 @@ async fn only_pre_stream_401_can_refresh_and_retry() {
 }
 
 #[tokio::test]
+async fn failed_response_reports_usage_before_the_error() {
+    let frame = json!({"type":"response.failed","response":{
+        "error":{"code":"server_error"},
+        "usage":{"input_tokens":1200,"output_tokens":13,"total_tokens":1213}
+    }});
+    let (result, events) = mock(StatusCode::OK, sse(&[frame])).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(
+        events,
+        vec![
+            json!({"type":"usage","usage":{"prompt_tokens":1200,"completion_tokens":13,"total_tokens":1213}}),
+            json!({"type":"error","kind":"server"}),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn http_errors_preserve_status_retry_and_only_safe_hints() {
     for (status, code, kind, hint) in [
         (

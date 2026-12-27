@@ -133,6 +133,43 @@ fn follow_up(config: &ProviderConfig, mut history: Vec<Value>, checkpoint_histor
 }
 
 #[test]
+fn empty_subscription_replies_keep_usage_and_share_the_empty_reply_limit() {
+    for block in [
+        v2::Block::Reasoning {
+            text: "private".into(),
+        },
+        v2::Block::Text { text: "  ".into() },
+    ] {
+        let mut view = Collector::new(Profile::OpenAi);
+        let mut output = semantic_v2::Output::new(&json!({})).unwrap();
+        let usage = json!({"prompt_tokens":1200,"completion_tokens":13,"total_tokens":1213});
+        for event in [
+            v2::Event::Usage {
+                usage: json!({"prompt_tokens":1200}),
+            },
+            v2::Event::Block { block },
+            v2::Event::Usage {
+                usage: usage.clone(),
+            },
+            v2::Event::Finish {
+                reason: "stop".into(),
+            },
+        ] {
+            output.event(&mut view, event, None).unwrap();
+        }
+        view.done = true;
+        let mut completion = view.complete().unwrap();
+        let error = output.bind(&mut completion).unwrap_err();
+        assert_eq!(error.code(), "continuation_missing_visible_output");
+        assert_eq!(error.retry_policy(), RetryPolicy::Empty);
+        let audit = error.partial().unwrap();
+        assert_eq!(audit["usage"], usage);
+        assert_eq!(audit["audit_only"], true);
+        assert!(!audit.to_string().contains("private"));
+    }
+}
+
+#[test]
 fn switching_accounts_keeps_subsequent_tool_continuation() {
     let mut history = vec![json!({"role":"user","content":"hello"})];
     let first = build_request(&subscription("account-a"), &history, &tools()).unwrap();

@@ -198,6 +198,11 @@ impl Stream {
             .or(frame.event.as_deref())
             .ok_or("invalid_json")?;
         let response = &value["response"];
+        if response["usage"].is_object() {
+            emit(Event::Usage {
+                usage: usage(&response["usage"]),
+            });
+        }
         if kind == "error"
             || kind == "response.failed"
             || response["status"] == "failed"
@@ -248,11 +253,6 @@ impl Stream {
             "response.output_item.done" => self.item(index, &value["item"], emit)?,
             "response.refusal.delta" | "response.refusal.done" => self.refused = true,
             "response.completed" | "response.incomplete" | "response.cancelled" => {
-                if response["usage"].is_object() {
-                    emit(Event::Usage {
-                        usage: usage(&response["usage"]),
-                    });
-                }
                 let reason = if kind != "response.completed"
                     || response["status"]
                         .as_str()

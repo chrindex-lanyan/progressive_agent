@@ -211,6 +211,34 @@ async fn quota_errors_are_sanitized_and_partial_calls_never_complete() {
 }
 
 #[tokio::test]
+async fn interrupted_stream_reports_the_latest_cumulative_usage() {
+    let start = json!({"type":"message_start","message":{"usage":{
+        "input_tokens":1200,"cache_read_input_tokens":300,"output_tokens":1
+    }}});
+    let delta = json!({"type":"message_delta","usage":{"output_tokens":9}});
+    let error = json!({"type":"error","error":{"type":"overloaded_error"}});
+    for (frames, output) in [(vec![start.clone()], 1), (vec![start, delta, error], 9)] {
+        let mut events = Vec::new();
+        let result = send(mock(200, sse(&frames)).await, Duration::from_secs(2), |e| {
+            if !matches!(e, Event::Progress) {
+                events.push(e);
+            }
+        })
+        .await;
+        if frames.len() == 1 {
+            assert_eq!(result.unwrap_err()["code"], "missing_done");
+        } else {
+            result.unwrap();
+            assert!(matches!(events.pop(), Some(Event::Error { .. })));
+        }
+        assert!(matches!(events.last(), Some(Event::Usage { usage })
+            if usage["prompt_tokens"] == 1500
+            && usage["completion_tokens"] == output
+            && usage["total_tokens"] == 1500 + output));
+    }
+}
+
+#[tokio::test]
 async fn opaque_thinking_is_replayed_without_displaying_the_payload() {
     let frames = sse(&[
         json!({"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking"}}),

@@ -575,7 +575,9 @@ pub(super) fn fail(kind: &'static str, code: &'static str) -> ProviderError {
         status: None,
         retry: match (kind, code) {
             ("transport" | "rate_limit" | "server" | "timeout", _) => RetryPolicy::Bounded,
-            ("incomplete", "responses_empty_output") => RetryPolicy::Empty,
+            ("incomplete", "responses_empty_output" | "continuation_missing_visible_output") => {
+                RetryPolicy::Empty
+            }
             // Mid-stream SSE drops/aborts leave no committed assistant turn or
             // tool dispatch, so replaying the same frozen request is safe.
             // Semantic incomplete outcomes (output_length, restricted_output,

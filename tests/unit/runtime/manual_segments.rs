@@ -77,6 +77,98 @@ async fn manual_skips_a_protected_group_and_replays_both_intervals() {
 }
 
 #[tokio::test]
+async fn manual_keeps_a_nonshrinking_range_and_summarizes_after_the_gap() {
+    check_nonshrinking_range(true, false).await;
+    check_nonshrinking_range(true, true).await;
+}
+
+#[tokio::test]
+async fn automatic_hard_pressure_skips_a_nonshrinking_range() {
+    check_nonshrinking_range(false, false).await;
+}
+
+async fn check_nonshrinking_range(manual: bool, format_retry: bool) {
+    let mut replies = vec![
+        l2_reply(&"retain unchanged requirements ".repeat(16)),
+        l2_reply("SECOND RANGE"),
+        text("ok"),
+    ];
+    if format_retry {
+        replies.insert(0, text("invalid json"));
+    }
+    let mut f = fixture(
+        replies,
+        RuntimeSettings {
+            model_retry_limit: 1,
+            context_budget_tokens: Some(64_000),
+            compaction: crate::compaction::CompactionSettings {
+                // Automatic planning sees the new user message as well.
+                l1_keep_recent_messages: if manual { 2 } else { 3 },
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime.activate();
+    append_text(&f, &"a".repeat(530)).await;
+    append_acknowledged_gap(&mut f).await;
+    append_text(&f, &"b".repeat(170_000)).await;
+    append_text(&f, &"c".repeat(80_000)).await;
+    append_text(&f, "recent").await;
+    if manual {
+        if format_retry {
+            // The retry takes the second slot. The next command can reuse the
+            // first candidate, but it still must move past that interval.
+            f.runtime.request_compact(f.session).await.unwrap();
+            done(&f).await;
+            assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
+            assert!(
+                !events(&f)
+                    .await
+                    .iter()
+                    .any(|e| e.kind == "context.checkpoint")
+            );
+        }
+        f.runtime.request_compact(f.session).await.unwrap();
+        done(&f).await;
+        let history = events(&f).await;
+        assert_eq!(
+            history
+                .iter()
+                .filter(|e| e.kind == "context.checkpoint")
+                .count(),
+            1
+        );
+        assert_eq!(
+            f.mock.requests.lock().unwrap().len(),
+            2 + usize::from(format_retry)
+        );
+        reopen_fixture(&mut f).await;
+        f.runtime.activate();
+    }
+    submit(&f).await;
+    if controls(&f).await.user_stopped {
+        f.runtime.resume(f.session, false).await.unwrap();
+    }
+    done(&f).await;
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3 + usize::from(format_retry));
+    let body = requests.last().unwrap().to_string();
+    assert!(body.contains(&"a".repeat(530)));
+    assert!(body.contains("outcome_unknown"));
+    assert!(body.contains("SECOND RANGE"));
+    assert!(!body.contains(&"b".repeat(500)));
+    assert!(body.contains(&"c".repeat(80_000)));
+}
+
+#[tokio::test]
 async fn manual_compaction_can_need_both_intervals_to_fit() {
     check_both_required(false).await;
     check_both_required(true).await;

@@ -60,7 +60,7 @@ pub(super) struct PrefixLayout {
 }
 
 impl PrefixLayout {
-    fn for_version(version: TitleVersion) -> Self {
+    pub(super) fn for_version(version: TitleVersion) -> Self {
         Self {
             title_version: version,
             frozen_tools: None,

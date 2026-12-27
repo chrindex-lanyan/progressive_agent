@@ -254,7 +254,7 @@ pub(super) async fn frozen_help(
     Ok(select_frozen_help(tools, &names, args, &base))
 }
 
-fn select_frozen_help(
+pub(super) fn select_frozen_help(
     mut tools: Vec<Value>,
     mapping: &Value,
     args: &Value,

@@ -682,7 +682,7 @@ struct HelpArgs {
 fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, ToolError> {
     serde_json::from_value(v.clone()).map_err(|_| format_err("invalid_arguments"))
 }
-fn definitions_for(s: &ToolSettings) -> Vec<Value> {
+pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
     let command_description = if cfg!(windows) {
         "Run registered executors sequentially on the Windows host. Commands execute directly under the Windows user account with no OS sandbox; the spawned process tree is supervised by a Windows Job Object. Mode and frozen isolation determine approval. Set cwd to a workspace-relative directory and use paths relative to that cwd; native file tools take workspace-relative paths. Prefer file.read/list/glob/search for inspection. If a main-workspace command is still running after the 10-second foreground wait and job capacity permits, it returns job_accepted with a stable job ID: use job.read, do not rerun. Handoff is not success and does not extend the deadline. On quota rejection it stays in the foreground. A timeout after start does not rule out side effects. Stops on first failure."
     } else {

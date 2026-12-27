@@ -112,9 +112,7 @@ const R01_TOOL_SCHEMA_BUDGET_DELTA: usize = 4096;
 const GOAL_TOOL_SCHEMA_BUDGET_DELTA: usize = 6144;
 // Extra main request headroom for the per-tool user-facing description field.
 pub(super) const DESCRIPTION_TOOL_SCHEMA_BUDGET_DELTA: usize = 4096;
-// A help loop repeats every visible definition inside the tool result, so its
-// second main request is about 60.4 KB. Keep the smallest round cap that admits
-// that measured body; genuinely oversized requests must still fail the gate.
+// Keep the help round-trip fixture's cap separate from schema byte budgets.
 const HELP_LOOP_BUDGET_TOKENS: usize = 65536;
 // Compaction thresholds cover the main request only, not a repeated help result.
 pub(super) const R01_MAIN_SCHEMA_BUDGET_DELTA: usize = 1884;
@@ -199,35 +197,72 @@ fn h06_schema_budget_allowance_covers_serialized_tools_and_prompt() {
 
 #[test]
 fn h05_schema_budget_allowance_covers_serialized_tools_prompt_and_help() {
-    let temp = tempfile::tempdir().unwrap();
-    let host = crate::tools::ToolHost::new(temp.path(), ToolSettings::default()).unwrap();
-    let current = wire_definitions(host.definitions());
-    let previous = wire_definitions(
-        host.definitions()
-            .into_iter()
-            .filter(|definition| {
-                !matches!(
-                    definition["function"]["name"].as_str(),
-                    Some("job.start" | "job.read")
-                )
-            })
-            .collect(),
-    );
-    let environment = host.context_info();
-    let current_prompt =
-        prompts::compose_system(prompts::DEFAULT_SYSTEM_PROMPT, &environment, &current);
-    let previous_prompt =
-        prompts::compose_system(prompts::DEFAULT_SYSTEM_PROMPT, &environment, &previous);
-    let tools_delta =
-        serde_json::to_vec(&current).unwrap().len() - serde_json::to_vec(&previous).unwrap().len();
-    let prompt_delta = serde_json::to_vec(&current_prompt).unwrap().len()
-        - serde_json::to_vec(&previous_prompt).unwrap().len();
-    let actual_delta = tools_delta * 2 + prompt_delta + 2;
-    assert!(actual_delta > 0);
-    assert!(
-        actual_delta <= H05_TOOL_SCHEMA_BUDGET_DELTA,
-        "H-05 request/help delta {actual_delta} exceeds test allowance {H05_TOOL_SCHEMA_BUDGET_DELTA}"
-    );
+    use tool_description::Version;
+
+    // PATH discovery would make the executor enum and its escaped copy
+    // depend on the test machine. Use a fixed Linux registry for both sides.
+    let mut settings = ToolSettings::default();
+    for name in ["bash", "sh", "python3", "zsh", "pwsh"] {
+        settings.executors.insert(
+            name.into(),
+            crate::tools::ExecutorSpec {
+                program: format!("/usr/bin/{name}").into(),
+                env_allowlist: Vec::new(),
+            },
+        );
+    }
+    let registry = crate::tools::definitions_for(&settings);
+    let mut without_jobs = Vec::new();
+    let mut names = Vec::new();
+    for tool in &registry {
+        let name = tool["function"]["name"].as_str().unwrap();
+        if !matches!(name, "job.start" | "job.read") {
+            without_jobs.push(tool.clone());
+            names.push(name);
+        }
+    }
+    restrict_help_names(&mut without_jobs, &names);
+
+    for version in [Version::RequiredV1, Version::OptionalV2] {
+        let layout = turn::PrefixLayout::for_version(version);
+        let measure = |base: &[Value], named: Value| {
+            let tools = layout.wire_tools(base.to_vec());
+            let system = layout.compose(prompts::DEFAULT_SYSTEM_PROMPT, &json!({}), &tools);
+            let mapping = RuntimeService::tool_name_mapping(&tools);
+            let help_bytes = |args: Value| {
+                let help =
+                    plan_tools::select_frozen_help(tools.clone(), &mapping, &args, base).unwrap();
+                // The tool result is JSON encoded inside the message content string.
+                serde_json::to_vec(&help.outcome.result.to_string())
+                    .unwrap()
+                    .len()
+            };
+            let main = serde_json::to_vec(
+                &json!({"tools":tools,"messages":[{"role":"system","content":system}]}),
+            )
+            .unwrap()
+            .len();
+            (main, help_bytes(json!({})), help_bytes(named))
+        };
+        let (base, index_base, named_base) =
+            measure(&without_jobs, json!({"names":["command_execute"]}));
+        let (main, index, named) = measure(
+            &registry,
+            json!({"names":["command_execute","job_start","job_read"]}),
+        );
+        let main_delta = main - base;
+        for (path, extra) in [
+            ("main", 0),
+            ("index", index - index_base),
+            ("named", named - named_base),
+        ] {
+            let delta = main_delta + extra;
+            assert!(
+                (1..=H05_TOOL_SCHEMA_BUDGET_DELTA).contains(&delta),
+                "H-05 {version:?} {path}: {main_delta} main + {extra} help = {delta} bytes, budget {H05_TOOL_SCHEMA_BUDGET_DELTA}"
+            );
+        }
+    }
 }
 
 #[test]

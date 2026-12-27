@@ -26,7 +26,7 @@ impl ContextCheckpoint {
         if source.kind != CHECKPOINT_KIND || source.event_id != self.snapshot_id {
             return Ok(None);
         }
-        Ok(checked_context_plan(read, &source.payload, 4)?
+        Ok(checked_context_plan(read, source, 4)?
             .l2
             .and_then(|l2| l2.blackboard_hint))
     }
@@ -207,8 +207,9 @@ fn checkpoint_text(
 
 fn stored_summary(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
-    p: &Value,
+    snapshot: &JournalEvent,
 ) -> Result<Option<String>, RpcError> {
+    let p = &snapshot.payload;
     let Some(reference) = p.get("request_body_asset") else {
         return Ok(None);
     };
@@ -225,7 +226,7 @@ fn stored_summary(
     if wire["messages"].get(1) != Some(&crate::compaction::l2_summary_message(&summary, &config)) {
         return Ok(None);
     }
-    let plan = checked_context_plan(read, p, 4)?;
+    let plan = checked_context_plan(read, snapshot, 4)?;
     let Some(l2) = plan.l2 else {
         return Ok(None);
     };
@@ -293,7 +294,7 @@ pub(super) fn resolve(
             && row.kind != CHECKPOINT_KIND
             && p["context_plan_summary"]["l2"]["insertion_index"] == 0
         {
-            stored_summary(read, p).ok().flatten()
+            stored_summary(read, row).ok().flatten()
         } else {
             None
         };

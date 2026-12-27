@@ -2365,8 +2365,8 @@ impl RuntimeService {
 
     /// One L2 attempt at a pressure, admission, or manual boundary. It freezes
     /// the step model/settings, sends at most two tool-free summary requests
-    /// (one format retry or extension), and only publishes a plan after the
-    /// rebuilt main request is admitted.
+    /// (one format retry, extension or later segment). Only standalone
+    /// compaction can save intermediate progress without sending a main request.
     #[allow(clippy::too_many_arguments)]
     async fn prepare_l2(
         &self,
@@ -2909,18 +2909,15 @@ impl RuntimeService {
         // A gap prevents a contiguous extension. Keep the current interval
         // as a checkpoint so the next pass can start beyond the gap.
         let end = start + coverage.len();
+        let final_after_input = Self::body_input_tokens(&step.model.config, after_estimate);
+        let admission = Self::l2_admission(step, after_bytes, final_after_input, anchor);
         let next_segment = ((!manual && start == 0)
             || (standalone
-                && first_was_new
-                && max_new_summaries == 2
+                && after_bytes as u64 <= crate::compaction::MAX_MAIN_REQUEST_WIRE_BYTES
+                && max_new_summaries > u8::from(first_was_new)
                 && extension_retry.is_none()
                 && candidate_id == summary_event_candidate
-                && Self::compaction_pressure(
-                    step,
-                    Self::body_input_tokens(&step.model.config, after_estimate),
-                    anchor,
-                )
-                .0))
+                && ((first_was_new && pressure) || admission.is_err())))
             && !crate::compaction::has_prefix_bound_continuation(&l1_view)
             && crate::compaction::l2_start_with_fit(
                 &l1_view[end..],
@@ -2934,8 +2931,11 @@ impl RuntimeService {
             .is_ok_and(|offset| offset > 0);
         // The retry is decided; the original full view is no longer needed.
         drop(l1_view);
-        let final_after_input = Self::body_input_tokens(&step.model.config, after_estimate);
-        if let Err(after_failure) = Self::l2_admission(step, after_bytes, final_after_input, anchor)
+        // This intermediate projection is never sent. Each summary request
+        // and the final main projection still need their own admission.
+        let intermediate = standalone && next_segment;
+        if let Err(after_failure) = admission
+            && !intermediate
         {
             let mut detail = base_detail.clone();
             detail["after_body_bytes"] = json!(after_bytes as u64);
@@ -3054,7 +3054,12 @@ impl RuntimeService {
                 blackboard_hint,
             }),
         };
-        let plan_bytes = match crate::compaction::encode_plan(&plan) {
+        let encoded = if intermediate {
+            crate::compaction::encode_plan_for_event(&plan, crate::projection::CHECKPOINT_KIND)
+        } else {
+            crate::compaction::encode_plan(&plan)
+        };
+        let plan_bytes = match encoded {
             Ok(bytes) => bytes,
             Err(error) => {
                 let mut detail = base_detail.clone();
@@ -3222,7 +3227,8 @@ impl RuntimeService {
         if bytes.len() as u64 != expected_bytes || digest(&bytes) != expected_sha256 {
             return Ok(None);
         }
-        let Ok(plan) = crate::compaction::decode_plan(&bytes) else {
+        let Ok(plan) = crate::compaction::decode_plan_for_event(&bytes, &latest_compacted.kind)
+        else {
             return Ok(None);
         };
         if pv == 4 {
@@ -3853,7 +3859,8 @@ impl RuntimeService {
                         .db(move |store| Ok(store.read_asset(&reference).ok()))
                         .await
                         .ok()??;
-                    let prior = crate::compaction::decode_plan(&bytes).ok()?;
+                    let prior =
+                        crate::compaction::decode_plan_for_event(&bytes, &last.kind).ok()?;
                     reused = current
                         .intersection(&Self::visible_l1_previews(&prior))
                         .count();

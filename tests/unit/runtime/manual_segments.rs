@@ -77,6 +77,105 @@ async fn manual_skips_a_protected_group_and_replays_both_intervals() {
 }
 
 #[tokio::test]
+async fn manual_compaction_can_need_both_intervals_to_fit() {
+    check_both_required(false).await;
+    check_both_required(true).await;
+}
+
+async fn check_both_required(fail_second: bool) {
+    let mut replies = vec![l2_reply("FIRST RANGE")];
+    if fail_second {
+        replies.push(text("invalid summary"));
+    }
+    replies.extend([l2_reply("SECOND RANGE"), text("after restart")]);
+    let mut f = fixture(
+        replies,
+        RuntimeSettings {
+            context_budget_tokens: Some(64_000),
+            compaction: crate::compaction::CompactionSettings {
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime.activate();
+    // Each interval fits its own summary request. Either interval plus
+    // the recent tail alone exceeds the 64K main input window.
+    append_text(&f, &"a".repeat(170_000)).await;
+    append_acknowledged_gap(&mut f).await;
+    append_text(&f, &"b".repeat(170_000)).await;
+    append_text(&f, &"c".repeat(80_000)).await;
+    append_text(&f, "recent").await;
+    f.runtime.request_compact(f.session).await.unwrap();
+    done(&f).await;
+    let history = events(&f).await;
+    assert_eq!(
+        f.mock.requests.lock().unwrap().len(),
+        2,
+        "{:?}",
+        history.last().unwrap().payload["reason"]
+    );
+    assert!(
+        history
+            .iter()
+            .all(|e| e.kind != "request.snapshot" || e.payload["purpose"] == "context_summary")
+    );
+    let checkpoints: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "context.checkpoint")
+        .collect();
+    assert_eq!(checkpoints.len(), if fail_second { 1 } else { 2 });
+    let mut first = checkpoints[0].clone();
+    assert!(first.payload["context_estimate_tokens"].as_u64().unwrap() > 64_000);
+    // The intermediate checkpoint itself is replayable, but it could never
+    // have been a valid main request, even with identical body and plan.
+    first.kind = "request.snapshot".into();
+    {
+        let store = f.runtime.store.lock().unwrap();
+        let error = crate::projection::project_snapshot(&|r| store.read_asset(r), &first, &history)
+            .unwrap_err();
+        assert_eq!(error.message, "invalid frozen context plan");
+    }
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    reopen_fixture(&mut f).await;
+    f.runtime.activate();
+    if fail_second {
+        assert!(
+            history
+                .iter()
+                .any(|e| e.payload["action"] == "manual_compact_failed"
+                    && e.payload["reason"] == "l2_summary_invalid_output")
+        );
+        f.runtime.request_compact(f.session).await.unwrap();
+        done(&f).await;
+    }
+    submit(&f).await;
+    f.runtime.resume(f.session, false).await.unwrap();
+    done(&f).await;
+    let requests = f.mock.requests.lock().unwrap().clone();
+    let summaries = 2 + usize::from(fail_second);
+    assert_eq!(requests.len(), summaries + 1);
+    for request in &requests[..summaries] {
+        assert!(!request.to_string().contains("outcome_unknown"));
+    }
+    let actual = requests[summaries]["messages"].to_string();
+    assert!(actual.find("FIRST RANGE").unwrap() < actual.find("outcome_unknown").unwrap());
+    assert!(actual.find("outcome_unknown").unwrap() < actual.find("SECOND RANGE").unwrap());
+    assert!(actual.contains(&"c".repeat(80_000)));
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
 async fn automatic_checkpoint_keeps_only_the_existing_tail_previews_after_restart() {
     // Exercise a large raw tail, a small raw tail, and a restored tail
     // whose estimate still exceeds the soft limit despite the 22K meter.

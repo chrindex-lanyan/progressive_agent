@@ -2419,6 +2419,10 @@ fn valid_hash(value: &str) -> bool {
 /// Structural and cross-field validation of a frozen plan. Used by projection,
 /// export verification and by `into_plan` before publication.
 pub fn validate_plan(plan: &Plan) -> Result<(), PlanError> {
+    validate_plan_for_event(plan, "request.snapshot")
+}
+
+fn validate_plan_for_event(plan: &Plan, kind: &str) -> Result<(), PlanError> {
     let is_l1_only = plan.version == PLAN_FORMAT_VERSION;
     let is_fallback_version = plan.version == PLAN_FORMAT_VERSION_V3;
     if !matches!(
@@ -2506,7 +2510,12 @@ pub fn validate_plan(plan: &Plan) -> Result<(), PlanError> {
         || !limit_matches
         || gate.after_body_bytes == 0
         || gate.after_body_bytes >= gate.before_body_bytes
-        || measured_after > gate.input_limit_bytes
+        // A standalone checkpoint records progress between disjoint intervals.
+        // Only a request snapshot needs to fit the model's input window.
+        || (measured_after > gate.input_limit_bytes
+            && !(kind == crate::projection::CHECKPOINT_KIND
+                && plan.version == PLAN_FORMAT_VERSION_V2
+                && gate.input_limit_bytes == send_limit))
         || gate.after_estimate_tokens == 0
         || gate.after_estimate_tokens >= gate.before_estimate_tokens
     {
@@ -2669,7 +2678,11 @@ fn validate_l2(plan: &Plan, l2: &PlanL2) -> Result<(), PlanError> {
 /// The public frozen-plan encoder. Callers persist the returned bytes as an
 /// asset and record their digest in the v3/v4 snapshot.
 pub fn encode_plan(plan: &Plan) -> Result<Vec<u8>, PlanError> {
-    validate_plan(plan)?;
+    encode_plan_for_event(plan, "request.snapshot")
+}
+
+pub(crate) fn encode_plan_for_event(plan: &Plan, kind: &str) -> Result<Vec<u8>, PlanError> {
+    validate_plan_for_event(plan, kind)?;
     let bytes = serde_json::to_vec(plan).map_err(|_| PlanError::InvalidPlan)?;
     if bytes.len() > MAX_PLAN_BYTES {
         return Err(PlanError::InvalidPlan);
@@ -2678,11 +2691,15 @@ pub fn encode_plan(plan: &Plan) -> Result<Vec<u8>, PlanError> {
 }
 
 pub fn decode_plan(bytes: &[u8]) -> Result<Plan, PlanError> {
+    decode_plan_for_event(bytes, "request.snapshot")
+}
+
+pub(crate) fn decode_plan_for_event(bytes: &[u8], kind: &str) -> Result<Plan, PlanError> {
     if bytes.len() > MAX_PLAN_BYTES {
         return Err(PlanError::InvalidPlan);
     }
     let plan: Plan = serde_json::from_slice(bytes).map_err(|_| PlanError::InvalidPlan)?;
-    validate_plan(&plan)?;
+    validate_plan_for_event(&plan, kind)?;
     Ok(plan)
 }
 

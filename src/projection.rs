@@ -1195,9 +1195,10 @@ pub(crate) fn project_snapshot(
 
 fn checked_context_plan(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
-    p: &Value,
+    snapshot: &JournalEvent,
     version: u64,
 ) -> Result<crate::compaction::Plan, RpcError> {
+    let p = &snapshot.payload;
     let format = p["context_plan_format_version"].as_u64().unwrap_or(0);
     if !crate::compaction::supports_plan_format(version, format)
         || p.get("context_plan_asset").is_none()
@@ -1212,7 +1213,7 @@ fn checked_context_plan(
     if p["context_plan_sha256"] != digest(&bytes) {
         return Err(problem("context plan digest mismatch"));
     }
-    let plan = crate::compaction::decode_plan(&bytes)
+    let plan = crate::compaction::decode_plan_for_event(&bytes, &snapshot.kind)
         .map_err(|_| problem("invalid frozen context plan"))?;
     if u64::from(plan.version) != format {
         return Err(problem("context plan format mismatch"));
@@ -1368,7 +1369,7 @@ fn project_snapshot_inner(
         messages.extend(auxiliary);
     }
     let plan = if matches!(version, 3 | 4) {
-        let plan = checked_context_plan(read, p, version)?;
+        let plan = checked_context_plan(read, snapshot, version)?;
         for transform in &plan.l1.transforms {
             let index = ids
                 .iter()

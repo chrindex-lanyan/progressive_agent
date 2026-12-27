@@ -151,7 +151,7 @@ fn checkpoint_excludes_system_and_preserves_new_tool_continuation() {
     ];
     let first = build_request(&config, &history, &tools()).unwrap();
     history.push(assistant(&first, "old-cursor", false));
-    let view = crate::compaction::view_with_l2_summary(&history, 2, "summary", None, &config);
+    let view = crate::compaction::view_with_l2_summary(&history, 0..2, "summary", None, &config);
     let checkpoint_history = view.len() - 1;
     follow_up(&config, view, checkpoint_history);
 }
@@ -297,7 +297,7 @@ async fn summary_replaces_the_completed_turn_without_replaying_its_cursor() {
     history.push(json!({"role":"user","content":"continue"}));
     let view = crate::compaction::view_with_l2_summary(
         &history,
-        4,
+        0..4,
         "summary of read",
         None,
         &client.config,

@@ -209,6 +209,60 @@ async fn switch_protocol_compact_reopen_and_continue_with_a_protected_tool_pair(
 }
 
 #[tokio::test]
+async fn manual_tail_matches_the_wire_and_budget_across_protocols_and_restart() {
+    use super::manual_l1::{results, tool_history};
+    let mut f = tool_history(true, l2_reply("listing goal")).await;
+    let session = f.session;
+    let (target, server) = add_responses(&f, "responses").await;
+    f.runtime
+        .select_model(session, Uuid::new_v4(), target)
+        .await
+        .unwrap();
+    submit(&f).await;
+    done(&f).await;
+    server.abort();
+    // Responses omitted usage. The estimate must describe the transmitted
+    // preview and its untouched parallel result, not the original full pair.
+    let state = f.runtime.state_window(session).await.unwrap();
+    let budget = &state["usage"]["budget"];
+    reopen_with_catalog(&mut f).await;
+    let original = ModelSelection {
+        provider_id: "legacy".into(),
+        model_id: "default".into(),
+    };
+    f.runtime
+        .select_model(session, Uuid::new_v4(), original)
+        .await
+        .unwrap();
+    submit(&f).await;
+    done(&f).await;
+    assert_eq!(f.runtime.replay(session).await.unwrap()["replayable"], true);
+
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 7);
+    let sent = &requests[5];
+    let estimate = crate::compaction::estimate_request_tokens(sent, &encode(sent).unwrap());
+    assert_eq!(budget["current_input_estimated"], true);
+    assert_eq!(budget["current_input_tokens"], estimate);
+    assert_eq!(budget["remaining_context_tokens"], 256_000 - estimate);
+    let outputs: Vec<_> = sent["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .collect();
+    assert_eq!(outputs.len(), 2);
+    let preview = outputs[0]["output"].as_str().unwrap();
+    assert!(preview.starts_with(crate::compaction::TRUNCATION_PREFIX));
+    let right = results(&requests[3])[2];
+    assert_eq!(outputs[1]["output"], right);
+    assert_eq!(results(&requests[6]), [preview, right]);
+    for request in &requests[5..] {
+        assert_eq!(request.to_string().matches("listing goal").count(), 1);
+    }
+}
+
+#[tokio::test]
 async fn switching_after_compaction_keeps_the_summary_and_uses_the_new_protocol_budget() {
     verify_protocol_switch_after_compaction("responses").await;
 }

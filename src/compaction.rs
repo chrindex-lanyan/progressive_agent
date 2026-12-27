@@ -1912,14 +1912,14 @@ pub(crate) fn l2_summary_input_after(
 /// Builds the live view from the system message, verified summary and remaining tail.
 pub(crate) fn view_with_l2_summary(
     messages: &[Value],
-    covered: usize,
+    covered: std::ops::Range<usize>,
     text: &str,
     hint: Option<&str>,
     config: &crate::providers::chat::ProviderConfig,
 ) -> Vec<Value> {
-    let tail = &messages[1 + covered..];
-    let mut view = Vec::with_capacity(2 + tail.len());
-    view.push(messages[0].clone());
+    let tail = &messages[1 + covered.end..];
+    let mut view = Vec::with_capacity(messages.len() + 1 - covered.len());
+    view.extend_from_slice(&messages[..=covered.start]);
     view.push(l2_summary_message_with_hint(text, hint, config));
     view.extend_from_slice(tail);
     view
@@ -1972,7 +1972,7 @@ pub struct Replacement {
 
 /// In-memory L1 draft. Gate "after" metrics are supplied by the caller after
 /// it rebuilds and re-measures the transformed request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct L1Draft {
     pub transforms: Vec<PlanTransform>,
     pub replacements: Vec<Replacement>,
@@ -2319,6 +2319,26 @@ fn plan_l1_inner(
     )))
 }
 
+/// Planning and freezing resolve the same content-addressed replacements.
+pub(crate) fn apply_previews(
+    messages: &mut [Value],
+    context_event_ids: &[Uuid],
+    transforms: &[PlanTransform],
+    replacements: &[Replacement],
+) -> Result<(), PlanError> {
+    let assets: BTreeMap<_, _> = replacements
+        .iter()
+        .map(|replacement| (digest(&replacement.content), &replacement.content))
+        .collect();
+    apply_transforms(messages, context_event_ids, transforms, |reference| {
+        assets
+            .get(&reference.sha256)
+            .filter(|bytes| bytes.len() as u64 == reference.bytes)
+            .map(|bytes| bytes.to_vec())
+            .ok_or(PlanError::AssetMismatch)
+    })
+}
+
 impl L1Draft {
     /// Applies this draft to a freshly built main view. The frozen message
     /// digest and the protected role are re-verified, so a caller cannot apply
@@ -2328,19 +2348,12 @@ impl L1Draft {
         messages: &mut [Value],
         context_event_ids: &[Uuid],
     ) -> Result<(), PlanError> {
-        let mut replacements = BTreeMap::new();
-        for replacement in &self.replacements {
-            replacements.insert(replacement.target_event_id, replacement.content.as_slice());
-        }
-        apply_transforms(messages, context_event_ids, &self.transforms, |reference| {
-            replacements
-                .values()
-                .find(|content| {
-                    digest(content) == reference.sha256 && content.len() as u64 == reference.bytes
-                })
-                .map(|content| content.to_vec())
-                .ok_or(PlanError::AssetMismatch)
-        })
+        apply_previews(
+            messages,
+            context_event_ids,
+            &self.transforms,
+            &self.replacements,
+        )
     }
 
     pub fn into_plan(self, contract: &Contract, meta: PlanMeta) -> Result<Plan, PlanError> {

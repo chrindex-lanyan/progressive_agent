@@ -1,7 +1,7 @@
 use super::*;
 use crate::compaction::TRUNCATION_PREFIX;
 
-async fn tool_history(standalone: bool, summary: (u16, Value)) -> Fixture {
+pub(super) async fn tool_history(standalone: bool, summary: (u16, Value)) -> Fixture {
     let list = |path: &str| json!({"path":path,"limit":128});
     let f = fixture(
         vec![
@@ -57,7 +57,7 @@ async fn tool_history(standalone: bool, summary: (u16, Value)) -> Fixture {
     f
 }
 
-fn results(request: &Value) -> Vec<&str> {
+pub(super) fn results(request: &Value) -> Vec<&str> {
     request["messages"]
         .as_array()
         .unwrap()
@@ -166,6 +166,79 @@ async fn manual_l1_precedes_summary_and_preserves_only_uncovered_replacements_af
             assert_eq!(results(request), vec![tail, original[2]]);
         }
     }
+}
+
+#[tokio::test]
+async fn manual_checkpoint_keeps_a_later_expanded_preview_set_when_pressure_drops() {
+    let f = tool_history(true, l2_reply("listing goal")).await;
+    submit(&f).await;
+    done(&f).await;
+    let history = events(&f).await;
+    let first = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "request.snapshot")
+        .unwrap();
+    // Only one parallel result was eligible at the manual checkpoint.
+    // Set soft pressure just below this actual view so the second result
+    // also gets a preview without needing another summary.
+    let estimate = first.payload["context_estimate_tokens"].as_u64().unwrap();
+    let reserve = first.payload["provider_config"]["max_output_tokens"]
+        .as_u64()
+        .unwrap();
+    let original = f.runtime.live_settings();
+    let mut settings = original.clone();
+    settings.compaction.soft_trigger_pct = Some(25);
+    settings.context_budget_tokens = Some(((estimate - reserve - 256 - 500) * 4) as usize);
+    f.runtime.install_runtime_settings(settings);
+    submit(&f).await;
+    done(&f).await;
+    f.runtime.install_runtime_settings(original);
+    submit(&f).await;
+    done(&f).await;
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 8);
+        let count = |i: usize| {
+            results(&requests[i])
+                .iter()
+                .filter(|s| s.contains(TRUNCATION_PREFIX))
+                .count()
+        };
+        assert_eq!(count(5), 1);
+        assert_eq!(count(6), 2);
+        assert_eq!(count(7), 2);
+    }
+    let last_main = |history: Vec<JournalEvent>| {
+        history
+            .into_iter()
+            .rev()
+            .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+            .unwrap()
+    };
+    assert_ne!(last_main(events(&f).await).payload["manual_l1_reuse"], true);
+
+    let mut settings = f.runtime.live_settings();
+    settings.compaction.l1_max_transforms = 1;
+    f.runtime.install_runtime_settings(settings);
+    f.mock
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(text("one preview"));
+    submit(&f).await;
+    done(&f).await;
+    assert_eq!(last_main(events(&f).await).payload["manual_l1_reuse"], true);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(results(&requests[8]), results(&requests[5]));
 }
 
 #[tokio::test]

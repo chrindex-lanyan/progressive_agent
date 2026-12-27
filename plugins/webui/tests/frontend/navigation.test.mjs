@@ -218,6 +218,10 @@ test('context diagnostics use the blocked request and keep unrelated run data ou
   assert.match(message,/未发送本次主请求.*模型续接信息.*801,100 tok.*800,000 tok/);
   assert.doesNotMatch(message,/开启.*压缩/);
   assert.equal(explainRunFailure({...run,...payload},new Map()),message);
+  payload.context_block_reason = 'l2_protected_tool';
+  const historical = explainRunFailure(run, events);
+  assert.match(historical, /历史中有执行效果未知的工具.*同一工作区新建会话/);
+  assert.doesNotMatch(historical, /正在执行|请核对|待确认/);
   payload.context_block_reason = 'compaction_disabled';
   assert.match(explainRunFailure(run,events),/上下文压缩已关闭.*开启.*恢复运行/);
   payload.context_block_reason = 'request_wire_limit';

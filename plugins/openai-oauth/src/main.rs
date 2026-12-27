@@ -71,6 +71,9 @@ async fn run(
             credentials =
                 auth::refresh_after_unauthorized(dir, client, account, &credentials.access_token)
                     .await?;
+        } else if !auth::expire_rejected(dir, account, &credentials.access_token).await? {
+            // A newer login superseded this request. Its 401 only applies to this request.
+            return result;
         }
     }
     Err(EXPIRED.into())

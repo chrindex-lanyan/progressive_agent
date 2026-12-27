@@ -47,6 +47,7 @@ async fn login_rotate_once_across_clients_and_expire() {
                             StatusCode::BAD_REQUEST,
                             Json(json!({"error":{"code":"authorization_pending"}})),
                         ),
+                        2 => (StatusCode::SERVICE_UNAVAILABLE, Json(Value::Null)),
                         _ => (
                             StatusCode::OK,
                             Json(json!({"authorization_code":"once", "code_verifier":"verifier"})),
@@ -115,6 +116,7 @@ async fn login_rotate_once_across_clients_and_expire() {
             json!({"state":"pending","interval_seconds":3})
         );
     }
+    assert_eq!(flow.action(&poll).await.unwrap_err(), NETWORK);
     let view = flow.action(&poll).await.unwrap();
     let account_ref = view["account_ref"].as_str().unwrap();
     assert_eq!(
@@ -146,6 +148,12 @@ async fn login_rotate_once_across_clients_and_expire() {
         assert_eq!(credentials.account_id, "workspace");
     }
     assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    assert!(
+        !expire_rejected(dir.path(), account_ref, "first")
+            .await
+            .unwrap()
+    );
+    assert_eq!(flow.action(&status).await.unwrap(), view);
     assert_eq!(
         flow.credentials(account_ref, Some("second")).await.err(),
         Some(NETWORK)
@@ -168,6 +176,27 @@ async fn login_rotate_once_across_clients_and_expire() {
             0
         );
     }
+}
+
+#[tokio::test]
+async fn rejected_current_token_disconnects_only_its_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = Account::from_tokens(&tokens("one"), None).unwrap();
+    let second = Account::from_tokens(&tokens("two"), None).unwrap();
+    let a = first.reference();
+    let b = second.reference();
+    Store {
+        accounts: BTreeMap::from([(a.clone(), first), (b.clone(), second)]),
+        recent: Some(a.clone()),
+        ..Store::default()
+    }
+    .save(dir.path())
+    .unwrap();
+    assert!(expire_rejected(dir.path(), &a, "first").await.unwrap());
+    let store = Store::load(dir.path()).unwrap();
+    assert!(store.recent.is_none());
+    assert!(!store.accounts.contains_key(&a));
+    assert!(store.accounts.contains_key(&b));
 }
 
 #[tokio::test]
@@ -241,7 +270,8 @@ async fn delayed_device_code_cannot_replace_a_newer_login_or_undo_cancellation()
 async fn cancellation_during_exchange_does_not_reconnect() {
     let dir = tempfile::tempdir().unwrap();
     let client = Client::builder().no_proxy().build().unwrap();
-    let path = dir.path().to_owned();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
     let issuer = server(
         Router::new()
             .route(
@@ -256,16 +286,14 @@ async fn cancellation_during_exchange_does_not_reconnect() {
             )
             .route(
                 "/oauth/token",
-                post(move || async move {
-                    let id = Store::load(&path).unwrap().pending.unwrap().login_id;
-                    action(
-                        &path,
-                        &Client::new(),
-                        &json!({"action":"cancel","login_id":id}),
-                    )
-                    .await
-                    .unwrap();
-                    Json(tokens("one"))
+                post({
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    move || async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Json(tokens("one"))
+                    }
                 }),
             ),
     )
@@ -276,12 +304,17 @@ async fn cancellation_during_exchange_does_not_reconnect() {
         issuer: &issuer,
     };
     let start = flow.begin().await.unwrap();
-    assert_eq!(
-        flow.poll(start["login_id"].as_str().unwrap())
+    let id = start["login_id"].as_str().unwrap();
+    let (exchange, ()) = tokio::join!(flow.poll(id), async {
+        entered.notified().await;
+        // Another poll must not start a second exchange even if the first response was lost.
+        assert_eq!(flow.poll(id).await.unwrap_err(), LOGIN_EXPIRED);
+        flow.action(&json!({"action":"cancel","login_id":id}))
             .await
-            .unwrap_err(),
-        LOGIN_EXPIRED
-    );
+            .unwrap();
+        release.notify_one();
+    });
+    assert_eq!(exchange.unwrap_err(), LOGIN_EXPIRED);
     assert!(Store::load(dir.path()).unwrap().accounts.is_empty());
 }
 
@@ -336,6 +369,7 @@ async fn distinct_workspace_members_logout_and_expired_grants() {
         recent: Some(b.clone()),
         starting: None,
         pending: Some(Grant {
+            exchanging: false,
             login_id: "old".into(),
             device_auth_id: "device".into(),
             user_code: "code".into(),

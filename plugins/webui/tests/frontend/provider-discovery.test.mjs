@@ -371,6 +371,56 @@ test('OpenAI OAuth can reuse a recent account only after user selection and neve
   assert.doesNotMatch(allDomText(f),/internal secret/);
 });
 
+test('OpenAI OAuth retries interrupted device polls and refreshes other bindings of the same account', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  let account = loggedIn;
+  let polls = 0;
+  const f = await openOAuth(t, args => {
+    if (args.action === 'status') return account;
+    if (args.action === 'logout') return account = loggedOut;
+    if (args.action === 'begin') return pendingLogin;
+    assert.equal(args.action, 'poll');
+    assert.equal(args.login_id, pendingLogin.login_id);
+    if (polls >= 2) throw new Error('oauth_login_expired');
+    if (++polls === 1) throw Object.assign(new Error('network'), {data:{code:'oauth_network'}});
+    return account = loggedIn;
+  });
+  oauthControl(f, 'bind').onclick();
+  const sibling = f.view.draft().providers.at(-1);
+  const canDiscover = () => descendants(f.node('settings-providers')).some(
+    node => node.id === 'settings-provider-' + sibling.key + '-discover');
+  f.view.addProviderPreset('plugin:openai-oauth');
+  await flush();
+  oauthControl(f, 'bind').onclick();
+  globalThis.confirm = () => true;
+  oauthControl(f, 'logout').onclick();
+  await flush();
+  assert.equal(canDiscover(), false);
+  oauthControl(f, 'login').onclick();
+  await flush();
+  t.mock.timers.tick(1000);
+  await flush();
+  assert.equal(polls, 1);
+  assert.match(allDomText(f), /ABCD-1234/);
+  assert.ok(oauthControl(f, 'cancel-login'));
+  t.mock.timers.tick(2000);
+  await flush();
+  assert.equal(polls, 2);
+  assert.ok(oauthControl(f, 'discover'));
+  assert.ok(canDiscover());
+  // A failed new login must not restore an account signed out from another card.
+  const siblingLogin = descendants(f.node('settings-providers')).find(
+    node => node.id === 'settings-provider-' + sibling.key + '-login');
+  siblingLogin.onclick();
+  await flush();
+  oauthControl(f, 'logout').onclick();
+  await flush();
+  t.mock.timers.tick(1000);
+  await flush();
+  assert.match(allDomText(f), /设备码已过期/);
+  assert.equal(canDiscover(), false);
+});
+
 test('OpenAI OAuth cancel and close discard pending codes, including a late begin response', async t => {
   const late = deferred();
   let started = false;

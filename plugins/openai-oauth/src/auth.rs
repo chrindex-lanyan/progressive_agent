@@ -48,6 +48,8 @@ struct Grant {
     user_code: String,
     interval: u64,
     expires_at: u64,
+    #[serde(default)]
+    exchanging: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -266,6 +268,7 @@ impl OAuth<'_> {
                 .into(),
             interval: seconds(&data["interval"]).unwrap_or(5),
             expires_at: grant_expiry(&data["expires_at"]),
+            exchanging: false,
         };
         let view = json!({
             "state":"pending", "login_id":grant.login_id, "user_code":grant.user_code,
@@ -285,6 +288,9 @@ impl OAuth<'_> {
         // The UI schedules individual polls at the grant's interval. Never
         // hold a credential lock over the device confirmation round trip.
         let grant = Store::load(self.dir)?.grant(login_id)?.clone();
+        if grant.exchanging {
+            return Err(LOGIN_EXPIRED);
+        }
         let response = self
             .client
             .post(format!("{}/api/accounts/deviceauth/token", self.issuer))
@@ -297,10 +303,14 @@ impl OAuth<'_> {
         if matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
             return Ok(pending());
         }
+        if status.is_server_error() {
+            return Err(NETWORK);
+        }
         if !status.is_success() && status != StatusCode::BAD_REQUEST {
             return Err(EXCHANGE);
         }
-        let data: Value = response.json().await.map_err(|_| INVALID)?;
+        let bytes = response.bytes().await.map_err(|_| NETWORK)?;
+        let data: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
         if [&data["status"], &data["error"]["code"], &data["error"]]
             .iter()
             .any(|v| {
@@ -315,25 +325,31 @@ impl OAuth<'_> {
         if !status.is_success() {
             return Err(EXCHANGE);
         }
-        Store::load(self.dir)?.grant(login_id)?;
+        // A lost RPC response may cause another poll. Claim the one-use
+        // authorization code before sending it, without locking out cancel.
+        let code = nonempty(&data["authorization_code"]).ok_or(INVALID)?;
+        let verifier = nonempty(&data["code_verifier"]).ok_or(INVALID)?;
+        {
+            let (_guard, mut store) = Store::locked(self.dir).await?;
+            if store.grant(login_id)?.exchanging {
+                return Err(LOGIN_EXPIRED);
+            }
+            store.pending.as_mut().ok_or(LOGIN_EXPIRED)?.exchanging = true;
+            store.save(self.dir)?;
+        }
         let response = self
             .token(&[
                 ("grant_type", "authorization_code"),
                 ("client_id", CLIENT_ID),
-                (
-                    "code",
-                    nonempty(&data["authorization_code"]).ok_or(INVALID)?,
-                ),
-                (
-                    "code_verifier",
-                    nonempty(&data["code_verifier"]).ok_or(INVALID)?,
-                ),
+                ("code", code),
+                ("code_verifier", verifier),
                 (
                     "redirect_uri",
                     "https://auth.openai.com/deviceauth/callback",
                 ),
             ])
-            .await?;
+            .await
+            .map_err(|_| EXCHANGE)?;
         if !response.status().is_success() {
             return Err(EXCHANGE);
         }
@@ -459,6 +475,19 @@ pub async fn refresh_after_unauthorized(
     }
     .credentials(account_ref, Some(access_token))
     .await
+}
+
+pub async fn expire_rejected(dir: &Path, account_ref: &str, token: &str) -> Result<bool> {
+    let (_guard, mut store) = Store::locked(dir).await?;
+    // A different process may have refreshed or signed in again since the 401.
+    if let Some(account) = store.accounts.get(account_ref) {
+        if account.access_token != token {
+            return Ok(false);
+        }
+        store.remove(account_ref);
+        store.save(dir)?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

@@ -62,7 +62,13 @@ async fn run(
             Some(request) => infer::infer(client, &credentials, request, idle, |e| event(id, e))
                 .await
                 .map(|_| json!({"stream_end":true})),
-            None => infer::models(client, &credentials).await,
+            None => match infer::models(client, &credentials).await {
+                Ok((view, lite_models)) => {
+                    auth::save_lite_models(dir, account, lite_models).await?;
+                    Ok(view)
+                }
+                Err(err) => Err(err),
+            },
         };
         if !matches!(&result, Err(e) if e.http_status == Some(401)) {
             return result;

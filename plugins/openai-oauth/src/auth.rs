@@ -1,7 +1,7 @@
 //! One-shot processes share a private store. The account reference binds a PA
 //! conversation to one ChatGPT workspace member, not to a rotating access token.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::ErrorKind,
     path::Path,
@@ -30,6 +30,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 pub struct Credentials {
     pub access_token: String,
     pub account_id: String,
+    pub lite_models: BTreeSet<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -39,6 +40,9 @@ struct Account {
     expires_at: u64,
     account_id: String,
     user_id: String,
+    // Discovery and inference run in different plugin processes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    lite_models: BTreeSet<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -193,6 +197,7 @@ impl Account {
             expires_at,
             account_id: account_id.into(),
             user_id,
+            lite_models: old.map(|a| a.lite_models.clone()).unwrap_or_default(),
         })
     }
 
@@ -210,6 +215,7 @@ impl Account {
         Credentials {
             access_token: self.access_token.clone(),
             account_id: self.account_id.clone(),
+            lite_models: self.lite_models.clone(),
         }
     }
 }
@@ -353,12 +359,15 @@ impl OAuth<'_> {
         if !response.status().is_success() {
             return Err(EXCHANGE);
         }
-        let account = Account::from_tokens(&response.json().await.map_err(|_| INVALID)?, None)?;
+        let mut account = Account::from_tokens(&response.json().await.map_err(|_| INVALID)?, None)?;
         let account_ref = account.reference();
         let (_guard, mut store) = Store::locked(self.dir).await?;
         // A cancellation or newer login during exchange wins.
         store.grant(login_id)?;
         store.pending = None;
+        if let Some(previous) = store.accounts.get_mut(&account_ref) {
+            account.lite_models = std::mem::take(&mut previous.lite_models);
+        }
         store.accounts.insert(account_ref.clone(), account);
         store.recent = Some(account_ref.clone());
         store.save(self.dir)?;
@@ -440,6 +449,20 @@ impl OAuth<'_> {
         store.save(self.dir)?;
         Ok(credentials)
     }
+}
+
+pub async fn save_lite_models(
+    dir: &Path,
+    account_ref: &str,
+    models: BTreeSet<String>,
+) -> Result<()> {
+    let (_guard, mut store) = Store::locked(dir).await?;
+    let account = store.accounts.get_mut(account_ref).ok_or(EXPIRED)?;
+    if account.lite_models != models {
+        account.lite_models = models;
+        store.save(dir)?;
+    }
+    Ok(())
 }
 
 pub async fn action(dir: &Path, client: &Client, params: &Value) -> Result<Value> {

@@ -111,7 +111,7 @@ cargo build --workspace --locked --target x86_64-pc-windows-msvc --bins
 
 - 需要账号具备 Codex 访问权限。若设备登录不可用，请检查 ChatGPT 安全设置或工作区管理员的策略，见 [OpenAI 登录说明](https://developers.openai.com/codex/auth/)。
 - 凭据由 PA 主机上的插件保管。SSH 工作区也使用该主机的登录状态。退出登录会移除本机该账号的凭据，所有引用它的服务商都需重新登录。删除服务商配置不会注销账号。
-- 此插件使用 Codex Responses 流式接口。模型目录和账号权限以服务端为准，当前未接入 Responses Lite。原有 OpenAI API 密钥配置可继续使用。
+- 此插件按账号的模型目录自动选择 Codex Responses 或 Responses Lite。首次接入或切换账号后，请先执行「发现模型」。原有 OpenAI API 密钥配置可继续使用。
 
 ### 使用编程订阅
 

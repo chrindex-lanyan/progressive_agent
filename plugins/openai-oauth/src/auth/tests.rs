@@ -138,6 +138,9 @@ async fn login_rotate_once_across_clients_and_expire() {
             .access_token,
         "first"
     );
+    save_lite_models(dir.path(), account_ref, BTreeSet::from(["lite".into()]))
+        .await
+        .unwrap();
     let (a, b) = tokio::join!(
         flow.credentials(account_ref, Some("first")),
         flow.credentials(account_ref, Some("first"))
@@ -146,6 +149,7 @@ async fn login_rotate_once_across_clients_and_expire() {
         let credentials = result.unwrap();
         assert_eq!(credentials.access_token, "second");
         assert_eq!(credentials.account_id, "workspace");
+        assert!(credentials.lite_models.contains("lite"));
     }
     assert_eq!(refreshes.load(Ordering::SeqCst), 1);
     assert!(
@@ -380,6 +384,33 @@ async fn distinct_workspace_members_logout_and_expired_grants() {
     .save(dir.path())
     .unwrap();
     assert_eq!(flow.poll("old").await.unwrap_err(), LOGIN_EXPIRED);
+    save_lite_models(dir.path(), &a, BTreeSet::from(["lite".into()]))
+        .await
+        .unwrap();
+    assert!(
+        flow.credentials(&a, None)
+            .await
+            .unwrap()
+            .lite_models
+            .contains("lite")
+    );
+    assert!(
+        flow.credentials(&b, None)
+            .await
+            .unwrap()
+            .lite_models
+            .is_empty()
+    );
+    save_lite_models(dir.path(), &a, BTreeSet::new())
+        .await
+        .unwrap();
+    assert!(
+        flow.credentials(&a, None)
+            .await
+            .unwrap()
+            .lite_models
+            .is_empty()
+    );
     assert_eq!(
         flow.action(&json!({"action":"logout","account_ref":a}))
             .await
@@ -387,6 +418,10 @@ async fn distinct_workspace_members_logout_and_expired_grants() {
         disconnected()
     );
     assert_eq!(flow.credentials(&a, None).await.err(), Some(EXPIRED));
+    assert_eq!(
+        save_lite_models(dir.path(), &a, BTreeSet::new()).await,
+        Err(EXPIRED)
+    );
     assert_eq!(
         flow.action(&json!({"action":"status","account_ref":a}))
             .await

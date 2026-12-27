@@ -26,6 +26,14 @@ fn sse(events: &[Value]) -> String {
 }
 
 async fn mock(status: StatusCode, body: String) -> (Result<(), Failure>, Vec<Value>) {
+    mock_with_mode(status, body, false).await
+}
+
+async fn mock_with_mode(
+    status: StatusCode,
+    body: String,
+    lite: bool,
+) -> (Result<(), Failure>, Vec<Value>) {
     let app = Router::new().route(
         "/responses",
         post(
@@ -33,12 +41,32 @@ async fn mock(status: StatusCode, body: String) -> (Result<(), Failure>, Vec<Val
                 assert_eq!(headers["authorization"], "Bearer test");
                 assert_eq!(headers["chatgpt-account-id"], "abc");
                 assert_eq!(headers["accept"], "text/event-stream");
-                assert_eq!(payload["instructions"], "System");
+                if lite {
+                    assert_eq!(headers[LITE_HEADER], "true");
+                    assert_eq!(headers["x-codex-routing-hint"], "model=test");
+                    assert!(payload.get("instructions").is_none());
+                    assert!(payload.get("tools").is_none());
+                    assert_eq!(payload["input"][0]["type"], "additional_tools");
+                    let namespace = &payload["input"][0]["tools"][0];
+                    assert_eq!(namespace["name"], "functions");
+                    assert_eq!(namespace["tools"][0]["name"], "read");
+                    assert_eq!(payload["input"][1]["content"][0]["text"], "System");
+                    assert_eq!(
+                        payload["reasoning"],
+                        json!({"context":"all_turns","effort":"high"})
+                    );
+                } else {
+                    assert!(!headers.contains_key(LITE_HEADER));
+                    assert_eq!(headers["openai-beta"], "responses=experimental");
+                    assert_eq!(payload["instructions"], "System");
+                    assert_eq!(payload["tools"][0]["name"], "read");
+                    assert_eq!(payload["reasoning"]["summary"], "auto");
+                }
+                assert_eq!(payload["parallel_tool_calls"], !lite);
                 assert_eq!(
-                    payload["input"][0]["content"][1]["image_url"],
+                    payload["input"][if lite { 2 } else { 0 }]["content"][1]["image_url"],
                     "data:image/png;base64,eA=="
                 );
-                assert_eq!(payload["tools"][0]["name"], "read");
                 assert_eq!(payload["reasoning"]["effort"], "high");
                 assert_eq!(payload["store"], false);
                 assert_eq!(payload["stream"], true);
@@ -53,21 +81,74 @@ async fn mock(status: StatusCode, body: String) -> (Result<(), Failure>, Vec<Val
     let url = format!("http://{}/responses", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = Client::builder().no_proxy().build().unwrap();
-    let builder = authorize(
-        client.post(url),
-        &Credentials {
-            access_token: "test".into(),
-            account_id: "abc".into(),
-        },
-    );
+    let (_, lite_models) =
+        catalog(&json!({"models":[{"slug":"test","use_responses_lite":lite}]})).unwrap();
+    let credentials = Credentials {
+        access_token: "test".into(),
+        account_id: "abc".into(),
+        lite_models,
+    };
     let mut events = Vec::new();
-    let result = send(builder, &request(), Duration::from_secs(5), |event| {
-        if !matches!(event, Event::Progress) {
-            events.push(json!(event));
-        }
-    })
+    let result = send(
+        client.post(url),
+        &credentials,
+        &request(),
+        Duration::from_secs(5),
+        |event| {
+            if !matches!(event, Event::Progress) {
+                events.push(json!(event));
+            }
+        },
+    )
     .await;
     (result, events)
+}
+
+#[tokio::test]
+async fn lite_replays_namespaced_calls_and_encrypted_reasoning() {
+    let reasoning = json!({"type":"reasoning","encrypted_content":"cipher","summary":[]});
+    let call = json!({"type":"function_call","namespace":"functions","call_id":"pair","name":"read","arguments":"{}"});
+    let (result, events) = mock_with_mode(
+        StatusCode::OK,
+        sse(&[json!({"type":"response.completed","response":{"output":[reasoning,call]}})]),
+        true,
+    )
+    .await;
+    assert_eq!(result, Ok(()));
+    let mut follow = request();
+    let first = payload(&follow, true).unwrap();
+    follow.messages.push(
+        serde_json::from_value(json!({"role":"assistant",
+        "blocks":[events[0]["block"],events[1]["block"]]}))
+        .unwrap(),
+    );
+    follow.messages.push(
+        serde_json::from_value(json!({"role":"tool",
+        "blocks":[{"type":"tool_result","id":"pair","content":"ok"}]}))
+        .unwrap(),
+    );
+    let next = payload(&follow, true).unwrap();
+    for i in 0..2 {
+        assert_eq!(next["input"][i], first["input"][i]);
+    }
+    assert_eq!(next["input"][3], reasoning);
+    assert_eq!(next["input"][4], call);
+    assert_eq!(
+        next["input"][5],
+        json!({"type":"function_call_output","call_id":"pair","output":"ok"})
+    );
+}
+
+#[test]
+fn lite_without_tools_or_effort_omits_empty_declarations() {
+    let mut summary = request();
+    summary.tools.clear();
+    summary.reasoning_effort = None;
+    let body = payload(&summary, true).unwrap();
+    assert_eq!(body["reasoning"], json!({"context":"all_turns"}));
+    assert_eq!(body["input"][0]["role"], "developer");
+    assert_eq!(body["input"][1]["role"], "user");
+    assert!(body.get("tools").is_none());
 }
 
 #[tokio::test]
@@ -117,7 +198,7 @@ async fn stream_and_terminal_snapshot_replay_one_call() {
         ]}))
         .unwrap(),
     );
-    let body = payload(&follow).unwrap();
+    let body = payload(&follow, false).unwrap();
     assert_eq!(body["input"][1], reasoning);
     assert_eq!(body["input"][4], call);
     assert_eq!(
@@ -142,7 +223,7 @@ async fn replay_commentary_and_keep_partial_calls_out() {
         "blocks":events[..3].iter().map(|e|&e["block"]).collect::<Vec<_>>()}))
         .unwrap(),
     );
-    let body = payload(&follow).unwrap();
+    let body = payload(&follow, false).unwrap();
     assert_eq!(body["input"][1]["phase"], "commentary");
     assert_eq!(body["input"][2]["call_id"], "next");
     let (result, events) = mock(
@@ -286,7 +367,7 @@ async fn partial_call_never_finishes_successfully() {
 
 #[test]
 fn catalog_uses_reported_capabilities() {
-    let result = catalog(&json!({"models":[
+    let (result, lite) = catalog(&json!({"models":[
         {"slug":"test","context_window":200000,"input_modalities":["text","image"],
             "supported_reasoning_levels":[{"effort":"low"},"high","other","low"]},
         {"id":"new"},{"slug":"hidden","visibility":"hide"},
@@ -296,16 +377,30 @@ fn catalog_uses_reported_capabilities() {
     assert_eq!(
         result,
         json!({"models":[{"id":"test","context_window":200000,
-        "supports_image_input":true,"thinking_levels":["low","high"]},{"id":"new"}]})
+        "supports_image_input":true,"thinking_levels":["low","high"]},{"id":"new"},{"id":"lite"}]})
     );
+    assert_eq!(lite, BTreeSet::from(["lite".into()]));
+    assert_eq!(catalog(&json!({"models":[]})), Err("oauth_models_empty"));
     assert_eq!(
-        catalog(&json!({"models":[{"id":"lite","use_responses_lite":true}]})),
-        Err("oauth_models_empty")
-    );
-    assert_eq!(
-        catalog(&json!({"models":[{"id":"hidden","visibility":"hide"}]})).unwrap(),
+        catalog(&json!({"models":[{"id":"hidden","visibility":"hide"}]}))
+            .unwrap()
+            .0,
         json!({"models":[{"id":"hidden"}]})
     );
+}
+
+#[test]
+fn lite_only_catalog_uses_visible_models_and_keeps_hidden_routes() {
+    let (view, lite) = catalog(&json!({"models":[
+        {"slug":"visible","visibility":"list","use_responses_lite":true,"context_window":272000},
+        {"slug":"old","visibility":"hide","useResponsesLite":true}
+    ]}))
+    .unwrap();
+    assert_eq!(
+        view,
+        json!({"models":[{"id":"visible","context_window":272000}]})
+    );
+    assert_eq!(lite, BTreeSet::from(["visible".into(), "old".into()]));
 }
 
 #[tokio::test]
@@ -324,7 +419,7 @@ async fn late_message_phase_cannot_attach_to_a_subsequent_tool_call() {
     follow
         .messages
         .push(serde_json::from_value(json!({"role":"assistant","blocks":blocks})).unwrap());
-    let body = payload(&follow).unwrap();
+    let body = payload(&follow, false).unwrap();
     assert_eq!(body["input"][1]["role"], "assistant");
     assert_eq!(body["input"][2], call);
 }

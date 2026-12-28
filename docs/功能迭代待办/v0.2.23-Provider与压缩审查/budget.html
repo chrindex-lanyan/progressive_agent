@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>PA 压缩预算对照 · v0.2.23</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f5f8fa,#111920);--paper:light-dark(white,#19232e);--ink:light-dark(#132e46,#eef6fe);--dim:light-dark(#445d73,#b5c7d3);--line:light-dark(#d6e0e6,#3c4b5a);--blue:light-dark(#1569aa,#63b0eb);--orange:light-dark(#945115,#ffba7a);--rose:light-dark(#a82b47,#f694a9);--track:light-dark(#e4ebf1,#394856)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{margin:auto;max-width:1030px;padding:34px 24px}
+h1,h2,p{margin:0}h1{font-size:clamp(23px,4vw,32px);letter-spacing:-.5px}h2{font-size:18px}
+small,.dim,footer,p{color:var(--dim);font-size:14px}small{color:var(--blue);font-weight:650;letter-spacing:1px}
+nav,.legend,.title{display:flex;gap:8px;align-items:center;flex-wrap:wrap}nav{margin-top:16px}
+button,input{font:inherit;color:var(--ink);background:var(--paper);border:1px solid var(--line);border-radius:7px;padding:7px 12px}
+button{cursor:pointer}button:hover,button[aria-pressed=true]{color:var(--blue);border-color:currentColor}button[aria-pressed=true]{font-weight:650}
+section,form{background:var(--paper);border:1px solid var(--line);border-radius:14px;padding:20px;margin-top:16px}
+form{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(158px,1fr))}
+label{font-size:14px;color:var(--dim);min-width:0}input{margin-top:5px;width:100%;font-weight:620;font-size:16px}
+.title{justify-content:space-between}.legend{gap:6px 17px;color:var(--dim);font-size:13px}
+i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px}
+.free{background:var(--blue)}.soft{background:var(--orange)}.force{background:var(--rose)}.reserved{background:var(--track)}
+.band{margin:10px 0 6px;background:var(--track);height:18px;position:relative;display:flex;border-radius:4px}
+.band span:first-child{border-radius:4px 0 0 4px}.tick{position:absolute;background:var(--ink);width:2px;height:28px;top:-5px;transform:translateX(-50%)}
+.measure{margin:17px 0 0}.numbers{display:flex;flex-wrap:wrap;gap:5px 22px;font-size:14px}
+hr{margin:18px 0;border:none;border-top:1px solid var(--line)}
+b.warn,[role=alert]{color:var(--rose)}b.softtext{color:var(--orange)}
+footer{margin-top:16px}output{font-weight:650}#trial{padding-top:8px}#error{margin-top:12px}
+@media(max-width:550px){main{padding:18px 12px}section,form{padding:14px}form{grid-template-columns:1fr 1fr;gap:10px}label{font-size:13px}input{padding:7px}.numbers{gap:4px 14px}}
+</style>
+</head>
+<body>
+<main>
+<small>PA · v0.2.23　/　策略试算</small>
+<h1>主请求与摘要分别能放下多少</h1>
+<p>以输入 token 比较触发线和发送限额。所有数字只用于本页计算。</p>
+<nav aria-label="示例配置">
+<button type="button">1M · 默认</button><button type="button">1M · 输出 32K</button>
+<button type="button">256K</button><button type="button">128K</button>
+<button type="button">64K · 输出过大</button><button type="button">32K</button>
+</nav>
+<form id="inputs">
+<label>模型总窗口<input name="model" type="number" required min="1" max="16777216" value="1000000"></label>
+<label>主请求输出预留<input name="reserve" type="number" required min="1" max="16777216" value="128000"></label>
+<label>主请求输入<input name="mainInput" type="number" required min="0" max="16777216" value="840000"></label>
+<label>摘要请求输入<input name="summaryInput" type="number" required min="0" max="16777216" value="180000"></label>
+<label>显式总限额（可选）<input name="cap" type="number" min="1" max="16777216" placeholder="跟随模型窗口"></label>
+</form>
+<p id="error" role="alert" hidden></p>
+<div aria-live="polite" id="results">
+<section>
+<div class="title"><h2>主请求</h2><output id="windowSize"></output></div>
+<div class="legend"><span><i class="free"></i>软线前</span><span><i class="soft"></i>软压力</span><span><i class="force"></i>强制压缩</span><span><i class="reserved"></i>不可用输入区</span><span>│ 当前输入</span></div>
+<div id="runs"></div>
+<hr>
+<p id="dsh"></p>
+<p id="extra"></p>
+</section>
+<section>
+<div class="title"><h2>摘要请求</h2><output id="room"></output></div>
+<div id="trial"></div>
+<p id="summaryNote"></p>
+</section>
+</div>
+<footer>使用自动软线，主输入按已完成校准的数值试算。判断表示原请求所处区间，实际发送还受工具配对、图片、续接、累计预算和体积上限约束。摘要输入需包含完整提示与转义。本页不读取 PA 配置，不会发送任何请求。</footer>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const fields=Array.from($('inputs').querySelectorAll('input'));
+const presets=[[1000000,128000,840000,180000],[1000000,32768,840000,180000],[256000,32768,212000,230000],[128000,8192,98000,105000],[65536,128000,30000,21000],[32768,4096,24100,24000]];
+const buttons=Array.from(document.querySelectorAll('nav button'));
+const fmt=x=>x.toLocaleString('en-US');
+function limits(M,O,C){
+  const W=Math.min(M,C??M), S=Math.max(0,W-O-256);
+  const H=Math.min(S,Math.floor(M*80/100));
+  const P=Math.min(C===null?500000:Infinity,Math.floor(H*85/100));
+  const Q=Math.min(S,Math.floor(W*90/100));
+  const R=Math.min(500000,Math.floor(W*80/100),Math.floor(Q*95/100));
+  return {W,S,H,P,Q,R};
+}
+function area(x,p,h,s){
+  if(!s)return ['无可用输入空间','warn'];
+  if(x>s)return ['原请求超过发送限额 '+fmt(x-s),'warn'];
+  if(x>h)return ['强制压缩区，原请求仍可容纳','warn'];
+  if(p>0&&x>=p)return ['达到软线','softtext'];
+  return ['低于软线',''];
+}
+function measure(name,p,h,s,w,x){
+  const [state,cls]=area(x,p,h,s);
+  const widths=[p,h-p,s-h].map((n,i)=>'<span class="'+['free','soft','force'][i]+'" style="width:'+n/w*100+'%"></span>').join('');
+  return '<div class="measure"><div class="title"><strong>'+name+'</strong><b class="'+cls+'">'+state+'</b></div>'+
+    '<div class="band" aria-hidden="true">'+widths+'<span class="tick" style="left:'+Math.min(100,x/w*100)+'%"></span></div>'+
+    '<div class="numbers"><span>软线 '+fmt(p)+'</span><span>硬线 '+fmt(h)+'</span><span>发送限额 '+fmt(s)+'</span></div></div>';
+}
+function update(){
+  const valid=fields.every(f=>f.validity.valid);
+  $('error').hidden=valid;
+  $('results').hidden=!valid;
+  if(!valid){$('error').textContent='请检查输入。窗口、输出和限额为正整数，输入量可为 0，试算上限为 16,777,216。';return;}
+  const values=fields.map(f=>f.value===''?null:f.valueAsNumber);
+  const [M,O,x,y,C]=values;
+  buttons.forEach((b,i)=>b.setAttribute('aria-pressed',String(!C&&presets[i].every((v,k)=>values[k]===v))));
+  const {W,S,H,P,Q,R}=limits(M,O,C);
+  $('windowSize').textContent='有效窗口 '+fmt(W)+' · 主输入 '+fmt(x);
+  $('runs').innerHTML=measure('v0.2.23',P,H,S,W,x)+measure('建议方案',R,Q,S,W,x);
+  const d=W<=32768?null:Math.min(Math.floor(W*90/100),W-32768);
+  $('dsh').textContent=d===null?'dsh 默认余量不适用于该窗口。':'同等窗口下，dsh 默认压力线为 '+fmt(d)+'。'+(d<Math.floor(.8*W)?'该数值早于窗口的 80%。':'');
+  $('extra').textContent=C?'显式限额下，建议一行模拟迁移后的结果。现有配置建议先沿用旧策略。':S===0?'输出和固定余量已经占满窗口。调整触发百分比无法恢复输入空间。':Q===S?'建议硬线已受主输出约束。只降低摘要输出不会增加主请求额度。':'建议硬线与发送限额间还允许 '+fmt(S-Q)+' 个输入 token。';
+  const room=Math.max(0,W-y-256),out=Math.min(O,16384,Math.floor(room*75/100)),ok=out>=Math.min(O,4096);
+  $('room').textContent='扣除输入和固定余量后剩 '+fmt(room);
+  $('trial').textContent='现有输出预留 '+fmt(O)+' · '+(y<=S&&S>0?'可容纳':'放不下')+'　/　试验输出 '+fmt(out)+' · '+(ok?'可容纳':'需缩短摘要输入');
+  $('summaryNote').textContent=S===0?'请先修正主模型配置。此处只显示独立摘要的算术结果。':'此处假设路由支持限制输出。OpenAI OAuth 当前不发送这个参数，试算值不代表上游硬限制。';
+}
+$('inputs').addEventListener('submit',e=>e.preventDefault());
+$('inputs').addEventListener('input',update);
+buttons.forEach((b,i)=>b.addEventListener('click',()=>{fields.forEach((f,j)=>f.value=presets[i][j]??'');update();}));
+update();
+</script>
+</body>
+</html>

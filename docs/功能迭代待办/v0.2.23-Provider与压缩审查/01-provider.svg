@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1330" viewBox="0 0 1200 1330" role="img" aria-labelledby="title desc"><title id="title">01   /   从模型选择到工具执行</title><desc id="desc">PA   /   v0.2.23      ·      蓝色为 Core，紫色为插件，橙色与红色标出审查发现。</desc><defs><marker id="tip0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#617895"/></marker><marker id="tip1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#ca7050"/></marker></defs><rect width="100%" height="100%" fill="#fbfcfe"/><g font-family="Microsoft YaHei, Noto Sans CJK SC, PingFang SC, sans-serif"><polyline points="215,208 215,302 425,302" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="985,208 985,302 775,302" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,208 600,258" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,346 600,393" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,481 600,530" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,618 600,662" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,750 600,810" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,898 600,954" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,1042 600,1092" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,1180 600,1222" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="425,437 360,437" fill="none" stroke="#ca7050" stroke-width="1.9" stroke-linejoin="round" stroke-dasharray="6 5" marker-end="url(#tip1)"/><polyline points="775,437 840,437" fill="none" stroke="#ca7050" stroke-width="1.9" stroke-linejoin="round" stroke-dasharray="6 5" marker-end="url(#tip1)"/><polyline points="775,706 840,706" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,750 600,779 215,779 215,810" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,750 600,779 985,779 985,810" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="215,898 215,998 425,998" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="985,898 985,998 775,998" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,1042 600,1067 215,1067 215,1092" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,1042 600,1067 985,1067 985,1092" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/>
+<text x="41" y="39" font-size="28" font-weight="700" fill="#142c46" text-anchor="start" dy="0.35em">01   /   从模型选择到工具执行</text>
+<text x="42" y="82" font-size="16" font-weight="400" fill="#45607b" text-anchor="start" dy="0.35em">PA   /   v0.2.23      ·      蓝色为 Core，紫色为插件，橙色与红色标出审查发现。</text>
+<rect x="40" y="120" width="350" height="88" rx="12" fill="#f4f6fa" stroke="#b5c2d2" stroke-width="1.5"/>
+<text x="215" y="141" font-size="17" font-weight="700" fill="#33475f" text-anchor="middle" dy="0.35em">API 服务商</text>
+<text x="215" y="167" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">手填或发现模型</text>
+<text x="215" y="187" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">Chat、Responses、Messages</text>
+<rect x="425" y="120" width="350" height="88" rx="12" fill="#f3efff" stroke="#b9a6e6" stroke-width="1.5"/>
+<text x="600" y="141" font-size="17" font-weight="700" fill="#594290" text-anchor="middle" dy="0.35em">编程订阅</text>
+<text x="600" y="167" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">MiniMax、千问、Kimi、OpenCode Go</text>
+<text x="600" y="187" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">发现接口与推理接口分别选择</text>
+<rect x="810" y="120" width="350" height="88" rx="12" fill="#f3efff" stroke="#b9a6e6" stroke-width="1.5"/>
+<text x="985" y="141" font-size="17" font-weight="700" fill="#594290" text-anchor="middle" dy="0.35em">OpenAI OAuth</text>
+<text x="985" y="167" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">设备授权，绑定账号引用</text>
+<text x="985" y="187" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">由插件发现模型并管理令牌</text>
+<rect x="425" y="258" width="350" height="88" rx="12" fill="#fff0ed" stroke="#e59686" stroke-width="1.5"/>
+<text x="600" y="279" font-size="17" font-weight="700" fill="#922e21" text-anchor="middle" dy="0.35em">保存模型目录   ·   F1</text>
+<text x="600" y="305" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">校验模板、窗口和输出上限</text>
+<text x="600" y="325" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">新条目可能把模板值当成显式上限</text>
+<rect x="425" y="393" width="350" height="88" rx="12" fill="#edf4ff" stroke="#93b8e7" stroke-width="1.5"/>
+<text x="600" y="414" font-size="17" font-weight="700" fill="#14477c" text-anchor="middle" dy="0.35em">按步骤冻结 ActiveModel</text>
+<text x="600" y="440" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">选中项、协议、思考档位、能力</text>
+<text x="600" y="460" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">凭据引用、客户端与本步设置</text>
+<rect x="40" y="393" width="320" height="88" rx="12" fill="#fff0ed" stroke="#e59686" stroke-width="1.5"/>
+<text x="200" y="414" font-size="17" font-weight="700" fill="#922e21" text-anchor="middle" dy="0.35em">无工具成员   ·   F3</text>
+<text x="200" y="440" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">校验成员档位后重新按默认值解析</text>
+<text x="200" y="460" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">跳过单请求上下文检查</text>
+<rect x="840" y="393" width="320" height="88" rx="12" fill="#fff0ed" stroke="#e59686" stroke-width="1.5"/>
+<text x="1000" y="414" font-size="17" font-weight="700" fill="#922e21" text-anchor="middle" dy="0.35em">自动标题   ·   F2</text>
+<text x="1000" y="440" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">从已有模型派生独立请求</text>
+<text x="1000" y="460" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">未走会话累计预算准入</text>
+<rect x="425" y="530" width="350" height="88" rx="12" fill="#edf4ff" stroke="#93b8e7" stroke-width="1.5"/>
+<text x="600" y="551" font-size="17" font-weight="700" fill="#14477c" text-anchor="middle" dy="0.35em">投影有效历史，冻结请求</text>
+<text x="600" y="577" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">主请求见图 02，摘要见图 03</text>
+<text x="600" y="597" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">生成快照及可回放的请求体</text>
+<rect x="425" y="662" width="350" height="88" rx="12" fill="#edf4ff" stroke="#93b8e7" stroke-width="1.5"/>
+<text x="600" y="683" font-size="17" font-weight="700" fill="#14477c" text-anchor="middle" dy="0.35em">按尝试预留预算</text>
+<text x="600" y="709" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">累计上限 → started → 最终发送检查</text>
+<text x="600" y="729" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">校验请求体，按冻结路由发送</text>
+<rect x="840" y="662" width="320" height="88" rx="12" fill="#f4f6fa" stroke="#b5c2d2" stroke-width="1.5"/>
+<text x="1000" y="683" font-size="17" font-weight="700" fill="#33475f" text-anchor="middle" dy="0.35em">准入被拒或停止</text>
+<text x="1000" y="709" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">累计限额耗尽时停止</text>
+<text x="1000" y="729" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">已准入但未发送时结算 not_sent</text>
+<rect x="40" y="810" width="350" height="88" rx="12" fill="#edf4ff" stroke="#93b8e7" stroke-width="1.5"/>
+<text x="215" y="831" font-size="17" font-weight="700" fill="#14477c" text-anchor="middle" dy="0.35em">内置 HTTP</text>
+<text x="215" y="857" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">Chat、Responses、Anthropic</text>
+<text x="215" y="877" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">分别解析流与终帧</text>
+<rect x="425" y="810" width="350" height="88" rx="12" fill="#f3efff" stroke="#b9a6e6" stroke-width="1.5"/>
+<text x="600" y="831" font-size="17" font-weight="700" fill="#594290" text-anchor="middle" dy="0.35em">DeepSeek 插件</text>
+<text x="600" y="857" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">投影厂商字段，握手选择 v1</text>
+<text x="600" y="877" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">兼容旧版 provider.complete</text>
+<rect x="810" y="810" width="350" height="88" rx="12" fill="#f3efff" stroke="#b9a6e6" stroke-width="1.5"/>
+<text x="985" y="831" font-size="17" font-weight="700" fill="#594290" text-anchor="middle" dy="0.35em">PA v2 有序内容块</text>
+<text x="985" y="857" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">订阅插件转换私有请求</text>
+<text x="985" y="877" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">映射正文、续接数据、工具与用量</text>
+<rect x="425" y="954" width="350" height="88" rx="12" fill="#edf4ff" stroke="#93b8e7" stroke-width="1.5"/>
+<text x="600" y="975" font-size="17" font-weight="700" fill="#14477c" text-anchor="middle" dy="0.35em">收齐终态并校验</text>
+<text x="600" y="1001" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">完成原因、工具、续接与 usage</text>
+<text x="600" y="1021" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">结算本次尝试，预览不触发工具</text>
+<rect x="40" y="1092" width="350" height="88" rx="12" fill="#fff5df" stroke="#dfb464" stroke-width="1.5"/>
+<text x="215" y="1113" font-size="17" font-weight="700" fill="#88460d" text-anchor="middle" dy="0.35em">失败与重试</text>
+<text x="215" y="1139" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">可重试时沿用快照，重新准入</text>
+<text x="215" y="1159" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">服务商明确超窗时另做一次恢复</text>
+<rect x="425" y="1092" width="350" height="88" rx="12" fill="#e7f7f3" stroke="#68bcb1" stroke-width="1.5"/>
+<text x="600" y="1113" font-size="17" font-weight="700" fill="#006454" text-anchor="middle" dy="0.35em">主回复校验通过   ·   F4</text>
+<text x="600" y="1139" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">校验可用工具，写入 model.response</text>
+<text x="600" y="1159" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">有调用才执行并记录结果</text>
+<rect x="810" y="1092" width="350" height="88" rx="12" fill="#e7f7f3" stroke="#68bcb1" stroke-width="1.5"/>
+<text x="985" y="1113" font-size="17" font-weight="700" fill="#006454" text-anchor="middle" dy="0.35em">摘要回复</text>
+<text x="985" y="1139" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">独立校验 JSON，禁止调用工具</text>
+<text x="985" y="1159" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">形成候选后还要重测主请求</text>
+<rect x="425" y="1222" width="350" height="76" rx="12" fill="#e7f7f3" stroke="#68bcb1" stroke-width="1.5"/>
+<text x="600" y="1248.5" font-size="17" font-weight="700" fill="#006454" text-anchor="middle" dy="0.35em">继续下一步或结束</text>
+<text x="600" y="1274.5" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">下一步重新冻结，回到图 02</text>
+<text x="215" y="541" font-size="14" font-weight="400" fill="#465f78" text-anchor="middle" dy="0.35em">两条虚线表示独立调用路径</text>
+<text x="215" y="565" font-size="14" font-weight="400" fill="#465f78" text-anchor="middle" dy="0.35em">不经过中间的主请求快照流程</text>
+<text x="1000" y="541" font-size="14" font-weight="400" fill="#465f78" text-anchor="middle" dy="0.35em">客户端缓存只复用传输资源</text>
+<text x="1000" y="565" font-size="14" font-weight="400" fill="#465f78" text-anchor="middle" dy="0.35em">配置和续接仍按当前步骤校验</text>
+</g></svg>

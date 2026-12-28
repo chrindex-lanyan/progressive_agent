@@ -4,6 +4,7 @@ import {isNetworkUnreachableText,isTransientBannerText} from './rpc.mjs';
 import {$,status,STATUS_AUTO_CLEAR_MS} from './views/dom.mjs';
 import {questionOperationId} from './views/questions.mjs';
 import {imageInputAvailable,imageSources} from './images.mjs';
+import {imageInputProblem} from './image-uploads.mjs';
 import {fitComposerTextarea} from './composer-sizing.mjs';
 
 const HASH=/^[0-9a-f]{64}$/;
@@ -100,7 +101,13 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
     finally{if(current(state,ctx)){state.busy.delete(busy);if(lifecycleChange)state.busy.delete('lifecycle');render();}}
   }
   function submitDraft(pending,retry=false){
-    const session=state.session.id;
+    const ctx=context(state),session=ctx.session_id;
+    function clearAcceptedDraft(){
+      imageUploads?.accept(pending.params.images);
+      const input=$('composer-input'),paths=$('composer-images');
+      if(input.value===pending.text){input.value='';state.drafts.set(session,'');fitComposerTextarea(input,undefined,{force:true});}
+      if(paths?.value===pending.paths){paths.value='';state.imageDrafts.set(session,'');}
+    }
     const local=feedback?.start('input',pending.operation,{text:pending.text,attachments:pending.params.images?.length??0});
     const matches=result=>result?.session_id===session&&result.input?.session_id===session&&
       result.input.operation_id===pending.operation&&typeof result.input.id==='string';
@@ -108,10 +115,23 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
     return action('session.submit',pending.params,{
       operation:pending.operation,project:!pending.hasUploads,showSubmitting:false,autoClearMs:0,
       observe(result,error){
-        if(error){feedback?.update(local,definitivelyRejected(error)||error?.code===-32602?'failed':'unknown');return;}
-        if(matches(result)&&(!pending.hasUploads||attachmentAckMatches(result,session,pending)))
-          feedback?.update(local,result.queued===true?'queued':'accepted',{inputId:result.input.id});
-        else feedback?.update(local,'unknown');
+        const accepted=!error&&matches(result)&&(!pending.hasUploads||attachmentAckMatches(result,session,pending));
+        const rejected=pending.hasUploads?(!retry&&definitivelyRejected(error)):error?.code===-32602;
+        if(accepted)feedback?.update(local,result.queued===true?'queued':'accepted',{inputId:result.input.id});
+        else feedback?.update(local,rejected?'failed':'unknown');
+        // A late receipt may arrive after switching away and back. Match the
+        // exact pending attempt and never erase edits or focus another session.
+        if(!pending.hasUploads||(!accepted&&!rejected)||state.pendingSubmissions.get(session)!==pending)return;
+        state.pendingSubmissions.delete(session);
+        if(rejected)imageUploads?.reject?.(session,pending.uploadMetadata);
+        else if(state.session?.id!==session){
+          if(state.drafts.get(session)===pending.text)state.drafts.delete(session);
+          if(state.imageDrafts.get(session)===pending.paths)state.imageDrafts.delete(session);
+        }
+        if(state.authenticated&&state.session?.id===session&&!current(state,ctx)){
+          if(accepted)clearAcceptedDraft();
+          render();
+        }
       },
       // A stopped session queues the message; say so near the composer instead
       // of leaving the cleared input looking lost (WDC-002).
@@ -123,21 +143,13 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
         }
         if(feedback&&!matches(result))throw Error('发送响应身份不匹配，请核对上次发送');
         if(state.pendingSubmissions.get(session)===pending)state.pendingSubmissions.delete(session);
-        imageUploads?.accept(pending.params.images);
-                if($('composer-input').value===pending.text){$('composer-input').value='';state.drafts.set(session,'');fitComposerTextarea($('composer-input'),undefined,{force:true});}
-        if($('composer-images')?.value===pending.paths){$('composer-images').value='';state.imageDrafts.set(session,'');}
+        clearAcceptedDraft();
         // The send button is re-rendered after submit; keep the caret in the
         // composer instead of dropping focus to BODY (WDC-006).
         $('composer-input').focus?.();
       },
       reject(error,target,submittingNode){
-        // Only definite pre-admission failures release the frozen retry.
-        const definite=definitivelyRejected(error);
         if(feedback)refresh();
-        if(!retry&&pending.hasUploads&&definite&&state.pendingSubmissions.get(session)===pending){
-          state.pendingSubmissions.delete(session);
-          imageUploads?.reject?.(session,pending.uploadMetadata);
-                  }
         const timedOut=!pending.hasUploads&&error?.code==='timeout';
         // If timeline reconciliation already removed this send, do not paint an obsolete error.
         if(timedOut&&state.pendingSubmissions.get(session)!==pending){
@@ -154,11 +166,14 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
     try{
       const previous=state.pendingSubmissions.get(state.session.id);
       if(previous?.hasUploads)throw Error('请先核对上次附件发送结果');
-      const spec=submission(text);
       const pathSources=imageSources(paths),uploadSources=imageUploads?.readySources()??[];
       const images=[...pathSources,...uploadSources];
+      if(images.length&&!text.trim())throw Error('请补充图片说明后发送。');
+      const spec=submission(text);
       if(images.length){
         if(spec.method!=='session.submit')throw Error('控制命令不能携带图片');
+        const issue=imageInputProblem(state);
+        if(issue)throw Error(issue);
         if(pathSources.length&&!imageInputAvailable(state))throw Error('当前 Core 未提供图片输入，请先移除图片路径');
         if(images.length>4)throw Error('工作区路径和上传图片合计最多 4 张');
         spec.params.images=Object.freeze(images.map(source=>Object.freeze(source)));
@@ -192,7 +207,12 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
   function retrySubmission(){
     if(!eligibility(state).retrySubmission||state.busy.has('action')||!state.capabilities.has('session.submit'))return;
     const pending=state.pendingSubmissions.get(state.session.id);
-    if(pending?.hasUploads)return submitDraft(pending,true);
+    if(!pending?.hasUploads)return;
+    // Keep the operation and immutable payload, but distinguish this attempt
+    // from a still in-flight request on a previously selected session.
+    const retry=Object.freeze({...pending});
+    state.pendingSubmissions.set(state.session.id,retry);
+    return submitDraft(retry,true);
   }
   function stop(mode){const e=eligibility(state);if(!e.active||!e.settled)return;return action('session.stop',{mode},{busy:'stop',accept:()=>{retainInterruptedPreview(state);clearPreview(state);},message:mode==='boundary'?'已请求本步结束后停止':'已请求立即停止'});}
   function resume(){

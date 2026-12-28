@@ -61,8 +61,10 @@ export function createUploadDrafts(state,{rpc,onChange=()=>{},onError=()=>{},mak
     }
   }
   function live(entry){
+    // A changed model can block sending without invalidating a session's staged bytes.
     return entries.get(entry.id)===entry&&current(state,entry.ctx)
-      &&state.connectionEpoch===entry.connection&&canUpload(state);
+      &&state.connectionEpoch===entry.connection&&activeSession(state)
+      &&supported(state)&&state.capabilities.has('session.submit');
   }
   function pinned(entry){
     const pending=state.pendingSubmissions.get(entry.ctx.session_id);
@@ -75,6 +77,7 @@ export function createUploadDrafts(state,{rpc,onChange=()=>{},onError=()=>{},mak
     if(entries.get(entry.id)!==entry)return;
     const preserve=pinned(entry);
     entries.delete(entry.id);
+    if(recovery)recovery.items=recovery.items.filter(item=>item.upload_id!==entry.id);
     if(entry.running){entry.detached=true;detachedBytes+=entry.size;}
     entry.file=null;entry.bytes=null;
     if(entry.began&&!consumed&&!preserve&&(entry.locallyInitiated||explicit))void request(entry,'cancel').catch(()=>{});

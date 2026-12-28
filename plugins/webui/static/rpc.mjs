@@ -61,6 +61,7 @@ const CODE_MESSAGES=new Map([
   ['workspace_unavailable','当前工作区暂不可用；请刷新工作区状态或重启 Core。'],
   ['outside_allowed_root','该目录不在允许范围内（允许根之外，或与受保护的工作区重叠）；请选择允许根下的目录。'],
   ['team_not_created','当前会话尚未创建团队；请先让模型创建团队，或检查团队设置。'],
+  ['image_upload_unavailable','临时图片已不可用，请移除后重新选择原图。'],
   ['live_model_protected','当前运行仍在保护旧模型；请等待本次运行结束后再切换。'],
   ['workspace_file_conflict','文件已在磁盘被修改；请重读最新版本后再保存。'],
   ['workspace_file_exists','目标文件已存在，未覆盖。'],
@@ -104,6 +105,9 @@ const CODE_MESSAGES=new Map([
   ['remote_effect_unknown','远端操作期间连接中断，无法确认副作用是否已生效，请手动核实。'],
 ]);
 const MESSAGE_PATTERNS=[
+  [/^selected model has not activated image input$/i,'当前模型未启用图片输入，请切换到已激活视觉能力的模型。'],
+  [/^selected model changed before attachment input$/i,'发送图片时模型已切换，请确认当前模型后重新发送。'],
+  [/^input must be nonblank, at most 128 KiB, with a nonnil operation_id$/i,'请填写消息正文，最多 128 KiB。'],
   [/^invalid cookie$/i,'浏览器登录 cookie 已失效或格式异常；请清除本站数据后重新登录。'],
   [/^invalid login request$/i,'登录请求格式不正确；请刷新页面后重新输入登录令牌。'],
   [/^authentication required$/i,'登录已失效，请重新登录。'],
@@ -168,6 +172,7 @@ export function humanizeError(error,{login=false}={}){
     if(mapped)return mapped;
   }
   for(const [pattern,text] of MESSAGE_PATTERNS)if(pattern.test(message))return text;
+  if(codesOf(error).includes('image_upload_submit_rejected'))return '图片未被接收，请核对当前模型的视觉设置和所选图片。';
   // Already-localized messages (validation, timeouts) pass through untouched.
   if(message&&hasCjk(message))return message;
   if(status===404)return '所请求的对象不存在或已被移除；请刷新后重试。';

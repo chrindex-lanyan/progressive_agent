@@ -1,4 +1,136 @@
 import {imageSources} from './images.mjs';
+import {imageInputProblem} from './image-uploads.mjs';
+import {context,current} from './state.mjs';
+
+const PICK_FILE='剪贴板仅提供了文件路径，请点「+」选择本机文件。';
+const INPUT_LIMIT=128*1024;
+const isImage=file=>file.type.startsWith('image/')||/\.(?:png|jpe?g)$/i.test(file.name);
+
+function transferredFiles(data){
+  if(data.files?.length)return Array.from(data.files);
+  return Array.from(data.items??[]).filter(item=>item.kind==='file').map(item=>item.getAsFile()).filter(Boolean);
+}
+
+function accompanyingText(data){
+  if(!data.types?.includes('text/plain'))return '';
+  const text=data.getData('text/plain');
+  // File managers may expose the absolute path as the text alternative.
+  const lines=text.split(/\r?\n/);
+  const body=lines.filter(line=>!/^(?:file:|[a-z]:[\\/]|\\\\|\/(?![*/]))/i.test(line.trim()));
+  return body.length===lines.length?text:body.join('\n').trim();
+}
+
+// WebKitGTK can emit a trusted paste with no DataTransfer formats for a
+// screenshot. Only ask for image bytes while handling that specific gesture.
+async function clipboardImages(clipboard){
+  const files=[];
+  for(const item of await clipboard.read()){
+    const type=item.types.find(type=>type==='image/png'||type==='image/jpeg');
+    if(!type)continue;
+    const blob=await item.getType(type);
+    files.push(new File([blob],type==='image/png'?'粘贴图片.png':'粘贴图片.jpg',{type}));
+  }
+  return files;
+}
+
+async function textBlock(files,plain){
+  const parts=[];
+  let size=0;
+  for(const file of files){
+    size+=file.size;
+    if(size>INPUT_LIMIT)throw Error('文本文件合计不能超过 128 KiB。');
+    let text;
+    try{text=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer());}
+    catch{throw Error('无法读取文件，请选择 UTF-8 文本或 PNG、JPEG 图片。');}
+    if(!text||text.includes('\0'))throw Error('不支持空文件或二进制文件，请选择 UTF-8 文本或 PNG、JPEG 图片。');
+    if(text.trim()===plain.trim())plain='';
+    parts.push('【'+file.name+'】\n'+text);
+  }
+  if(plain)parts.unshift(plain);
+  return parts.join('\n\n');
+}
+
+export function bindComposerFiles($,{state,imageUploads,render,notify,clipboard=globalThis.navigator?.clipboard}){
+  const input=$('composer-input'),picker=$('composer-image-files'),textPicker=$('composer-text-files');
+  async function add(files,plain='',readClipboard=false){
+    if(input.disabled||!state.session||state.busy.has('composer-import'))return;
+    const ctx=context(state),busy=state.busy;
+    busy.add('composer-import');
+    notify('');
+    try{
+      render();
+      if(readClipboard){
+        files=await clipboardImages(clipboard);
+        if(!files.length)throw Error('未读取到剪贴板图片，请点「+」选择本机文件。');
+      }
+      const images=files.filter(isImage),texts=files.filter(file=>!isImage(file));
+      const block=texts.length?await textBlock(texts,plain):plain;
+      if(!current(state,ctx)||input.disabled)return;
+      if(block){
+        const start=input.selectionStart,end=input.selectionEnd;
+        const insert=(start?'\n':'')+block+'\n';
+        if(new TextEncoder().encode(input.value.slice(0,start)+insert+input.value.slice(end)).length>INPUT_LIMIT)
+          throw Error('插入后正文将超过 128 KiB，请缩短正文或选择更小的文本文件。');
+        input.setRangeText(insert,start,end,'end');
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+        input.focus();
+      }
+      if(images.length){
+        if(picker.disabled)throw Error(imageInputProblem(state)||'当前会话暂时无法上传图片。');
+        void imageUploads.select(images,imageSources($('composer-images').value).length);
+      }
+    }catch(error){
+      if(current(state,ctx))notify(readClipboard&&error instanceof DOMException?'无法读取剪贴板图片，请点「+」选择本机文件。':error.message);
+    }finally{
+      busy.delete('composer-import');
+      if(current(state,ctx))render();
+    }
+  }
+  $('composer-attachment-text').onclick=()=>textPicker.click();
+  picker.onchange=textPicker.onchange=event=>{
+    const target=event.currentTarget,files=Array.from(target.files??[]);
+    target.value='';
+    if(files.length)return add(files);
+  };
+  // WebKitGTK strips local URIs from paste events. The Linux desktop can
+  // confirm the native clipboard selection without taking paths from JS.
+  function pasteFiles(event){
+    const win=input.ownerDocument.defaultView;
+    if(!event.isTrusted||!win?.__PA_CLIPBOARD_FILES__)return notify(PICK_FILE);
+    if(win.navigator.userActivation?.isActive===false)
+      return notify('请按 Ctrl+V 粘贴文件，或点「+」选择本机文件。');
+    if(state.busy.has('composer-import'))return;
+    const ctx=context(state),chooser=$('composer-clipboard-files');
+    chooser.value='';
+    chooser.onchange=()=>{
+      const files=Array.from(chooser.files??[]);
+      chooser.value='';
+      if(files.length&&current(state,ctx))return add(files);
+    };
+    chooser.click();
+  }
+  input.addEventListener('paste',event=>{
+    const data=event.clipboardData;
+    if(!data||input.disabled)return;
+    const files=transferredFiles(data);
+    if(files.length){event.preventDefault();return add(files,accompanyingText(data));}
+    const types=Array.from(data.types);
+    if(types.includes('text/uri-list')&&!accompanyingText(data)&&!/^https?:/i.test(data.getData('text/uri-list'))){
+      event.preventDefault();return pasteFiles(event);
+    }
+    if(event.isTrusted&&!types.length&&clipboard?.read){
+      event.preventDefault();return add([],'',true);
+    }
+  });
+  input.addEventListener('dragover',event=>{
+    if(event.dataTransfer?.types.includes('Files'))event.preventDefault();
+  });
+  input.addEventListener('drop',event=>{
+    if(!event.dataTransfer)return;
+    const files=transferredFiles(event.dataTransfer);
+    if(files.length){event.preventDefault();return add(files);}
+  });
+}
 
 export function bindComposerAttachments($){
   const form=$('composer-form'), toggle=$('composer-attachment-toggle'), area=$('composer-attachment-area');
@@ -45,12 +177,14 @@ export function bindComposerAttachments($){
     summary.classList.toggle('is-error',invalid);
     $('composer-image-path-state').hidden=!text;
   }
-  function sync(key,paths){
+  function sync(key,paths,importing=false){
     const focus=toggle.ownerDocument.activeElement;
     const changed=sessionKey!==key;
     sessionKey=key;
     for(const choice of choices)choice.button.hidden=key==null||choice.content.hidden;
-    toggle.hidden=choices.every(choice=>choice.button.hidden);
+    $('composer-attachment-text').hidden=key==null;
+    $('composer-attachment-text').disabled=$('composer-input').disabled||importing;
+    toggle.hidden=key==null;
     if(changed){
       $('image-upload-status').textContent='';
     }

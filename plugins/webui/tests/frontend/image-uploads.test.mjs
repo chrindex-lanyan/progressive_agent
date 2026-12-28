@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {context,createState,selectSession} from '../../static/state.mjs';
-import {createImageUploads,imageUploadSupported} from '../../static/image-uploads.mjs';
+import {createImageUploads,imageUploadSupported,imageInputProblem,canUploadImages} from '../../static/image-uploads.mjs';
 import {doc,descendants} from './fake-dom.mjs';
 
 const SESSION='37c2c51d-17df-420f-a25a-1abfa332dbcb';
@@ -126,6 +126,24 @@ test('limits reject count, size and unsupported media before reading any files',
   assert.equal(f.calls.length,0);
   assert.match(f.rows()[0].textContent,/请选择原始 PNG 或 JPEG/);
   assert.throws(()=>f.manager.readySources(),/还未就绪/);
+});
+
+test('model activation is separate from support and changing models keeps staged bytes removable',async()=>{
+  const f=fixture();
+  f.state.data.metadata.selection={provider_id:'p',model_id:'m'};
+  f.state.catalog={providers:{p:{models:{m:{vision_enabled:false}}}}};
+  assert.equal(canUploadImages(f.state),false);
+  assert.match(imageInputProblem(f.state),/激活视觉能力/);
+  f.state.data.configuration.vision_enabled=true;
+  await f.manager.select([file()]);
+  assert.equal(f.rows().length,1);
+  f.state.data.configuration.capabilities.vision=false;
+  f.manager.sync();
+  assert.match(imageInputProblem(f.state),/不支持图片/);
+  assert.equal(f.manager.readySources().length,1);
+  f.button('移除').onclick();
+  assert.deepEqual(f.rows(),[]);
+  assert.equal(f.calls.at(-1).method,'cancel');
 });
 
 test('ambiguous chunk waits for explicit status and continues same id and original bytes',async()=>{

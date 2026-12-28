@@ -10,6 +10,8 @@ mod browser_host;
 #[cfg(windows)]
 mod browser_view;
 mod dialog;
+#[cfg(target_os = "linux")]
+mod linux_clipboard;
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -485,6 +487,8 @@ pub fn run(launch: LaunchOptions) {
             // in the WebUI) on Linux and Windows so the shell has a single native surface.
             #[cfg(any(target_os = "linux", windows))]
             let builder = builder.decorations(false);
+            #[cfg(target_os = "linux")]
+            let builder = builder.initialization_script("window.__PA_CLIPBOARD_FILES__ = true;");
             #[cfg(not(any(target_os = "linux", windows)))]
             let builder = builder.on_download(move |_webview, event| match event {
                 DownloadEvent::Requested { url, destination } => {
@@ -555,7 +559,7 @@ pub fn run(launch: LaunchOptions) {
             #[cfg(windows)]
             attach_windows_download_handler(&main_window, dl_state, dl_handle);
             #[cfg(target_os = "linux")]
-            attach_linux_window_controls(&main_window);
+            attach_linux_webview(&main_window, setup_state.clone());
             #[cfg(windows)]
             attach_windows_window_controls(&main_window, setup_state.clone());
             let setup_tray_state = tray_available.clone();
@@ -651,13 +655,13 @@ fn configure_linux_font_rendering() -> Option<String> {
     ))
 }
 
-/// Minimal Win32-style window controls for the frameless Linux shell.
+/// Window controls and the native clipboard file chooser for the Linux shell.
 ///
 /// The WebUI is served from the loopback origin and has no Tauri IPC access.
 /// A dedicated WebKit script message handler keeps the bridge to four fixed
 /// actions with no arguments and no page-controlled target.
 #[cfg(target_os = "linux")]
-fn attach_linux_window_controls(window: &tauri::WebviewWindow) {
+fn attach_linux_webview(window: &tauri::WebviewWindow, state: Arc<ShellState>) {
     use javascriptcore::ValueExt;
     use webkit2gtk::{SettingsExt, UserContentManagerExt, WebViewExt};
 
@@ -666,6 +670,7 @@ fn attach_linux_window_controls(window: &tauri::WebviewWindow) {
     let fallback_window = window.clone();
     if let Err(error) = window.with_webview(move |platform| {
         let webview = platform.inner();
+        linux_clipboard::attach(&webview, state);
         if let Some(settings) = WebViewExt::settings(&webview) {
             // Native-browser wheel responsiveness: WebKitGTK animates wheel
             // scrolling by default, which feels laggy under software/remote

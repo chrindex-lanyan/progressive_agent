@@ -33,6 +33,23 @@ function fixture(t){
   return {state,node,root,feedback,view,reads,errors};
 }
 
+test('a definitive refusal removes the stale card without losing the draft or actionable error',async t=>{
+  const f=fixture(t),draft=f.node('composer-input');
+  const image=f.feedback.start('input','image',{text:'draft',attachments:1});
+  f.feedback.render();
+  assert.match(f.root.textContent,/附件 1 项/);
+  f.feedback.update(image,'failed');f.feedback.render();
+  assert.equal(f.root.hidden,true);
+  draft.value='draft';
+  const send=f.view.send(),request=f.reads[0];
+  request.reject(Object.assign(Error('selected model has not activated image input'),{code:-32602}));
+  await send;
+  assert.equal(f.root.hidden,true);
+  assert.equal(draft.value,'draft');
+  assert.match(f.node('chat-status').textContent,/激活视觉/);
+  assert.match(humanizeError({data:{code:'image_upload_unavailable'}}),/移除/);
+});
+
 test('send paints immediately but duplicate text is not evidence of an accepted operation',async t=>{
   const f=fixture(t),draft=f.node('composer-input');draft.value='<img src=x>';
   const send=f.view.send(),request=f.reads[0];assert.equal(request.method,'session.submit');

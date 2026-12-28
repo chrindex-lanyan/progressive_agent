@@ -493,13 +493,13 @@ async fn live_proxy_follows_existing_models_and_replaced_catalogs() {
     let (replacement, _) = recording_registry(definition);
     replacement.inherit_services(&registry);
     let next = replacement.resolve(&model).unwrap().client;
-    assert!(client.plugin_params()["proxy"].is_null());
+    assert!(client.plugin_params().unwrap()["proxy"].is_null());
     for status in [502, 503] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         replacement.network().set(Some(url.clone()));
-        assert_eq!(client.plugin_params()["proxy"], url);
-        assert_eq!(next.plugin_params()["proxy"], url);
+        assert_eq!(client.plugin_params().unwrap()["proxy"], url);
+        assert_eq!(next.plugin_params().unwrap()["proxy"], url);
         let proxy = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut line = String::new();
@@ -527,9 +527,23 @@ async fn live_proxy_follows_existing_models_and_replaced_catalogs() {
         assert_eq!(report.http_status, status);
         assert!(!registry.describe().to_string().contains(&url));
     }
+    let mut routes = replacement.network().snapshot();
+    routes.exceptions("example");
+    replacement.network().publish(routes);
+    assert!(client.plugin_params().unwrap()["proxy"].is_null());
+    assert!(next.plugin_params().unwrap()["proxy"].is_null());
+    let public = reqwest::Url::parse("https://api.example.org/v1").unwrap();
+    assert!(
+        replacement
+            .network()
+            .route(&public, None)
+            .resolve()
+            .unwrap()
+            .is_some()
+    );
     replacement.network().set(None);
-    assert!(client.plugin_params()["proxy"].is_null());
-    assert!(next.plugin_params()["proxy"].is_null());
+    assert!(client.plugin_params().unwrap()["proxy"].is_null());
+    assert!(next.plugin_params().unwrap()["proxy"].is_null());
 }
 
 #[tokio::test]

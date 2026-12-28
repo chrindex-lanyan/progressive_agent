@@ -227,7 +227,7 @@ impl PluginSearch {
     fn params(&self, extract: bool) -> Result<Value, ProviderError> {
         let client = &self.0;
         client.validate_plugin_transport()?;
-        let mut params = client.plugin_params();
+        let mut params = client.plugin_params()?;
         match self.1 {
             super::plugin::Route::DeepSeek => {
                 let endpoint = preset_web_endpoint(&client.endpoint, extract)?;

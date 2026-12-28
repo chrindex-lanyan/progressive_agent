@@ -669,8 +669,8 @@ impl HttpTransport {
         })
     }
 
-    fn client_error(_: reqwest::Error) -> McpTransportError {
-        McpTransportError::InvalidConfig("could not build MCP HTTP client".into())
+    fn client_error(code: &'static str) -> McpTransportError {
+        McpTransportError::InvalidConfig(code.into())
     }
 
     fn post_headers(&self) -> HeaderMap {

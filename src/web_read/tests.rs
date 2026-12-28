@@ -224,7 +224,12 @@ async fn on_fixture(socket: SocketAddr, path: &str) -> Result<WebReadResult, Web
     let input = request(&format!("http://fixture.example{path}"));
     test_support::with_transport(
         socket,
-        fetch(&input, None, &CancellationToken::new(), deadline()),
+        fetch(
+            &input,
+            &Default::default(),
+            &CancellationToken::new(),
+            deadline(),
+        ),
     )
     .await
 }
@@ -507,6 +512,34 @@ async fn web_read_supports_compression_charsets_media_types_and_bounded_truncati
 }
 
 #[tokio::test]
+async fn proxy_redirect_rechecks_bypass_for_the_new_destination() {
+    let (proxy_addr, forwarded, proxy) = serve(|target| {
+        assert_eq!(target, "http://example.org/start");
+        response("302 Found", "Location: http://fixture.example/end\r\n", b"")
+    })
+    .await;
+    let (origin_addr, direct, origin) = serve(|target| {
+        assert_eq!(target, "/end");
+        response("200 OK", "Content-Type: text/plain\r\n", b"direct")
+    })
+    .await;
+    let mut routes = crate::network::ProxyRoutes::fixed(Some(format!("http://{proxy_addr}")));
+    routes.exceptions("fixture.example");
+    let input = request("http://example.org/start");
+    let result = test_support::with_transport(
+        origin_addr,
+        fetch(&input, &routes, &CancellationToken::new(), deadline()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.body, "direct");
+    assert_eq!(forwarded.lock().unwrap().len(), 1);
+    assert_eq!(direct.lock().unwrap().len(), 1);
+    origin.abort();
+    proxy.abort();
+}
+
+#[tokio::test]
 async fn web_read_uses_explicit_global_proxy_and_still_blocks_private_redirect_targets() {
     let (proxy_addr, proxy_requests, server) = serve(|target| match target {
         "http://example.org/proxied" => response(
@@ -520,29 +553,19 @@ async fn web_read_uses_explicit_global_proxy_and_still_blocks_private_redirect_t
         other => panic!("unexpected proxy request target: {other}"),
     })
     .await;
-    let proxy_url = format!("http://{proxy_addr}");
+    let routes = crate::network::ProxyRoutes::fixed(Some(format!("http://{proxy_addr}")));
 
     let ok_req = request("http://example.org/proxied");
-    let res = fetch(
-        &ok_req,
-        Some(proxy_url.as_str()),
-        &CancellationToken::new(),
-        deadline(),
-    )
-    .await
-    .unwrap();
+    let res = fetch(&ok_req, &routes, &CancellationToken::new(), deadline())
+        .await
+        .unwrap();
     assert_eq!(res.title.as_deref(), Some("Via Proxy"));
     assert_eq!(res.body, "hello from proxy");
 
     let ssrf_req = request("http://example.org/redirect-private");
-    let err = fetch(
-        &ssrf_req,
-        Some(proxy_url.as_str()),
-        &CancellationToken::new(),
-        deadline(),
-    )
-    .await
-    .unwrap_err();
+    let err = fetch(&ssrf_req, &routes, &CancellationToken::new(), deadline())
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), REDIRECT);
     assert_eq!(err.http_status(), Some(302));
 
@@ -582,9 +605,12 @@ async fn web_read_cancel_and_deadline_close_an_inflight_socket() {
             } else {
                 500
             });
-        let error = test_support::with_transport(address, fetch(&request, None, &cancel, limit))
-            .await
-            .unwrap_err();
+        let error = test_support::with_transport(
+            address,
+            fetch(&request, &Default::default(), &cancel, limit),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             error.code(),
             if cancel_instead_of_timeout {

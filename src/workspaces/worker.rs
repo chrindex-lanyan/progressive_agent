@@ -554,7 +554,7 @@ impl Worker {
         harness: bool,
         mcp: bool,
         mcp_refresh_server: Option<String>,
-        web_read_proxy: Option<Option<String>>,
+        web_read_proxy: Option<crate::network::ProxyRoutes>,
     ) -> Result<(), RpcError> {
         if self.bridge.stop.is_cancelled() {
             return if self.reaped.is_cancelled() {

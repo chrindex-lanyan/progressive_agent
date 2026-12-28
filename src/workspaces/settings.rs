@@ -2,6 +2,7 @@
 use super::registry::{Registry, check_file, current_uid, no_follow};
 #[cfg(unix)]
 use super::registry::{check_private_directory, fd_path};
+use crate::network::ProxyMode;
 use pa_plugin_protocol::{self as wire, RpcError};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -32,6 +33,18 @@ pub(super) struct Snapshot {
     team_enabled_by_default: bool,
     blackboard_enabled_by_default: bool,
     web_read_proxy: Option<String>,
+    proxy_mode: ProxyMode,
+    proxy_bypass: String,
+}
+
+impl Snapshot {
+    fn routes(&self) -> crate::network::ProxyRoutes {
+        let mut routes = self.proxy_mode.detect(self.web_read_proxy.clone());
+        if self.proxy_mode != ProxyMode::Direct {
+            routes.exceptions(&self.proxy_bypass);
+        }
+        routes
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -44,6 +57,10 @@ struct Disk {
     blackboard_enabled_by_default: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web_read_proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy_mode: Option<ProxyMode>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    proxy_bypass: String,
     /// Retired fields accepted on load from older global-settings.json files.
     #[serde(default, skip_serializing, rename = "ai_approval")]
     _ai_approval: bool,
@@ -61,12 +78,21 @@ pub(super) struct Save {
     blackboard_enabled_by_default: Option<bool>,
     #[serde(default, deserialize_with = "patch_value")]
     web_read_proxy: Option<Option<String>>,
+    #[serde(default, deserialize_with = "patch_value")]
+    proxy_mode: Option<ProxyMode>,
+    #[serde(default, deserialize_with = "patch_value")]
+    proxy_bypass: Option<String>,
 }
 
-impl Save {
-    pub(super) fn touches_web_read_proxy(&self) -> bool {
-        self.web_read_proxy.is_some()
-    }
+fn valid_bypass(list: &str) -> bool {
+    list.len() <= 4096
+        && list.split([',', ';']).map(str::trim).all(|rule| {
+            rule.is_empty()
+                || rule.parse::<ipnet::IpNet>().is_ok()
+                || rule
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_*:[]".contains(&b))
+        })
 }
 
 fn normalize_proxy_patch(raw: Option<String>) -> Result<Option<String>, RpcError> {
@@ -140,6 +166,8 @@ impl Settings {
                 team_enabled_by_default: startup_team_default,
                 blackboard_enabled_by_default: startup_blackboard_default,
                 web_read_proxy: None,
+                proxy_mode: ProxyMode::Direct,
+                proxy_bypass: String::new(),
             })),
             Err(_) => {
                 log::warn!("global settings file unusable; session defaults disabled");
@@ -152,9 +180,7 @@ impl Settings {
         let blackboard = snapshot
             .as_ref()
             .is_some_and(|snapshot| snapshot.blackboard_enabled_by_default);
-        let proxy = snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.web_read_proxy.clone());
+        let proxy = snapshot.as_ref().map(Snapshot::routes).unwrap_or_default();
         Self {
             registry,
             state: Mutex::new(snapshot.map_or(Publication::Unavailable, Publication::Ready)),
@@ -172,21 +198,114 @@ impl Settings {
         self.blackboard_enabled_by_default.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub fn web_read_proxy(&self) -> Option<String> {
-        self.network.get()
+        self.network.snapshot().https()
     }
 
     pub fn get(&self) -> Result<Snapshot, RpcError> {
-        self.state.lock().map_err(|_| unavailable())?.snapshot()
+        let snapshot = self.state.lock().map_err(|_| unavailable())?.snapshot()?;
+        if matches!(snapshot.proxy_mode, ProxyMode::Auto | ProxyMode::System) {
+            self.network.publish(snapshot.routes());
+        }
+        Ok(snapshot)
     }
 
     pub fn view(&self, snapshot: Snapshot) -> Value {
-        json!({
+        let mut value = json!({
             "revision": snapshot.revision,
+            "proxy_mode": snapshot.proxy_mode,
+            "proxy_bypass": snapshot.proxy_bypass,
             "team_enabled_by_default": snapshot.team_enabled_by_default,
             "blackboard_enabled_by_default": snapshot.blackboard_enabled_by_default,
             "web_read_proxy": snapshot.web_read_proxy,
+        });
+        if matches!(snapshot.proxy_mode, ProxyMode::System | ProxyMode::Auto) {
+            value["proxy_status"] = self.network.snapshot().status().into();
+        }
+        value
+    }
+
+    fn next(current: &Snapshot, args: Save) -> Result<Snapshot, RpcError> {
+        if args.expected_revision > MAX_REVISION {
+            return Err(RpcError::invalid_params(
+                "global settings revision out of range",
+            ));
+        }
+        if args.team_enabled_by_default.is_none()
+            && args.blackboard_enabled_by_default.is_none()
+            && args.web_read_proxy.is_none()
+            && args.proxy_mode.is_none()
+            && args.proxy_bypass.is_none()
+        {
+            return Err(RpcError::invalid_params("global settings patch is empty"));
+        }
+        let next_proxy_patch = match args.web_read_proxy {
+            Some(raw) => Some(normalize_proxy_patch(raw)?),
+            None => None,
+        };
+        if current.revision != args.expected_revision {
+            return Err(
+                RpcError::new(wire::CONFLICT, "global settings revision mismatch").with_data(
+                    json!({
+                        "code": "settings_revision_mismatch",
+                        "current_revision": current.revision,
+                    }),
+                ),
+            );
+        }
+        let revision = current.revision + 1;
+        if revision > MAX_REVISION {
+            return Err(RpcError::invalid_params(
+                "global settings revision exhausted",
+            ));
+        }
+        // URL-only patches from previous WebUI versions select manual or direct.
+        let mode = args.proxy_mode.unwrap_or_else(|| match &next_proxy_patch {
+            Some(url) => ProxyMode::legacy(url.as_deref()),
+            None => current.proxy_mode,
+        });
+        let url = if mode == ProxyMode::Manual {
+            Some(
+                next_proxy_patch
+                    .unwrap_or_else(|| current.web_read_proxy.clone())
+                    .ok_or_else(|| RpcError::invalid_params("manual proxy address required"))?,
+            )
+        } else {
+            if matches!(next_proxy_patch, Some(Some(_))) {
+                return Err(RpcError::invalid_params(
+                    "only manual proxy mode accepts an address",
+                ));
+            }
+            None
+        };
+        let proxy_bypass = args
+            .proxy_bypass
+            .unwrap_or_else(|| current.proxy_bypass.clone());
+        if !valid_bypass(&proxy_bypass) {
+            return Err(RpcError::invalid_params("invalid proxy bypass list"));
+        }
+        Ok(Snapshot {
+            revision,
+            proxy_bypass,
+            team_enabled_by_default: args
+                .team_enabled_by_default
+                .unwrap_or(current.team_enabled_by_default),
+            blackboard_enabled_by_default: args
+                .blackboard_enabled_by_default
+                .unwrap_or(current.blackboard_enabled_by_default),
+            proxy_mode: mode,
+            web_read_proxy: url,
         })
+    }
+
+    fn publish(&self, state: &mut Publication, next: &Snapshot) {
+        *state = Publication::Ready(next.clone());
+        self.team_enabled_by_default
+            .store(next.team_enabled_by_default, Ordering::Release);
+        self.blackboard_enabled_by_default
+            .store(next.blackboard_enabled_by_default, Ordering::Release);
+        self.network.publish(next.routes());
     }
 
     pub fn save(&self, args: Save) -> Result<Snapshot, RpcError> {
@@ -206,52 +325,10 @@ impl Settings {
         args: Save,
         sync_directory: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<Snapshot, RpcError> {
-        if args.expected_revision > MAX_REVISION {
-            return Err(RpcError::invalid_params(
-                "global settings revision out of range",
-            ));
-        }
-        if args.team_enabled_by_default.is_none()
-            && args.blackboard_enabled_by_default.is_none()
-            && args.web_read_proxy.is_none()
-        {
-            return Err(RpcError::invalid_params("global settings patch is empty"));
-        }
-        let next_proxy_patch = match args.web_read_proxy {
-            Some(raw) => Some(normalize_proxy_patch(raw)?),
-            None => None,
-        };
         let mut state = self.state.lock().map_err(|_| unavailable())?;
         let current = state.snapshot()?;
-        if current.revision != args.expected_revision {
-            return Err(
-                RpcError::new(wire::CONFLICT, "global settings revision mismatch").with_data(
-                    json!({
-                        "code": "settings_revision_mismatch",
-                        "current_revision": current.revision,
-                    }),
-                ),
-            );
-        }
-        let revision = current.revision + 1;
-        if revision > MAX_REVISION {
-            return Err(RpcError::invalid_params(
-                "global settings revision exhausted",
-            ));
-        }
-        let next = Snapshot {
-            revision,
-            team_enabled_by_default: args
-                .team_enabled_by_default
-                .unwrap_or(current.team_enabled_by_default),
-            blackboard_enabled_by_default: args
-                .blackboard_enabled_by_default
-                .unwrap_or(current.blackboard_enabled_by_default),
-            web_read_proxy: match next_proxy_patch {
-                Some(proxy) => proxy,
-                None => current.web_read_proxy.clone(),
-            },
-        };
+        let next = Self::next(&current, args)?;
+        let revision = next.revision;
         let dir = self
             .registry
             .socket_directory()
@@ -268,6 +345,9 @@ impl Settings {
             team_enabled_by_default: next.team_enabled_by_default,
             blackboard_enabled_by_default: next.blackboard_enabled_by_default,
             web_read_proxy: next.web_read_proxy.clone(),
+            proxy_bypass: next.proxy_bypass.clone(),
+            proxy_mode: matches!(next.proxy_mode, ProxyMode::System | ProxyMode::Auto)
+                .then_some(next.proxy_mode),
             _ai_approval: false,
             _reminders: None,
         })
@@ -298,63 +378,16 @@ impl Settings {
                     .with_data(json!({"code": "settings_durability_unknown"})),
             );
         }
-        *state = Publication::Ready(next.clone());
-        self.team_enabled_by_default
-            .store(next.team_enabled_by_default, Ordering::Release);
-        self.blackboard_enabled_by_default
-            .store(next.blackboard_enabled_by_default, Ordering::Release);
-        self.network.set(next.web_read_proxy.clone());
+        self.publish(&mut state, &next);
         Ok(next)
     }
 
     #[cfg(windows)]
     fn save_windows(&self, args: Save) -> Result<Snapshot, RpcError> {
-        if args.expected_revision > MAX_REVISION {
-            return Err(RpcError::invalid_params(
-                "global settings revision out of range",
-            ));
-        }
-        if args.team_enabled_by_default.is_none()
-            && args.blackboard_enabled_by_default.is_none()
-            && args.web_read_proxy.is_none()
-        {
-            return Err(RpcError::invalid_params("global settings patch is empty"));
-        }
-        let next_proxy_patch = match args.web_read_proxy {
-            Some(raw) => Some(normalize_proxy_patch(raw)?),
-            None => None,
-        };
         let mut state = self.state.lock().map_err(|_| unavailable())?;
         let current = state.snapshot()?;
-        if current.revision != args.expected_revision {
-            return Err(
-                RpcError::new(wire::CONFLICT, "global settings revision mismatch").with_data(
-                    json!({
-                        "code": "settings_revision_mismatch",
-                        "current_revision": current.revision,
-                    }),
-                ),
-            );
-        }
-        let revision = current.revision + 1;
-        if revision > MAX_REVISION {
-            return Err(RpcError::invalid_params(
-                "global settings revision exhausted",
-            ));
-        }
-        let next = Snapshot {
-            revision,
-            team_enabled_by_default: args
-                .team_enabled_by_default
-                .unwrap_or(current.team_enabled_by_default),
-            blackboard_enabled_by_default: args
-                .blackboard_enabled_by_default
-                .unwrap_or(current.blackboard_enabled_by_default),
-            web_read_proxy: match next_proxy_patch {
-                Some(proxy) => proxy,
-                None => current.web_read_proxy.clone(),
-            },
-        };
+        let next = Self::next(&current, args)?;
+        let revision = next.revision;
         let dir = self
             .registry
             .verified_data_dir()
@@ -388,6 +421,9 @@ impl Settings {
             team_enabled_by_default: next.team_enabled_by_default,
             blackboard_enabled_by_default: next.blackboard_enabled_by_default,
             web_read_proxy: next.web_read_proxy.clone(),
+            proxy_bypass: next.proxy_bypass.clone(),
+            proxy_mode: matches!(next.proxy_mode, ProxyMode::System | ProxyMode::Auto)
+                .then_some(next.proxy_mode),
             _ai_approval: false,
             _reminders: None,
         })
@@ -406,12 +442,7 @@ impl Settings {
             return Err(unavailable());
         }
         let _ = lock_file.unlock();
-        *state = Publication::Ready(next.clone());
-        self.team_enabled_by_default
-            .store(next.team_enabled_by_default, Ordering::Release);
-        self.blackboard_enabled_by_default
-            .store(next.blackboard_enabled_by_default, Ordering::Release);
-        self.network.set(next.web_read_proxy.clone());
+        self.publish(&mut state, &next);
         Ok(next)
     }
 }
@@ -434,7 +465,17 @@ fn parse_settings_file(file: File, uid: u32) -> io::Result<Snapshot> {
         Some(raw) => Some(crate::network::validate_proxy_url(&raw).map_err(|_| invalid())?),
         None => None,
     };
+    let proxy_mode = disk
+        .proxy_mode
+        .unwrap_or_else(|| ProxyMode::legacy(web_read_proxy.as_deref()));
+    if (proxy_mode == ProxyMode::Manual) != web_read_proxy.is_some()
+        || !valid_bypass(&disk.proxy_bypass)
+    {
+        return Err(invalid());
+    }
     Ok(Snapshot {
+        proxy_mode,
+        proxy_bypass: disk.proxy_bypass,
         revision: disk.revision,
         team_enabled_by_default: disk.team_enabled_by_default,
         blackboard_enabled_by_default: disk.blackboard_enabled_by_default,
@@ -513,7 +554,7 @@ mod tests {
         let settings = open(reg.clone(), false);
         assert_eq!(
             settings.view(settings.get().unwrap()),
-            json!({"revision": 0, "team_enabled_by_default": false, "blackboard_enabled_by_default": true, "web_read_proxy": null})
+            json!({"revision": 0, "team_enabled_by_default": false, "blackboard_enabled_by_default": true, "web_read_proxy": null, "proxy_mode":"direct","proxy_bypass":""})
         );
         assert!(settings.blackboard_enabled());
         assert_eq!(settings.web_read_proxy(), None);
@@ -524,7 +565,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             saved,
-            json!({"revision": 1, "team_enabled_by_default": true, "blackboard_enabled_by_default": true, "web_read_proxy": null})
+            json!({"revision": 1, "team_enabled_by_default": true, "blackboard_enabled_by_default": true, "web_read_proxy": null, "proxy_mode":"direct","proxy_bypass":""})
         );
         assert!(settings.team_enabled());
         let saved_bb = patch(
@@ -534,7 +575,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             saved_bb,
-            json!({"revision": 2, "team_enabled_by_default": true, "blackboard_enabled_by_default": false, "web_read_proxy": null})
+            json!({"revision": 2, "team_enabled_by_default": true, "blackboard_enabled_by_default": false, "web_read_proxy": null, "proxy_mode":"direct","proxy_bypass":""})
         );
         assert!(!settings.blackboard_enabled());
         assert_eq!(
@@ -554,11 +595,107 @@ mod tests {
         let reopened = open(reg, false);
         assert_eq!(
             reopened.view(reopened.get().unwrap()),
-            json!({"revision": 3, "team_enabled_by_default": true, "blackboard_enabled_by_default": true, "web_read_proxy": null})
+            json!({"revision": 3, "team_enabled_by_default": true, "blackboard_enabled_by_default": true, "web_read_proxy": null, "proxy_mode":"direct","proxy_bypass":""})
         );
         assert!(reopened.team_enabled());
         assert!(reopened.blackboard_enabled());
         assert_eq!(reopened.web_read_proxy(), None);
+    }
+
+    #[test]
+    fn manual_proxy_exceptions_survive_restart_and_update_open_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        let settings = open(reg.clone(), false);
+        let url = reqwest::Url::parse("https://model.corp.example/v1").unwrap();
+        let client = settings.network.route(&url, None);
+        patch(
+            &settings,
+            json!({"expected_revision":0,"web_read_proxy":"http://127.0.0.1:7890"}),
+        )
+        .unwrap();
+        assert!(client.resolve().unwrap().is_some());
+        assert!(
+            patch(
+                &settings,
+                json!({"expected_revision":1,"proxy_bypass":"https://corp.example/v1"})
+            )
+            .is_err()
+        );
+        patch(
+            &settings,
+            json!({"expected_revision":1,"proxy_bypass":"corp.example, *.internal.example"}),
+        )
+        .unwrap();
+        assert!(client.resolve().unwrap().is_none());
+        let reopened = open(reg, false);
+        assert!(
+            reopened
+                .network
+                .route(&url, None)
+                .resolve()
+                .unwrap()
+                .is_none()
+        );
+        let external = reqwest::Url::parse("https://othercorp.example/v1").unwrap();
+        assert!(
+            reopened
+                .network
+                .route(&external, None)
+                .resolve()
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn proxy_modes_survive_reload_and_url_only_edits_remain_compatible() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        let settings = open(reg.clone(), false);
+        let url = "http://127.0.0.1:8888";
+        let old = patch(
+            &settings,
+            json!({"expected_revision":0,"web_read_proxy":url}),
+        )
+        .unwrap();
+        assert_eq!(old["proxy_mode"], "manual");
+        assert_eq!(
+            open(reg.clone(), false).get().unwrap().proxy_mode,
+            ProxyMode::Manual
+        );
+        for mode in ["invalid", "manual"] {
+            assert!(
+                patch(
+                    &settings,
+                    json!({"expected_revision":1,"proxy_mode":mode,"web_read_proxy":null})
+                )
+                .is_err()
+            );
+        }
+        for (revision, mode) in [(1, "system"), (2, "auto")] {
+            let saved = patch(
+                &settings,
+                json!({"expected_revision":revision,"proxy_mode":mode}),
+            )
+            .unwrap();
+            assert_eq!(saved["web_read_proxy"], Value::Null);
+            assert_eq!(saved["proxy_mode"], mode);
+            assert!(saved["proxy_status"].is_string());
+            let disk: Value =
+                serde_json::from_slice(&fs::read(reg.data.join(FILE)).unwrap()).unwrap();
+            assert_eq!(disk["proxy_mode"], mode);
+            assert!(disk.get("web_read_proxy").is_none());
+            let reopened = open(reg.clone(), false);
+            assert_eq!(reopened.view(reopened.get().unwrap())["proxy_mode"], mode);
+        }
+        let cleared = patch(
+            &settings,
+            json!({"expected_revision":3,"web_read_proxy":null}),
+        )
+        .unwrap();
+        assert_eq!(cleared["proxy_mode"], "direct");
+        assert_eq!(settings.web_read_proxy(), None);
     }
 
     #[test]
@@ -660,6 +797,8 @@ mod tests {
                     team_enabled_by_default: Some(false),
                     blackboard_enabled_by_default: None,
                     web_read_proxy: Some(Some("http://127.0.0.1:7890".into())),
+                    proxy_mode: None,
+                    proxy_bypass: None,
                 },
                 |_| Err(io::Error::other("sync failed")),
             )

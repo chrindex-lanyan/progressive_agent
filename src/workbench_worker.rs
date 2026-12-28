@@ -689,12 +689,6 @@ fn params<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, RpcError> {
     serde_json::from_value(value).map_err(|_| RpcError::invalid_params("invalid worker params"))
 }
 
-fn deserialize_patch_option<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
-    deserializer: D,
-) -> Result<Option<Option<T>>, D::Error> {
-    Option::<T>::deserialize(deserializer).map(Some)
-}
-
 /// Internal hot-reload control frame sent only by the Workbench supervisor over
 /// the private worker stdio pipe after host-global settings are persisted.
 #[derive(serde::Serialize, Deserialize)]
@@ -708,12 +702,8 @@ pub(crate) struct WorkerReloadSettings {
     pub mcp: bool,
     #[serde(default)]
     pub mcp_refresh_server: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_patch_option"
-    )]
-    pub web_read_proxy: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_read_proxy: Option<crate::network::ProxyRoutes>,
 }
 
 async fn client_control(

@@ -402,10 +402,34 @@ const AUTH_ERRORS: &[&str] = &[
     "oauth_models_empty",
 ];
 
+// Discovery and inference can also refresh credentials. Resolve the issuer
+// independently so a bypass for either origin cannot apply to the other.
+pub(super) fn oauth_routes(
+    params: &mut Value,
+    routes: &crate::network::ProxyRoutes,
+    uses_models: bool,
+) -> Result<(), &'static str> {
+    let resolve = |origin: &str| {
+        let url = reqwest::Url::parse(origin).expect("fixed OpenAI endpoint");
+        routes.for_url(&url)
+    };
+    let auth = resolve("https://auth.openai.com")?;
+    let target = if uses_models {
+        resolve("https://chatgpt.com")?
+    } else {
+        auth
+    };
+    params["proxy"] = json!(target);
+    if target != auth {
+        params["auth_proxy"] = json!(auth);
+    }
+    Ok(())
+}
+
 pub(crate) async fn provider_auth(
     registry: &crate::plugin_registry::PluginRegistry,
     params: Value,
-    proxy: Option<String>,
+    routes: crate::network::ProxyRoutes,
     cancel: CancellationToken,
 ) -> Result<Value, crate::wire::RpcError> {
     use crate::plugin_registry::PRESET_OPENAI_OAUTH_ID;
@@ -425,8 +449,9 @@ pub(crate) async fn provider_auth(
     }
     let requesting_device_code = args.action == "begin";
     let mut request = json!({"action":args.action});
-    if let Some(proxy) = proxy {
-        request["proxy"] = proxy.into();
+    if matches!(args.action.as_str(), "begin" | "poll" | "models") {
+        oauth_routes(&mut request, &routes, args.action == "models")
+            .map_err(RpcError::invalid_params)?;
     }
     match args.action.as_str() {
         "begin" => (),
@@ -557,6 +582,23 @@ fn plugin_error(error: &Value) -> ProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oauth_proxy_exceptions_resolve_auth_and_model_origins_separately() {
+        let proxy = "http://localhost:8080";
+        for bypass in ["auth.openai.com", "chatgpt.com"] {
+            let mut routes = crate::network::ProxyRoutes::fixed(Some(proxy.into()));
+            routes.exceptions(bypass);
+            let mut params = json!({});
+            oauth_routes(&mut params, &routes, true).unwrap();
+            assert_eq!(params["auth_proxy"].is_null(), bypass == "auth.openai.com");
+            assert_eq!(params["proxy"].is_null(), bypass == "chatgpt.com");
+            assert!(params.get("auth_proxy").is_some());
+            let mut login = json!({});
+            oauth_routes(&mut login, &routes, false).unwrap();
+            assert_eq!(login["proxy"], params["auth_proxy"]);
+        }
+    }
 
     #[test]
     fn device_login_preserves_known_region_denial_and_generic_http_status() {

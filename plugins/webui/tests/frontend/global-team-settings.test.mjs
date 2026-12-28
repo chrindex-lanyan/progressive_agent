@@ -562,6 +562,53 @@ test('host settings read RPCs retry transient 503 once like scoped reads', async
   }
 });
 
+test('proxy mode changes keep manual validation separate and never submit detected routes', async t => {
+  let current={revision:0,team_enabled_by_default:true,web_read_proxy:null,proxy_mode:'direct',proxy_bypass:''};
+  const f=fixture(t,(method,params)=>{
+    if (method===save) {
+      current={...current,revision:current.revision+1,proxy_mode:params.proxy_mode,
+        proxy_bypass:params.proxy_bypass ?? current.proxy_bypass,
+        web_read_proxy:params.web_read_proxy,proxy_status:params.proxy_mode==='auto'?'both':undefined};
+    }
+    return {result:current};
+  });
+  await f.view.open();
+  const mode=f.node('global-settings-proxy-mode');
+  const input=f.node('global-settings-web-read-proxy');
+  const change=value=>{mode.value=value;mode.onchange();};
+  assert.equal(mode.value,'direct');
+  assert.equal(input.disabled,true);
+  change('manual');
+  assert.equal(input.disabled,false);
+  assert.equal(f.submit.disabled,true);
+  input.value='http://127.0.0.1:8008/';
+  input.oninput();
+  const bypass=f.node('global-settings-proxy-bypass');
+  bypass.value='https://api.corp.example/path';
+  bypass.oninput();
+  assert.equal(f.submit.disabled,true);
+  bypass.value='corp.example,*.internal.example';
+  bypass.oninput();
+  assert.equal(await f.submit.onclick(),true);
+  assert.deepEqual(f.requests.at(-1).params,{expected_revision:0,proxy_mode:'manual',web_read_proxy:'http://127.0.0.1:8008',proxy_bypass:bypass.value});
+  input.value='invalid';
+  input.oninput();
+  change('auto');
+  assert.equal(input.disabled,true);
+  assert.equal(f.node('global-settings-web-read-proxy-validation').hidden,true);
+  assert.equal(await f.submit.onclick(),true);
+  assert.deepEqual(f.requests.at(-1).params,{expected_revision:1,proxy_mode:'auto',web_read_proxy:null});
+  assert.match(f.node('global-settings-proxy-hint').textContent,/环境变量.*HTTP 和 HTTPS/);
+  change('system');
+  assert.equal(bypass.value,'corp.example,*.internal.example');
+  assert.equal(await f.submit.onclick(),true);
+  assert.deepEqual(f.requests.at(-1).params,{expected_revision:2,proxy_mode:'system',web_read_proxy:null});
+  change('direct');
+  assert.equal(bypass.disabled,true);
+  assert.equal(await f.submit.onclick(),true);
+  assert.deepEqual(f.requests.at(-1).params,{expected_revision:3,proxy_mode:'direct',web_read_proxy:null});
+});
+
 test('web_read_proxy validates, normalizes, saves, clears, and stays hidden on legacy hosts', async t => {
   let current = {revision: 0, team_enabled_by_default: false, blackboard_enabled_by_default: true, web_read_proxy: null};
   const f = fixture(t, (method, params) => {
@@ -577,6 +624,7 @@ test('web_read_proxy validates, normalizes, saves, clears, and stays hidden on l
   const section = f.node('global-settings-web-read-proxy-field');
   const input = f.node('global-settings-web-read-proxy');
   const validation = f.node('global-settings-web-read-proxy-validation');
+  assert.equal(f.node('global-settings-proxy-mode-field').hidden,true);
   assert.equal(section.hidden, false);
   assert.equal(input.disabled, false);
   assert.equal(input.value, '');

@@ -1302,9 +1302,9 @@ impl Core {
         .map_err(|_| internal())?
     }
 
-    pub(crate) fn set_web_read_proxy(&self, proxy: Option<String>) {
+    pub(crate) fn set_web_read_proxy(&self, proxy: crate::network::ProxyRoutes) {
         if let Some(runtime) = self.runtime.get() {
-            runtime.set_web_read_proxy(proxy);
+            runtime.set_proxy_routes(proxy);
         }
         if let Some(mcp) = self.mcp_manager.get() {
             mcp.start_worker_connections();
@@ -3040,7 +3040,8 @@ impl Core {
                     params,
                     self.runtime
                         .get()
-                        .and_then(|runtime| runtime.web_read_proxy()),
+                        .map(|runtime| runtime.proxy_routes())
+                        .unwrap_or_default(),
                     tokio_util::sync::CancellationToken::new(),
                 )
                 .await

@@ -268,6 +268,16 @@ body[data-resizing="true"]{cursor:col-resize;-webkit-user-select:none;user-selec
 
 /* Conversation transcript & editorial reading flow */
 .conversation-stage{position:relative;isolation:isolate;flex:1;min-height:0;display:flex;flex-direction:column}
+#session-loading:not([hidden]){
+  position:absolute;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:12px;background:var(--paper);color:var(--muted-strong);font-size:14px;font-weight:500;--run-cycle:2.2s;
+}
+#session-loading .run-activity-logo{width:36px;height:36px}
+#session-loading[data-warm="true"]:not([hidden]){
+  inset:10px auto auto 50%;transform:translateX(-50%);flex-direction:row;gap:7px;
+  padding:6px 12px;border-radius:20px;box-shadow:var(--shadow-sm);font-size:13px;white-space:nowrap;
+}
+#session-loading[data-warm="true"] .run-activity-logo{width:20px;height:20px}
 .conversation-scroll{flex:1;min-height:0;overflow-x:hidden;overflow-y:auto;overflow-anchor:none;padding:18px var(--pad-x) 28px;background:var(--paper);scrollbar-gutter:stable}
 #transcript-list{max-width:var(--measure-chat);margin:0 auto;width:100%}
 .conversation-empty{max-width:34rem;margin:0 auto;text-align:center;padding:84px 16px;color:var(--muted);font-size:15px}

@@ -101,7 +101,9 @@ test('rapid same-target links ignore old failures and replies across reconnect',
     assert.equal(method,'session.get');
     return new Promise((resolve,reject)=>requests.push({id:params.session_id,resolve,reject}));
   }};
+  let loading=0;
   const open=runInNewContext(handler+'\nopenLinkedSession',{
+    workspace:{beginSessionOpen(){loading++;return ()=>{loading--;};}},
     state,location,rpc,context,current,linkedSessionId:()=>sessionIdFromHash(location.hash),sessionHash,sessionFromHash,
     choose(session){state.session=session;state.epoch++;location.hash=sessionHash(session.id);return true;},
     rememberSession(session){location.hash=sessionHash(session.id);},onError(error){errors.push(error);},
@@ -111,9 +113,17 @@ test('rapid same-target links ignore old failures and replies across reconnect',
   requests[0].reject(Error('old B'));await first;
   assert.equal(location.hash,sessionHash(B));assert.equal(errors.length,0);
   requests[1].resolve({id:C});await second;assert.equal(state.session.id,A);
+  assert.equal(loading,1);
   requests[2].resolve({id:B});await latest;assert.equal(state.session.id,B);
   const oldConnection=navigate(C);state.connectionEpoch++;
   requests[3].resolve({id:C});await oldConnection;assert.equal(state.session.id,B);
+  assert.equal(loading,0);
+  const abandoned=navigate(C);
+  assert.equal(loading,1);
+  await navigate(B);
+  assert.equal(loading,0,'going back to the visible session dismisses the abandoned load immediately');
+  requests[4].resolve({id:C});await abandoned;
+  assert.equal(loading,0);assert.equal(state.session.id,B);
 });
 
 test('closing an unchanged search or create panel restores the long sidebar position', t=>{

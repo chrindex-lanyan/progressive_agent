@@ -71,6 +71,7 @@ function defaultSessionTitle(){
 }
 const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authenticated&&state.workbench,
   beforeSelect:checkWorkspaceSwitch,onSelect:switchWorkspace,onError:error=>{if(error.status===401)onError(error);},
+  beginSessionOpen:(session,id)=>workspace.beginSessionOpen(session,id),
   beforeCreate:row=>confirmEditorDiscard('新建会话',{files:row.id!==state.workspaceId}),
   defaultTitle:defaultSessionTitle,onSessionsChange:(workspaceId,sessions)=>{
     if(state.authenticated&&state.workspaceId===workspaceId){state.sessions=sessions;}
@@ -337,8 +338,9 @@ async function refreshConnectionLists(){
   await loadSessions();
   if(state.authenticated&&connection===state.connectionEpoch){await openLinkedSession();await loadCatalog();}
 }
-let linkedRequest=0;
+let linkedRequest=0,finishLinkedOpen=null;
 async function openLinkedSession(isCurrent=()=>true) {
+  finishLinkedOpen?.();finishLinkedOpen=null;
   const request=++linkedRequest,id=linkedSessionId(),connection=state.connectionEpoch;
   if(!state.authenticated||!id||state.session?.id===id)return;
   const ctx=context(state);
@@ -347,6 +349,7 @@ async function openLinkedSession(isCurrent=()=>true) {
   const listed=state.workbench?null:sessionFromHash(sessionHash(id),state.sessions);
   if(listed){open(listed);return;}
   if(!state.capabilities.has('session.get'))return;
+  finishLinkedOpen=workspace.beginSessionOpen(id);
   try {
     const session=await rpc.call('session.get',{session_id:id});
     if(state.capabilities.has('session.get')&&session?.id===id)open(session);
@@ -355,6 +358,8 @@ async function openLinkedSession(isCurrent=()=>true) {
       if(state.session||state.workspaceId)rememberSession(state.session);
       onError({status:error?.status,message:'无法打开会话链接：'+humanizeError(error)},'chat-status');
     }
+  }finally{
+    if(request===linkedRequest){finishLinkedOpen?.();finishLinkedOpen=null;}
   }
 }
 async function restoreRememberedSession({more,query}) {
@@ -459,6 +464,7 @@ async function bootstrap(){
       workbench.message(WORKSPACE_OPEN_FAILED+'本地工作区目录不存在或不可访问。',true);
       return;
     }
+    const finishOpen=link.session?workspace.beginSessionOpen():null;
     try{
       const row=await workbench.open(link.workspace);
       if(!wanted())return;
@@ -487,7 +493,7 @@ async function bootstrap(){
       if(openManagement&&state.authenticated&&state.workspaceId===row.id)showWorkspaceManagement();
     }catch(error){
       if(wanted()){workbench.message(WORKSPACE_OPEN_FAILED+humanizeError(error),true);if(error.status===401)onError(error);}
-    }
+    }finally{finishOpen?.();}
   }finally{workbenchHydrating=false;}
   }finally{window.__paAuthBoot?.done();}
 }

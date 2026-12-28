@@ -335,13 +335,48 @@ async fn context_exhaustion_and_output_limit_explain_truncated_tool_input() {
 }
 
 #[tokio::test]
+async fn broken_tool_after_thinking_has_usage_but_never_commits_a_call() {
+    let frames = sse(&[
+        json!({"type":"message_start","message":{"usage":{"input_tokens":120}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"Checking"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","name":"edit","id":"a","input":{}}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":r#"{"path":"#}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":247}}),
+        json!({"type":"message_stop"}),
+    ]);
+    let mut output = None;
+    let error = send(mock(200, frames).await, Duration::from_secs(2), |event| {
+        assert!(!matches!(
+            event,
+            Event::Finish { .. }
+                | Event::Block {
+                    block: Block::ToolCall { .. }
+                }
+        ));
+        if let Event::Usage { usage } = event {
+            output = usage["completion_tokens"].as_u64();
+        }
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error["code"], "invalid_tool_arguments");
+    assert_eq!(output, Some(247));
+}
+
+#[tokio::test]
 async fn new_tool_calls_require_complete_consistent_objects() {
-    for (initial, delta) in [
-        (json!({}), Some(r#"{"path":"#)),
-        (json!({}), Some("")),
-        (json!({}), Some("[]")),
-        (json!({"path":"a"}), Some(r#"{"path":"b"}"#)),
-        (json!([]), None),
+    for (initial, delta, code) in [
+        (json!({}), Some(r#"{"path":"#), "invalid_tool_arguments"),
+        (json!({}), Some("[]"), "tool_arguments_must_be_object"),
+        (
+            json!({"path":"a"}),
+            Some(r#"{"path":"b"}"#),
+            "conflicting_tool_arguments",
+        ),
+        (json!([]), None, "tool_arguments_must_be_object"),
+        (Value::Null, Some(""), "tool_arguments_must_be_object"),
     ] {
         let body = tool_stream(initial, delta, "tool_use");
         let err = send(mock(200, body).await, Duration::from_secs(2), |event| {
@@ -349,10 +384,15 @@ async fn new_tool_calls_require_complete_consistent_objects() {
         })
         .await
         .unwrap_err();
-        assert_eq!(err["code"], "invalid_messages_stream");
+        assert_eq!(err["code"], code);
     }
-    for delta in [None, Some(r#"{ "path": "a" }"#)] {
-        let body = tool_stream(json!({"path":"a"}), delta, "tool_use");
+    for (initial, delta) in [
+        (json!({}), Some("")),
+        (json!({"path":"a"}), None),
+        (json!({"path":"a"}), Some("")),
+        (json!({"path":"a"}), Some(r#"{ "path": "a" }"#)),
+    ] {
+        let body = tool_stream(initial.clone(), delta, "tool_use");
         let mut calls = Vec::new();
         send(mock(200, body).await, Duration::from_secs(2), |event| {
             if let Event::Block {
@@ -364,7 +404,8 @@ async fn new_tool_calls_require_complete_consistent_objects() {
         })
         .await
         .unwrap();
-        assert_eq!(calls, [delta.unwrap_or(r#"{"path":"a"}"#)]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(serde_json::from_str::<Value>(&calls[0]).unwrap(), initial);
     }
 }
 

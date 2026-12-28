@@ -517,6 +517,15 @@ fn plugin_error(error: &Value) -> ProviderError {
         Some("invalid_subscription_request") => {
             fail("configuration", "invalid_subscription_request")
         }
+        Some("invalid_tool_arguments") => {
+            super::chat::tool_call_protocol_error("invalid_tool_arguments")
+        }
+        Some("tool_arguments_must_be_object") => {
+            super::chat::tool_call_protocol_error("tool_arguments_must_be_object")
+        }
+        Some("conflicting_tool_arguments") => {
+            super::chat::tool_call_protocol_error("conflicting_tool_arguments")
+        }
         Some("invalid_messages_stream") => fail("protocol", "invalid_messages_stream"),
         Some("duplicate_output_item") => fail("protocol", "duplicate_output_item"),
         Some("invalid_json") => fail("protocol", "invalid_json"),
@@ -537,6 +546,24 @@ fn plugin_error(error: &Value) -> ProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_argument_errors_use_the_one_retry_tool_policy() {
+        use crate::providers::chat::RetryPolicy;
+        for code in [
+            "invalid_tool_arguments",
+            "tool_arguments_must_be_object",
+            "conflicting_tool_arguments",
+        ] {
+            let error = plugin_error(&json!({"data":{"code":code}}));
+            assert_eq!(error.code(), code);
+            assert_eq!(error.retry_policy(), RetryPolicy::Once);
+        }
+        assert_eq!(
+            plugin_error(&json!({"data":{"code":"invalid_messages_stream"}})).retry_policy(),
+            RetryPolicy::Never
+        );
+    }
 
     #[test]
     fn session_hint_requires_negotiation_and_is_not_replay_data() {

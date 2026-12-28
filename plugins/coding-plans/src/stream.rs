@@ -12,26 +12,29 @@ struct Tool {
     id: String,
     name: String,
     initial: Value,
-    arguments: Option<String>,
+    arguments: String,
 }
 
 impl Tool {
-    fn into_block(self) -> Option<Block> {
-        let arguments = match self.arguments {
-            Some(raw) => {
-                let parsed: Value = serde_json::from_str(&raw).ok()?;
-                // An empty start object is a placeholder for the deltas.
-                let placeholder = self.initial.is_null()
-                    || self.initial.as_object().is_some_and(|o| o.is_empty());
-                if !parsed.is_object() || (!placeholder && self.initial != parsed) {
-                    return None;
-                }
-                raw
+    fn into_block(self) -> Result<Block, &'static str> {
+        // Empty input_json_delta frames add no bytes to the start object.
+        let arguments = if self.arguments.is_empty() {
+            if !self.initial.is_object() {
+                return Err("tool_arguments_must_be_object");
             }
-            None if self.initial.is_object() => self.initial.to_string(),
-            None => return None,
+            self.initial.to_string()
+        } else {
+            let parsed: Value =
+                serde_json::from_str(&self.arguments).map_err(|_| "invalid_tool_arguments")?;
+            if !parsed.is_object() || !(self.initial.is_object() || self.initial.is_null()) {
+                return Err("tool_arguments_must_be_object");
+            }
+            if self.initial.as_object().is_some_and(|o| !o.is_empty()) && self.initial != parsed {
+                return Err("conflicting_tool_arguments");
+            }
+            self.arguments
         };
-        Some(Block::ToolCall {
+        Ok(Block::ToolCall {
             id: self.id,
             name: self.name,
             arguments,
@@ -52,7 +55,7 @@ enum Part {
 #[derive(Default)]
 struct Stream {
     open: Option<(u64, Part)>,
-    invalid_tool: bool,
+    tool_error: Option<&'static str>,
     usage: serde_json::Map<String, Value>,
     stop: Option<String>,
 }
@@ -193,7 +196,7 @@ impl Stream {
                         id: string(&item["id"])?,
                         name: string(&item["name"])?,
                         initial: item["input"].clone(),
-                        arguments: None,
+                        arguments: String::new(),
                     }),
                     _ => return Err(INVALID),
                 };
@@ -229,7 +232,6 @@ impl Stream {
                     }
                     (Part::Tool(t), Some("input_json_delta")) => {
                         t.arguments
-                            .get_or_insert_default()
                             .push_str(d["partial_json"].as_str().ok_or(INVALID)?);
                         emit(Event::Progress);
                     }
@@ -243,9 +245,11 @@ impl Stream {
                 }
                 match part {
                     Part::Tool(t) => match t.into_block() {
-                        Some(call) => block(call),
+                        Ok(call) => block(call),
                         // A later stop_reason can explain a truncated tool input.
-                        None => self.invalid_tool = true,
+                        Err(code) => {
+                            self.tool_error.get_or_insert(code);
+                        }
                     },
                     Part::Thinking {
                         signature,
@@ -279,7 +283,7 @@ impl Stream {
                     },
                     Some("max_tokens") => finish("length"),
                     Some("refusal") => finish("refusal"),
-                    _ if self.invalid_tool => return Err(INVALID),
+                    _ if let Some(code) = self.tool_error => return Err(code),
                     Some("end_turn" | "stop_sequence") => finish("stop"),
                     Some("tool_use") => finish("tool_calls"),
                     _ => return Err("invalid_finish_reason"),

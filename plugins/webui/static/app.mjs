@@ -100,7 +100,7 @@ function clearTransientChatError(){
     node.title='';status('chat-status','');
   }
 }
-function onError(error,target='chat-status',{login=false,observation=false}={}){
+function onError(error,target='chat-status',{login=false,observation=false,modelSwitch=false}={}){
   if(error?.code==='aborted')return;
   const node=$(target);
   if(node)node.title=errorDiagnostic(error);
@@ -124,6 +124,10 @@ function onError(error,target='chat-status',{login=false,observation=false}={}){
     return;
   }
   const detail=humanizeError(error);
+  if(modelSwitch){
+    status(target,'模型切换失败。'+detail,'is-error',{autoClearMs:8000});
+    return;
+  }
   // The RPC client already distinguishes a failed read retry from an uncertain write.
   status(target,error?.status===503?detail:detail+'；没有自动重试。','is-error');
 }
@@ -828,7 +832,6 @@ if($('composer-model-select'))$('composer-model-select').onchange=async()=>{
   const [pid,mid]=raw.split('\0');
   $('model-provider').value=pid;workspace.models();$('model-select').value=mid;state.modelDirty=true;
   await actions.model();
-  if($('model-status')?.classList?.contains('is-error'))status('chat-status',$('model-status').textContent,'is-error');
   syncComposerModelBar();
   composerPickers.sync();
 };

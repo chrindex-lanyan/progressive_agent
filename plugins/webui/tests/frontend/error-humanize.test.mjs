@@ -2,6 +2,25 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createRpc,humanizeError,errorDiagnostic,loginFailureText,isNetworkUnreachableText,isTransientError,isTransientBannerText} from '../../static/rpc.mjs';
 
+test('model switch errors explain incompatible history without exposing provider text', async () => {
+  const reject = async code => {
+    const rpc = createRpc(async () => new Response(JSON.stringify({
+      jsonrpc:'2.0', id:1, error:{code:-32020,
+        message:'existing history is unsupported by this model or thinking configuration; create a new session',
+        data:{code,detail:'PRIVATE'}}
+    })));
+    return rpc.call('session.model.select', {}).then(() => assert.fail('expected rejection'), humanizeError);
+  };
+  assert.match(await reject('image_input_not_enabled'), /图片.*视觉/);
+  assert.match(await reject('image_input_total_limit'), /图片.*上限/);
+  assert.match(await reject('duplicate_tool_call_id'), /工具调用.*重复/);
+  assert.match(await reject('continuation_output_mismatch'), /续接/);
+  const other = await reject('unknown_history_shape');
+  assert.match(other, /历史/);
+  assert.doesNotMatch(other, /PRIVATE|existing history|刷新/);
+  assert.match(humanizeError({message:'wait for the current step to finish',data:{code:'live_model_history'}}), /当前步骤/);
+});
+
 test('a rejected login token is not reported as an expired session', () => {
   assert.equal(humanizeError({status: 401}, {login: true}), '登录令牌不正确，请检查后重新输入。');
   assert.equal(humanizeError({status: 401}), '登录已失效，请重新登录。');

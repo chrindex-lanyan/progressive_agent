@@ -327,7 +327,8 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
     const method='session.model.select';
     if(sessionSettingBlock(state,method)||state.busy.has('model')||state.busy.has('thinking'))return;
     const pid=$('model-provider').value,mid=$('model-select').value,p=state.catalog?.providers?.[pid],m=p?.models?.[mid];
-    if(!p||!m||p.enabled===false||m.enabled===false)return status('model-status','请选择目录中已启用的服务商和模型','is-error');
+    if(!p||!m||p.enabled===false||m.enabled===false)
+      return onError(new Error('请选择目录中已启用的服务商和模型。'),'chat-status',{modelSwitch:true});
     const live=state.capabilities.has(LIVE_SESSION_SETTINGS);
     state.modelOptimistic={selection:{provider_id:pid,model_id:mid}};
     // Model/thinking saves stay out of the global action gate so the composer
@@ -341,7 +342,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
         settleModelOptimistic(state);
         if($('model-provider').value===pid&&$('model-select').value===mid)state.modelDirty=false;
       },
-      reject:(error,target,submittingNode)=>{state.modelOptimistic=null;onError(error,target);},
+      reject:error=>{state.modelOptimistic=null;onError(error,'chat-status',{modelSwitch:true});},
       message:live?'模型已保存（下一步生效）':'模型已保存'});
   }
   function prompt(clear){const e=eligibility(state);if(!e.manage||!e.active||state.busy.has('action'))return;const beforeValue=$('prompt-override').value,beforeMode=$('prompt-mode').value;const value=clear?null:beforeValue,mode=clear?'override':beforeMode;const params=mode==='append'?{prompt:value,mode:'append'}:{prompt:value};return action('session.prompt.set',params,{operation:true,busy:'prompt',target:'prompt-status',accept(result){if(result.metadata&&state.data)projectMetadata(state.data,result.metadata);if($('prompt-override').value===beforeValue&&$('prompt-mode').value===beforeMode)state.promptDirty=false;},message:clear?'已清除会话提示（null），恢复继承':mode==='append'?(value===''?'已保存空追加：继承提示不变，来源为 session_append':'已保存继承提示 + 空行 + 会话追加原文'):'已保存原文覆盖（空字符串也是有效覆盖）'});}

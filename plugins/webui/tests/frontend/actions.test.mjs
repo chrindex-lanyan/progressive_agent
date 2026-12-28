@@ -211,6 +211,14 @@ function modelDraft(f){
   f.state.catalog={providers:{p:{models:{new:{}}}}};
   f.node('model-provider').value='p';f.node('model-select').value='new';f.state.modelDirty=true;
 }
+test('a disabled model reports the rejection in the visible conversation', async()=>{
+  const f=fixture();modelDraft(f);
+  f.state.catalog.providers.p.enabled=false;
+  await f.actions.model();
+  assert.deepEqual(f.calls,[]);
+  assert.match(f.node('chat-status').textContent,/已启用的服务商和模型/);
+  assert.equal(f.state.modelOptimistic,null);
+});
 test('live model admission keeps legacy and stop-only gates and displays a server rejection',async()=>{
   const failure=Object.assign(Error('active native continuation protects this model'),{data:{code:'live_model_protected'}});
   const f=fixture(async()=>{throw failure;});modelDraft(f);
@@ -230,8 +238,8 @@ test('live model admission keeps legacy and stop-only gates and displays a serve
   assert.deepEqual(f.errors,[failure]);assert.deepEqual(f.refreshes,[]);
   assert.equal(f.state.modelDirty,true);
   assert.equal(f.state.modelOptimistic,null,'a rejected model save rolls back the optimistic binding');
-  assert.equal(f.node('model-status').textContent,failure.message);
-  assert.match(f.node('model-status').className,/is-error/);
+  assert.equal(f.node('chat-status').textContent,failure.message);
+  assert.match(f.node('chat-status').className,/is-error/);
 });
 test('model saves use a non-blocking busy key and suppress duplicate clicks',async()=>{
   let finish;

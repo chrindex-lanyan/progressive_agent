@@ -208,8 +208,8 @@ pub(super) async fn call(
     let admitted = Instant::now();
     let deadline = admitted + READ_TIMEOUT;
     let cancel = runtime.token(session, run)?.child_token();
-    let proxy = runtime.web_read_proxy();
-    let read = web_read::fetch(&request, proxy.as_deref(), &cancel, deadline);
+    let routes = runtime.proxy_routes();
+    let read = web_read::fetch(&request, &routes, &cancel, deadline);
     tokio::pin!(read);
     let result = tokio::select! {
         biased;

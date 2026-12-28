@@ -404,7 +404,7 @@ impl Host {
         let mut g_seen = self.global_gen.load(Ordering::SeqCst);
         // Send an explicit initial value, including direct, before the worker
         // starts outbound MCP connections or serves its first request.
-        let mut synced_proxy: Option<Option<String>> = None;
+        let mut synced_proxy = None;
         let worker = Worker::start(self, record).await?;
         loop {
             if self.stop.is_cancelled() {
@@ -418,7 +418,7 @@ impl Host {
                 let h_now = self.harness_gen.load(Ordering::SeqCst);
                 let m_now = self.mcp_gen.load(Ordering::SeqCst);
                 let g_now = self.global_gen.load(Ordering::SeqCst);
-                let desired_proxy = self.settings.web_read_proxy();
+                let desired_proxy = self.settings.network.snapshot();
                 if p_now == p_seen
                     && h_now == h_seen
                     && m_now == m_seen
@@ -433,7 +433,7 @@ impl Host {
             };
             // A provider, harness, MCP, or global write committed before/during worker startup
             // (or reloading). Sync BEFORE publishing into `slot.live` so inline reload_settings
-            // is the single writer for `web_read_proxy`.
+            // is the single writer for worker routes.
             let proxy_changed = g_now != g_seen || synced_proxy.as_ref() != Some(&desired_proxy);
             let proxy_update = proxy_changed.then(|| desired_proxy.clone());
             if let Err(error) = worker
@@ -563,7 +563,7 @@ impl Host {
         harness: bool,
         mcp: bool,
         mcp_refresh_server: Option<&str>,
-        web_read_proxy: Option<Option<String>>,
+        web_read_proxy: Option<crate::network::ProxyRoutes>,
     ) -> bool {
         if !provider && !harness && !mcp && web_read_proxy.is_none() {
             return true;
@@ -1082,7 +1082,7 @@ impl Host {
                 crate::providers::plugin::provider_auth(
                     self.plugin_supervisor.registry(),
                     params,
-                    self.settings.network.get(),
+                    self.settings.network.snapshot(),
                     client.closed.clone(),
                 )
                 .await
@@ -1211,36 +1211,32 @@ impl Host {
                 parse::<Empty>(params)?;
                 Ok(self.workbench_info())
             }
-            "workbench.settings.get" => {
-                parse::<Empty>(params)?;
-                let settings = self.settings.clone();
-                tokio::task::spawn_blocking(move || {
-                    settings.get().map(|snapshot| settings.view(snapshot))
-                })
-                .await
-                .map_err(|_| storage_unavailable())?
-            }
-            "workbench.settings.save" => {
-                let args: settings::Save = parse(params)?;
-                let proxy_touched = args.touches_web_read_proxy();
-                // Commit and deliver proxy edits in the same order to live workers.
+            "workbench.settings.get" | "workbench.settings.save" => {
+                let patch = if name == "workbench.settings.save" {
+                    Some(parse::<settings::Save>(params)?)
+                } else {
+                    parse::<Empty>(params)?;
+                    None
+                };
+                // Reads refresh desktop routes too. Publish any change in
+                // the same order to live workers, without touching sessions.
                 let _guard = self.proxy_write_lock.lock().await;
                 let settings = self.settings.clone();
+                let before = settings.network.snapshot();
                 let view = tokio::task::spawn_blocking(move || {
-                    settings.save(args).map(|snapshot| settings.view(snapshot))
+                    let snapshot = match patch {
+                        Some(args) => settings.save(args),
+                        None => settings.get(),
+                    }?;
+                    Ok::<_, RpcError>(settings.view(snapshot))
                 })
                 .await
                 .map_err(|_| storage_unavailable())??;
-                if proxy_touched {
+                let routes = self.settings.network.snapshot();
+                if before != routes {
                     self.global_gen.fetch_add(1, Ordering::SeqCst);
                     let _ = self
-                        .broadcast_settings_reload(
-                            false,
-                            false,
-                            false,
-                            None,
-                            Some(self.settings.web_read_proxy()),
-                        )
+                        .broadcast_settings_reload(false, false, false, None, Some(routes))
                         .await;
                 }
                 Ok(view)

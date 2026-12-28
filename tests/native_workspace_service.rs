@@ -2912,7 +2912,7 @@ async fn host_and_scoped_settings_saves_hot_reload_into_already_running_sibling_
         )
         .await;
     assert_eq!(
-        config_b_reset["settings"]["empty_reply_limit"], 3,
+        config_b_reset["settings"]["empty_reply_limit"], 5,
         "{config_b_reset}"
     );
 

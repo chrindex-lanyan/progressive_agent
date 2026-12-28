@@ -29,17 +29,64 @@ test('graphics diagnostics separate WebKit policy from WebGL without retaining a
   win.__PA_WEBKIT_GRAPHICS__.policy='never';
   renderGraphicsDiagnostics(doc,win);
   assert.match(grid.textContent,/硬件加速策略已禁用.*无法确认/);
-  assert.doesNotMatch(grid.textContent,/Apple GPU|检测到 GPU 渲染/);
+  assert.doesNotMatch(grid.textContent,/Apple GPU|检测到 GPU 渲染|图形模式/);
   assert.deepEqual(actions,[]);
   descendants(grid).find(node=>node.tagName==='BUTTON').dispatch('click');
   assert.deepEqual(actions,['graphics-info']);
   renderer='';
   renderGraphicsDiagnostics(doc,{});
   assert.match(grid.textContent,/无法确认/);
-  assert.doesNotMatch(grid.textContent,/WebKitGTK/);
+  assert.doesNotMatch(grid.textContent,/WebKitGTK|图形模式/);
   assert.equal(released,4);
   renderGraphicsDiagnostics({...doc,createElement:tag=>new Node(tag)},{});
   assert.match(grid.textContent,/WebGL 不可用/);
+});
+
+test('Linux graphics settings follow saved window and tray changes independently of startup and WebGL',()=>{
+  const grid=new Node('dl'),win=new Node('window'),actions=[];
+  let probes=0;
+  const doc={getElementById:()=>grid,createElement:tag=>{
+    if (tag==='canvas') probes++;
+    return new Node(tag);
+  }};
+  win.webkit={messageHandlers:{paDesktopWindow:{postMessage:action=>actions.push(action)}}};
+  const initial={mode:'auto',startupMode:'auto',profile:'shm',forceShm:true,webkitVersion:'2.50.6',
+    backend:'GdkX11Display',policy:'always',nvidia:true};
+  win.__PA_WEBKIT_GRAPHICS__=initial;
+  const detach=renderGraphicsDiagnostics(doc,win);
+  assert.match(grid.textContent,/WebKitGTK 2.50.6 · X11 · 检测到 NVIDIA.*本次启动自动 · 兼容加速（SHM）.*指定共享内存.*WebGL 不可用/);
+  const buttons=descendants(grid).filter(node=>node.getAttribute('aria-pressed')!==null);
+  const selected=()=>buttons.filter(button=>button.getAttribute('aria-pressed')==='true').map(button=>button.textContent);
+  const publish=change=>{
+    Object.assign(win.__PA_WEBKIT_GRAPHICS__,{error:null},change);
+    win.dispatch('pa-graphics-changed');
+  };
+  assert.deepEqual(selected(),['自动']);
+  buttons[2].dispatch('click');
+  assert.deepEqual(actions,['graphics-mode-software']);
+  assert.deepEqual(selected(),['自动']);
+  publish({error:'无法写入 PA 配置。'});
+  assert.match(grid.textContent,/无法写入 PA 配置/);
+  assert.deepEqual(selected(),['自动']);
+  publish({mode:'software'});
+  assert.deepEqual(selected(),['软件渲染']);
+  assert.doesNotMatch(grid.textContent,/无法写入 PA 配置/);
+  assert.match(grid.textContent,/已保存，完全退出 PA.*本次启动自动 · 兼容加速（SHM）/);
+  buttons[1].dispatch('click');
+  publish({mode:'shm'});
+  buttons[0].dispatch('click');
+  publish({mode:'auto'});
+  assert.deepEqual(actions,['graphics-mode-software','graphics-mode-shm','graphics-mode-auto']);
+  assert.doesNotMatch(grid.textContent,/已保存/);
+  assert.equal(probes,1);
+  detach();
+  publish({mode:'software',startupMode:'software',profile:'external',forceShm:false});
+  assert.deepEqual(selected(),['自动']);
+  const detachExternal=renderGraphicsDiagnostics(doc,win);
+  assert.match(grid.textContent,/本次启动环境变量优先/);
+  publish({mode:'shm'});
+  assert.match(grid.textContent,/移除 WebKit 图形环境变量并重启 PA/);
+  detachExternal();
 });
 
 const providerCatalog = {default: null, providers: {legacy: {name: 'Legacy', enabled: true,
@@ -565,36 +612,31 @@ test('dirty line tracks the active tab and clear resets both drafts', async t =>
   assert.equal(f.view.draft(), null);
 });
 
-test('closing preserves Provider drafts; explicit discard can be cancelled', async t => {
-  const original = Object.getOwnPropertyDescriptor(globalThis, 'confirm');
-  let answer = false, asks = 0;
-  Object.defineProperty(globalThis, 'confirm', {configurable: true, value: () => { asks++; return answer; }});
-  t.after(() => {
-    if (original) Object.defineProperty(globalThis, 'confirm', original);
-    else delete globalThis.confirm;
-  });
+test('clean settings close silently and dirty Provider settings stay visible until discarded', async t => {
   const f = fixture(t, [...SETTINGS_CAPABILITIES]);
-  f.view.open();
-  await settle();
+  let answer = false;
+  const previous = globalThis.confirm;
+  const ask = globalThis.confirm = t.mock.fn(() => answer);
+  t.after(() => { if (previous) globalThis.confirm=previous; else delete globalThis.confirm; });
+  f.view.open(); await settle();
+  assert.equal(f.view.close(), true);
+  assert.equal(f.view.hasDirty(), false);
+  assert.equal(ask.mock.callCount(), 0);
+  f.view.open(); await settle();
   const key = f.view.draft().providers[0].key;
   f.view.updateProviderField(key, 'name', 'Changed provider');
-  assert.equal(f.view.hasDirty(), true);
-  assert.equal(f.view.close(), true);
-  assert.equal(f.node('settings-dialog').open, false);
-  assert.equal(asks, 0);
-  assert.equal(f.view.draft().providers[0].name, 'Changed provider');
-  f.view.open(); await settle();
-  assert.equal(f.view.discardChanges(), false);
+  assert.equal(f.view.close(), false);
   assert.equal(f.node('settings-dialog').open, true);
   assert.equal(f.view.draft().providers[0].name, 'Changed provider');
   answer = true;
-  assert.equal(f.view.discardChanges(), true);
+  assert.equal(f.view.close(), true);
+  assert.equal(ask.mock.callCount(), 2);
   assert.equal(f.view.hasDirty(), false);
   assert.equal(f.view.draft(), null);
   assert.equal(f.node('settings-dialog').open, false);
   assert.equal(f.calls.filter(call => /\.(save|reset)$/.test(call.method)).length, 0);
 });
-test('closing preserves Harness drafts and explicit discard removes them', async t => {
+test('Escape asks before dropping runtime settings and cancellation keeps editing unlocked', async t => {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'confirm');
   let answer = false, asks = 0;
   Object.defineProperty(globalThis, 'confirm', {configurable: true, value: () => { asks++; return answer; }});
@@ -608,19 +650,15 @@ test('closing preserves Harness drafts and explicit discard removes them', async
   f.node('settings-runtime-empty-reply-limit').value = '4';
   f.node('settings-runtime-empty-reply-limit').oninput();
   assert.equal(f.view.hasDirty(), true);
-  assert.equal(f.view.close(), true);
-  assert.equal(f.node('settings-dialog').open, false);
-  assert.equal(asks, 0);
+  const dialog=f.node('settings-dialog');
+  dialog.dispatch('cancel',{preventDefault(){}});
+  assert.equal(dialog.open,true);
+  assert.equal(asks,1);
   assert.equal(f.view.harnessDraft().runtime.empty_reply_limit, '4');
-  f.view.open(); await settle();
-  assert.equal(f.node('settings-runtime-empty-reply-limit').readOnly, true);
-  assert.equal(f.node('settings-runtime-edit-toggle').textContent, '解锁编辑');
-  await f.view.save(); await f.view.reset();
-  assert.equal(asks, 0);
-  assert.equal(f.view.discardChanges(), false);
-  assert.equal(f.view.harnessDraft().runtime.empty_reply_limit, '4');
+  assert.equal(f.node('settings-runtime-empty-reply-limit').readOnly,false);
   answer = true;
-  assert.equal(f.view.discardChanges(), true);
+  dialog.dispatch('cancel',{preventDefault(){}});
+  assert.equal(asks,2);
   assert.equal(f.view.hasDirty(), false);
   assert.equal(f.node('settings-dialog').open, false);
   assert.equal(f.calls.filter(call => /\.(save|reset)$/.test(call.method)).length, 0);

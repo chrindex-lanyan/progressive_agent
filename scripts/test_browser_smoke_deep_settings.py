@@ -93,18 +93,18 @@ class DirtyGuardsTests(unittest.TestCase):
 
         def tab(name: str) -> None:
             self.assertEqual(name, 'runtime')
-            if ui.open_workspace_settings.call_count == 4:
+            if ui.open_workspace_settings.call_count == 1:
                 self.assertEqual(len(marks), 2)
                 rpc.extend(reads)
 
         def reopen(*, js: bool) -> None:
             self.assertTrue(js)
-            if ui.open_workspace_settings.call_count == 4:
+            if ui.open_workspace_settings.call_count == 1:
                 # Reopening can load Provider before activation of Runtime starts its own read.
                 self.assertEqual(len(marks), 2)
-                self.assertEqual(ui.take_alert.call_args_list, [call(accept=False), call(accept=False), call(accept=True)])
+                self.assertEqual(ui.take_alert.call_args_list, [call(accept=False)] * 4 + [call(accept=True)])
                 rpc.append({'method': 'provider.settings.get'})
-            elif ui.open_workspace_settings.call_count == 1 and write is not None and not write_on_final_close:
+            if write is not None and not write_on_final_close:
                 rpc.append(write)
 
         ui.check.side_effect = check
@@ -122,14 +122,14 @@ class DirtyGuardsTests(unittest.TestCase):
               patch.object(deep.base, 'wait_for', side_effect=wait_once)):
             return deep.exercise_deep_dirty_guards(ui, tab)
 
-    def test_escape_uses_browser_keys_then_reopens_and_checks_the_draft(self) -> None:
+    def test_escape_uses_browser_keys_and_cancelling_keeps_the_draft(self) -> None:
         ui, tab = self.browser([harness_receipt()])
-        self.exercise(ui, tab)
+        report = self.exercise(ui, tab)
+        self.assertTrue(report['escape_cancel'] and report['close_cancel'])
         ui.assert_has_calls([
             call.type('#settings-close', ESCAPE),
-            call.check('native Escape closes settings', ANY),
-            call.open_workspace_settings(js=True),
-            call.check('reopening after Escape keeps the unsaved runtime draft', ANY),
+            call.take_alert(accept=False),
+            call.check('cancel Escape keeps settings and runtime draft', ANY),
         ])
 
     def test_fresh_runtime_read_matches_saved_harness_and_rendered_fields(self) -> None:
@@ -137,8 +137,8 @@ class DirtyGuardsTests(unittest.TestCase):
         report = self.exercise(ui, tab)
         self.assertTrue(report['discard_cancel'] and report['discard_accept'])
         self.assertEqual(ui.schedule_click.call_args_list,
-                         [call('#logout-btn'), call('#settings-discard'), call('#settings-discard')])
-        self.assertEqual(ui.open_workspace_settings.call_count, 4)
+                         [call('#settings-close'), call('#logout-btn'), call('#settings-discard'), call('#settings-discard')])
+        self.assertEqual(ui.open_workspace_settings.call_count, 1)
         self.assertEqual(ui.report['checks'][-1], RESTORED)
 
     def test_native_unload_preflight_surrounds_discard_and_saved_readback(self) -> None:

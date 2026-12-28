@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {createState,selectSession,TRANSCRIPT_WINDOW} from '../../static/state.mjs';
+import {acceptPreview,createState,selectSession,TRANSCRIPT_WINDOW} from '../../static/state.mjs';
 import {createWorkspaceView,selectLiveTailRange,TURN_FOLD_BATCH,TURN_FOLD_WINDOW,TURN_LIVE_TAIL,TURN_RULER_LIMIT} from '../../static/views/workspace.mjs';
 import {Node,doc,descendants} from './fake-dom.mjs';
 
@@ -63,6 +63,45 @@ test('one visible retry row follows a frozen request without changing transcript
   assert.equal(f.node('run-activity-label').textContent,'正在处理请求…');
   assert.ok(f.render().textContent.indexOf('重试成功')<f.render().textContent.indexOf('检查完成'));
   assert.equal(f.state.messages.size,2);
+});
+
+test('live retry resumes on the first new thought or answer, but success waits for commit',t=>{
+  const f=noticeFixture(t);
+  const failed={purpose:'main',snapshot_event_id:'s',step_id:'step',retryable:true,max_attempts:4};
+  const preview=(attempt_id,message)=>{
+    assert.equal(acceptPreview(f.state,{session_id:f.state.session.id,run_id:'r',step_id:'step',attempt_id,preview:{message}}),true);
+    f.view.renderPreviewFrame();
+  };
+  const label=()=>f.node('run-activity-label').textContent;
+  preview('a',{reasoning_content:'先前的思考'});
+  f.emit(2,'model.failed',{...failed,attempt:0,attempt_id:'a'});
+  f.render();
+  assert.match(label(),/正在重试（1\/3）/);
+  preview('b',{reasoning_content:' '});
+  assert.match(label(),/正在重试（1\/3）/);
+  preview('b',{reasoning_content:'新的思考'});
+  assert.equal(label(),'正在处理请求…');
+  assert.deepEqual(f.notices(),[]);
+  assert.equal(label(),'正在处理请求…');
+  f.emit(3,'model.failed',{...failed,attempt:1,attempt_id:'b'});
+  f.render();
+  assert.match(label(),/正在重试（2\/3）/);
+  preview('c',{content:'开始回答'});
+  assert.equal(label(),'正在处理请求…');
+  f.emit(4,'model.response',{purpose:'main',snapshot_event_id:'s',step_id:'step'});
+  assert.deepEqual(f.notices(),['重试成功（第 2 次）']);
+});
+
+test('a preview from the first failure cannot hide a second retry without output',t=>{
+  const f=noticeFixture(t);
+  const failed={purpose:'main',snapshot_event_id:'s',step_id:'step',retryable:true,max_attempts:4};
+  assert.ok(acceptPreview(f.state,{session_id:f.state.session.id,run_id:'r',step_id:'step',
+    attempt_id:'a',preview:{message:{reasoning_content:'旧预览'}}}));
+  // One event page may contain both failures before transcript handoff.
+  f.emit(2,'model.failed',{...failed,attempt:0,attempt_id:'a'});
+  f.emit(3,'model.failed',{...failed,attempt:1,attempt_id:'b'});
+  f.render();
+  assert.match(f.node('run-activity-label').textContent,/正在重试（2\/3）/);
 });
 
 test('empty retries show the tighter remaining budget, including mixed errors',t=>{
@@ -447,7 +486,7 @@ test('a long expanded turn materializes process in sliding batches and releases 
   Object.assign(scroller,{scrollHeight:2000,clientHeight:400});
   f.state.messages.clear();
   f.set('u1','user.message',1,{turn_index:1,message:{role:'user',content:'批量检查'}});
-  const pairs=120,total=pairs*2,last=pairs-1;
+  const pairs=(TURN_FOLD_WINDOW+TURN_FOLD_BATCH)/2,total=pairs*2,last=pairs-1;
   let seq=2;
   for(let i=0;i<pairs;i++){
     f.set('m'+i,'model.response',seq++,{run_id:'run-1',request_duration_ms:100,message:{role:'assistant',reasoning_content:'思考 '+i,content:'',

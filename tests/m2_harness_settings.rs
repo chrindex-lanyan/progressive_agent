@@ -550,7 +550,7 @@ async fn m2_harness_settings_roundtrip_hot_restart_and_reset() {
         assert_eq!(initial["effective"]["tools"]["timeout_ms"], 30_000);
         assert!(initial["effective"]["prompts"]["global"].is_null());
         assert_eq!(initial["baseline"], initial["effective"]);
-        assert_eq!(initial["defaults"]["runtime"]["empty_reply_limit"], 3);
+        assert_eq!(initial["defaults"]["runtime"]["empty_reply_limit"], 5);
         assert_eq!(
             initial["defaults"]["runtime"]["compaction"]["enabled"],
             true

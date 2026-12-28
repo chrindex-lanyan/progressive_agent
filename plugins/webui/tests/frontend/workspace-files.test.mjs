@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {Node} from './fake-dom.mjs';
+import {Node, descendants} from './fake-dom.mjs';
 
 class TestEl extends Node {
   constructor(tag) {
@@ -124,6 +124,81 @@ function findButtons(root, predicate) {
   walk(root);
   return out;
 }
+
+test('Markdown preview resolves local files relative to the document, deduplicates reads and releases images', async () => {
+  const {doc, state} = buildFixture();
+  const content = [
+    '![架构](../图表/流程%20(1).svg "说明")',
+    '**![](<../图表/流程 (1).svg>)**',
+    '|图片|文件|', '|---|---|', '|![图](.\\img\\pic.JPG?v=2)|[笔记](notes.md)|',
+    '![外部](https://example.org/external.png)',
+    '![越界](../../%2e%2e/secret.png) ![绝对](C:\\images\\secret.png) ![共享](//server/icon.png)',
+    '![无效](file:///private.png) ![脚本](javascript:evil.png) ![无效](%xx.png)',
+    '`![示例](no.png)`', '~~~', '![示例](no.png)', '~~~',
+  ].join('\n');
+  const reads = [], blobs = [], revoked = [];
+  const rpc = {async call(method, {path, encoding, offset}) {
+    if (method !== 'workspace.files.read') return {entries: []};
+    reads.push(path);
+    if (encoding !== 'base64') return {path, content, encoding:'utf8'};
+    return {bytes:4, content:offset ? 'Y2Q=' : 'YWI=', next_offset:offset+2, has_more:offset===0};
+  }};
+  const urlApi = {createObjectURL(blob) {return 'blob:test/'+blobs.push(blob);}, revokeObjectURL(url) {revoked.push(url);}};
+  const view = createWorkspaceFilesView(state, {document:doc, rpc, urlApi});
+  await view.openEntry('docs/guide/README.md');
+  await new Promise(resolve => setImmediate(resolve));
+  const body = doc.getElementById('wf-viewer-body');
+  const images = descendants(body).filter(n => n.tagName==='IMG');
+  assert.deepEqual(images.map(img=>img.alt), ['架构','docs/图表/流程 (1).svg','图']);
+  assert.equal(images[0].src, images[1].src);
+  assert.equal(descendants(body).find(n=>n.tagName==='A').getAttribute('href'), 'https://example.org/external.png');
+  assert.deepEqual(reads.slice(1).sort(), ['docs/图表/流程 (1).svg','docs/guide/img/pic.JPG'].flatMap(p=>[p,p]).sort());
+  assert.deepEqual(blobs.map(b=>b.type).sort(), ['image/jpeg','image/svg+xml;charset=utf-8']);
+  assert.ok(blobs.every(blob=>blob.size===4));
+  findButtons(body,b=>b.textContent==='笔记')[0].click();
+  assert.equal(reads.at(-1),'docs/guide/notes.md');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(revoked.sort(), ['blob:test/1','blob:test/2']);
+  view.reset();
+});
+
+test('Markdown image reads report session expiry through the file pane', async () => {
+  const {doc,state}=buildFixture();
+  let expired=0;
+  const rpc={async call(method,{path,encoding}){
+    if(method!=='workspace.files.read')return {entries:[]};
+    if(encoding)throw Object.assign(new Error('expired'),{status:401});
+    return {path,encoding:'utf8',content:'![图](image.png)'};
+  }};
+  const view=createWorkspaceFilesView(state,{document:doc,rpc,onUnauthorized:()=>expired++});
+  await view.openEntry('README.md');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(expired,1);
+});
+
+test('Markdown unavailable images stay local and switching to source cancels remaining chunks', async () => {
+  const {doc, state} = buildFixture();
+  let finish, calls = 0;
+  const rpc = {async call(method, {path, encoding}) {
+    if (method !== 'workspace.files.read') return {entries:[]};
+    if (!encoding) return {path, encoding:'utf8', content:'![缺失](gone.png) ![超大](large.jpg) ![延迟](late.png)'};
+    calls++;
+    if (path==='gone.png') throw new Error('failed');
+    if (path==='large.jpg') return {bytes:9*1024*1024, next_offset:12, has_more:true};
+    return new Promise(resolve=>{finish=resolve;});
+  }};
+  const view = createWorkspaceFilesView(state, {document:doc, rpc});
+  await view.openEntry('README.md');
+  await new Promise(resolve=>setImmediate(resolve));
+  const body = doc.getElementById('wf-viewer-body');
+  assert.match(body.textContent,/图片无法预览 · 缺失/);
+  assert.match(body.textContent,/图片无法预览 · 超大/);
+  findButtons(doc.getElementById('wf-viewer-actions'),b=>b.textContent==='源码')[0].click();
+  finish({bytes:4, next_offset:2, content:'YWI=', has_more:true});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,3);
+  assert.match(body.textContent,/!\[延迟\]/);
+});
 
 test('inspector space controller switches in memory without touching detached controls', () => {
   const {doc} = buildFixture();

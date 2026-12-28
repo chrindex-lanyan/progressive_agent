@@ -37,29 +37,56 @@ pub(crate) fn validate_proxy_url(raw: &str) -> Result<String, &'static str> {
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
+mod proxy;
+pub(crate) use proxy::{ProxyMode, ProxyRoutes};
+
 #[derive(Clone, Default)]
-pub(crate) struct NetworkProxy(Arc<RwLock<Option<String>>>);
+pub(crate) struct NetworkProxy {
+    routes: Arc<RwLock<ProxyRoutes>>,
+    endpoint: Option<Url>,
+}
 
 impl NetworkProxy {
-    pub(crate) fn new(url: Option<String>) -> Self {
-        Self(Arc::new(RwLock::new(url)))
+    pub(crate) fn new(routes: ProxyRoutes) -> Self {
+        Self {
+            routes: Arc::new(RwLock::new(routes)),
+            endpoint: None,
+        }
     }
 
-    pub(crate) fn get(&self) -> Option<String> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    pub(crate) fn snapshot(&self) -> ProxyRoutes {
+        self.routes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn resolve(&self) -> Result<Option<String>, &'static str> {
+        let routes = self.routes.read().unwrap_or_else(|e| e.into_inner());
+        match &self.endpoint {
+            Some(url) => Ok(routes.for_url(url)?.map(str::to_owned)),
+            None => Ok(routes.https()),
+        }
+    }
+
+    pub(crate) fn publish(&self, routes: ProxyRoutes) {
+        *self.routes.write().unwrap_or_else(|e| e.into_inner()) = routes;
     }
 
     pub(crate) fn set(&self, url: Option<String>) {
-        *self.0.write().unwrap_or_else(|e| e.into_inner()) = url;
+        self.publish(ProxyRoutes::fixed(url));
     }
 
     /// Explicit provider routes win. Do not resolve external names locally
     /// just to choose a proxy, including for hosts only the proxy can resolve.
     pub(crate) fn route(&self, endpoint: &Url, explicit: Option<String>) -> Self {
         if explicit.is_some() || local_target(endpoint) {
-            Self::new(explicit)
+            Self::new(ProxyRoutes::fixed(explicit))
         } else {
-            self.clone()
+            Self {
+                routes: self.routes.clone(),
+                endpoint: Some(endpoint.clone()),
+            }
         }
     }
 }
@@ -111,9 +138,10 @@ impl RoutedHttp {
     pub(crate) fn new(
         proxy: NetworkProxy,
         builder: impl Fn() -> ClientBuilder + Send + Sync + 'static,
-    ) -> reqwest::Result<Arc<Self>> {
-        let url = proxy.get();
-        let client = build_http(builder(), url.as_deref())?;
+    ) -> Result<Arc<Self>, &'static str> {
+        let url = proxy.resolve()?;
+        let client =
+            build_http(builder(), url.as_deref()).map_err(|_| "http_client_initialization")?;
         Ok(Arc::new(Self {
             proxy,
             builder: Box::new(builder),
@@ -121,11 +149,12 @@ impl RoutedHttp {
         }))
     }
 
-    pub(crate) fn client(&self) -> reqwest::Result<Client> {
+    pub(crate) fn client(&self) -> Result<Client, &'static str> {
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        let url = self.proxy.get();
+        let url = self.proxy.resolve()?;
         if url != pool.0 {
-            let client = build_http((self.builder)(), url.as_deref())?;
+            let client = build_http((self.builder)(), url.as_deref())
+                .map_err(|_| "http_client_initialization")?;
             *pool = (url, client);
         }
         Ok(pool.1.clone())
@@ -135,6 +164,49 @@ impl RoutedHttp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn proxy_bypass_replaces_an_open_connection_pool_for_the_internal_domain_only() {
+        async fn serve(body: &'static str) -> std::net::SocketAddr {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let app = axum::Router::new().fallback(move || async move { body });
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            address
+        }
+        let origin = serve("origin").await;
+        let proxy = serve("proxy").await;
+        let mut routes = ProxyRoutes::fixed(Some(format!("http://{proxy}")));
+        let network = NetworkProxy::new(routes.clone());
+        let internal = Url::parse("http://model.corp.example/v1/models").unwrap();
+        let external = Url::parse("http://api.example/v1/models").unwrap();
+        let pool = |url| {
+            RoutedHttp::new(network.route(url, None), move || {
+                Client::builder()
+                    .resolve("model.corp.example", origin)
+                    .resolve("api.example", origin)
+            })
+            .unwrap()
+        };
+        let local = pool(&internal);
+        let public = pool(&external);
+        async fn get(pool: &RoutedHttp, url: &Url) -> String {
+            pool.client()
+                .unwrap()
+                .get(url.clone())
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        }
+        assert_eq!(get(&local, &internal).await, "proxy");
+        routes.exceptions("corp.example");
+        network.publish(routes);
+        assert_eq!(get(&local, &internal).await, "origin");
+        assert_eq!(get(&public, &external).await, "proxy");
+    }
 
     #[test]
     fn local_routes_and_explicit_provider_proxies_ignore_global_edits() {
@@ -158,12 +230,18 @@ mod tests {
             "[fd00::1]",
         ] {
             let local = Url::parse(&format!("http://{host}:11434")).unwrap();
-            assert!(network.route(&local, None).get().is_none(), "{host}");
+            assert!(
+                network.route(&local, None).resolve().unwrap().is_none(),
+                "{host}"
+            );
         }
-        assert_eq!(external.get().as_deref(), Some("https://global.example"));
-        assert_eq!(fixed.get(), override_url);
+        assert_eq!(
+            external.resolve().unwrap().as_deref(),
+            Some("https://global.example")
+        );
+        assert_eq!(fixed.resolve().unwrap(), override_url);
         network.set(None);
-        assert_eq!(external.get(), None);
-        assert_eq!(fixed.get(), override_url);
+        assert_eq!(external.resolve().unwrap(), None);
+        assert_eq!(fixed.resolve().unwrap(), override_url);
     }
 }

@@ -1304,7 +1304,7 @@ impl ChatClient {
                 .pool_idle_timeout(Duration::from_secs(30))
                 .connect_timeout(timeout)
         })
-        .map_err(|_| fail("configuration", "http_client_initialization"))?;
+        .map_err(|code| fail("configuration", code))?;
         Ok(Self {
             transport_instance_id: uuid::Uuid::new_v4(),
             plugin: None,
@@ -1320,13 +1320,27 @@ impl ChatClient {
     pub(super) fn http(&self) -> Result<reqwest::Client, ProviderError> {
         self.http
             .client()
-            .map_err(|_| fail("configuration", "http_client_initialization"))
+            .map_err(|code| fail("configuration", code))
     }
 
-    pub(super) fn plugin_params(&self) -> Value {
+    pub(super) fn plugin_params(&self) -> Result<Value, ProviderError> {
         let mut params = self.plugin_transport.clone();
-        params["proxy"] = json!(self.http.proxy.get());
-        params
+        if self
+            .plugin
+            .as_ref()
+            .is_some_and(|route| route.id() == crate::plugin_registry::PRESET_OPENAI_OAUTH_ID)
+        {
+            super::plugin::oauth_routes(&mut params, &self.http.proxy.snapshot(), true)
+                .map_err(|code| fail("configuration", code))?;
+            return Ok(params);
+        }
+        params["proxy"] = json!(
+            self.http
+                .proxy
+                .resolve()
+                .map_err(|code| fail("configuration", code))?
+        );
+        Ok(params)
     }
 
     /// The Messages adapter credential header. Only the anthropic_messages
@@ -1403,7 +1417,11 @@ impl ChatClient {
     pub(super) fn validate_plugin_transport(&self) -> Result<(), ProviderError> {
         // A global route never carries credentials. Keep credential-bearing
         // HTTPS proxies unsupported for the preset plugin.
-        if let Some(proxy) = self.http.proxy.get()
+        if let Some(proxy) = self
+            .http
+            .proxy
+            .resolve()
+            .map_err(|code| fail("configuration", code))?
             && proxy.starts_with("https://")
             && proxy.contains('@')
         {
@@ -1723,7 +1741,7 @@ impl ChatClient {
         deadline: Instant,
         admission: Admission<'_>,
     ) -> Result<Completion, ProviderError> {
-        let mut params = self.plugin_params();
+        let mut params = self.plugin_params()?;
         let mut ordered = if self.config.provider_v2.is_some() {
             params["base_url"] = self.config.base_url.clone().into();
             Some(semantic_v2::Output::new(&body)?)

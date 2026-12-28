@@ -213,24 +213,16 @@ def exercise_deep_dirty_guards(ui: 'Browser', ensure_tab: Callable[[str], None])
     ui.check('tab navigation keeps runtime draft without confirmation',
              "document.querySelector('#settings-tab-prompts').getAttribute('aria-selected')==='true'&&" + draft_value)
     ensure_tab('runtime')
-    ui.click('#settings-close')
-    ui.check('close retains draft and closes the settings dialog', '!' + opened)
-    ui.open_workspace_settings(js=True)
-    ensure_tab('runtime')
-    ui.check('reopening restores runtime draft', open_draft)
+    ui.schedule_click('#settings-close')
+    close_cancel = ui.take_alert(accept=False)
+    ui.check('cancel close keeps settings and runtime draft', open_draft)
     ui.type('#settings-close', Keys.ESCAPE)
-    ui.check('native Escape closes settings', '!' + opened)
-    ui.open_workspace_settings(js=True)
-    ensure_tab('runtime')
-    ui.check('reopening after Escape keeps the unsaved runtime draft', open_draft)
+    escape_cancel = ui.take_alert(accept=False)
+    ui.check('cancel Escape keeps settings and runtime draft', open_draft)
     click_settings_backdrop(ui)
     ui.check('native backdrop click keeps settings open and the runtime draft unsaved', open_draft)
     check_firefox_unload_permission(ui, permitted=False)
     ui.check('Firefox unload preflight leaves the unsaved draft intact', open_draft)
-    ui.click('#settings-close')
-    ui.check('explicit close still closes while retaining configuration draft', '!' + opened)
-    ui.open_workspace_settings(js=True)
-    ensure_tab('runtime')
     ui.open_menu()
     ui.schedule_click('#logout-btn')
     logout_alert = ui.take_alert(accept=False)
@@ -271,7 +263,8 @@ def exercise_deep_dirty_guards(ui: 'Browser', ensure_tab: Callable[[str], None])
                  'dirty guards sent a configuration write')
     ui.report['checks'].append(label)
     return {'logout_cancel': bool(logout_alert), 'backdrop_kept_draft': True, 'discard_cancel': bool(discard_cancel),
-            'discard_accept': bool(discard_accept), 'draft_kept_after_close': True,
+            'discard_accept': bool(discard_accept), 'close_cancel': bool(close_cancel),
+            'escape_cancel': bool(escape_cancel),
             'beforeunload_dirty_requires_prompt': True, 'beforeunload_clean_permits_unload': True,
             'beforeunload_native_prompt': 'not exercised: Marionette implicitly accepts it'}
 

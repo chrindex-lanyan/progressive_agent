@@ -28,6 +28,9 @@ export function createUploadDrafts(state,{rpc,onChange=()=>{},onError=()=>{},mak
     recoveredName,words}=policy;
   const {noun,thing,original,limits,invalid,unavailable,removed,countError}=words;
   const entries=new Map();
+  // Finished uploads no longer hold file bytes. Keep their references in
+  // this document only, separate from the active session's send payload.
+  const parked=new Map();
   let detachedBytes=0,recovery=null;
 
   function parseStatus(result){
@@ -60,6 +63,11 @@ export function createUploadDrafts(state,{rpc,onChange=()=>{},onError=()=>{},mak
       default:return '上传未完成。请手动核对并继续，或移除'+noun+'。';
     }
   }
+  function applyReadyStatus(entry,status){
+    Object.assign(entry,fromStatus(status));
+    entry.workspace=state.workspaceId;
+    entry.expiresAt=Date.now()+status.expires_in_ms;
+  }
   function live(entry){
     // A changed model can block sending without invalidating a session's staged bytes.
     return entries.get(entry.id)===entry&&current(state,entry.ctx)
@@ -82,9 +90,28 @@ export function createUploadDrafts(state,{rpc,onChange=()=>{},onError=()=>{},mak
     entry.file=null;entry.bytes=null;
     if(entry.began&&!consumed&&!preserve&&(entry.locallyInitiated||explicit))void request(entry,'cancel').catch(()=>{});
   }
-  function clear(){for(const entry of entries.values())discard(entry);recovery=null;}
+  function clear(){for(const entry of entries.values())discard(entry);parked.clear();recovery=null;}
   function sync(){
-    for(const entry of entries.values())if(!live(entry))discard(entry);
+    for(const entry of entries.values()){
+      if(live(entry))continue;
+      if(entry.phase==='ready'&&entry.ctx.epoch!==state.epoch
+        &&!state.pendingSubmissions.get(entry.ctx.session_id)?.hasUploads){
+        entries.delete(entry.id);
+        parked.set(entry.id,entry);
+      }else discard(entry);
+    }
+    for(const entry of parked.values()){
+      if(!state.authenticated||entry.connection!==state.connectionEpoch||entry.workspace!==state.workspaceId
+        ||entry.expiresAt<=Date.now()||!supported(state)){
+        parked.delete(entry.id);
+      }else if(entry.ctx.session_id===state.session?.id&&state.data?.metadata){
+        parked.delete(entry.id);
+        if(activeSession(state)&&state.capabilities.has('session.submit')){
+          entry.ctx=context(state);
+          entries.set(entry.id,entry);
+        }
+      }
+    }
     if(recovery&&!recoveryLive(recovery))recovery=null;
   }
   function accept(sources){
@@ -177,7 +204,8 @@ export function createUploadDrafts(state,{rpc,onChange=()=>{},onError=()=>{},mak
         update(entry,'error','上传仍在处理中，请稍后手动核对。');
         return;
       }
-      entry.bytes=null;Object.assign(entry,fromStatus(status));
+      entry.bytes=null;
+      applyReadyStatus(entry,status);
       update(entry,'ready',original+'已就绪 · '+readyDescription(status)+' · 等待发送');
     }catch(error){
       if(live(entry))update(entry,'error',uploadError(error));
@@ -285,7 +313,7 @@ export function createUploadDrafts(state,{rpc,onChange=()=>{},onError=()=>{},mak
       if(!recoveryLive(view)||adoptionBlocked(item)||recoveryLocked(item)||entries.has(item.upload_id))return;
       if(status.state!=='ready')throw Error(noun+'已不再就绪，请刷新列表。');
       if(!fitsDraft(pathCount(),1,item.bytes))throw Error(countError);
-      Object.assign(entry,fromStatus(status));
+      applyReadyStatus(entry,status);
       entry.message=original+'已就绪 · '+readyDescription(status)+' · 等待发送';
       entries.set(entry.id,entry);
       dropRecoveryItem(view,item);
@@ -313,6 +341,7 @@ export function createUploadDrafts(state,{rpc,onChange=()=>{},onError=()=>{},mak
         item.state='submitting';
         view.message=noun+'正在提交，请查看对应会话记录。';
       }else{
+        parked.delete(item.upload_id);
         dropRecoveryItem(view,item);
         view.message=result.cancelled?'已移除临时'+noun+'。':removed;
       }

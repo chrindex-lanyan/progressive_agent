@@ -272,6 +272,24 @@ export function highlight(doc,source,language) {
   return code;
 }
 
+// A destination may include balanced parentheses, a quoted title or an
+// angle-bracketed path. Keep the same bound as safeUrl for unmatched openers.
+function linkDestination(source, from) {
+  let depth=0;
+  for(let i=from;i<source.length&&i<=from+2048;i++) {
+    if(source[i]==='\\'&&/[()]/.test(source[i+1])) { i++; continue; }
+    if(source[i]==='(')depth++;
+    if(source[i]!==')')continue;
+    if(depth>0){depth--;continue;}
+    let path=source.slice(from,i).trim();
+    const title=/\s+("[^"]*"|'[^']*')$/.exec(path);
+    if(title)path=path.slice(0,title.index);
+    if(path.startsWith('<')&&path.endsWith('>'))path=path.slice(1,-1);
+    return {end:i+1,url:path.replace(/\\([()])/g,'$1'),title:title?.[1].slice(1,-1)};
+  }
+  return null;
+}
+
 // Index runs once so repeated unmatched delimiters never rescan the rest of the line.
 function inlineSpans(source) {
   const runs=new Map(), allTicks=[];
@@ -293,7 +311,7 @@ function inlineSpans(source) {
     }
     if(close>tickStart) codeRanges.push([tickStart,close]);
   }
-  const markers=/\\([\\`*\[\]$])|\\\(|\$\$|\$|\[([^\]\n]{1,500})\]\(([^)\n]{1,2048})\)|(`+)|\*\*/g;
+  const markers=/\\([\\`!*\[\]$])|\\\(|\$\$|\$|(!?)\[([^\]\n]{0,500})\]\(|(`+)|\*\*/g;
   const spans=[]; let strongStart=-1,strongIndex=0;
   for(let m;(m=markers.exec(source))!==null;) {
     const start=m.index, end=markers.lastIndex;
@@ -304,8 +322,13 @@ function inlineSpans(source) {
     } else if(m[0][0]==='$') {
       const math=dollarMathAt(source,start,m[0].length,codeRanges);
       if(math){spans.push({start,end:math.end,math:true,tex:math.tex,display:false});markers.lastIndex=math.end;}
-    } else if(m[2]!==undefined)spans.push({start,end,text:m[2],url:m[3]});
-    else if(m[4]!==undefined) {
+    } else if(m[2]!==undefined) {
+      const dest=linkDestination(source,end);
+      if(dest) {
+        spans.push({start,...dest,text:m[3],image:m[2]==='!'});
+        markers.lastIndex=dest.end;
+      }
+    } else if(m[4]!==undefined) {
       const run=runs.get(m[4].length);
       while(run?.starts[run.cursor]<end)run.cursor++;
       const close=run?.starts[run.cursor];
@@ -328,7 +351,7 @@ function inlineSpans(source) {
 // Reserve an element and text node each for the remainder and its notice.
 const formatLimit=MAX_NODES-4;
 const highlightReserve=3*HIGHLIGHT_MAX_TOKENS+3;
-function appendInline(doc,node,source,spans,budget,reserve,offset=0,end=source.length,fileLink=null) {
+function appendInline(doc,node,source,spans,budget,reserve,offset,end,options) {
   for(const span of spans) {
     if(budget.count+4+reserve>formatLimit)break;
     if(span.start>offset){node.append(doc.createTextNode(source.slice(offset,span.start))); budget.count++;}
@@ -342,16 +365,23 @@ function appendInline(doc,node,source,spans,budget,reserve,offset=0,end=source.l
     if(span.children) {
       const strong=el(doc,'strong'); node.append(strong); budget.count++;
       // Retain enough room for the outer line's unformatted remainder too.
-      appendInline(doc,strong,source,span.children,budget,reserve+1,span.start+2,span.end-2,fileLink);
+      appendInline(doc,strong,source,span.children,budget,reserve+1,span.start+2,span.end-2,options);
     } else if(span.url!==undefined) {
       const url=safeUrl(span.url);
-      if(url) {const a=el(doc,'a','',span.text); a.setAttribute('href',url); a.setAttribute('rel','noopener noreferrer'); a.setAttribute('target','_blank'); node.append(a);}
+      const local=!url&&options.localLink?.(span);
+      if(local)node.append(local);
+      else if(url) {
+        const a=el(doc,'a','',span.image?'↗ '+(span.text||'外部图片'):span.text);
+        a.setAttribute('href',url); a.setAttribute('rel','noopener noreferrer'); a.setAttribute('target','_blank');
+        if(span.title||span.image)a.title=span.title||url;
+        node.append(a);
+      }
       else node.append(doc.createTextNode(source.slice(span.start,span.end)));
       budget.count+=2;
-    } else if(span.code&&fileLink&&fileReferencePath(span.text)) {
+    } else if(span.code&&options.fileLink&&fileReferencePath(span.text)) {
       const path=fileReferencePath(span.text);
       const button=el(doc,'button','file-reference',span.text);
-      button.type='button';button.title='在文件面板打开 '+path;button.onclick=()=>fileLink(path);
+      button.type='button';button.title='在文件面板打开 '+path;button.onclick=()=>options.fileLink(path);
       node.append(button);budget.count+=2;
     } else {
       node.append(span.code?el(doc,'code','',span.text):doc.createTextNode(span.text));
@@ -361,8 +391,8 @@ function appendInline(doc,node,source,spans,budget,reserve,offset=0,end=source.l
   }
   if(offset<end){node.append(doc.createTextNode(source.slice(offset,end))); budget.count++;}
 }
-function inline(doc,node,source,budget,reserve=0,fileLink=null) {
-  appendInline(doc,node,source,inlineSpans(source),budget,reserve,0,source.length,fileLink);
+function inline(doc,node,source,budget,reserve,options) {
+  appendInline(doc,node,source,inlineSpans(source),budget,reserve,0,source.length,options);
 }
 function cells(line) {
   if(!line?.includes('|'))return null;
@@ -402,7 +432,8 @@ function stripIndent(line,prefix,columns) {
   // Keep the unconsumed part of a Tab without expanding any later Tabs.
   return ' '.repeat(Math.max(0,column-columns))+line.slice(index);
 }
-export function markdown(doc,value,{codeHighlight=true,fileLink=null}={}) {
+export function markdown(doc,value,options={}) {
+  const {codeHighlight=true}=options;
   const root=el(doc,'div','markdown'); const source=clipped(value);
   const lines=source.split(/\r?\n/); const budget={count:1};
   const lists=[];
@@ -478,7 +509,7 @@ export function markdown(doc,value,{codeHighlight=true,fileLink=null}={}) {
         const tr=el(doc,'tr');parent.append(tr);budget.count++;
         values.forEach((value,index)=>{
           const cell=el(doc,tag);tr.append(cell);budget.count++;
-          inline(doc,cell,value,budget,2*(values.length-index-1),fileLink);
+          inline(doc,cell,value,budget,2*(values.length-index-1),options);
         });
       }
       row(head,headers,'th');i+=2;
@@ -508,14 +539,14 @@ export function markdown(doc,value,{codeHighlight=true,fileLink=null}={}) {
       lists.length=depth+1;
       lists[depth]={kind,list,item:li,contentIndent,nextNumber:renderedNumber===undefined?undefined:renderedNumber+1};
       if(itemFence)i=appendFence(li,i,itemFence,contentIndent);
-      else {inline(doc,li,label,budget,0,fileLink);i++;}
+      else {inline(doc,li,label,budget,0,options);i++;}
       continue;
     }
     lists.length=depth;
     i++;
     const heading=/^(#{1,6}) (.*)$/.exec(line);
     const p=el(doc,heading?'h'+Math.min(heading[1].length+3,6):'p');
-    budget.count++; inline(doc,p,heading?heading[2]:line,budget,0,fileLink); parent.append(p);
+    budget.count++; inline(doc,p,heading?heading[2]:line,budget,0,options); parent.append(p);
   }
   return root;
 }

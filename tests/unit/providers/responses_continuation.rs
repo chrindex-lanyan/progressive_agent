@@ -868,6 +868,8 @@ fn reasoning_only_terminal_distinguishes_empty_replies_from_incomplete_streams()
     assert_eq!(error.code(), "continuation_missing_visible_output");
     assert!(error.is_retryable());
     for preview in [
+        json!({"type":"response.content_part.done","item_id":"m","output_index":1,
+            "content_index":0,"part":{"type":"output_text","text":"preview"}}),
         json!({"type":"response.output_text.delta","delta":"preview"}),
         json!({"type":"response.output_item.added","output_index":1,"item":call()}),
     ] {

@@ -55,6 +55,7 @@ const diskUsageRefresh=$('session-disk-refresh');
 let diskUsageEpoch, diskUsageRequest;
 const workbenchClient=createWorkbenchClient(rpc);
 const tabDrafts=browserTabWorkspaceDrafts();
+let promptDrafts=new Map();
 let inspectorBySession=new Map();
 const feedback=createOperationFeedback(state,document,$('operation-feedback'));
 let workbenchHydrating=false,workbenchSocketSeen=false;
@@ -100,7 +101,7 @@ function clearTransientChatError(){
     node.title='';status('chat-status','');
   }
 }
-function onError(error,target='chat-status',{login=false,observation=false}={}){
+function onError(error,target='chat-status',{login=false,observation=false,modelSwitch=false}={}){
   if(error?.code==='aborted')return;
   const node=$(target);
   if(node)node.title=errorDiagnostic(error);
@@ -124,6 +125,10 @@ function onError(error,target='chat-status',{login=false,observation=false}={}){
     return;
   }
   const detail=humanizeError(error);
+  if(modelSwitch){
+    status(target,'模型切换失败。'+detail,'is-error',{autoClearMs:8000});
+    return;
+  }
   // The RPC client already distinguishes a failed read retry from an uncertain write.
   status(target,error?.status===503?detail:detail+'；没有自动重试。','is-error');
 }
@@ -177,7 +182,8 @@ const settings=createSettingsView(state,{rpc,onChange:render,onError,
       if(!await workbench.manage(row.id,error=>{failure=error;}))throw failure??Error('工作区正在切换，请稍后再试。');
     }else{
       const panel=$('workbench-management');
-      settings.close();panel.open=true;panel.querySelector('summary')?.focus();
+      if(!settings.close())return;
+      panel.open=true;panel.querySelector('summary')?.focus();
       void settings.workspaceLifecycle.refresh({list:true});
     }
   }});
@@ -222,15 +228,24 @@ function linkedSessionId(){
   const link=parseWorkspaceHash(location.hash);
   return link?.workspace===state.workspaceId?link.session:null;
 }
-function checkWorkspaceSwitch(){
-  if(state.promptDirty||settings.hasDirty())throw new Error('请先保存或放弃当前提示词或设置草稿，再切换工作区。');
-  if(state.busy.has('create')||state.busy.has('action')||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft())throw new Error('请先确认发送结果，或处理当前未提交附件，再切换工作区。草稿仍在当前工作区。');
+function checkWorkspaceSwitch(workspaceId){
+  if(settings.hasDirty()&&!settings.close())throw new Error('已保留设置草稿，工作区未切换。');
+  const blockedUploads=workspaceId===state.workspaceId?imageUploads.hasIncomplete():imageUploads.hasDraft();
+  if(state.busy.has('create')||state.busy.has('action')||hasUnconfirmedUploadSubmit(state)||blockedUploads)throw new Error('请先确认发送结果，或处理当前未提交附件。草稿仍在当前工作区。');
+}
+function rememberSessionDrafts(){
+  const id=state.session?.id;
+  if(!id)return;
+  state.drafts.set(id,$('composer-input').value);
+  state.imageDrafts.set(id,$('composer-images').value);
+  if(state.promptDirty)promptDrafts.set(id,{text:$('prompt-override').value,mode:$('prompt-mode').value});
+  else promptDrafts.delete(id);
 }
 function saveWorkspaceDrafts(){
   if(!state.workbench||!state.workspaceId)return;
   rememberInspector();
-  if(state.session){state.drafts.set(state.session.id,$('composer-input').value);state.imageDrafts.set(state.session.id,$('composer-images').value);}
-  tabDrafts.save(state.workspaceId,{session:state.session?.id,messages:state.drafts,images:state.imageDrafts,title:$('session-title').value,retries:state.pendingSubmissions,inspectors:inspectorBySession});
+  rememberSessionDrafts();
+  tabDrafts.save(state.workspaceId,{session:state.session?.id,messages:state.drafts,images:state.imageDrafts,prompts:promptDrafts,title:$('session-title').value,retries:state.pendingSubmissions,inspectors:inspectorBySession});
 }
 let managementFocus=null;
 function mountWorkspaceManagement(){
@@ -268,11 +283,11 @@ function confirmEditorDiscard(action,options){
 }
 let confirmedReload=null;
 async function switchWorkspace(row,session,{manage=false,record=null,trigger=null,confirmed}={}){
-  checkWorkspaceSwitch();
+  checkWorkspaceSwitch(row.id);
   if(row.id===state.workspaceId){
     if(manage){
       if($('workspace-lifecycle').hidden)throw Error('当前工作区未提供生命周期管理。');
-      if(settings.isOpen())settings.close();
+      if(settings.isOpen()&&!settings.close())return false;
       showWorkspaceManagement(trigger);
     }
     else if(record){
@@ -302,7 +317,6 @@ async function switchWorkspace(row,session,{manage=false,record=null,trigger=nul
 }
 function choose(session,confirmed){
   if(session.id===state.session?.id&&blackboard.dirtyDraft()!==null)return true;
-  if(state.promptDirty&&!window.confirm('当前系统提示尚未保存。切换会话并放弃这份提示草稿？'))return false;
   if(!confirmEditorDiscard('切换会话',{confirmed}))return false;
   navigation.close();
   rememberInspector();
@@ -313,8 +327,18 @@ function choose(session,confirmed){
     const space=inspector.space==='terminal'&&!terminalView.isOpen()?'files':inspector.space;
     inspectorSpace.select(space,{notify:false});
   }
-  if(state.session){state.drafts.set(state.session.id,$('composer-input').value);state.imageDrafts.set(state.session.id,$('composer-images').value);}
-  selectSession(state,session);composerSlash.reset();rememberSession(session);render();$('composer-input').value=state.drafts.get(session.id)??'';$('composer-images').value=state.imageDrafts.get(session.id)??'';fitComposerTextarea($('composer-input'),undefined,{force:true});
+  rememberSessionDrafts();
+  selectSession(state,session);composerSlash.reset();rememberSession(session);
+  $('composer-input').value=state.drafts.get(session.id)??'';
+  $('composer-images').value=state.imageDrafts.get(session.id)??'';
+  const prompt=promptDrafts.get(session.id);
+  if(prompt){
+    $('prompt-override').value=prompt.text;
+    $('prompt-mode').value=prompt.mode;
+    markPromptDirty();
+    promptDrafts.delete(session.id);
+  }
+  render();fitComposerTextarea($('composer-input'),undefined,{force:true});
   if(inspector)inspectorTabs.select(inspector.tab);
   sidebar.afterSelection();
   events.reconcile();
@@ -480,6 +504,7 @@ async function bootstrap(){
       if(!wanted())return;
       state.workspaceId=row.id;state.workbenchArchived=row.archived===true||row.status==='archived';state.drafts=draft.messages;state.imageDrafts=draft.images;state.pendingSubmissions=draft.retries;
       inspectorBySession=draft.inspectors;
+      promptDrafts=draft.prompts;
       $('session-title').value=draft.title;
       workbench.setCurrent(row);
       const openManagement=history.state?.manageWorkspace===row.id;
@@ -501,6 +526,7 @@ function logoutLocal(){
   hostInfoRequest++;
   document.querySelector('.browser-dependency-toast')?.remove();
   inspectorBySession.clear();
+  promptDrafts.clear();
   terminalView.reset();
   window.__paAuthBoot?.clear();state.workspaceLifecycleLoading=false;
   $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.coreVersion=null;state.protocolVersion=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionManagement();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';
@@ -517,7 +543,7 @@ $('login-form').addEventListener('submit',async event=>{
   catch(e){token='';onError(e,'login-message',{login:true});}finally{$('login-btn').disabled=false;}
 });
 async function logout(){
-  if(!confirmLogout(state,state.promptDirty||settings.hasDirty(),message=>window.confirm(message)))return;
+  if(!confirmLogout(state,state.promptDirty||promptDrafts.size>0||settings.hasDirty(),message=>window.confirm(message)))return;
   if(!confirmEditorDiscard('退出',{files:true}))return;
   appMenu.close();logoutLocal();$('login-btn').disabled=true;
   try{
@@ -606,7 +632,7 @@ function openSessionTitleEditor(workspaceId,sessionId,session){
   if(state.session?.id!==sessionId){
     if(!session||!choose(session))return;
   }
-  if(settings.isOpen())settings.close();
+  if(settings.isOpen()&&!settings.close())return;
   if($('inspector').hidden)toggleInspector(true);
   inspectorSpace.select('session');
   inspectorTabs.select('management-panel');
@@ -828,7 +854,6 @@ if($('composer-model-select'))$('composer-model-select').onchange=async()=>{
   const [pid,mid]=raw.split('\0');
   $('model-provider').value=pid;workspace.models();$('model-select').value=mid;state.modelDirty=true;
   await actions.model();
-  if($('model-status')?.classList?.contains('is-error'))status('chat-status',$('model-status').textContent,'is-error');
   syncComposerModelBar();
   composerPickers.sync();
 };
@@ -866,7 +891,7 @@ window.addEventListener('pageshow',event=>{if(event.persisted)location.reload();
 window.addEventListener('beforeunload',event=>{
   const drafts=editorDrafts({files:true,confirmed:confirmedReload});
   confirmedReload=null;
-  if(drafts.names.length||state.promptDirty||settings.hasDirty()||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft()){
+  if(drafts.names.length||(!state.workbench&&(state.promptDirty||promptDrafts.size))||settings.hasDirty()||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft()){
     event.preventDefault();event.returnValue='';
   }
 });

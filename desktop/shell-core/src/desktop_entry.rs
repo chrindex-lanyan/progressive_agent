@@ -255,7 +255,7 @@ fn has_external_wmclass_entry(applications_dir: &Path, skip_name: &str) -> io::R
     Ok(false)
 }
 
-fn write_file_atomic_if_changed(target: &Path, desired: &[u8]) -> io::Result<bool> {
+pub(crate) fn write_file_atomic_if_changed(target: &Path, desired: &[u8]) -> io::Result<bool> {
     match fs::symlink_metadata(target) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {

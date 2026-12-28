@@ -254,7 +254,11 @@ pub(super) async fn discover_go(
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_millis(config.connect_timeout_ms));
-    let request = crate::network::build_http(builder, network.route(&url, None).get().as_deref())
+    let proxy = network
+        .route(&url, None)
+        .resolve()
+        .map_err(|code| fail("configuration", code))?;
+    let request = crate::network::build_http(builder, proxy.as_deref())
         .map_err(|_| fail("configuration", "http_client_initialization"))?
         .get(url);
     discover_request(

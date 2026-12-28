@@ -915,7 +915,7 @@ async fn worker_harness_data_and_reload_control_update_live_runtime() {
         .result(&client, "session.configuration", json!({"session_id": sid}))
         .await;
     assert_eq!(
-        session_cfg_reset["settings"]["empty_reply_limit"], 3,
+        session_cfg_reset["settings"]["empty_reply_limit"], 5,
         "{session_cfg_reset}"
     );
     worker.close().await;

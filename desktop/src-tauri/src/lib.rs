@@ -12,6 +12,8 @@ mod browser_view;
 mod dialog;
 #[cfg(target_os = "linux")]
 mod linux_clipboard;
+#[cfg(target_os = "linux")]
+mod linux_graphics;
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -51,6 +53,8 @@ const STDERR_SCAN_LIMIT: u64 = 64 * 1024;
 
 struct ShellState {
     launch: LaunchOptions,
+    #[cfg(target_os = "linux")]
+    graphics: shell::GraphicsStartup,
     origin: Mutex<Option<String>>,
     data_dir: Mutex<Option<PathBuf>>,
     process: Mutex<Option<CoreProcess>>,
@@ -68,9 +72,14 @@ struct ShellState {
 }
 
 impl ShellState {
-    fn new(launch: LaunchOptions) -> Self {
+    fn new(
+        launch: LaunchOptions,
+        #[cfg(target_os = "linux")] graphics: shell::GraphicsStartup,
+    ) -> Self {
         Self {
             launch,
+            #[cfg(target_os = "linux")]
+            graphics,
             origin: Mutex::new(None),
             data_dir: Mutex::new(None),
             process: Mutex::new(None),
@@ -286,13 +295,17 @@ impl ShellState {
     }
 }
 
-pub fn run(launch: LaunchOptions) {
+pub fn run(launch: LaunchOptions, #[cfg(target_os = "linux")] graphics: shell::GraphicsStartup) {
     // Pin GLib prgname before GTK initializes so Wayland xdg_toplevel app_id
     // and X11 WM_CLASS always match `progressive-agent-desktop.desktop`.
     #[cfg(target_os = "linux")]
     gtk::glib::set_prgname(Some(shell::APP_DESKTOP_ID));
 
-    let state = Arc::new(ShellState::new(launch));
+    let state = Arc::new(ShellState::new(
+        launch,
+        #[cfg(target_os = "linux")]
+        graphics,
+    ));
     let single_instance_state = state.clone();
     let setup_state = state.clone();
     let close_state = state.clone();
@@ -425,6 +438,9 @@ pub fn run(launch: LaunchOptions) {
                                 .is_ok_and(|expected| expected.origin() == url.origin())
                         {
                             load_state.mark_webui_loaded();
+                            // The injected startup script is immutable across reloads.
+                            #[cfg(target_os = "linux")]
+                            let _ = window.eval(linux_graphics::update_script(linux_graphics::saved(&load_state)));
                             if let Some((expected_origin, token)) = load_state.take_fallback_login()
                                 && Url::parse(&expected_origin)
                                     .is_ok_and(|expected| expected.origin() == url.origin())
@@ -658,7 +674,10 @@ fn configure_linux_font_rendering() -> Option<String> {
 /// Report the WebView's own policy. DMA-BUF controls buffer sharing and
 /// disabling it alone does not establish that rendering is software-only.
 #[cfg(target_os = "linux")]
-fn linux_graphics_script(settings: &webkit2gtk::Settings) -> webkit2gtk::UserScript {
+fn linux_graphics_script(
+    settings: &webkit2gtk::Settings,
+    graphics: shell::GraphicsStartup,
+) -> webkit2gtk::UserScript {
     use gtk::prelude::ObjectExt;
     use webkit2gtk::{
         HardwareAccelerationPolicy, SettingsExt, UserContentInjectedFrames, UserScriptInjectionTime,
@@ -671,10 +690,27 @@ fn linux_graphics_script(settings: &webkit2gtk::Settings) -> webkit2gtk::UserScr
         _ => "unknown",
     };
     let backend = gdk::Display::default().map(|display| display.type_().name());
+    // SAFETY: WebKitGTK is initialized and these version getters take no arguments.
+    let version = unsafe {
+        use webkit2gtk::ffi::*;
+        format!(
+            "{}.{}.{}",
+            webkit_get_major_version(),
+            webkit_get_minor_version(),
+            webkit_get_micro_version()
+        )
+    };
+    let enabled = |key| std::env::var_os(key).is_some_and(|v| v != "0");
     let info = serde_json::json!({
         "policy": policy,
         "backend": backend,
-        "dmabufDisabled": std::env::var(shell::WEBKIT_DISABLE_DMABUF_RENDERER).as_deref() == Ok("1"),
+        "mode": graphics.mode,
+        "startupMode": graphics.mode,
+        "profile": graphics.profile(),
+        "nvidia": graphics.nvidia,
+        "webkitVersion": version,
+        "dmabufDisabled": enabled(shell::WEBKIT_DISABLE_DMABUF_RENDERER),
+        "forceShm": enabled("WEBKIT_DMABUF_RENDERER_FORCE_SHM"),
     });
     webkit2gtk::UserScript::new(
         &format!("window.__PA_WEBKIT_GRAPHICS__ = {info};"),
@@ -738,7 +774,7 @@ fn attach_linux_webview(window: &tauri::WebviewWindow, state: Arc<ShellState>) {
             // scrolling by default, which feels laggy under software/remote
             // compositing compared with Firefox/Chromium.
             settings.set_enable_smooth_scrolling(false);
-            manager.add_script(&linux_graphics_script(&settings));
+            manager.add_script(&linux_graphics_script(&settings, state.graphics));
         }
         if !manager.register_script_message_handler(HANDLER) {
             let _ = control_window.set_decorations(true);
@@ -750,12 +786,19 @@ fn attach_linux_webview(window: &tauri::WebviewWindow, state: Arc<ShellState>) {
                 return;
             };
             match value.to_str().as_str() {
-                "graphics-info" => {
+                action if action.starts_with("graphics-") => {
                     if let Some(view) = main_view.upgrade()
                         && let Some(url) = view.uri().and_then(|uri| Url::parse(&uri).ok())
                         && state.origin().as_deref() == Some(&url.origin().ascii_serialization())
                     {
-                        show_linux_graphics(&view);
+                        let mode = match action {
+                            "graphics-info" => return show_linux_graphics(&view),
+                            "graphics-mode-auto" => shell::GraphicsMode::Auto,
+                            "graphics-mode-shm" => shell::GraphicsMode::Shm,
+                            "graphics-mode-software" => shell::GraphicsMode::Software,
+                            _ => return,
+                        };
+                        let _ = linux_graphics::save(&state, Some(&control_window), mode);
                     }
                 }
                 "minimize" => {
@@ -1171,6 +1214,8 @@ fn setup_tray(
 
     let show = MenuItem::with_id(app, "tray-show", "显示主窗口", true, None::<&str>)?;
     let logs = MenuItem::with_id(app, "tray-logs", "打开日志目录", true, None::<&str>)?;
+    #[cfg(target_os = "linux")]
+    let graphics = MenuItem::with_id(app, "tray-graphics", "图形模式…", true, None::<&str>)?;
     let version = MenuItem::with_id(
         app,
         "tray-version",
@@ -1190,6 +1235,8 @@ fn setup_tray(
         &[
             &show,
             &logs,
+            #[cfg(target_os = "linux")]
+            &graphics,
             &PredefinedMenuItem::separator(app)?,
             &version,
             &quit,
@@ -1214,6 +1261,15 @@ fn setup_tray(
             }
         })
         .on_menu_event(move |app, event| {
+            #[cfg(target_os = "linux")]
+            if event.id() == "tray-graphics" {
+                let handle = app.clone();
+                let state = menu_state.clone();
+                let _ = app.run_on_main_thread(move || {
+                    linux_graphics::choose(&state, handle.get_webview_window("main").as_ref());
+                });
+                return;
+            }
             if event.id() == "tray-show" {
                 show_main_window(app);
             } else if event.id() == "tray-logs" {
@@ -1529,6 +1585,16 @@ fn start_backend(handle: AppHandle, state: Arc<ShellState>, startup_note: Option
     if let Some(note) = startup_note {
         state.log("info", &note);
     }
+    #[cfg(target_os = "linux")]
+    state.log(
+        "info",
+        &format!(
+            "linux graphics: mode={} profile={} nvidia={}",
+            state.graphics.mode.as_str(),
+            state.graphics.profile(),
+            state.graphics.nvidia,
+        ),
+    );
     let config_note = state
         .launch
         .config_path
@@ -1750,6 +1816,8 @@ fn start_once(
         current_dir,
         port,
         idle_timeout_seconds: DEFAULT_IDLE_TIMEOUT_SECONDS,
+        #[cfg(target_os = "linux")]
+        desktop_graphics_env: state.graphics.enabled_variables(),
         token: &token,
     };
     state.log(

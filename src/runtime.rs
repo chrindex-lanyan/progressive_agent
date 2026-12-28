@@ -191,7 +191,7 @@ impl Default for RuntimeSettings {
             max_turn_seconds: 0,
             context_budget_tokens: None,
             cumulative: crate::budget::BudgetSettings::default(),
-            empty_reply_limit: 3,
+            empty_reply_limit: 5,
             model_retry_limit: 5,
             tool_failure_help_threshold: 5,
             clock_notice_enabled: false,
@@ -1135,11 +1135,19 @@ impl RuntimeService {
     }
 
     pub fn web_read_proxy(&self) -> Option<String> {
-        self.registry().network().get()
+        self.registry().network().snapshot().https()
     }
 
     pub fn set_web_read_proxy(&self, proxy: Option<String>) {
         self.registry().network().set(proxy);
+    }
+
+    pub(crate) fn proxy_routes(&self) -> crate::network::ProxyRoutes {
+        self.registry().network().snapshot()
+    }
+
+    pub(crate) fn set_proxy_routes(&self, routes: crate::network::ProxyRoutes) {
+        self.registry().network().publish(routes);
     }
 
     pub fn prompt_settings(&self) -> PromptSettings {

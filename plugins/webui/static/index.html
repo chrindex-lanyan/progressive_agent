@@ -445,12 +445,27 @@
   <label id="global-settings-blackboard-default-field" class="check" for="global-settings-blackboard-default"><input id="global-settings-blackboard-default" class="settings-toggle-input" type="checkbox" role="switch" disabled> 新会话默认启用大黑板</label>
   <section id="global-settings-web-read-proxy-field" aria-labelledby="global-settings-network-title" hidden>
     <h3 id="global-settings-network-title">全局网络代理</h3>
-    <div class="settings-field">
+    <div class="settings-field" id="global-settings-proxy-mode-field" hidden>
+      <label for="global-settings-proxy-mode">连接方式</label>
+      <select id="global-settings-proxy-mode" disabled>
+        <option value="direct">直连</option>
+        <option value="manual">手动</option>
+        <option value="auto">自动</option>
+        <option value="system">系统</option>
+      </select>
+      <p class="hint" id="global-settings-proxy-hint" aria-live="polite" hidden></p>
+    </div>
+    <div class="settings-field" id="global-settings-proxy-address-field">
       <label for="global-settings-web-read-proxy">代理地址（HTTP / HTTPS）</label>
       <input id="global-settings-web-read-proxy" type="text" placeholder="留空直连，例如 http://127.0.0.1:7890" spellcheck="false" autocomplete="off" disabled>
-      <p class="hint">用于网页读取、服务商登录与模型请求、远程 HTTP MCP。服务商单独设置的代理优先，本机和内网 IP 默认直连。地址不支持用户名和密码。</p>
-      <p id="global-settings-web-read-proxy-validation" class="status is-error" role="alert" hidden></p>
     </div>
+    <div class="settings-field" id="global-settings-proxy-bypass-field" hidden>
+      <label for="global-settings-proxy-bypass">绕过代理（可选）</label>
+      <input id="global-settings-proxy-bypass" type="text" placeholder="corp.example, *.internal.example" maxlength="4096" spellcheck="false" autocomplete="off" disabled>
+      <p class="hint">用逗号分隔。域名及其子域名直连，由系统选择网卡。</p>
+    </div>
+    <p id="global-settings-web-read-proxy-validation" class="status is-error" role="alert" hidden></p>
+    <p class="hint">适用于网页读取、服务商登录与模型请求、远程 HTTP MCP。服务商单独设置的代理优先，本机和内网 IP 默认直连。</p>
   </section>
   <p id="global-settings-dirty" class="hint" hidden></p>
   <p id="global-settings-status" class="status" role="status" aria-live="polite"></p>

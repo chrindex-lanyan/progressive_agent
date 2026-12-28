@@ -688,10 +688,14 @@ async fn oauth_route_cannot_mix_api_credentials_hosts_or_disabled_plugins() {
     let auth = crate::providers::plugin::provider_auth;
     let invalid =
         json!({"plugin":"openai-oauth","action":"begin","base_url":"https://example.org"});
-    assert!(auth(&plugins, invalid, None, cancel.clone()).await.is_err());
+    assert!(
+        auth(&plugins, invalid, Default::default(), cancel.clone())
+            .await
+            .is_err()
+    );
     let untrusted = json!({"plugin":"openai-oauth","action":"begin","proxy":"http://example.org"});
     assert_eq!(
-        auth(&plugins, untrusted, None, cancel.clone())
+        auth(&plugins, untrusted, Default::default(), cancel.clone())
             .await
             .unwrap_err()
             .message,
@@ -706,7 +710,7 @@ async fn oauth_route_cannot_mix_api_credentials_hosts_or_disabled_plugins() {
         .unwrap();
     let status = json!({"plugin":"openai-oauth","action":"status"});
     assert_eq!(
-        auth(&plugins, status, None, cancel)
+        auth(&plugins, status, Default::default(), cancel)
             .await
             .unwrap_err()
             .message,
@@ -723,9 +727,14 @@ async fn oauth_preset_stdio_uses_private_store_and_expired_account_never_falls_b
     let auth = crate::providers::plugin::provider_auth;
     let status = json!({"plugin":"openai-oauth","action":"status"});
     assert_eq!(
-        auth(&plugins, status, None, CancellationToken::new())
-            .await
-            .unwrap(),
+        auth(
+            &plugins,
+            status,
+            Default::default(),
+            CancellationToken::new()
+        )
+        .await
+        .unwrap(),
         json!({"state":"disconnected"})
     );
     let registry =

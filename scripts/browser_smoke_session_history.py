@@ -120,7 +120,7 @@ def exercise_current_session_history(ui: 'Browser', session_id: str) -> None:
     ui.report['checks'].append(label)
 
 
-def exercise_history_link_cancel(ui: 'Browser', current_id: str, destination_hash: str) -> dict[str, Any]:
+def exercise_history_link_draft(ui: 'Browser', current_id: str, destination_hash: str) -> dict[str, Any]:
     current_hash = '#session=' + current_id
     destination_id = destination_hash.removeprefix('#session=')
     base.require(bool(current_id and destination_hash.startswith('#session=') and destination_id != current_id
@@ -130,33 +130,30 @@ def exercise_history_link_cancel(ui: 'Browser', current_id: str, destination_has
     ui.type('#prompt-override', draft)
     same_draft = """((id,hash,draft) => {
       const editor=document.querySelector('#prompt-override');
-      return location.hash===hash && document.querySelector('#manage-session-id')?.value===id
+      return location.hash===hash && document.querySelector('#manage-session-id')?.textContent===id
         && document.querySelector('#session-list .is-selected')?.dataset.sessionId===id
         && document.querySelector('#chat-title')?.textContent==='History target 中文 100%_'
-        && editor?.getClientRects().length>0 && editor.value===draft
+        && editor?.value===draft
         && document.querySelector('#prompt-dirty')?.textContent.includes('未保存');
     })(""" + ','.join(map(json.dumps, (current_id, current_hash, draft))) + ')'
     ui.check('history has an unsaved prompt in the current session', same_draft)
 
-    label = 'following a history link opens the native prompt discard confirmation'
-    ui.report['stage'] = label
-    ui.js("""const hash=arguments[0], o=window.smokeObservations;
-      // Schedule the real hash navigation after the Marionette command replies.
-      setTimeout(()=>{o.historyLinkCursor=o.rpc.length;location.hash=hash;},60);""", destination_hash)
-    message = ui.take_alert(accept=False)
-    base.require(message == '当前系统提示尚未保存。切换会话并放弃这份提示草稿？', label)
-    ui.check('cancelling history switch keeps the current link and prompt draft', same_draft)
-
-    calls = ui.js("""const id=arguments[0], o=window.smokeObservations, start=o.historyLinkCursor;
-      delete o.historyLinkCursor;
-      if(!Number.isSafeInteger(start))return null;
-      return o.rpc.slice(start).filter(c=>['session.get','session.prompt.set'].includes(c.method)
-        || (c.method==='session.state' && c.params?.session_id===id))
-        .map(c=>[c.method,c.params?.session_id,c.http,c.result?.id,Boolean(c.error||c.transportError)]);""", destination_id)
-    base.require(calls == [['session.get', destination_id, 200, destination_id, False]],
-                 'cancelled history link must only look up the target; no target state or prompt write')
+    start = ui.js('return window.smokeObservations.rpc.length;')
+    ui.js('location.hash = arguments[0]', destination_hash)
+    ui.check('history link opens the other session with its own prompt',
+             "document.querySelector('#manage-session-id')?.textContent===" + json.dumps(destination_id)
+             + "&&!document.querySelector('#composer-input').disabled"
+             + "&&document.querySelector('#prompt-override').value!==" + json.dumps(draft))
+    ui.js('location.hash = arguments[0]', current_hash)
+    ui.check('returning to the original session restores its prompt draft', same_draft)
+    calls = ui.js("""return window.smokeObservations.rpc.slice(arguments[0])
+      .filter(c=>c.method==='session.prompt.set' || c.method==='session.state')
+      .map(c=>[c.method,c.params?.session_id,c.http,Boolean(c.error||c.transportError)]);""", start)
+    base.require(isinstance(calls, list) and ['session.state', destination_id, 200, False] in calls
+                 and all(call[0] != 'session.prompt.set' for call in calls),
+                 'history link must load the other session without saving the prompt')
     return {'source_session_id': current_id, 'requested_session_id': destination_id,
-            'native_prompt_dismissed': True, 'target_lookups': 1, 'target_state_reads': 0, 'prompt_writes': 0}
+            'draft_restored': True, 'prompt_writes': 0}
 
 
 def exercise_history(ui, endpoint, token, fixture, output, report, observe):
@@ -180,7 +177,7 @@ def exercise_history(ui, endpoint, token, fixture, output, report, observe):
             first_hash = ui.js('return location.hash;')
     # The open session is outside the list: identify it by the authenticated management field, not a row.
     off_page_session = """(endpoint => {
-      const id=document.querySelector('#manage-session-id')?.value, url=new URL(endpoint);
+      const id=document.querySelector('#manage-session-id')?.textContent, url=new URL(endpoint);
       url.hash='session='+id;
       const rows=[...document.querySelectorAll('#session-list .session-item')];
       return id && location.href===url.href && document.querySelector('#app-view')?.hidden===false
@@ -270,11 +267,11 @@ def exercise_history(ui, endpoint, token, fixture, output, report, observe):
     ui.check('history provider configuration separates credentials from workspace login', "!document.querySelector('#settings-panel-provider').hidden")
     ui.snapshot(output, 'history-provider-settings', 1100, 700, follow_bottom=False)
     ui.click('#settings-close')
-    cancelled_link = exercise_history_link_cancel(ui, target_id, first_hash)
+    draft_link = exercise_history_link_draft(ui, target_id, first_hash)
     base.require(fixture.count == 0 and fixture.probes == 0, 'history reading made a model request or probe')
     report['history'] = {'sessions': 103, 'pages': [100, 3], 'title_search': True,
                          'reload_outside_first_page': True, 'same_page_links': True,
-                         'cancel_preserves_prompt_draft': True, 'cancelled_link': cancelled_link, 'sidebar_controls': True,
+                         'draft_link': draft_link, 'sidebar_controls': True,
                          'activity_header_stays_visible': True, 'model_requests': fixture.count}
 
 

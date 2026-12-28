@@ -152,20 +152,35 @@ test('host reminder inputs work without a workspace, validate integer bounds and
   assert.equal(f.view.hasDirty(), false);
 });
 
-test('adopting unchanged reminder values is explicit and preserves the pending choice when closing', async t => {
+test('adopting unchanged reminder values is explicit and cancelling close preserves the choice', async t => {
   const f = fixture(t, method => ({result: method === get ? withReminders(1) : withReminders(2, 'global')}));
   await f.view.open();
   assert.equal(f.node('global-settings-apply-reminders-field').hidden, false);
   editReminder(f, 'apply-reminders', true);
   assert.equal(f.view.hasDirty(), true);
   assert.equal(f.submit.disabled, false);
-  f.view.close(); await f.view.open();
+  globalThis.confirm=()=>false;
+  t.after(()=>{delete globalThis.confirm;});
+  assert.equal(f.view.close(),false);
   assert.equal(f.node('global-settings-apply-reminders').checked, true);
   assert.deepEqual(f.requests, [{method:get,params:{}}]);
   assert.equal(await f.submit.onclick(), true);
   assert.deepEqual(f.requests.at(-1), {method:save,params:{expected_revision:1,reminders:defaults}});
   assert.equal(f.view.hasDirty(), false);
   assert.equal(f.node('global-settings-apply-reminders-field').hidden, true);
+  assert.equal(f.view.close(),true);
+});
+
+test('confirming close discards global edits without saving or blocking a workspace switch', async t => {
+  const f=fixture(t,()=>({result:withReminders(1)}));
+  await f.view.open();
+  editReminder(f,'apply-reminders',true);
+  globalThis.confirm=()=>true;
+  t.after(()=>{delete globalThis.confirm;});
+  assert.equal(f.view.close(),true);
+  assert.equal(f.view.hasDirty(),false);
+  assert.equal(f.node('settings-dialog').open,false);
+  assert.deepEqual(f.requests,[{method:get,params:{}}]);
 });
 
 test('a conflicting host save merges only edited reminder fields after explicit reread', async t => {
@@ -263,7 +278,7 @@ test('an incomplete reminder snapshot never enables writes', async t => {
   assert.deepEqual(f.requests, [{method:get,params:{}}]);
 });
 
-test('switching tabs and closing with Escape preserve the global draft and restore menu focus', async t => {
+test('switching tabs preserves global edits and confirmed Escape discards them and returns focus', async t => {
   const f = fixture(t, () => ({result: settings(7, false)}));
   f.state.workspaceId = 'selected-workspace';
   await f.view.open();
@@ -276,14 +291,17 @@ test('switching tabs and closing with Escape preserve the global draft and resto
   assert.equal(f.field.checked, true);
   assert.equal(f.approval.checked, true);
   let prevented = false;
+  globalThis.confirm=()=>true;
+  t.after(()=>{delete globalThis.confirm;});
   f.dialog.dispatch('cancel', {preventDefault() {prevented = true;}});
   assert.equal(prevented, true);
   assert.equal(f.view.isOpen(), false);
-  assert.equal(f.view.hasDirty(), true);
+  assert.equal(f.view.hasDirty(), false);
   assert.equal(f.node('app-menu-btn').focused, true);
-  await f.view.open();
-  assert.equal(f.field.checked, true);
   assert.deepEqual(f.requests, [{method: get, params: {}}]);
+  await f.view.open();
+  assert.equal(f.field.checked, false);
+  f.change(true);
   f.node('global-settings-discard').onclick();
   assert.equal(f.view.hasDirty(), false);
   assert.equal(f.field.checked, false);
@@ -562,6 +580,53 @@ test('host settings read RPCs retry transient 503 once like scoped reads', async
   }
 });
 
+test('proxy mode changes keep manual validation separate and never submit detected routes', async t => {
+  let current={revision:0,team_enabled_by_default:true,web_read_proxy:null,proxy_mode:'direct',proxy_bypass:''};
+  const f=fixture(t,(method,params)=>{
+    if (method===save) {
+      current={...current,revision:current.revision+1,proxy_mode:params.proxy_mode,
+        proxy_bypass:params.proxy_bypass ?? current.proxy_bypass,
+        web_read_proxy:params.web_read_proxy,proxy_status:params.proxy_mode==='auto'?'both':undefined};
+    }
+    return {result:current};
+  });
+  await f.view.open();
+  const mode=f.node('global-settings-proxy-mode');
+  const input=f.node('global-settings-web-read-proxy');
+  const change=value=>{mode.value=value;mode.onchange();};
+  assert.equal(mode.value,'direct');
+  assert.equal(input.disabled,true);
+  change('manual');
+  assert.equal(input.disabled,false);
+  assert.equal(f.submit.disabled,true);
+  input.value='http://127.0.0.1:8008/';
+  input.oninput();
+  const bypass=f.node('global-settings-proxy-bypass');
+  bypass.value='https://api.corp.example/path';
+  bypass.oninput();
+  assert.equal(f.submit.disabled,true);
+  bypass.value='corp.example,*.internal.example';
+  bypass.oninput();
+  assert.equal(await f.submit.onclick(),true);
+  assert.deepEqual(f.requests.at(-1).params,{expected_revision:0,proxy_mode:'manual',web_read_proxy:'http://127.0.0.1:8008',proxy_bypass:bypass.value});
+  input.value='invalid';
+  input.oninput();
+  change('auto');
+  assert.equal(input.disabled,true);
+  assert.equal(f.node('global-settings-web-read-proxy-validation').hidden,true);
+  assert.equal(await f.submit.onclick(),true);
+  assert.deepEqual(f.requests.at(-1).params,{expected_revision:1,proxy_mode:'auto',web_read_proxy:null});
+  assert.match(f.node('global-settings-proxy-hint').textContent,/环境变量.*HTTP 和 HTTPS/);
+  change('system');
+  assert.equal(bypass.value,'corp.example,*.internal.example');
+  assert.equal(await f.submit.onclick(),true);
+  assert.deepEqual(f.requests.at(-1).params,{expected_revision:2,proxy_mode:'system',web_read_proxy:null});
+  change('direct');
+  assert.equal(bypass.disabled,true);
+  assert.equal(await f.submit.onclick(),true);
+  assert.deepEqual(f.requests.at(-1).params,{expected_revision:3,proxy_mode:'direct',web_read_proxy:null});
+});
+
 test('web_read_proxy validates, normalizes, saves, clears, and stays hidden on legacy hosts', async t => {
   let current = {revision: 0, team_enabled_by_default: false, blackboard_enabled_by_default: true, web_read_proxy: null};
   const f = fixture(t, (method, params) => {
@@ -577,6 +642,7 @@ test('web_read_proxy validates, normalizes, saves, clears, and stays hidden on l
   const section = f.node('global-settings-web-read-proxy-field');
   const input = f.node('global-settings-web-read-proxy');
   const validation = f.node('global-settings-web-read-proxy-validation');
+  assert.equal(f.node('global-settings-proxy-mode-field').hidden,true);
   assert.equal(section.hidden, false);
   assert.equal(input.disabled, false);
   assert.equal(input.value, '');

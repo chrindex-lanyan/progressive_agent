@@ -12,25 +12,73 @@ import {adapterThinkingPolicy,createModelThinkingEditor,usableThinkingLevel} fro
 import {OPENAI_OAUTH,createOpenAiOAuth,isOpenAiOAuth,oauthError,validAccount} from './openai-oauth.mjs';
 import {bindDialogFocusTrap} from '../dialog-focus.mjs';
 
+const graphicsModes={auto:'自动',shm:'兼容加速（SHM）',software:'软件渲染'};
+
+// The native window and tray share a local preference. Only acknowledge
+// persisted values. Saving never changes the active WebKit process.
+function bindGraphicsMode(doc,win,handler,field) {
+  const note=el(doc,'span','hint');
+  note.setAttribute('role','status');
+  const buttons=Object.entries(graphicsModes).map(([mode,label])=>{
+    const button=el(doc,'button','',label);
+    button.type='button';
+    button.addEventListener('click',()=>{
+      const current=win.__PA_WEBKIT_GRAPHICS__;
+      if (mode===current.mode && !current.error) return;
+      try { handler.postMessage('graphics-mode-'+mode); }
+      catch { update('无法保存图形模式，请重试。'); }
+    });
+    field.append(button);
+    return {button,mode};
+  });
+  field.append(note);
+  function update(error) {
+    const current=win.__PA_WEBKIT_GRAPHICS__;
+    for (const {button,mode} of buttons) button.setAttribute('aria-pressed',mode===current.mode);
+    const failure=error||current.error;
+    note.className=failure?'is-error':'hint';
+    note.textContent=failure||(current.profile==='external'
+      ?'环境变量优先。选择后自动保存，移除 WebKit 图形环境变量并重启 PA 后生效。'
+      :current.mode!==current.startupMode
+      ?'已保存，完全退出 PA 并重新启动后生效。'
+      :'更改自动保存，完全退出 PA 并重新启动后生效。');
+  }
+  const refresh=()=>update();
+  refresh();
+  win.addEventListener('pa-graphics-changed',refresh);
+  return ()=>win.removeEventListener('pa-graphics-changed',refresh);
+}
+
 // Probe only on entry to System. The renderer belongs to this client, even
 // when Core is remote. Neither the renderer nor the driver is sent to Core.
 export function renderGraphicsDiagnostics(doc, win) {
   const grid=doc.getElementById('settings-system-graphics');
   if (!grid) return;
   grid.replaceChildren();
-  const metric=(name,value)=>{
-    const item=el(doc,'div','usage-metric');
+  const metric=(name,value,cls='usage-metric')=>{
+    const item=el(doc,'div',cls);
     const detail=el(doc,'dd','',value);
     item.append(el(doc,'dt','',name),detail);
     grid.append(item);
     return detail;
   };
   const webkit=win?.__PA_WEBKIT_GRAPHICS__;
+  const handler=win?.webkit?.messageHandlers?.paDesktopWindow;
+  let detach;
   if (webkit) {
+    if (handler?.postMessage && Object.hasOwn(graphicsModes,webkit.mode)) {
+      detach=bindGraphicsMode(doc,win,handler,metric('图形模式','','usage-metric settings-graphics-mode'));
+    }
     const backend=webkit.backend==='GdkWaylandDisplay'?'Wayland':webkit.backend==='GdkX11Display'?'X11':'';
-    metric('显示环境',backend?'WebKitGTK · '+backend:'WebKitGTK');
+    const engine=['WebKitGTK',webkit.webkitVersion].filter(Boolean).join(' ');
+    metric('显示环境',[engine,backend,webkit.nvidia?'检测到 NVIDIA':''].filter(Boolean).join(' · '));
+    if (webkit.profile) {
+      const profile=({default:'WebKit 默认',external:'环境变量优先',shm:graphicsModes.shm,software:graphicsModes.software})[webkit.profile];
+      const automatic=webkit.startupMode==='auto' && webkit.profile!=='external';
+      metric('本次启动',automatic?'自动 · '+profile:profile);
+    }
     metric('硬件加速策略',({always:'请求始终启用','on-demand':'按需启用',never:'已禁用'})[webkit.policy]??'未知');
-    metric('DMA-BUF 渲染器',webkit.dmabufDisabled?'已禁用':'沿用系统设置');
+    metric('DMA-BUF 渲染器',webkit.dmabufDisabled?'已禁用':webkit.forceShm?'指定共享内存（SHM）':'沿用系统设置');
   }
   let gl, release, renderer='';
   try {
@@ -52,13 +100,13 @@ export function renderGraphicsDiagnostics(doc, win) {
   const status=metric('WebGL 硬件加速',software?'软件渲染':hardware?'检测到 GPU 渲染':gl?'无法确认':'WebGL 不可用');
   if (software||hardware) status.dataset.rendering=software?'software':'hardware';
   if (renderer) metric('WebGL 渲染器',renderer);
-  const handler=win?.webkit?.messageHandlers?.paDesktopWindow;
   if (webkit && handler?.postMessage) {
     const button=el(doc,'button','', '查看 WebKit 图形详情');
     button.type='button';
     button.addEventListener('click',()=>handler.postMessage('graphics-info'));
     metric('原生诊断','').append(button);
   }
+  return detach;
 }
 
 export const SETTINGS_CAPABILITIES = Object.freeze([
@@ -192,6 +240,9 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     ['ai_approval', $('global-settings-ai-approval')],
   ];
   const proxyInput = $('global-settings-web-read-proxy');
+  const proxyMode = $('global-settings-proxy-mode');
+  const bypass = $('global-settings-proxy-bypass');
+  const proxyLabels = {direct:'直连',manual:'手动',auto:'自动',system:'系统'};
   const reminders = GLOBAL_REMINDER_FIELDS.map(([key, id, label]) => [key, $(id), label]);
   const apply = $('global-settings-apply-reminders');
   const reloadButton = $('global-settings-reload'), discardButton = $('global-settings-discard');
@@ -200,13 +251,25 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
   let baseline = null, draft = {}, applyReminders = false;
 
   const available = () => !!(state.authenticated && state.workbench && typeof rpc?.host === 'function');
-  const edits = () => Object.entries(draft).filter(([key, value]) => baseline !== null && value !== baseline.values[key]);
+  const edits = () => Object.entries(draft).filter(([key, value]) => baseline !== null && value !== baseline.values[key]
+    && (key !== 'web_read_proxy' || manual()) && (key !== 'proxy_bypass' || draft.proxy_mode !== 'direct'));
   const hasDirty = () => applyReminders || edits().length > 0;
   const proxySupported = () => Object.hasOwn(baseline?.values ?? {}, 'web_read_proxy');
-  const proxyDirty = () => proxySupported() && (draft.web_read_proxy ?? '') !== (baseline.values.web_read_proxy ?? '');
+  const hasModes = () => Object.hasOwn(baseline?.values ?? {}, 'proxy_mode');
+  const manual = () => !hasModes() || draft.proxy_mode === 'manual';
+  const canBypass = () => Object.hasOwn(baseline?.values ?? {}, 'proxy_bypass') && draft.proxy_mode !== 'direct';
+  const bypassDirty = () => canBypass() && draft.proxy_bypass !== baseline.values.proxy_bypass;
+  const proxyDirty = () => proxySupported() && ((hasModes() && draft.proxy_mode !== baseline.values.proxy_mode)
+    || bypassDirty() || (manual() && draft.web_read_proxy !== baseline.values.web_read_proxy));
   const proxyError = () => {
-    if (!proxyDirty()) return '';
+    if (bypassDirty() && (draft.proxy_bypass.length > 4096 ||
+        draft.proxy_bypass.split(/[,;]/).some(part => !/^[a-zA-Z0-9.*_:\[\]-]*$/.test(part.trim())
+          && !/^[0-9a-fA-F:.]+\/\d{1,3}$/.test(part.trim())))) {
+      return '请填写域名或 IP，多个地址用逗号分隔，无需协议和路径。';
+    }
+    if (!proxyDirty() || !manual()) return '';
     const parsed = parseNetworkProxy(draft.web_read_proxy);
+    if (hasModes() && parsed.ok && !parsed.value) return '请填写代理地址，或选择直连。';
     return parsed.ok ? '' : parsed.error;
   };
   const reminderPatch = () => baseline?.source != null &&
@@ -249,10 +312,34 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     if (aiField) aiField.hidden = baseline !== null && !Object.hasOwn(baseline.values, 'ai_approval');
     const proxyField = $('global-settings-web-read-proxy-field');
     if (proxyField) proxyField.hidden = baseline === null || !proxySupported();
+    const modeField = $('global-settings-proxy-mode-field');
+    if (modeField) modeField.hidden = !hasModes();
+    if (proxyMode) {
+      proxyMode.disabled = !ready || !hasModes();
+      proxyMode.value = draft.proxy_mode ?? 'direct';
+    }
+    const hint = $('global-settings-proxy-hint');
+    if (hint) {
+      const mode = draft.proxy_mode;
+      const detail = {auto:'优先使用环境变量，缺少的协议跟随系统。',system:'使用宿主机的系统 HTTP / HTTPS 代理。',manual:'地址不支持用户名和密码。'};
+      const detected = {both:'HTTP 和 HTTPS 已配置代理',http:'仅 HTTP 配置了代理',https:'仅 HTTPS 配置了代理',direct:'未检测到代理，当前直连',unsupported:'检测到不支持的代理配置，请改用手动地址'};
+      const status = !proxyDirty() && detected[baseline?.proxyStatus];
+      hint.textContent = (detail[mode] ?? '') + (status ? status + '。重新读取可刷新。' : '');
+      hint.hidden = !hint.textContent;
+    }
+    const address = $('global-settings-proxy-address-field');
+    if (address) address.hidden = !manual();
     if (proxyInput) {
-      proxyInput.disabled = !ready || !proxySupported();
+      proxyInput.disabled = !ready || !proxySupported() || !manual();
+      proxyInput.placeholder = hasModes() ? 'http://127.0.0.1:7890' : '留空直连，例如 http://127.0.0.1:7890';
       const text = proxySupported() ? (draft.web_read_proxy ?? '') : '';
       if (proxyInput.value !== text) proxyInput.value = text;
+    }
+    const bypassField = $('global-settings-proxy-bypass-field');
+    if (bypassField) bypassField.hidden = !canBypass();
+    if (bypass) {
+      bypass.disabled = !ready || !canBypass();
+      if (bypass.value !== (draft.proxy_bypass ?? '')) bypass.value = draft.proxy_bypass ?? '';
     }
     const pError = proxyError();
     const pValidation = $('global-settings-web-read-proxy-validation');
@@ -276,7 +363,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     if (discardButton) { discardButton.hidden = !hasDirty(); discardButton.disabled = busy !== null; }
     if (dirtyNote) {
       dirtyNote.hidden = !hasDirty();
-      dirtyNote.textContent = !hasDirty() ? '' : '有未保存的通用设置修改。切换页签或关闭设置会保留草稿。'
+      dirtyNote.textContent = !hasDirty() ? '' : '有未保存的通用设置修改。'
         + (edits().some(([key]) => !Object.hasOwn(baseline.values, key)) || (applyReminders && !supported)
           ? '当前宿主不支持写入其中部分设置。' : '');
     }
@@ -296,6 +383,11 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     }
     const values = Object.fromEntries(switches.filter(([key]) => Object.hasOwn(result, key)).map(([key]) => [key, result[key]]));
     if (Object.hasOwn(result, 'web_read_proxy')) values.web_read_proxy = result.web_read_proxy ?? '';
+    if (Object.hasOwn(result, 'proxy_mode')) {
+      if (!Object.hasOwn(proxyLabels,result.proxy_mode)) throw new Error('代理模式无效');
+      values.proxy_mode = result.proxy_mode;
+      if (typeof result.proxy_bypass === 'string') values.proxy_bypass = result.proxy_bypass;
+    }
     const configured = ['reminders','reminders_source','reminder_bounds'].some(key => Object.hasOwn(result, key));
     const bounds = {}, source = configured ? result.reminders_source : null;
     if (configured) {
@@ -316,7 +408,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
         }
       }
     }
-    return {revision: result.revision, values, source, bounds};
+    return {revision: result.revision, values, source, bounds, proxyStatus: result.proxy_status};
   }
   function handleFailure(error, saving) {
     if (error?.status === 401) { onAuthError(error); return; }
@@ -337,9 +429,11 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     const patch = saving ? Object.fromEntries(switches.filter(([key]) => Object.hasOwn(previous.values, key)
       && draft[key] !== previous.values[key]).map(([key]) => [key, draft[key]])) : {};
     if (saving && proxyDirty()) {
-      const parsed = parseNetworkProxy(draft.web_read_proxy);
-      if (!parsed.ok) { note(parsed.error, 'is-error'); return false; }
-      patch.web_read_proxy = parsed.value;
+      const error = proxyError();
+      if (error) { note(error, 'is-error'); return false; }
+      if (hasModes()) patch.proxy_mode = draft.proxy_mode;
+      if (bypassDirty()) patch.proxy_bypass = draft.proxy_bypass;
+      patch.web_read_proxy = manual() ? parseNetworkProxy(draft.web_read_proxy).value : null;
     }
     if (saving && reminderPatch()) {
       const invalid = reminderError();
@@ -360,6 +454,8 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
       if (saving && (latest.revision <= previous.revision
           || switches.some(([key]) => Object.hasOwn(patch, key) && latest.values[key] !== patch[key])
           || (Object.hasOwn(patch, 'web_read_proxy') && latest.values.web_read_proxy !== (patch.web_read_proxy ?? ''))
+          || (patch.proxy_mode && latest.values.proxy_mode !== patch.proxy_mode)
+          || (Object.hasOwn(patch, 'proxy_bypass') && latest.values.proxy_bypass !== patch.proxy_bypass)
           || (patch.reminders && (latest.source !== 'global' || reminders.some(([key]) => latest.values[key] !== draft[key]))))) {
         throw new Error('保存结果与请求不符');
       }
@@ -377,14 +473,15 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
           + (Object.hasOwn(patch, 'blackboard_enabled_by_default') ? '大黑板默认值仅对新会话生效。' : '')
           + (Object.hasOwn(patch, 'ai_approval') ? 'AI 自动审批从下一模型步骤生效。' : '')
           + (Object.hasOwn(patch, 'web_read_proxy')
-            ? (patch.web_read_proxy ? '全局代理已更新，对新请求生效。' : '全局代理已清除，默认直连。')
+            ? (patch.proxy_mode ? '全局代理已切换为' + proxyLabels[patch.proxy_mode] + '，对新请求生效。'
+              : patch.web_read_proxy ? '全局代理已更新，对新请求生效。' : '全局代理已清除，默认直连。')
             : ''), 'is-ok');
       } else if (hasDirty()) {
         const setting = value => value ? '开启' : '关闭';
         const actual = '新会话默认启用团队：' + setting(latest.values.team_enabled_by_default)
           + (Object.hasOwn(latest.values, 'blackboard_enabled_by_default') ? '；新会话默认启用大黑板：' + setting(latest.values.blackboard_enabled_by_default) : '')
           + (Object.hasOwn(latest.values, 'ai_approval') ? '；AI 自动审批：' + setting(latest.values.ai_approval) : '')
-          + (Object.hasOwn(latest.values, 'web_read_proxy') ? '；全局代理：' + (latest.values.web_read_proxy || '直连') : '') + '。';
+          + (Object.hasOwn(latest.values, 'web_read_proxy') ? '；全局代理：' + (latest.values.web_read_proxy || proxyLabels[latest.values.proxy_mode] || '直连') : '') + '。';
         note('服务端当前：' + actual + '草稿已保留，请核对后保存或放弃。', 'is-ok', {autoClearMs: 0});
       } else {
         note();
@@ -405,9 +502,15 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     if (!needsRead) note();
     update();
   };
-  if (proxyInput) proxyInput.oninput = () => {
-    if (proxyInput.disabled) return;
-    draft = {...draft, web_read_proxy: proxyInput.value};
+  if (proxyMode) proxyMode.onchange = () => {
+    if (proxyMode.disabled) return;
+    draft = {...draft, proxy_mode: proxyMode.value};
+    if (!needsRead) note();
+    update();
+  };
+  for (const [field, input] of [['web_read_proxy', proxyInput], ['proxy_bypass', bypass]]) if (input) input.oninput = () => {
+    if (input.disabled) return;
+    draft = {...draft, [field]: input.value};
     if (!needsRead) note();
     update();
   };
@@ -426,7 +529,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     update();
   };
   sync();
-  return {sync, clear, available, hasDirty, activate, load, save};
+  return {sync, clear, available, hasDirty, isBusy:()=>busy!==null, activate, load, save};
 }
 
 function plain(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
@@ -1223,6 +1326,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     ]);
   }
   let harness, mcp, ingress, pluginStatus, pluginManager;
+  let detachGraphics;
   const workspaceLifecycle = createWorkspaceLifecycle(state, {rpc, onChange});
   const archive = createWorkspaceArchive({available:archiveAvailable,
     active:() => isOpen() && activeTab === 'archive',
@@ -1332,11 +1436,6 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     for (const [tab, value] of Object.entries(unsaved)) $('settings-tab-' + tab)?.setAttribute('data-dirty', String(value));
     const discard = $('settings-discard');
     if (discard) { discard.hidden = activeTab === 'global' || !hasWorkspaceDirty(); discard.disabled = settingsBusy(); }
-    const closeButton = $('settings-cancel');
-    if (closeButton) {
-      closeButton.textContent = hasDirty() ? '保留草稿并关闭' : '关闭';
-      closeButton.title = '关闭时保留非敏感草稿；未保存的 API 密钥 输入会清空。';
-    }
     const node = $('settings-dirty'); if (!node) return;
     if (activeTab === 'provider') {
       node.textContent = providerRefreshRequired ? '服务商保存结果或目录尚未确认；请重新读取后再写入。' : !loaded ? '' : dirty ? '有未保存修改' : '已同步';
@@ -3534,17 +3633,19 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
   function hasDirty() { return hasWorkspaceDirty() || globalSettings.hasDirty(); }
   function settingsBusy() { return busy !== null || harness?.isBusy() || ingress?.isBusy() || mcp?.isBusy() || workspaceLifecycle.isBusy(); }
   function discardChanges() {
-    if (settingsBusy()) {
+    if (settingsBusy() || globalSettings.isBusy()) {
       status('settings-status', '操作仍在进行中，请等待结果后再放弃草稿。');
       return false;
     }
-    if (!hasWorkspaceDirty()) return false;
-    if (typeof globalThis.confirm === 'function' && !globalThis.confirm('放弃未保存的设置修改并关闭？通用设置草稿和已保存的设置会保留。')) return false;
+    if (!hasDirty()) return false;
+    if (!globalThis.confirm('放弃所有未保存的设置修改并关闭？取消可返回继续编辑。')) return false;
+    globalSettings.clear();
     clear({preserveWork: true});
     return true;
   }
   let returnFocus = 'app-menu-btn';
   function close(force = false) {
+    if (!force && hasDirty()) return discardChanges();
     const dialog = $('settings-dialog'); if (!dialog) return true;
     oauth.retain();
     cancelAutoDiscovery();
@@ -3560,7 +3661,6 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       if (input) input.value = '';
       syncCredentialDot(provider);
     }
-    recomputeDirty();
     $('settings-btn')?.setAttribute('aria-expanded', 'false');
     if (state.authenticated && !isOpen()) $(returnFocus)?.focus?.();
     return true;
@@ -3689,6 +3789,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     scrollTabIntoStrip($('settings-tabs'), $('settings-tab-' + tab));
   }
   function activateTab(tab) {
+    detachGraphics?.();
+    detachGraphics=undefined;
     revealActiveTab(tab);
     if (tab === 'global') {
       return globalSettings.activate();
@@ -3726,7 +3828,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     } else {
       return withVisiblePanel(tab, () => {
         const reads = [];
-        if (tab === 'system') renderGraphicsDiagnostics(document,globalThis.window);
+        if (tab === 'system') detachGraphics=renderGraphicsDiagnostics(document,globalThis.window);
         harness.render();
         if (!harness.isLoaded() && !harness.isBusy()) reads.push(harness.load());
         if (tab === 'tools' && harness.isDetectedSupported()) reads.push(harness.refreshDetectedExecutors());
@@ -3775,10 +3877,11 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     return pending;
   }
   function clear({preserveWork = false} = {}) {
+    forgetSecrets();
     requestSequence++; busy = null; draft = null; loaded = false; dirty = false; providerRevision = null;
     cancelAutoDiscovery();
     source = null; sourceFile = null; activeTab = 'provider'; hasOpened = false; baseline = null; credentialsSupported = false; providerRefreshRequired = false;
-    pendingKeys.clear(); clearCredentialKeys.clear(); deletedProviders.length = 0; probeStates.clear(); renderUndoBanner(); newProviderKeys.clear(); collapsedProviders.clear(); collapsedModels.clear();
+    newProviderKeys.clear(); collapsedProviders.clear(); collapsedModels.clear();
     providerViews.clear(); modelViews.clear(); modelPanes.clear(); railProviderKey = null;
     providerDefaults = null; providerLimits = null; adapterCapabilities = null;
     savedProviderTargets = new Map(); savedSearchReview = null; searchPolicySupported = false; lastDiscoveryCapability = null; lastMcpRefreshCapability = null; lastConnectionEpoch = null; lastSystemSignature = null;
@@ -3943,6 +4046,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     });
     dialog.addEventListener('close', () => {
       if (isOpen()) return;
+      detachGraphics?.();
+      detachGraphics=undefined;
       harness?.lockRuntime();
       $('settings-btn')?.setAttribute('aria-expanded', 'false');
       if (state.authenticated) $(returnFocus)?.focus?.();

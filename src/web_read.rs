@@ -536,24 +536,23 @@ struct Entity {
 
 async fn read_entity(
     initial: &Url,
-    proxy: Option<&str>,
+    routes: &crate::network::ProxyRoutes,
     cancel: &CancellationToken,
     deadline: Instant,
 ) -> Result<Entity, WebReadError> {
-    let validated_proxy = match proxy {
-        Some(raw) => Some(validate_proxy_url(raw).map_err(WebReadError::new)?),
-        None => None,
-    };
     let mut url = initial.clone();
     let mut current_target: Option<(String, u16, Arc<FixedDns>, Client)> = None;
-    let proxy_client = match validated_proxy.as_deref() {
-        Some(proxy_url) => Some(build_client(None, Some(proxy_url))?),
-        None => None,
-    };
     let ua = user_agent();
 
     for redirects in 0..=MAX_REDIRECTS {
         check_time(cancel, deadline)?;
+        let proxy_client = match routes.for_url(&url).map_err(WebReadError::new)? {
+            Some(raw) => {
+                let proxy = validate_proxy_url(raw).map_err(WebReadError::new)?;
+                Some(build_client(None, Some(&proxy))?)
+            }
+            None => None,
+        };
         let (client, pinned_dns): (&Client, Option<&Arc<FixedDns>>) =
             if let Some(client) = proxy_client.as_ref() {
                 (client, None)
@@ -697,7 +696,7 @@ async fn within<T>(
 
 pub(crate) async fn fetch(
     request: &WebReadRequest,
-    proxy: Option<&str>,
+    routes: &crate::network::ProxyRoutes,
     cancel: &CancellationToken,
     deadline: Instant,
 ) -> Result<WebReadResult, WebReadError> {
@@ -707,7 +706,7 @@ pub(crate) async fn fetch(
         let _permit = REQUEST_SLOTS
             .try_acquire()
             .map_err(|_| WebReadError::new(BUSY))?;
-        let entity = read_entity(&request.0, proxy, cancel, deadline).await?;
+        let entity = read_entity(&request.0, routes, cancel, deadline).await?;
         check_time(cancel, deadline)?;
         let requested = request.url().to_owned();
         let cancel = cancel.clone();

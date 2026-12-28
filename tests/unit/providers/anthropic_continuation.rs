@@ -101,6 +101,37 @@ fn collect(config: &ProviderConfig, body: &Value, content: Vec<Value>) -> Comple
 }
 
 #[test]
+fn thinking_signature_at_start_allows_text_until_the_final_delta() {
+    let config = config();
+    let body = build_request(&config, &history(), &tools()).unwrap();
+    let blocks = vec![thinking("reason", "signed"), tool()];
+    for final_signature in [None, Some("signed"), Some("conflicting")] {
+        let mut frames = stream(&blocks);
+        change_event(&mut frames, 1, |e| {
+            e["content_block"]["signature"] = json!("signed")
+        });
+        if let Some(value) = final_signature {
+            change_event(&mut frames, 3, |e| e["delta"]["signature"] = json!(value));
+        } else {
+            frames.remove(3);
+        }
+        let mut collector = Collector::for_request(&config, &body).unwrap();
+        let result = consume_events(&mut collector, frames, None);
+        if final_signature == Some("conflicting") {
+            assert_eq!(
+                result.unwrap_err().code(),
+                "continuation_duplicate_signature"
+            );
+            continue;
+        }
+        result.unwrap();
+        let reply = collector.complete().unwrap();
+        assert_eq!(reply.message[FIELD]["content"], json!(blocks));
+        validate_source(&reply.message, &config, &body).unwrap();
+    }
+}
+
+#[test]
 fn anthropic_signed_stream_keeps_usage_cumulative_across_updates_and_pings() {
     let config = config();
     let body = build_request(&config, &history(), &tools()).unwrap();

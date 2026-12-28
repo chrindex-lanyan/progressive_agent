@@ -31,13 +31,14 @@ fn event(id: &Value, event: Event) {
 async fn run(
     dir: &Path,
     client: &Client,
+    auth_client: &Client,
     method: &str,
     mut params: Value,
     id: &Value,
 ) -> Result<Value, Failure> {
     let request = match method {
         "provider.auth" if params["action"] != "models" => {
-            return auth::action(dir, client, &params).await;
+            return auth::action(dir, auth_client, &params).await;
         }
         "provider.auth" => None,
         "provider.infer"
@@ -54,7 +55,7 @@ async fn run(
     };
     let account = params["account_ref"].as_str().ok_or(INVALID)?;
     let idle = Duration::from_millis(params["idle_timeout_ms"].as_u64().unwrap_or(30_000));
-    let mut credentials = auth::credentials(dir, client, account).await?;
+    let mut credentials = auth::credentials(dir, auth_client, account).await?;
     // Only a rejected HTTP request before the stream starts is safe to repeat.
     for attempt in 0..=1 {
         let result = match &request {
@@ -73,9 +74,13 @@ async fn run(
             return result;
         }
         if attempt == 0 {
-            credentials =
-                auth::refresh_after_unauthorized(dir, client, account, &credentials.access_token)
-                    .await?;
+            credentials = auth::refresh_after_unauthorized(
+                dir,
+                auth_client,
+                account,
+                &credentials.access_token,
+            )
+            .await?;
         } else if !auth::expire_rejected(dir, account, &credentials.access_token).await? {
             // A newer login superseded this request. Its 401 only applies to this request.
             return result;
@@ -84,24 +89,31 @@ async fn run(
     Err(EXPIRED.into())
 }
 
+fn http_client(proxy: &Value, timeout_ms: u64) -> Result<Client, Failure> {
+    let mut builder = Client::builder().no_proxy();
+    if !proxy.is_null() {
+        let url = proxy.as_str().ok_or(INVALID)?;
+        builder = builder.proxy(reqwest::Proxy::all(url).map_err(|_| INVALID)?);
+    }
+    builder
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(timeout_ms))
+        .user_agent(concat!("PA-Harness/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|_| "oauth_network".into())
+}
+
 async fn dispatch(method: &str, params: Value, id: &Value) -> Result<Value, Failure> {
     let dir = std::env::var_os("PA_PROVIDER_DATA_DIR")
         .map(PathBuf::from)
         .ok_or("oauth_storage")?;
-    let mut builder = Client::builder().no_proxy();
-    if !params["proxy"].is_null() {
-        let url = params["proxy"].as_str().ok_or(INVALID)?;
-        builder = builder.proxy(reqwest::Proxy::all(url).map_err(|_| INVALID)?);
-    }
-    let client = builder
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_millis(
-            params["connect_timeout_ms"].as_u64().unwrap_or(10000),
-        ))
-        .user_agent(concat!("PA-Harness/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|_| "oauth_network")?;
-    run(&dir, &client, method, params, id).await
+    let timeout = params["connect_timeout_ms"].as_u64().unwrap_or(10000);
+    let client = http_client(&params["proxy"], timeout)?;
+    let auth_client = match params.get("auth_proxy") {
+        Some(proxy) => http_client(proxy, timeout)?,
+        None => client.clone(),
+    };
+    run(&dir, &client, &auth_client, method, params, id).await
 }
 
 #[tokio::main(flavor = "current_thread")]

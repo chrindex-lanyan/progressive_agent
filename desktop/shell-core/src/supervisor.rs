@@ -54,6 +54,8 @@ pub struct CoreSpec<'a> {
     pub current_dir: PathBuf,
     pub port: u16,
     pub idle_timeout_seconds: u64,
+    #[cfg(target_os = "linux")]
+    pub desktop_graphics_env: &'a [&'a str],
     pub token: &'a SecretToken,
 }
 
@@ -258,7 +260,13 @@ impl CoreProcess {
             command.env("PA_DESKTOP_BROWSER_TOKEN", token);
         }
         #[cfg(target_os = "linux")]
-        use_host_tool_paths(&mut command, |name| std::env::var_os(name));
+        {
+            // Desktop-only overrides must not affect tools launched from the terminal.
+            for key in spec.desktop_graphics_env {
+                command.env_remove(key);
+            }
+            use_host_tool_paths(&mut command, |name| std::env::var_os(name));
+        }
         command
             .args(&spec.args)
             .current_dir(&spec.current_dir)
@@ -592,6 +600,8 @@ mod tests {
             current_dir: data_dir.to_path_buf(),
             port: 45123,
             idle_timeout_seconds: 60,
+            #[cfg(target_os = "linux")]
+            desktop_graphics_env: &[],
             token,
         }
     }

@@ -114,7 +114,7 @@ mod tests {
 
     #[test]
     fn empty_reply_delay_spreads_retries_and_honors_server_hints() {
-        for (count, seconds) in [(1, 1), (2, 5), (3, 10), (100, 30)] {
+        for (count, seconds) in [(1, 1), (2, 5), (3, 10), (4, 20), (100, 30)] {
             let base = Duration::from_secs(seconds);
             assert!(
                 (base..=base + Duration::from_millis(500))

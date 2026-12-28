@@ -10,9 +10,9 @@ import {imageUploadSupported} from '../image-uploads.mjs';
 import {createTranscriptPreview} from './transcript-preview.mjs';
 import {modelFailureTags,runNotices,renderActivitySignal,runNoticeNode} from './run-notices.mjs';
 import {compactionReason} from './usage.mjs';
-export const TRANSCRIPT_ROW_LIMIT=800;
-export const TURN_FOLD_BATCH=64;
-export const TURN_FOLD_WINDOW=192;
+export const TRANSCRIPT_ROW_LIMIT=1000;
+export const TURN_FOLD_BATCH=80;
+export const TURN_FOLD_WINDOW=240;
 export {TURN_LIVE_TAIL,selectLiveTailRange};
 export const TURN_RULER_LIMIT=10;
 export const HISTORY_EDGE_THRESHOLD=192;
@@ -816,12 +816,24 @@ export function createRunActivityView(state,{clock=globalThis.window,now=()=>Dat
     if(runId&&typeof clock?.setInterval==='function'&&timer===null)timer=clock.setInterval(update,1000);
     else if(!runId)stopTimer();
   }
+  // A failed attempt's partial preview can still be on screen. Only live
+  // output from another attempt of this step ends the retry indicator.
+  function resumed(item){
+    const frame=state.preview;
+    if(!item?.stepId||!frame?.attempt_id||item.failedAttempts.has(frame.attempt_id)
+      ||frame.session_id!==state.session?.id||frame.run_id!==item.runId||frame.step_id!==item.stepId)return false;
+    const message=frame.preview?.message;
+    return [message?.reasoning_content,message?.content].some(value=>typeof value==='string'&&value.trim());
+  }
+  function preview(){
+    if(resumed(retry)){retry=null;update();}
+  }
   function render(activeSummary=null,activeRetry=null){
     summaryRunId=activeSummary;
-    retry=activeRetry;
+    retry=resumed(activeRetry)?null:activeRetry;
     update();
   }
-  return {render,clear};
+  return {render,clear,preview};
 }
 
 const TITLE_SET='session.title.set';
@@ -958,9 +970,9 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   const previewBox=$('preview-box'),previewReply=$('preview-text'),previewMeta=$('preview-meta');
   const previewThought=$('live-reasoning'),previewThoughtSummary=$('preview-reasoning-summary'),thinking=$('preview-reasoning');
   const previewHomeParent=previewBox.parentNode??null,previewHomeBefore=$('interrupted-preview')??null;
-  const PULL_TRIGGER_PX=32,PULL_MAX_PX=44,PULL_DECAY_MS=220,OLDER_MIN_SPINNER_MS=320,OLDER_WHEEL_COOLDOWN_MS=320,MAX_FOLDED_OLDER_CHAIN=4;
+  const MAX_FOLDED_OLDER_CHAIN=4;
   let liveReasoningPref=null,activePreviewRunKey='',expectedThoughtOpen=previewThought.open===true,dockedPreviewGroup=null;
-  let pullPx=0,pullDecayTimer=null,pullLoadingTimer=null,holdLoadingEdge=false,olderChainActive=false,olderChainToken=0,lastWheelUpAt=0,olderWheelCooldownUntil=0,loadingVisualUntil=0;
+  let olderChainActive=false,olderChainToken=0;
   const previewRunKey=frame=>frame?JSON.stringify([frame.session_id??'',frame.run_id??'']):'';
   const isReasoningOnlyFrame=frame=>{
     const m=frame?.preview?.message;
@@ -1167,36 +1179,17 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       observeOuterScroll();syncHistoryControls();syncTurnRulerActive();
     });
   }
-  function clearHistoryPullTimers(){
-    if(pullDecayTimer!==null){clearTimeout(pullDecayTimer);pullDecayTimer=null;}
-    if(pullLoadingTimer!==null){clearTimeout(pullLoadingTimer);pullLoadingTimer=null;}
-  }
-  function resetHistoryPull({keepLoadingHold=false}={}){
-    if(pullDecayTimer!==null){clearTimeout(pullDecayTimer);pullDecayTimer=null;}
-    pullPx=0;
-    if(!keepLoadingHold){
-      if(pullLoadingTimer!==null){clearTimeout(pullLoadingTimer);pullLoadingTimer=null;}
-      holdLoadingEdge=false;
-      loadingVisualUntil=0;
-    }
-    if(historyEdges){
-      historyEdges.top.style?.setProperty?.('--history-pull','0px');
-      historyEdges.top.style?.setProperty?.('--history-pull-progress','0');
-      delete historyEdges.top.dataset.pulling;
-    }
-  }
+
   scroller.addEventListener('wheel',event=>{
     if(event.ctrlKey||!(event.deltaY||event.deltaX))return;
     const box=nestedViewport(event.target);
     if(box&&(box.scrollHeight>box.clientHeight||box.scrollWidth>box.clientWidth)){
       hold(box);
     }else if(event.deltaY<0){
-      lastWheelUpAt=Date.now();
       hold();
-      maybeScrollLoad('up',{fromWheel:true,wheelDeltaY:event.deltaY,wheelDeltaMode:event.deltaMode??0});
+      maybeScrollLoad('up');
       maybeSlideFoldWindows('up');
     }else if(event.deltaY>0){
-      if(pullPx>0){resetHistoryPull({keepLoadingHold:true});syncHistoryEdges();}
       if(atBottom()&&atDataTail())follow();
       else{maybeScrollLoad('down');maybeSlideFoldWindows('down');}
     }else return;
@@ -1238,7 +1231,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       previewRaf=0;
     }
   }
-  function clearTranscript(){displayedMessages=null;cancelPendingPreviewFrame();cancelPendingScrollSync();clearHistoryPullTimers();resetHistoryPull();restorePreviewHome();olderChainActive=false;olderChainToken++;lastWheelUpAt=0;olderWheelCooldownUntil=0;liveReasoningPref=null;activePreviewRunKey='';expectedThoughtOpen=false;runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){displayedMessages=null;cancelPendingPreviewFrame();cancelPendingScrollSync();restorePreviewHome();olderChainActive=false;olderChainToken++;liveReasoningPref=null;activePreviewRunKey='';expectedThoughtOpen=false;runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
   // The message map owns the reading position. Eviction releases both;
   // never keep detached nodes, image handles or callbacks from an old epoch.
   const positions=new WeakMap();
@@ -1481,7 +1474,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     retry.onclick=()=>{
       const dir=state.timeline.errorDirection;
       if(dir==='earliest'&&loadEarliest){jumpToEarliest();return;}
-      if(loadOlder){following=false;reader=null;void triggerOlderLoad({fromWheel:true});}
+      if(loadOlder){following=false;reader=null;void triggerOlderLoad();}
     };
     pill.append(icon,label,retry);
     top.append(pill);
@@ -1495,32 +1488,16 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if(!scroller.parentNode)return;
     const edges=ensureHistoryEdges(),timeline=state.timeline,dir=timeline.requestDirection;
     const errorOlder=!!timeline.error&&(timeline.errorDirection==='older'||timeline.errorDirection==='earliest');
-    const loading=dir==='older'||dir==='earliest'||holdLoadingEdge;
+    const loading=dir==='older'||dir==='earliest';
     const hasOlder=olderAvailable();
     const show=!!state.session&&windowedHistory()&&(hasOlder||loading||errorOlder);
     edges.top.hidden=!show;
-    if(!show){
-      edges.top.style?.setProperty?.('--history-pull','0px');
-      edges.top.style?.setProperty?.('--history-pull-progress','0');
-      delete edges.top.dataset.pulling;
-      return;
-    }
-    const level=errorOlder?'error':loading?'loading':pullPx>0?'pulling':'idle';
+    if(!show)return;
+    const level=errorOlder?'error':loading?'loading':'idle';
     edges.top.dataset.level=level;
-    if(level==='pulling'){
-      edges.top.dataset.pulling='true';
-      edges.top.style?.setProperty?.('--history-pull',`${Math.round(pullPx)}px`);
-      edges.top.style?.setProperty?.('--history-pull-progress',String(Math.min(1,pullPx/PULL_TRIGGER_PX).toFixed(3)));
-    }else{
-      delete edges.top.dataset.pulling;
-      edges.top.style?.setProperty?.('--history-pull',level==='loading'?'12px':'0px');
-      edges.top.style?.setProperty?.('--history-pull-progress',level==='loading'?'1':'0');
-    }
     const label=errorOlder?timeline.error
       :dir==='earliest'?'正在回到最早…'
-      :loading?'正在加载更早的历史…'
-      :level==='pulling'?(pullPx>=PULL_TRIGGER_PX*0.7?'继续上滚即可加载更早历史…':'继续上滚加载更早历史')
-      :'继续向上滚动加载更早历史';
+      :loading?'正在加载更早的历史…':'向上滚动加载更早历史';
     if(edges.label.textContent!==label)edges.label.textContent=label;
     const showAction=errorOlder||(level==='idle'&&!!loadOlder);
     if(!showAction&&document.activeElement===edges.retry)focusConversation();
@@ -1528,20 +1505,12 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const actionText=errorOlder?'重试':'加载更早';
     if(edges.retry.textContent!==actionText)edges.retry.textContent=actionText;
   }
-  async function triggerOlderLoad({fromWheel=false}={}){
+  async function triggerOlderLoad(){
     if(!loadOlder||olderChainActive||state.timeline.request||!olderAvailable())return;
     const scopeEpoch=state.epoch,scopeSession=state.session?.id,chainToken=++olderChainToken;
     const transcript=$('transcript-list');
     const measureListHeight=()=>transcript?.getBoundingClientRect?.()?.height??0;
     olderChainActive=true;
-    if(pullDecayTimer!==null){clearTimeout(pullDecayTimer);pullDecayTimer=null;}
-    if(fromWheel&&typeof globalThis.setTimeout==='function'){
-      if(pullLoadingTimer!==null){clearTimeout(pullLoadingTimer);pullLoadingTimer=null;}
-      holdLoadingEdge=true;
-      loadingVisualUntil=Date.now()+OLDER_MIN_SPINNER_MS;
-      pullPx=0;
-      syncHistoryEdges();
-    }
     try{
       for(let page=0;page<=MAX_FOLDED_OLDER_CHAIN;page++){
         if(olderChainToken!==chainToken||state.epoch!==scopeEpoch||state.session?.id!==scopeSession||!olderAvailable()||state.timeline.request)break;
@@ -1556,60 +1525,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     }finally{
       if(olderChainToken===chainToken){
         olderChainActive=false;
-        if(fromWheel)olderWheelCooldownUntil=Date.now()+OLDER_WHEEL_COOLDOWN_MS;
-        const sameScope=state.epoch===scopeEpoch&&state.session?.id===scopeSession;
-        if(holdLoadingEdge&&sameScope){
-          const remaining=state.timeline.error?0:Math.max(0,loadingVisualUntil-Date.now());
-          if(remaining>0&&typeof globalThis.setTimeout==='function'){
-            pullLoadingTimer=setTimeout(()=>{
-              pullLoadingTimer=null;
-              holdLoadingEdge=false;
-              loadingVisualUntil=0;
-              if(state.epoch===scopeEpoch&&state.session?.id===scopeSession){
-                const beforeListTop=transcript?.getBoundingClientRect?.()?.top;
-                syncHistoryControls();
-                const afterListTop=transcript?.getBoundingClientRect?.()?.top;
-                if(!following&&(scroller.scrollTop??0)>0&&typeof beforeListTop==='number'&&typeof afterListTop==='number'&&afterListTop!==beforeListTop){
-                  scroller.scrollTop=Math.max(0,(scroller.scrollTop??0)+(afterListTop-beforeListTop));
-                  rememberScroll();
-                }
-              }
-            },remaining);
-            pullLoadingTimer?.unref?.();
-          }else{
-            holdLoadingEdge=false;
-            loadingVisualUntil=0;
-          }
-        }
-        if(sameScope)syncHistoryControls();
+        if(state.epoch===scopeEpoch&&state.session?.id===scopeSession)syncHistoryControls();
       }
-    }
-  }
-  function pullTopHistory(wheelDeltaY,wheelDeltaMode=0){
-    const timeline=state.timeline;
-    if(!olderAvailable()||olderChainActive||timeline.request||Date.now()<olderWheelCooldownUntil
-      ||(timeline.error&&(timeline.errorDirection==='older'||timeline.errorDirection==='earliest')))return;
-    const scale=wheelDeltaMode===1?16:wheelDeltaMode===2?120:1;
-    const raw=Math.min(180,Math.abs(wheelDeltaY||0)*scale);
-    const resistance=1-Math.min(0.65,pullPx/(PULL_MAX_PX*1.4));
-    pullPx=Math.min(PULL_MAX_PX,pullPx+Math.max(8,raw*0.18*resistance));
-    syncHistoryEdges();
-    if(pullDecayTimer!==null){clearTimeout(pullDecayTimer);pullDecayTimer=null;}
-    if(pullPx>=PULL_TRIGGER_PX){
-      void triggerOlderLoad({fromWheel:true});
-      return;
-    }
-    if(typeof globalThis.setTimeout==='function'){
-      const scopeEpoch=state.epoch,scopeSession=state.session?.id;
-      pullDecayTimer=setTimeout(()=>{
-        pullDecayTimer=null;
-        if(state.epoch!==scopeEpoch||state.session?.id!==scopeSession)return;
-        if(!olderChainActive&&!state.timeline.request){
-          pullPx=0;
-          syncHistoryEdges();
-        }
-      },PULL_DECAY_MS);
-      pullDecayTimer?.unref?.();
     }
   }
   function ensureGapNode(){
@@ -1636,26 +1553,21 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     action.hidden=loading;
     action.setAttribute('aria-disabled',String(loading));
   }
-  function maybeScrollLoad(direction,{fromWheel=false,wheelDeltaY=0,wheelDeltaMode=0}={}){
+  function maybeScrollLoad(direction){
     if(!state.session)return;
     const view=scroller.clientHeight??0,height=scroller.scrollHeight??0;
     if(!(view>0||height>0))return;
     const top=scroller.scrollTop??0,end=bottom(),timeline=state.timeline;
     const threshold=Math.min(EDGE_THRESHOLD,Math.max(72,view*0.4));
-    if(!following&&top<=threshold){
-      if(lastWindow.start>0&&!pendingJump){
-        windowShiftDirection=direction==='down'?'down':'up';
+    // Start fetching while there is still text to read. Restoring a scroll
+    // anchor also emits scroll events, but must not start another request.
+    if(!following&&direction==='up'&&!pendingJump&&top<=Math.min(640,Math.max(72,view*0.75))){
+      if(lastWindow.start>0){
+        windowShiftDirection='up';
         windowRevision++;renderConversation();return;
       }
-      if(olderAvailable()&&!timeline.request&&!olderChainActive&&!(timeline.error&&(timeline.errorDirection==='older'||timeline.errorDirection==='earliest'))){
-        if(fromWheel){
-          if(top<=4)pullTopHistory(wheelDeltaY,wheelDeltaMode);
-          return;
-        }
-        // During active wheel scrolling or post-wheel cooldown, let the elastic pull
-        // headroom own top loading, and never trigger an older load while scrolling down.
-        if(direction==='down'||Date.now()-lastWheelUpAt<260||Date.now()<olderWheelCooldownUntil)return;
-        if(top<=4&&loadOlder)void triggerOlderLoad({fromWheel:false});
+      if(olderAvailable()&&!(timeline.error&&(timeline.errorDirection==='older'||timeline.errorDirection==='earliest'))){
+        void triggerOlderLoad();
         return;
       }
     }
@@ -1686,7 +1598,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     foldOps.slide(pane,direction);
   }
   function jumpToEarliest(){
-    resetHistoryPull();
     olderChainToken++;
     olderChainActive=false;
     following=false;reader=null;pinnedRuler=null;
@@ -1728,7 +1639,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         jumpToEarliest();
       };
       latest.onclick=()=>{
-        resetHistoryPull();
         olderChainToken++;
         olderChainActive=false;
         pendingJump='latest';following=true;reader=null;pinnedRuler=null;
@@ -2391,10 +2301,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       const archiveKey=archive?JSON.stringify([archive.before??null,archive.after??null]):null;
       const archiveSwitched=archiveKey!==lastArchiveKey;
       lastArchiveKey=archiveKey;
-      if(archiveSwitched&&!pendingJump&&!following){
-        if(pullPx>0)resetHistoryPull({keepLoadingHold:true});
-        syncHistoryEdges();
-      }
+      if(archiveSwitched&&!pendingJump&&!following)syncHistoryEdges();
       if(reader&&!scroller.contains(reader))reader=null;
       const appliedJump=pendingJump;
       if(appliedJump==='latest'){
@@ -2429,12 +2336,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         if(top!==undefined){
           const nextTop=Math.max(0,(scroller.scrollTop??0)+top-anchor.top);
           scroller.scrollTop=nextTop;
-          if(archiveSwitched&&holdLoadingEdge&&nextTop>80&&!state.timeline.request){
-            resetHistoryPull();
-            syncHistoryEdges();
-            const settledTop=anchorNode(anchor)?.getBoundingClientRect?.().top;
-            if(settledTop!==undefined)scroller.scrollTop=Math.max(0,(scroller.scrollTop??0)+settledTop-anchor.top);
-          }
         }
         else if(archiveSwitched)scroller.scrollTop=0;
       }
@@ -2483,6 +2384,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   function flushPreviewFrame(){
     previewRaf=0;
     observeOuterScroll();
+    runActivity.preview();
     renderLivePreview(state.preview);
     finishConversation(awaitingQuestion());
   }
@@ -2562,7 +2464,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     capabilityControls(state);
     settleModelOptimistic(state);
     const d=state.data,c=d?.configuration??state.info?.model_runtime,e=eligibility(state),session=state.session;
-    if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;runsExpanded=false;lastRunsState=null;switchTranscriptView();const resetNode=$('reset-budget');if(resetNode)resetNode.checked=false;activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('prompt-override').value='';$('model-probe-result').hidden=true;$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
+    if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;runsExpanded=false;lastRunsState=null;switchTranscriptView();const resetNode=$('reset-budget');if(resetNode)resetNode.checked=false;activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('model-probe-result').hidden=true;$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
     const title=d?.session?.title??session?.title??'选择或新建会话',titleNode=$('chat-title');
     if(titleNode.textContent!==title){titleNode.textContent=title;titleNode.title=title;}
     $('manage-lifecycle').textContent=session?lifecycleText(e.life):'—';

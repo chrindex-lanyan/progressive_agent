@@ -71,13 +71,12 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
     Linux 桌面版还可从「设置 → 系统」发送无参数的 `graphics-info`，在独立窗口打开 WebKitGTK 自带的 `webkit://gpu`。WebGL 可能隐藏显卡型号。排查卡顿时可核对加速策略、DMA-BUF 和诊断页中的 `GL_RENDERER`。例如 `llvmpipe` 表示该渲染器使用 CPU。
 - Linux 图形、图标与字体渲染：
   - AppImage 窗口与任务栏图标：Linux 启动时固定 GLib `prgname` / Wayland `app_id` 为 `progressive-agent-desktop`，并在 AppImage 环境（`APPDIR`/`APPIMAGE` 非空）自动在 `$XDG_DATA_HOME/applications/progressive-agent-desktop.desktop`（默认 `~/.local/share/applications/`）写入 `NoDisplay=true` 托管条目与 128×128 图标，使 GNOME / KDE Wayland 的任务栏、Dock 与 Alt-Tab 能正确匹配窗口图标（同时把 `tauri.conf.json` 默认窗口图标提升为 `128x128.png` 供 X11 使用）。若用户或 Gear Lever / AppImageLauncher 等工具已存在同名或含 `StartupWMClass=progressive-agent-desktop` 的外部 `.desktop` 条目，会自动避让不覆盖（并清理旧的托管隐藏条目）；可通过 `PA_DESKTOP_NO_DESKTOP_ENTRY=1` 关闭自动同步。
-  - AppImage 字体渲染：进程入口在 AppImage（`APPDIR` 非空）且调用方未在 `$APPDIR` 外显式配置 `FONTCONFIG_PATH`/`FONTCONFIG_FILE` 时自动指向宿主机 `/etc/fonts`（若调用方自定义外部 `FONTCONFIG_PATH` 但 AppRun 注入了内部 `FONTCONFIG_FILE`，则仅移除内部 `FONTCONFIG_FILE`）；未显式配置 `FREETYPE_PROPERTIES` 时默认启用 `cff:no-stem-darkening=0 autofitter:no-stem-darkening=0` 增强 WebKitGTK/Skia 笔画锐度；在创建首个 WebView 前启用 GTK 抗锯齿、轻微微调（`hintslight`）与 `rgb` 次像素渲染（可通过 `PA_DESKTOP_PRESERVE_GTK_XFT=1` 关闭），并将启动期显示器/XFT/FreeType 诊断写入 `desktop.log`。同时在检测到 Wayland 会话或 NVIDIA DRM 节点（无可用 DRM 节点时
-  才回退检查 `nvidia_drm`/`nvidia` 内核模块）且用户未显式设置
-  `WEBKIT_DISABLE_DMABUF_RENDERER` 时，自动设置 `WEBKIT_DISABLE_DMABUF_RENDERER=1`，
-  规避 WebKitGTK 4.1 DMA-BUF 渲染器在 NVIDIA 上的 GBM 分配失败
-  （`Failed to create GBM buffer ... 权限不够`，窗口空白）及 Wayland 合成异常；混合显卡
-  或远程会话实际使用 iGPU/虚拟 DRM 节点时保留默认加速路径，显式设置始终优先。若 GPU
-  驱动正常，也可尝试 `WEBKIT_DISABLE_DMABUF_RENDERER=0` 强制启用 DMA-BUF 加速。
+  - AppImage 字体渲染：进程入口在 AppImage（`APPDIR` 非空）且调用方未在 `$APPDIR` 外显式配置 `FONTCONFIG_PATH`/`FONTCONFIG_FILE` 时自动指向宿主机 `/etc/fonts`（若调用方自定义外部 `FONTCONFIG_PATH` 但 AppRun 注入了内部 `FONTCONFIG_FILE`，则仅移除内部 `FONTCONFIG_FILE`）；未显式配置 `FREETYPE_PROPERTIES` 时默认启用 `cff:no-stem-darkening=0 autofitter:no-stem-darkening=0` 增强 WebKitGTK/Skia 笔画锐度；在创建首个 WebView 前启用 GTK 抗锯齿、轻微微调（`hintslight`）与 `rgb` 次像素渲染（可通过 `PA_DESKTOP_PRESERVE_GTK_XFT=1` 关闭），并将启动期显示器/XFT/FreeType 诊断写入 `desktop.log`。
+  - Linux 桌面「设置 → 系统 → 图形模式」与托盘「图形模式…」共用 PA 数据目录下的 `desktop-graphics.json`。选择后立即保存，完全退出再启动生效。托盘使用独立 GTK 对话框，主窗口白屏时也能操作。
+    - 自动模式检测到 NVIDIA DRM 驱动时使用兼容加速，其他环境沿用 WebKit 默认值。
+    - 兼容加速设置 `WEBKIT_FORCE_DMABUF_RENDERER=1` 和 `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1`，请求通过共享内存传递画面。实际合成策略请查看「系统」和 WebKit 诊断页。
+    - 软件渲染设置 `WEBKIT_DISABLE_COMPOSITING_MODE=1` 和 `WEBKIT_SKIA_ENABLE_CPU_RENDERING=1`，关闭页面加速合成并请求 CPU 绘制。WebGL 有独立的渲染路径。
+    - 显式设置 WebKit 渲染环境变量时优先使用外部设置，PA 不再叠加以上变量。
 - `withGlobalTauri=false`，不注册任何 JS command；页面没有 Tauri IPC。
 - 壳层日志写在数据目录的 `desktop.log`（0600，1 MiB 轮转）；Core 的
   stdout/stderr 分别写入 `core.stdout.log`/`core.stderr.log`（0600）。
@@ -246,12 +245,7 @@ PA_DESKTOP_RUNTIME_DIR="$PWD/../runtime" cargo run
 
 - `Gtk-Message: Failed to load module "canberra-gtk-module"`：系统缺少可选的 GTK 声音事件模块，
   不影响界面与功能；需要消除警告时可安装 `libcanberra-gtk3-module`。
-- 启动时出现 `nv_common_gbm_create_device failed`、`DRM_IOCTL_MODE_CREATE_DUMB failed`
-  或 `Failed to create GBM buffer of size ...`：这是 WebKitGTK DMA-BUF 渲染器与 NVIDIA
-  专有驱动的兼容问题，壳层会在检测到 NVIDIA 驱动时自动设置
-  `WEBKIT_DISABLE_DMABUF_RENDERER=1`；如仍遇到异常，可显式运行
-  `WEBKIT_DISABLE_DMABUF_RENDERER=1 ./release-vX.Y.Z-progressive_agent-desktop-x86_64.AppImage`
-  确认（显式设置优先于自动判断）。
+- 启动时出现 `nv_common_gbm_create_device failed`、`DRM_IOCTL_MODE_CREATE_DUMB failed` 或 `Failed to create GBM buffer of size ...`，可从托盘选择「图形模式… → 软件渲染」，再退出应用并重新启动。如托盘也不可用，退出后在 PA 数据目录（默认 `~/.progressive-agent`）将 `desktop-graphics.json` 设为 `{"mode":"software"}`。若提示环境变量优先，请先移除启动器中的 WebKit 渲染覆盖设置。
 
 ## 许可证清单
 

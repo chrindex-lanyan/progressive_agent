@@ -1458,6 +1458,62 @@ fn stream_missing_text_identity_preserves_distinct_parts() {
 }
 
 #[test]
+fn completed_content_parts_supply_text_without_duplicating_other_events() {
+    let part = |index, text: &str| {
+        event(
+            None,
+            json!({
+                "type":"response.content_part.done","item_id":"msg","output_index":1,
+                "content_index":index,"part":{"type":"output_text","text":text}
+            }),
+        )
+    };
+    let end = || {
+        completed(
+            json!([{"type":"reasoning","id":"rs","summary":[]}]),
+            usage(),
+        )
+    };
+    let response = collect(vec![part(1, " two"), part(0, "one"), part(0, "one"), end()]).unwrap();
+    assert_eq!(response.message["content"], "one two");
+
+    let reply = collect(vec![
+        event(
+            None,
+            json!({"type":"response.output_text.done","text":"one"}),
+        ),
+        part(0, "one"),
+        end(),
+    ])
+    .unwrap();
+    assert_eq!(reply.message["content"], "one");
+    let reply = collect(vec![
+        event(
+            None,
+            json!({"type":"response.output_text.done","item_id":"msg",
+            "output_index":1,"content_index":0,"text":"one"}),
+        ),
+        part(0, "preview"),
+        part(1, " two"),
+        end(),
+    ])
+    .unwrap();
+    assert_eq!(reply.message["content"], "one two");
+    let refused = collect(vec![
+        event(None, json!({"type":"response.content_part.done","part":{"type":"refusal","refusal":"PRIVATE"}})),
+        end(),
+    ]).unwrap_failure();
+    assert_eq!(refused.code(), "restricted_output");
+    assert!(!refused.partial().unwrap().to_string().contains("PRIVATE"));
+    let reply = collect(vec![
+        part(0, "preview"),
+        completed(json!([message_output("final")]), usage()),
+    ])
+    .unwrap();
+    assert_eq!(reply.message["content"], "final");
+}
+
+#[test]
 fn stream_weak_duplicate_text_without_terminal_is_rejected() {
     let weak_done = collect(vec![
         event(
@@ -1685,7 +1741,9 @@ async fn loopback_non_stream_json_response_and_gateway_error_are_handled() {
         "object": "response",
         "status": "completed",
         "error": null,
-        "output": [message_output("non-stream reply")],
+        // Compatible gateways can omit both message.id and output_text.annotations.
+        "output": [{"type":"message","role":"assistant",
+                    "content":[{"type":"output_text","text":"non-stream reply"}]}],
         "usage": usage(),
     });
     let (base, server) = serve_once(

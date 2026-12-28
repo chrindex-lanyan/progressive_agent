@@ -189,14 +189,14 @@
 </details>
 </div></details>
 <details id="activity-details"><summary>活动</summary>
-<div id="queue-heading" class="session-activity-heading"><h3>运行活动</h3><span id="activity-state" data-state="unavailable"><span id="activity-status-label" class="activity-status-label">—</span></span></div>
+<h3 id="queue-heading"><button id="runs-toggle-btn" type="button" aria-controls="runs-history" aria-expanded="false" disabled>运行活动<span id="activity-state" data-state="unavailable"><span id="activity-status-label" class="activity-status-label">—</span></span></button></h3>
 <div id="activity-content"><div id="control-chips" class="control-strip" hidden></div>
 <section id="input-queue" hidden><h4>输入队列 <span id="queue-count" class="run-summary"></span></h4><ul id="queue-list"></ul></section>
+<div id="runs-history" hidden>
 <p id="run-active-line" class="hint" hidden>当前 <span id="run-active">—</span></p>
-<p id="runs-empty" class="muted">暂无运行记录</p>
 <ul id="runs-list" aria-label="运行记录"></ul>
 <p id="runs-count" class="run-summary" hidden></p>
-<button id="runs-toggle-btn" type="button" class="list-fold-toggle" aria-controls="runs-list" aria-expanded="false" hidden></button>
+</div>
 <section id="jobs-section" aria-label="后台作业" hidden>
 <div class="section-heading"><h3><span id="jobs-empty">暂无</span>后台作业 <span id="jobs-count" hidden></span></h3>
 <button id="jobs-refresh-btn" type="button" class="icon-button" data-cap="job.list" aria-label="刷新后台作业" title="刷新后台作业"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 6A5.75 5.75 0 1 0 13.5 10M13.5 2.5V6H10"/></svg></button></div>

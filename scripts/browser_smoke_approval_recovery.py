@@ -241,6 +241,7 @@ def exercise_approval_recovery(ui, api, scope, workspace, fixture, count, *, dee
     ui.click('button[aria-label="允许当前待审批操作"]')
     base.wait_for('unknown marker exists', lambda: marker.is_file() and marker.stat().st_size > 0)
     marker_bytes, marker_mtime = marker.read_bytes(), marker.stat().st_mtime_ns
+    ui.expand_run_history()
     ui.check('unknown run needs review and is idle', "document.querySelector('#control-chips').textContent.includes('待确认结果')&&document.querySelector('#run-active').textContent==='—'&&document.querySelector('#runs-list .run-title').textContent==='工具结果待确认'")
     unknown = """(() => {
       const results=[...document.querySelectorAll('.tool-card .tool-card-content pre[data-tool-part="result"]')];

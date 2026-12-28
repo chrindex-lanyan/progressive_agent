@@ -381,7 +381,6 @@ export function inputNode(document, input) {
   li.append(details);
   return li;
 }
-export const RUNS_INITIAL_LIMIT = 3;
 function runNode(document, run, active, open) {
   const status = run.status;
   const tone = status === 'completed' ? 'finished' : ['failed','orphaned'].includes(status) ? 'failed'
@@ -2581,16 +2580,17 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const pendingCount=d?.window?.pending_inputs??inputs.filter(input=>!input.consumed_by).length;
     const runCount=d?.window?.rounds??runs.length;
     const renderRunsSection=(runItems,currentRunId,totalRuns)=>{
-      const runsEmpty=$('runs-empty');if(runsEmpty)runsEmpty.hidden=runItems.length>0;
+      const canExpand=runItems.length>0||!!currentRunId;
+      if(!canExpand)runsExpanded=false;
+      const history=$('runs-history');
+      if(history)history.hidden=!runsExpanded;
       const runsCount=$('runs-count');
       if(runsCount){
         const displayTotal=Math.max(Number(totalRuns??0),runItems.length);
-        runsCount.hidden=displayTotal<=runItems.length||(!runsExpanded&&runItems.length>RUNS_INITIAL_LIMIT);
+        runsCount.hidden=!runsExpanded||displayTotal<=runItems.length;
         runsCount.textContent=runsCount.hidden?'':`最近 ${runItems.length} 条 · 共 ${displayTotal} 条`;
       }
-      const ordered=[...runItems].reverse();
-      if(ordered.length<=RUNS_INITIAL_LIMIT)runsExpanded=false;
-      const visible=runsExpanded?ordered:ordered.slice(0,RUNS_INITIAL_LIMIT);
+      const visible=runsExpanded?[...runItems].reverse():[];
       const list=$('runs-list');
       const openIds=new Set(activitySignature
         ? Array.from(list.children).filter(row=>row.children[0]?.open).map(row=>row.dataset.runId)
@@ -2598,26 +2598,21 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       list.replaceChildren(...visible.map(x=>runNode(document,x,x.id===currentRunId,openIds.has(x.id))));
       const toggle=$('runs-toggle-btn');
       if(toggle){
-        const canFold=ordered.length>RUNS_INITIAL_LIMIT;
-        toggle.hidden=!canFold;
+        toggle.disabled=!canExpand;
         toggle.setAttribute('aria-expanded',String(runsExpanded));
-        toggle.textContent=runsExpanded
-          ? '收起'
-          : `查看${totalRuns>ordered.length?'最近':'全部'} ${ordered.length} 条`;
         toggle.onclick=()=>{
-          if(!lastRunsState)return;
+          if(!lastRunsState||toggle.disabled)return;
           const scroller=activityScroller(), prevScroll=scroller?.scrollTop??0;
           runsExpanded=!runsExpanded;
           renderRunsSection(lastRunsState.runs,lastRunsState.activeRun,lastRunsState.runCount);
-          activitySignature=JSON.stringify([lastRunsState.activeRun,lastRunsState.inputs,lastRunsState.runs,lastRunsState.pendingCount,lastRunsState.runCount,runsExpanded]);
           if(scroller&&prevScroll)scroller.scrollTop=prevScroll;
         };
       }
     };
-    const nextActivity=JSON.stringify([activeRun,inputs,runs,pendingCount,runCount,runsExpanded]);
+    const nextActivity=JSON.stringify([activeRun,inputs,runs,pendingCount,runCount]);
     if(nextActivity!==activitySignature){
       const body=activityScroller(), lastScroll=body?.scrollTop??0;
-      lastRunsState={activeRun,inputs,runs,pendingCount,runCount};
+      lastRunsState={activeRun,runs,runCount};
       $('input-queue').hidden=!inputs.length&&!pendingCount;
       $('queue-list').replaceChildren(...inputs.map(x=>inputNode(document,x)));
       $('queue-count').textContent='待处理 '+pendingCount;

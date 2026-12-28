@@ -6,7 +6,7 @@ import {createState, TEAM_CAPABILITIES} from '../../static/state.mjs';
 import {createJobsView, selectVisibleJobs, JOBS_INITIAL_LIMIT} from '../../static/jobs.mjs';
 import {createTaskPlanView, selectVisibleTaskRecords, TASK_PANEL_INITIAL_LIMIT, TASK_BAR_INITIAL_LIMIT} from '../../static/views/task-plan.mjs';
 import {createTeamView} from '../../static/views/team.mjs';
-import {createWorkspaceView, RUNS_INITIAL_LIMIT} from '../../static/views/workspace.mjs';
+import {createWorkspaceView} from '../../static/views/workspace.mjs';
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
@@ -64,7 +64,7 @@ function installFakeDom(t) {
   return {doc, get, nodes};
 }
 
-test('runs list defaults to latest 3 items, toggles expand/collapse, and resets on session switch', t => {
+test('run history starts collapsed, expands newest first and resets on session switch', t => {
   const {get} = installFakeDom(t);
   const state = createState();
   state.authenticated = true;
@@ -92,12 +92,16 @@ test('runs list defaults to latest 3 items, toggles expand/collapse, and resets 
   const view = createWorkspaceView(state, () => {}, null, null, {});
   view.render();
 
-  assert.equal(get('runs-list').children.length, RUNS_INITIAL_LIMIT);
+  assert.equal(get('runs-list').children.length, 0);
+  assert.equal(get('runs-history').hidden,true);
   assert.equal(get('input-queue').hidden, true);
   assert.equal(get('runs-count').hidden, true);
-  assert.equal(get('runs-toggle-btn').hidden, false);
+  assert.equal(get('runs-toggle-btn').disabled, false);
   assert.equal(get('runs-toggle-btn').getAttribute('aria-expanded'), 'false');
-  assert.equal(get('runs-toggle-btn').textContent, '查看全部 7 条');
+  get('runs-toggle-btn').onclick();
+  assert.equal(get('runs-history').hidden,false);
+  assert.equal(get('runs-list').children.length,7);
+  assert.equal(get('runs-toggle-btn').getAttribute('aria-expanded'), 'true');
   assert.match(get('runs-list').children[0].className, /is-active/);
   const current = get('runs-list').children[0].children[0];
   assert.equal(current.tagName,'DETAILS');
@@ -106,16 +110,13 @@ test('runs list defaults to latest 3 items, toggles expand/collapse, and resets 
   assert.ok(!current.children[0].textContent.includes(runs[6].id));
   current.open=true;
 
-  // Expand all 7 runs.
-  get('runs-toggle-btn').onclick();
-  assert.equal(get('runs-list').children.length, 7);
+  runs[6].steps++;
+  view.render();
   assert.equal(get('runs-list').children[0].children[0].open,true);
-  assert.equal(get('runs-toggle-btn').getAttribute('aria-expanded'), 'true');
-  assert.equal(get('runs-toggle-btn').textContent, '收起');
 
-  // Collapse back to 3.
   get('runs-toggle-btn').onclick();
-  assert.equal(get('runs-list').children.length, RUNS_INITIAL_LIMIT);
+  assert.equal(get('runs-list').children.length, 0);
+  assert.equal(get('runs-history').hidden,true);
   assert.equal(get('runs-toggle-btn').getAttribute('aria-expanded'), 'false');
 
   // Re-expand then switch session (epoch++) -> resets to collapsed.
@@ -125,9 +126,14 @@ test('runs list defaults to latest 3 items, toggles expand/collapse, and resets 
   state.session = {id: 's2', title: 'Another Session', lifecycle: 'active'};
   state.data = {...state.data, session: state.session};
   view.render();
-  assert.equal(get('runs-list').children.length, RUNS_INITIAL_LIMIT);
+  assert.equal(get('runs-list').children.length, 0);
   assert.equal(get('runs-toggle-btn').getAttribute('aria-expanded'), 'false');
+  get('runs-toggle-btn').onclick();
   assert.equal(get('runs-list').children[0].children[0].open,false);
+  state.data={...state.data,active_run_id:null,runs:[],window:{pending_inputs:0,rounds:0}};
+  view.render();
+  assert.equal(get('runs-history').hidden,true);
+  assert.equal(get('runs-toggle-btn').disabled,true);
 });
 
 test('activity timeline keeps review diagnostics and pending inputs accessible across updates', t => {
@@ -141,6 +147,8 @@ test('activity timeline keeps review diagnostics and pending inputs accessible a
     controls:{},inputs:[],runs:[run],window:{pending_inputs:0,rounds:19}};
   const view=createWorkspaceView(state,()=>{});
   view.render();
+  assert.equal(get('runs-list').children.length,0);
+  get('runs-toggle-btn').onclick();
   const row=get('runs-list').children[0];
   assert.match(row.className,/is-warning/);
   const detail=row.children[0],head=detail.children[0];
@@ -157,6 +165,9 @@ test('activity timeline keeps review diagnostics and pending inputs accessible a
   assert.equal(get('queue-count').textContent,'待处理 1');
   assert.match(get('queue-list').textContent,/继续/);
   assert.equal(get('runs-list').children[0].children[0].open,true);
+  get('runs-toggle-btn').onclick();
+  assert.equal(get('input-queue').hidden,false);
+  assert.equal(get('runs-history').hidden,true);
 });
 
 test('background jobs prioritize active jobs, fold excess finished jobs, and hide disabled actions on finished cards', async t => {
@@ -322,6 +333,8 @@ test('team subagent roster prioritizes running members, folds excess members, an
 test('static index.html and styles.css wire all collapsible list toggles without hardcoded hex', () => {
   const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
   const styles = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
+  assert.match(html,/id="runs-toggle-btn"[^>]*aria-controls="runs-history"[^>]*aria-expanded="false"/);
+  assert.match(html,/<div id="runs-history" hidden>[^]*?id="runs-list"[^]*?<\/div>\s*<section id="jobs-section"/);
   for (const id of [
     'runs-toggle-btn',
     'jobs-toggle-btn',

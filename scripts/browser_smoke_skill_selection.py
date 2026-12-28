@@ -109,6 +109,7 @@ def exercise_skill_selection(ui: Browser, endpoint: str, token: str, sid: str,
 
     ui.type('#composer-input', base.FIRST_INPUT)
     ui.click('#send-btn')
+    ui.expand_run_history()
     ui.check('skills first turn completed',
              "document.querySelector('#run-active').textContent==='—'"
              "&&document.querySelector('#runs-list').textContent.includes('已完成')")

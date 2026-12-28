@@ -449,6 +449,7 @@ def exercise_approval_dock(ui, endpoint, token, workspace, fixture, report, obse
     """)
     allow.send_keys(Keys.ENTER)
     ui.check('approval gives same-event feedback without claiming success', 'window.__localApprovalImmediate===true')
+    ui.expand_run_history()
     ui.check('the completed approval hides the dock and displays the reply', """document.querySelector('#pending-approval-dock').hidden
       && document.querySelector('#transcript-list').textContent.includes('样例已写入。')
       && !document.querySelector('#transcript-list').textContent.includes('资料整理提醒')
@@ -1139,6 +1140,7 @@ def exercise_default_first_send(ui: Browser, api: Api, session_id: str, workspac
     configuration = api.rpc('session.configuration', scope)
     base.require(configuration['permission_mode'] == 'workspace-write', 'default session permission is not workspace-write')
     ui.check('temporary stream separate from durable history', 'window.smokeObservations.previewSeparated')
+    ui.expand_run_history()
     ui.check('first run completed and preview retired', "[...document.querySelectorAll('.msg-assistant h4')].some(x=>x.textContent==='Browser smoke complete')&&document.querySelector('#run-active').textContent==='—'&&document.querySelector('#runs-list').textContent.includes('已完成')&&document.querySelector('#preview-box').hidden")
     base.require((workspace / 'doc.txt').read_text() == 'after', 'workspace-policy write missing')
     ui.report['stage'] = 'read back the native first send'

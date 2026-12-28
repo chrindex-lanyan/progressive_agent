@@ -912,6 +912,9 @@ impl Core {
         settings.validate()?;
         prompts.validate()?;
         let registry = crate::providers::registry::ProviderRegistry::new(catalog)?;
+        if let Some(mcp) = self.mcp_manager.get() {
+            registry.bind_network(&mcp.network);
+        }
         if let Some(owner) = &provider_settings {
             owner.check_workbench_credentials(registry.catalog())?;
         }
@@ -1302,6 +1305,9 @@ impl Core {
     pub(crate) fn set_web_read_proxy(&self, proxy: Option<String>) {
         if let Some(runtime) = self.runtime.get() {
             runtime.set_web_read_proxy(proxy);
+        }
+        if let Some(mcp) = self.mcp_manager.get() {
+            mcp.start_worker_connections();
         }
     }
 
@@ -3032,6 +3038,9 @@ impl Core {
                 crate::providers::plugin::provider_auth(
                     registry,
                     params,
+                    self.runtime
+                        .get()
+                        .and_then(|runtime| runtime.web_read_proxy()),
                     tokio_util::sync::CancellationToken::new(),
                 )
                 .await

@@ -6,6 +6,7 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::network::{INVALID_PROXY, validate_proxy_url};
 use chrono::{DateTime, Utc};
 use encoding_rs::Encoding;
 use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
@@ -45,7 +46,6 @@ const CONTENT_ENCODING_ERROR: &str = "web_read_content_encoding";
 const PARSE: &str = "web_read_parse";
 const TIMEOUT: &str = "web_read_timeout";
 const CANCELLED: &str = "web_read_cancelled";
-const INVALID_PROXY: &str = "invalid_web_read_proxy";
 
 #[derive(Debug)]
 pub(crate) struct WebReadError {
@@ -106,35 +106,6 @@ impl WebReadError {
     pub(crate) fn is_cancelled(&self) -> bool {
         self.code == CANCELLED
     }
-}
-
-/// Validates and normalizes an explicit global `web.read` proxy URL.
-/// Accepts `http://` and `https://` proxies without embedded credentials, query,
-/// fragment, or path segments so global settings never persist proxy secrets.
-pub(crate) fn validate_proxy_url(raw: &str) -> Result<String, &'static str> {
-    if raw.is_empty()
-        || raw.len() > MAX_URL_BYTES
-        || raw.trim() != raw
-        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err(INVALID_PROXY);
-    }
-    let url = Url::parse(raw).map_err(|_| INVALID_PROXY)?;
-    let (_, rest) = raw.split_once("://").ok_or(INVALID_PROXY)?;
-    let authority = rest.split('/').next().unwrap_or("");
-    if raw.contains('\\')
-        || !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || !matches!(url.path(), "" | "/")
-        || url.password().is_some()
-        || !url.username().is_empty()
-        || authority.contains('@')
-    {
-        return Err(INVALID_PROXY);
-    }
-    Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
 #[derive(Debug)]

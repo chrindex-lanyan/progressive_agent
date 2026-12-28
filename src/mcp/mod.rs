@@ -96,6 +96,8 @@ impl ServerRuntime {
 }
 
 pub struct McpManager {
+    pub(crate) network: crate::network::NetworkProxy,
+    worker_started: std::sync::Once,
     settings: Mutex<McpSettingsStore>,
     write_lock: tokio::sync::Mutex<()>,
     runtime: tokio::sync::RwLock<HashMap<String, ServerRuntime>>,
@@ -107,12 +109,22 @@ pub struct McpManager {
 
 impl McpManager {
     pub fn new(data_dir: PathBuf, base: McpSettings) -> Arc<Self> {
+        Self::with_network(data_dir, base, Default::default())
+    }
+
+    pub(crate) fn with_network(
+        data_dir: PathBuf,
+        base: McpSettings,
+        network: crate::network::NetworkProxy,
+    ) -> Arc<Self> {
         let store = McpSettingsStore::load(data_dir, base);
         let mut initial = HashMap::new();
         for (id, cfg) in &store.effective().servers {
             initial.insert(id.clone(), ServerRuntime::new(cfg.enabled));
         }
         Arc::new(Self {
+            network,
+            worker_started: std::sync::Once::new(),
             settings: Mutex::new(store),
             write_lock: tokio::sync::Mutex::new(()),
             runtime: tokio::sync::RwLock::new(initial),
@@ -139,6 +151,11 @@ impl McpManager {
             prev.cancel();
         }
         token
+    }
+
+    pub(crate) fn start_worker_connections(self: &Arc<Self>) {
+        self.worker_started
+            .call_once(|| self.spawn_connect_all_enabled());
     }
 
     pub fn spawn_connect_all_enabled(self: &Arc<Self>) {
@@ -316,7 +333,7 @@ impl McpManager {
                 store.build_draft_config(&input)?
             };
             let cancel = self.stop.child_token();
-            return match McpClient::connect(&cfg, inline_secret, cancel).await {
+            return match McpClient::connect_via(&cfg, inline_secret, cancel, &self.network).await {
                 Ok((client, init, raw_tools)) => {
                     client.close().await;
                     let tools = build_exposed_tools(&id, raw_tools);
@@ -611,7 +628,7 @@ impl McpManager {
             old.close().await;
         }
 
-        let connect_res = McpClient::connect(&cfg, None, cancel.clone()).await;
+        let connect_res = McpClient::connect_via(&cfg, None, cancel.clone(), &self.network).await;
 
         match connect_res {
             Ok((client, init, raw_tools)) => {

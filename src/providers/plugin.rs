@@ -405,6 +405,7 @@ const AUTH_ERRORS: &[&str] = &[
 pub(crate) async fn provider_auth(
     registry: &crate::plugin_registry::PluginRegistry,
     params: Value,
+    proxy: Option<String>,
     cancel: CancellationToken,
 ) -> Result<Value, crate::wire::RpcError> {
     use crate::plugin_registry::PRESET_OPENAI_OAUTH_ID;
@@ -424,6 +425,9 @@ pub(crate) async fn provider_auth(
     }
     let requesting_device_code = args.action == "begin";
     let mut request = json!({"action":args.action});
+    if let Some(proxy) = proxy {
+        request["proxy"] = proxy.into();
+    }
     match args.action.as_str() {
         "begin" => (),
         "poll" | "cancel" => request["login_id"] = args.login_id.ok_or_else(invalid)?.into(),

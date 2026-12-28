@@ -1840,7 +1840,7 @@ pub(super) async fn complete(
         .cloned()
         .ok_or_else(|| fail("configuration", "invalid_api_key_header"))?;
     let request = client
-        .http
+        .http()?
         .post(client.endpoint.clone())
         .header(API_KEY_HEADER, api_key)
         .header(VERSION_HEADER, VERSION)

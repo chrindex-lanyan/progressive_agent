@@ -600,7 +600,7 @@ test('web_read_proxy validates, normalizes, saves, clears, and stays hidden on l
     params: {expected_revision: 0, web_read_proxy: 'http://127.0.0.1:7890'},
   });
   assert.equal(input.value, 'http://127.0.0.1:7890');
-  assert.match(f.message.textContent, /网页读取代理已更新并立即生效/);
+  assert.match(f.message.textContent, /全局代理已更新，对新请求生效/);
 
   input.value = '   ';
   input.oninput();
@@ -611,7 +611,7 @@ test('web_read_proxy validates, normalizes, saves, clears, and stays hidden on l
     params: {expected_revision: 1, web_read_proxy: null},
   });
   assert.equal(input.value, '');
-  assert.match(f.message.textContent, /网页读取代理已清除，恢复直连/);
+  assert.match(f.message.textContent, /全局代理已清除，默认直连/);
 
   const legacy = fixture(t, () => ({result: {revision: 0, team_enabled_by_default: false}}));
   assert.equal(await legacy.view.open(), true);

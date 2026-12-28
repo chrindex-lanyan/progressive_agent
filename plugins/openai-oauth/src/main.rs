@@ -43,7 +43,6 @@ async fn run(
         "provider.infer"
             if params["base_url"] == "https://chatgpt.com/backend-api/codex"
                 && params.get("api_key").is_none()
-                && params["proxy"].is_null()
                 && params["headers"].as_object().is_none_or(|h| h.is_empty()) =>
         {
             Some(
@@ -89,8 +88,12 @@ async fn dispatch(method: &str, params: Value, id: &Value) -> Result<Value, Fail
     let dir = std::env::var_os("PA_PROVIDER_DATA_DIR")
         .map(PathBuf::from)
         .ok_or("oauth_storage")?;
-    let client = Client::builder()
-        .no_proxy()
+    let mut builder = Client::builder().no_proxy();
+    if !params["proxy"].is_null() {
+        let url = params["proxy"].as_str().ok_or(INVALID)?;
+        builder = builder.proxy(reqwest::Proxy::all(url).map_err(|_| INVALID)?);
+    }
+    let client = builder
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_millis(
             params["connect_timeout_ms"].as_u64().unwrap_or(10000),

@@ -143,7 +143,7 @@ async fn stdio_call(method: &str, params: Value) -> (i32, Vec<Value>, String, St
 }
 
 #[tokio::test]
-async fn https_proxy_is_rejected_before_connect_or_proxy_auth() {
+async fn credentialed_https_proxy_is_rejected_before_connect_or_proxy_auth() {
     let proxy = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
     let port = proxy.local_addr().expect("proxy addr").port();
     for (method, extra) in [

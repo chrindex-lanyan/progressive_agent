@@ -287,8 +287,6 @@ pub struct RuntimeService {
     instruction_user_file: RwLock<Option<PathBuf>>,
     /// Captured operator HOME root, never a model-supplied directory.
     skill_user_dir: RwLock<Option<PathBuf>>,
-    /// Optional explicit global proxy URL for `web.read` (`http://` or `https://`).
-    web_read_proxy: RwLock<Option<String>>,
     history_access: OnceLock<Arc<crate::history_access::HistoryAccess>>,
     jobs: OnceLock<Arc<crate::jobs::JobService>>,
     plugin_supervisor: OnceLock<Arc<crate::plugin_supervisor::PluginSupervisor>>,
@@ -914,7 +912,6 @@ impl RuntimeService {
             tools,
             instruction_user_file: RwLock::new(default_instruction_user_file()),
             skill_user_dir: RwLock::new(skills::default_user_dir()),
-            web_read_proxy: RwLock::new(None),
             history_access: OnceLock::new(),
             jobs: OnceLock::new(),
             plugin_supervisor: OnceLock::new(),
@@ -1138,17 +1135,11 @@ impl RuntimeService {
     }
 
     pub fn web_read_proxy(&self) -> Option<String> {
-        self.web_read_proxy
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        self.registry().network().get()
     }
 
     pub fn set_web_read_proxy(&self, proxy: Option<String>) {
-        *self
-            .web_read_proxy
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = proxy;
+        self.registry().network().set(proxy);
     }
 
     pub fn prompt_settings(&self) -> PromptSettings {
@@ -1171,7 +1162,7 @@ impl RuntimeService {
             .registry
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        registry.inherit_plugins(&live);
+        registry.inherit_services(&live);
         *live = registry;
         self.tools.publish_credential_protection(protection);
         *self

@@ -102,7 +102,7 @@ const GLOBAL_REMINDER_FIELDS = Object.freeze([
   ['progress_reminder_steps', 'global-settings-progress-reminder-steps', '主模型步骤（步）'],
 ]);
 
-function parseWebReadProxy(raw) {
+function parseNetworkProxy(raw) {
   const trimmed = String(raw ?? '').trim();
   if (!trimmed) return {ok: true, value: null};
   if (bytes(trimmed) > 2048 || /[\u0000-\u001f\u007f\s]/.test(trimmed)) {
@@ -157,7 +157,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
   const proxyDirty = () => proxySupported() && (draft.web_read_proxy ?? '') !== (baseline.values.web_read_proxy ?? '');
   const proxyError = () => {
     if (!proxyDirty()) return '';
-    const parsed = parseWebReadProxy(draft.web_read_proxy);
+    const parsed = parseNetworkProxy(draft.web_read_proxy);
     return parsed.ok ? '' : parsed.error;
   };
   const reminderPatch = () => baseline?.source != null &&
@@ -288,7 +288,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     const patch = saving ? Object.fromEntries(switches.filter(([key]) => Object.hasOwn(previous.values, key)
       && draft[key] !== previous.values[key]).map(([key]) => [key, draft[key]])) : {};
     if (saving && proxyDirty()) {
-      const parsed = parseWebReadProxy(draft.web_read_proxy);
+      const parsed = parseNetworkProxy(draft.web_read_proxy);
       if (!parsed.ok) { note(parsed.error, 'is-error'); return false; }
       patch.web_read_proxy = parsed.value;
     }
@@ -328,14 +328,14 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
           + (Object.hasOwn(patch, 'blackboard_enabled_by_default') ? '大黑板默认值仅对新会话生效。' : '')
           + (Object.hasOwn(patch, 'ai_approval') ? 'AI 自动审批从下一模型步骤生效。' : '')
           + (Object.hasOwn(patch, 'web_read_proxy')
-            ? (patch.web_read_proxy ? '网页读取代理已更新并立即生效。' : '网页读取代理已清除，恢复直连。')
+            ? (patch.web_read_proxy ? '全局代理已更新，对新请求生效。' : '全局代理已清除，默认直连。')
             : ''), 'is-ok');
       } else if (hasDirty()) {
         const setting = value => value ? '开启' : '关闭';
         const actual = '新会话默认启用团队：' + setting(latest.values.team_enabled_by_default)
           + (Object.hasOwn(latest.values, 'blackboard_enabled_by_default') ? '；新会话默认启用大黑板：' + setting(latest.values.blackboard_enabled_by_default) : '')
           + (Object.hasOwn(latest.values, 'ai_approval') ? '；AI 自动审批：' + setting(latest.values.ai_approval) : '')
-          + (Object.hasOwn(latest.values, 'web_read_proxy') ? '；网页读取代理：' + (latest.values.web_read_proxy || '直连') : '') + '。';
+          + (Object.hasOwn(latest.values, 'web_read_proxy') ? '；全局代理：' + (latest.values.web_read_proxy || '直连') : '') + '。';
         note('服务端当前：' + actual + '草稿已保留，请核对后保存或放弃。', 'is-ok', {autoClearMs: 0});
       } else {
         note();
@@ -519,14 +519,14 @@ function reviewedTransportIdentity(transport) {
 function searchReviewHelp(review) {
   if (!review) return '尚未核对可信任的搜索配置。\n请先以 Ask 保存搜索目标并重新读取，核对端点、请求头 ENV 引用和代理后再开启。';
   const headers = Object.entries(review.transport.headers).map(([name, ref]) => name + ' → ' + ref).join('；') || '无';
-  const proxy = review.transport.proxy?.url_env ? 'ENV ' + review.transport.proxy.url_env : review.transport.proxy?.url || '无';
+  const proxy = review.transport.proxy?.url_env ? 'ENV ' + review.transport.proxy.url_env : review.transport.proxy?.url || '跟随全局网络设置';
   return [
     '已保存的搜索端点：' + review.endpoint,
     '请求头 ENV 引用：' + headers,
     '代理：' + proxy,
     '',
     '开启后，该服务商的网页搜索可跳过常规审批。',
-    '此信任仅对应以上已保存配置；修改端点、请求头或代理后，需要重新保存并核对。',
+    '修改端点、请求头或服务商代理后，需要重新保存并核对。',
     'ENV 引用的实际值由服务启动环境管理，仅更换值不会取消信任。',
   ].join('\n');
 }
@@ -2531,7 +2531,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
         '仅支持 { "value_env": "变量名" }。');
       textareaField(credentialAdvanced, fieldId(provider, 'proxyText'), '代理 JSON', provider.proxyText,
         value => updateProviderField(provider.key, 'proxyText', value),
-        '支持 url 或 url_env；null 表示不用代理。');
+        '支持 url 或 url_env，null 跟随全局网络设置。');
     }
     if (!subscription) advanced.append(credentialAdvanced);
     setup.append(advanced);

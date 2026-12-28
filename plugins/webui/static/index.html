@@ -444,11 +444,11 @@
   <label class="check" for="global-settings-team-default"><input id="global-settings-team-default" class="settings-toggle-input" type="checkbox" role="switch" disabled> 新会话默认启用团队</label>
   <label id="global-settings-blackboard-default-field" class="check" for="global-settings-blackboard-default"><input id="global-settings-blackboard-default" class="settings-toggle-input" type="checkbox" role="switch" disabled> 新会话默认启用大黑板</label>
   <section id="global-settings-web-read-proxy-field" aria-labelledby="global-settings-network-title" hidden>
-    <h3 id="global-settings-network-title">网络代理</h3>
+    <h3 id="global-settings-network-title">全局网络代理</h3>
     <div class="settings-field">
-      <label for="global-settings-web-read-proxy">网页读取代理（HTTP / HTTPS）</label>
+      <label for="global-settings-web-read-proxy">代理地址（HTTP / HTTPS）</label>
       <input id="global-settings-web-read-proxy" type="text" placeholder="留空直连，例如 http://127.0.0.1:7890" spellcheck="false" autocomplete="off" disabled>
-      <p class="hint">仅作用于网页读取（web.read），不读取系统环境变量，不支持内嵌用户名和密码；保存后立即生效。</p>
+      <p class="hint">用于网页读取、服务商登录与模型请求、远程 HTTP MCP。服务商单独设置的代理优先，本机和内网 IP 默认直连。地址不支持用户名和密码。</p>
       <p id="global-settings-web-read-proxy-validation" class="status is-error" role="alert" hidden></p>
     </div>
   </section>

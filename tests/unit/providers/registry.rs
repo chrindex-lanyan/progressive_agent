@@ -484,6 +484,55 @@ async fn probe_response(status: u16, body: &str) -> Value {
 }
 
 #[tokio::test]
+async fn live_proxy_follows_existing_models_and_replaced_catalogs() {
+    let mut definition = catalog();
+    definition.providers.get_mut("first").unwrap().base_url = "http://api.example/v1".into();
+    let (registry, _) = recording_registry(definition.clone());
+    let model = selection("first", "small");
+    let client = registry.resolve(&model).unwrap().client;
+    let (replacement, _) = recording_registry(definition);
+    replacement.inherit_services(&registry);
+    let next = replacement.resolve(&model).unwrap().client;
+    assert!(client.plugin_params()["proxy"].is_null());
+    for status in [502, 503] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        replacement.network().set(Some(url.clone()));
+        assert_eq!(client.plugin_params()["proxy"], url);
+        assert_eq!(next.plugin_params()["proxy"], url);
+        let proxy = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            use tokio::io::AsyncBufReadExt;
+            tokio::io::BufReader::new(&mut socket)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            assert_eq!(line, "GET http://api.example/v1/models HTTP/1.1\r\n");
+            socket
+                .write_all(
+                    format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let report = tokio::time::timeout(
+            Duration::from_secs(4),
+            client.probe(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        proxy.await.unwrap();
+        assert_eq!(report.http_status, status);
+        assert!(!registry.describe().to_string().contains(&url));
+    }
+    replacement.network().set(None);
+    assert!(client.plugin_params()["proxy"].is_null());
+    assert!(next.plugin_params()["proxy"].is_null());
+}
+
+#[tokio::test]
 async fn explicit_probe_only_gets_models_and_retains_sanitized_diagnostics() {
     let good = probe_response(
         200,

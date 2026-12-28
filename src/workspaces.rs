@@ -668,7 +668,7 @@ impl Host {
         mut receipt: Value,
         referenced: BTreeSet<PathBuf>,
     ) -> Value {
-        registry.bind_network(&self.settings.network);
+        registry.inherit_services(&self.provider.registry());
         self.provider.install(Arc::new(registry), source);
         self.provider_gen.fetch_add(1, Ordering::SeqCst);
         // Reload all running workers before pruning superseded managed key files.
@@ -995,7 +995,12 @@ impl Host {
             ))
             .await;
         }
-        if previous.is_some_and(|before| before != registry.enabled_provider_plugins()) {
+        if let Some(before) = previous {
+            let current = registry.enabled_provider_plugins();
+            if current == before {
+                return Ok(result);
+            }
+            self.provider.registry().set_provider_plugins(&current);
             self.provider_gen.fetch_add(1, Ordering::SeqCst);
             if !self
                 .broadcast_settings_reload(true, false, false, None, None)
@@ -2119,6 +2124,10 @@ pub async fn run(
             ) {
                 log::warn!("preset plugin bootstrap warning: {warning}");
             }
+            // The host handles model discovery even before the first worker starts.
+            provider
+                .registry()
+                .set_provider_plugins(&plugin_registry.enabled_provider_plugins());
             crate::plugin_supervisor::PluginSupervisor::new(plugin_registry)
         },
         mcp_manager,

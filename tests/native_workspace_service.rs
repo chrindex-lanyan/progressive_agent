@@ -255,6 +255,14 @@ async fn coding_plan_presets_and_managed_keys_round_trip_through_a_workspace() {
         .as_array()
         .unwrap();
     assert_eq!(plans.len(), 4);
+    // A draft without a key exercises manifest routing without an external request.
+    let draft = json!({
+        "provider_id":"draft", "plugin":"coding-plans", "profile":"open_ai",
+        "base_url":plans.iter().find(|p| p["id"] == "minimax-m-plan").unwrap()["base_url"]
+    });
+    let discover = "workbench.provider.models.discover";
+    let first = client.call(None, discover, draft.clone()).await;
+    assert_eq!(first["error"]["data"]["code"], "discovery_key_required");
     let mut catalog = initial["catalog"].clone();
     let mut credentials = json!({});
     for plan in plans {
@@ -316,6 +324,24 @@ async fn coding_plan_presets_and_managed_keys_round_trip_through_a_workspace() {
             saved["catalog"]["providers"][id]["base_url"],
             plan["base_url"]
         );
+    }
+    for (change, expected) in [
+        (None, "discovery_key_required"),
+        (
+            Some("workbench.plugin.disable"),
+            "plugin_discovery_unavailable",
+        ),
+        (Some("workbench.plugin.enable"), "discovery_key_required"),
+    ] {
+        if let Some(method) = change {
+            client
+                .success(None, method, json!({"id":"coding-plans"}))
+                .await;
+        }
+        let response = client
+            .call(Some(&workspace), "provider.models.discover", draft.clone())
+            .await;
+        assert_eq!(response["error"]["data"]["code"], expected, "{response}");
     }
     service.close().await;
 }

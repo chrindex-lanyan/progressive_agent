@@ -155,6 +155,7 @@ async fn v2_account_lives_on_the_plugin_route_and_skips_http_management() {
     );
     let params = DiscoverModelsParams {
         provider_id: "first".into(),
+        plugin: None,
         profile: None,
         base_url: None,
         api_key: None,

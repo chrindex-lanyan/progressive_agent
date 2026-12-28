@@ -192,15 +192,106 @@ const oauthAdapter = {version:1, scope:'adapter_implementation', profiles:[], pl
   id:'openai-oauth', profile:'open_ai', default_base_url:'https://chatgpt.com/backend-api/codex',
   image_input:true, thinking:{mode:'chat_effort', efforts:['low','high'], mapping:{implicit_efforts:['low']}},
 }]};
-function codingPlanFixture(t, catalog = editable) {
+function codingPlanFixture(t, catalog = editable, discover) {
   const manifest = JSON.parse(readFileSync(new URL('../../../coding-plans/plugin.json', import.meta.url)));
   const {id, plans, thinking_levels:efforts} = manifest.provides.providers[0];
   const adapters = {...oauthAdapter, plugins:[{id, plans, profile:'open_ai', image_input:true,
     thinking:{mode:'chat_effort', efforts, mapping:{implicit_efforts:efforts}}}]};
-  const f = fixture(t, {catalog, adapters, capabilities:[...SETTINGS_CAPABILITIES,
+  const f = fixture(t, {catalog, adapters, discover, capabilities:[...SETTINGS_CAPABILITIES,
     MODEL_DISCOVERY_CAPABILITY, 'provider.settings.credentials']});
   return {f, id, plans};
 }
+
+test('MiniMax explicitly discovers with the draft key and only adds selected new models', async t => {
+  const {f, plans} = codingPlanFixture(t, editable, params =>
+    success(params.provider_id, [row('MiniMax-M4'), row('another-model')]));
+  const plan = plans.find(item => item.id === 'minimax-m-plan');
+  await f.view.load();
+  f.view.open();
+  f.view.addProviderPreset('plugin:' + plan.id);
+  const input = oauthControl(f, 'api-key');
+  input.value = oneTimeSecret;
+  input.oninput({target:input, inputType:'insertFromPaste'});
+  oauthControl(f, 'discover').onclick();
+  assert.equal(discoveryNodes(f).keyWrap.hidden, true);
+  assert.equal(discoverCalls(f).length, 0);
+  assert.equal(await f.view.startDiscovery(), true);
+  assert.deepEqual(discoverCalls(f)[0].params, {provider_id:plan.id, plugin:'coding-plans',
+    profile:'open_ai', base_url:plan.base_url, api_key:oneTimeSecret});
+  assert.equal(boxes(f)[0].disabled, true);
+  select(boxes(f)[1]);
+  assert.equal(f.view.addDiscoverySelection(), true);
+  assert.deepEqual(f.view.draft().providers.at(-1).models.map(m => m.wire_model), [plan.model, 'another-model']);
+  assert.ok(!f.calls.some(call => call.method === 'provider.settings.save'));
+});
+
+test('Kimi and Qianwen use explicit subscription discovery without changing inference URLs', async t => {
+  const {f, plans} = codingPlanFixture(t, editable, params => success(params.provider_id, [
+    {...row('k3.1-pro'), context_window:262144, supports_image_input:true},
+  ]));
+  await f.view.load();
+  f.view.open();
+  for (const id of ['kimi-code','qianwen-token-plan']) {
+    f.view.addProviderPreset('plugin:' + id);
+    oauthControl(f, 'discover').onclick();
+    const ui = discoveryNodes(f);
+    assert.equal(ui.keyWrap.hidden, false);
+    ui.keyInput.value = oneTimeSecret;
+    assert.equal(await f.view.startDiscovery(), true);
+    assert.equal(discoverCalls(f).at(-1).params.base_url, plans.find(p => p.id === id).base_url);
+    assert.equal(ui.keyInput.value, '');
+    select(boxes(f)[0]);
+    assert.equal(f.view.addDiscoverySelection(), true);
+    const added = f.view.draft().providers.at(-1).models.at(-1);
+    assert.equal(added.context_window, '262144');
+    assert.equal(added.vision, true);
+    assert.equal(added.thinking, id === 'kimi-code');
+  }
+});
+
+test('Go public discovery never includes the pending subscription key', async t => {
+  const {f} = codingPlanFixture(t, editable, params => success(params.provider_id, [
+    {...row('qwen4-max', 'Qwen4 Max'), context_window:1000000, supports_image_input:true},
+  ]));
+  await f.view.load();
+  f.view.open();
+  f.view.addProviderPreset('plugin:opencode-go');
+  const provider = f.view.draft().providers.at(-1);
+  assert.equal(provider.models[0].wire_model, 'minimax-m4');
+  assert.equal(provider.models[0].context_window, '1000000');
+  const input = oauthControl(f, 'api-key');
+  input.value = oneTimeSecret;
+  input.oninput({target:input});
+  oauthControl(f, 'discover').onclick();
+  assert.equal(discoveryNodes(f).keyWrap.hidden, true);
+  assert.equal(await f.view.startDiscovery(), true);
+  assert.deepEqual(discoverCalls(f)[0].params, {provider_id:'opencode-go', plugin:'coding-plans',
+    profile:'open_ai', base_url:provider.base_url});
+  select(boxes(f)[0]);
+  assert.equal(f.view.addDiscoverySelection(), true);
+  const added = f.view.draft().providers.at(-1).models.at(-1);
+  assert.equal(added.context_window, '1000000');
+  assert.equal(added.vision, true);
+  assert.equal(added.thinking, false);
+});
+
+test('saved MiniMax discovery uses only provider id until a replacement key is entered', async t => {
+  const provider = {...editable.providers.legacy, profile:'open_ai', plugin:'coding-plans', provider_version:2,
+    base_url:'https://api.minimax.cn/anthropic/v1', api_key_env:'PLAN_KEY', models:{}};
+  const {f} = codingPlanFixture(t, {default:null, providers:{legacy:provider}});
+  await f.view.load();
+  f.view.open();
+  oauthControl(f, 'discover').onclick();
+  assert.equal(await f.view.startDiscovery(), true);
+  assert.deepEqual(discoverCalls(f)[0].params, {provider_id:'legacy'});
+  f.view.cancelDiscovery();
+  const input = oauthControl(f, 'api-key');
+  input.value = oneTimeSecret;
+  input.oninput({target:input});
+  oauthControl(f, 'discover').onclick();
+  assert.equal(await f.view.startDiscovery(), true);
+  assert.equal(discoverCalls(f)[1].params.api_key, oneTimeSecret);
+});
 
 test('coding plan effort choices follow the wire model and only seed declared levels', async t => {
   const {f, plans} = codingPlanFixture(t);
@@ -272,14 +363,15 @@ test('automatic default skips an unkeyed subscription and recognizes a pending k
   assert.equal(saved.default.provider_id, 'kimi-code');
 });
 
-test('coding plan presets keep subscription keys isolated and do not probe API model lists', async t => {
+test('coding plan presets keep subscription keys isolated and never auto-discover on paste', async t => {
   const {f, id, plans} = codingPlanFixture(t);
   await f.view.load();
   f.view.open();
   assert.equal(plans.length, 4);
   for (const plan of plans) {
     f.view.addProviderPreset('plugin:' + plan.id);
-    for (const field of ['base_url', 'profile', 'plugin', 'headersText', 'proxyText', 'discover']) {
+    assert.equal(!!oauthControl(f, 'discover'), !!plan.model_discovery);
+    for (const field of ['base_url', 'profile', 'plugin', 'headersText', 'proxyText']) {
       assert.equal(oauthControl(f, field), undefined, field);
     }
     const input = oauthControl(f, 'api-key');

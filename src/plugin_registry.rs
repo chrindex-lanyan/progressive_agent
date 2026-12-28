@@ -378,6 +378,21 @@ pub struct PluginToolDeclaration {
     pub builtin_backed: bool,
 }
 
+/// Model listing may use a different API on the same host as inference.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "protocol")]
+pub enum PlanDiscovery {
+    #[serde(rename = "anthropic_messages")]
+    AnthropicMessages,
+    #[serde(rename = "open_ai")]
+    OpenAi {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    #[serde(rename = "opencode_go")]
+    OpenCodeGo { path: String },
+}
+
 /// Preset model values. Nonempty effort lists constrain the exact endpoint and model.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SubscriptionPlan {
@@ -387,6 +402,8 @@ pub struct SubscriptionPlan {
     pub model: String,
     pub context_window: u32,
     pub vision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_discovery: Option<PlanDiscovery>,
     /// Additional wire models sharing only the preset's thinking levels.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_thinking_models: Vec<String>,

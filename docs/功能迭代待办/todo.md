@@ -75,10 +75,10 @@
 | 顺序 | 服务 | 接入方式与验收重点 |
 | --- | --- | --- |
 | 已接入，待实测 | OpenAI OAuth | 设备授权、模型发现、工具续接、退出后重登，检查旧会话可恢复 |
-| 1 待实测 | [MiniMax M Plan](https://platform.minimax.cn/docs/m-plan/other-tools) | 国内订阅 Key、Anthropic Messages、思考签名、工具续接和缓存用量。与 OpenAI 先做实机验收 |
-| 2 待实测 | [千问 AI 平台 Token Plan](https://platform.qianwenai.com/docs/token-plan/overview) | 使用千问套餐域名，覆盖思考回填、模型切换。与阿里云百炼区分，只用于允许的交互场景 |
-| 3 待实测 | [Kimi Code](https://www.kimi.com/code/docs/) | 会员订阅 Key、真实客户端标识，验证思考档位、图片及工具结果回填 |
-| 4 待实测 | [OpenCode Go](https://opencode.ai/docs/console/go/) | Go 专属端点、稳定会话标识，检查重启续接、并行会话隔离与限额错误 |
+| 1 待实测 | [MiniMax M Plan](https://platform.minimax.cn/docs/m-plan/other-tools) | 核对订阅密钥返回的模型列表。长会话复测 DeepSeek-Flash 的工具参数、重试与用量 |
+| 2 待实测 | [千问 AI 平台 Token Plan](https://platform.qianwenai.com/docs/token-plan/overview) | 确认套餐域名的 `/compatible-mode/v1/models` 能用订阅密钥查询，验证思考回填、模型切换。只用于允许的交互场景 |
+| 3 待实测 | [Kimi Code](https://www.kimi.com/code/docs/) | 用会员订阅密钥核对模型目录、上下文与图片能力，验证思考档位及工具结果回填 |
+| 4 待实测 | [OpenCode Go](https://opencode.ai/docs/console/go/) | 公开目录已按 Messages 地址筛选。实测 `minimax-m4` 的工具调用、重启续接、并行会话隔离与限额错误 |
 | 5 暂缓上线 | [GLM Coding Plan](https://docs.bigmodel.cn/cn/coding-plan/tool/others) | 已离线验证 Messages 思考开关和档位。确认 PA 属于官方允许的工具后再开放订阅入口 |
 
 [离线测试](../../plugins/coding-plans/src/tests.rs)覆盖套餐地址、鉴权头、签名和工具回填、用量、配额及断流。接下来优先使用 OpenAI 和 MiniMax 个人账号核对实际对话、工具调用、重启续接及套餐用量。订阅凭据不写入配置快照与会话历史，不向按量计费地址回退。

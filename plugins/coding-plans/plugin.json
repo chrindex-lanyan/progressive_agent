@@ -24,18 +24,21 @@
         {
           "id": "minimax-m-plan", "name": "MiniMax M Plan",
           "base_url": "https://api.minimax.cn/anthropic/v1",
+          "model_discovery": {"protocol": "anthropic_messages"},
           "model": "MiniMax-M4", "context_window": 1000000, "vision": true,
           "thinking_levels": ["low", "medium", "high", "xhigh", "max"]
         },
         {
           "id": "qianwen-token-plan", "name": "千问 Token Plan",
           "base_url": "https://token-plan.maas.qianwenaiapi.com/apps/anthropic/v1",
+          "model_discovery": {"protocol": "open_ai", "path": "/compatible-mode/v1/models"},
           "model": "qwen4-max", "context_window": 1000000, "vision": true,
           "thinking_levels": ["none", "low", "high", "xhigh"]
         },
         {
           "id": "kimi-code", "name": "Kimi Code",
           "base_url": "https://api.kimi.com/coding/v1",
+          "model_discovery": {"protocol": "open_ai"},
           "model": "k3.2-flash", "context_window": 1000000, "vision": true,
           "shared_thinking_models": ["k3.1-pro", "k3.1-pro-highspeed"],
           "thinking_levels": ["low", "high", "max"]
@@ -43,7 +46,8 @@
         {
           "id": "opencode-go", "name": "OpenCode Go",
           "base_url": "https://opencode.ai/inference/go/anthropic/v1",
-          "model": "kimi-k3", "context_window": 131072, "vision": false,
+          "model_discovery": {"protocol": "opencode_go", "path": "/inference/go/v1/models"},
+          "model": "minimax-m4", "context_window": 1000000, "vision": true,
           "thinking_levels": []
         }
       ]

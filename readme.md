@@ -115,12 +115,12 @@ cargo build --workspace --locked --target x86_64-pc-windows-msvc --bins
 
 ### 使用编程订阅
 
-在 **设置 → 服务商与模型 → 快速添加** 选择套餐，粘贴该套餐签发的订阅密钥，核对模型名后保存。页面预填一个可编辑的模型，其他模型按套餐权限手动添加。预填值不代表账号已获授权。找不到入口时请检查插件管理中的「编程订阅」。
+在 **设置 → 服务商与模型 → 快速添加** 选择套餐，粘贴该套餐签发的订阅密钥，核对模型名后保存。页面预填一个可编辑的模型。点击「发现模型」可勾选候选并加入草稿，也可手动添加。查询不会触发推理，模型使用权限以套餐为准。找不到入口时请检查插件管理中的「编程订阅」。
 
-- [MiniMax M Plan](https://platform.minimax.cn/docs/m-plan/other-tools) 使用国内站订阅密钥，预填 `MiniMax-M4`。
+- [MiniMax M Plan](https://platform.minimax.cn/docs/m-plan/other-tools) 使用国内站订阅密钥，预填 `MiniMax-M4`。通过[平台模型列表](https://platform.minimax.cn/docs/api-reference/models/anthropic/list-models)查询候选。
 - [千问 Token Plan](https://platform.qianwenai.com/docs/token-plan/token-plan-permissions-and-usage) 使用千问 AI 平台套餐，预填 `qwen4-max`。仅在套餐允许的交互式编程场景使用。
 - [Kimi Code](https://www.kimi.com/code/docs/third-party-tools/claude-code.html) 使用会员订阅密钥，预填 `k3.2-flash`。
-- [OpenCode Go](https://opencode.ai/docs/console/go/) 使用 Go 端点，预填 `kimi-k3`。仅添加支持 Messages 的模型。
+- [OpenCode Go](https://opencode.ai/docs/console/go/) 使用 Go 端点，预填 `minimax-m4`（100 万上下文）。发现时只列出[公开目录](https://opencode.ai/inference/go/v1/models)中支持 Go Messages 地址的模型，查询无需密钥。旧配置如使用 `kimi-k3`，请手动改选支持 Messages 的模型。
 
 插件使用固定的套餐地址。请求失败时不会改用按量计费的端点。首次验证建议在新会话中让模型读取一个小文件，接着追问文件内容，重开会话后再继续，核对工具结果仅回填一次。
 

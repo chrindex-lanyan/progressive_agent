@@ -208,6 +208,7 @@ fn counting_registry(catalog: ProviderCatalog) -> (ProviderRegistry, Arc<AtomicU
 fn saved(provider_id: &str) -> DiscoverModelsParams {
     DiscoverModelsParams {
         provider_id: provider_id.into(),
+        plugin: None,
         profile: None,
         base_url: None,
         api_key: None,
@@ -222,6 +223,7 @@ fn draft(
 ) -> DiscoverModelsParams {
     DiscoverModelsParams {
         provider_id: provider_id.into(),
+        plugin: None,
         profile: Some(profile),
         base_url: Some(base_url.into()),
         api_key: key.map(str::to_owned),
@@ -773,6 +775,178 @@ async fn openai_empty_page_is_a_valid_zero_model_result() {
 // Anthropic pagination.
 // ---------------------------------------------------------------------------
 
+fn plans_plugin() -> crate::plugin_registry::PluginProviderDeclaration {
+    let manifest: Value =
+        serde_json::from_str(include_str!("../../../plugins/coding-plans/plugin.json")).unwrap();
+    let mut plugin: crate::plugin_registry::PluginProviderDeclaration =
+        serde_json::from_value(manifest["provides"]["providers"][0].clone()).unwrap();
+    plugin.program = Some(crate::plugin_registry::ProviderProgram {
+        auth_dir: None,
+        id: plugin.id.clone(),
+        directory: Default::default(),
+        command: "never_launched".into(),
+        args: vec![],
+    });
+    plugin
+}
+
+#[tokio::test]
+async fn openai_plan_discovery_uses_subscription_host_and_bearer() {
+    for (id, path, expected) in [
+        ("kimi-code", "/coding/v1", "/coding/v1/models"),
+        (
+            "qianwen-token-plan",
+            "/apps/anthropic/v1",
+            "/compatible-mode/v1/models",
+        ),
+    ] {
+        let mock = Mock::new(vec![Scripted::json(
+            200,
+            json!({"data":[
+                {"id":"model","context_length":262144,"supports_image_in":true}
+            ]})
+            .to_string(),
+        )])
+        .await;
+        let mut plugin = plans_plugin();
+        let plan = plugin.plans.iter_mut().find(|p| p.id == id).unwrap();
+        assert!(plan.base_url.ends_with(path));
+        plan.base_url = mock.base_path(path);
+        let mut params = draft("new", Profile::OpenAi, &plan.base_url, Some(SECRET));
+        params.plugin = Some(plugin.id.clone());
+        let registry = plain_registry(ProviderCatalog::default());
+        registry.set_provider_plugins(&[plugin]);
+        let result = run(&registry, params).await.unwrap();
+        assert_eq!(result.models[0].context_window, Some(262144));
+        assert_eq!(result.models[0].supports_image_input, Some(true));
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].uri, expected);
+        assert_eq!(
+            requests[0].headers["authorization"],
+            format!("Bearer {SECRET}")
+        );
+        assert!(!requests[0].headers.contains_key("x-api-key"));
+    }
+}
+
+#[tokio::test]
+async fn go_public_catalog_only_imports_matching_messages_routes_without_credentials() {
+    let mut plugin = plans_plugin();
+    let plan = plugin
+        .plans
+        .iter_mut()
+        .find(|p| p.id == "opencode-go")
+        .unwrap();
+    assert_eq!(plan.model, "minimax-m4");
+    assert_eq!(plan.context_window, 1_000_000);
+    let mock = Mock::new(vec![]).await;
+    let url = mock.base_path("/inference/go/anthropic/v1");
+    plan.base_url = url.clone();
+    let body = json!({"data":[
+        {"id":"kimi-k3","api":{"chat-completions":{}}},
+        {"id":"wrong","api":{"messages":{"base_url":"https://example.invalid"}}},
+        {"id":"minimax-m4","name":"MiniMax M4","recommended_api":"chat-completions",
+        "api":{"messages":{"base_url":url},"chat-completions":{}},
+        "limit":{"context":1000000},"modalities":{"input":["text","image/png"]}}
+    ]});
+    mock.state
+        .responses
+        .lock()
+        .unwrap()
+        .extend((0..2).map(|_| Scripted::json(200, body.to_string())));
+    let mut provider = saved_definition(&url, Profile::OpenAi);
+    provider.provider_version = Some(2);
+    provider.plugin = Some(plugin.id.clone());
+    let (registry, reads) = counting_registry(catalog_with(provider));
+    registry.set_provider_plugins(std::slice::from_ref(&plugin));
+    let mut params = draft("new", Profile::OpenAi, &url, None);
+    params.plugin = Some(plugin.id);
+    for target in [params, saved("saved")] {
+        let result = run(&registry, target).await.unwrap();
+        assert_eq!(result.models.len(), 1);
+        let model = &result.models[0];
+        assert_eq!(model.wire_model, "minimax-m4");
+        assert_eq!(model.display_name, "MiniMax M4");
+        assert_eq!(model.context_window, Some(1000000));
+        assert_eq!(model.supports_image_input, Some(true));
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    for request in mock.requests() {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.uri, "/inference/go/v1/models");
+        assert!(
+            !request.headers.contains_key("x-api-key")
+                && !request.headers.contains_key("authorization")
+        );
+    }
+}
+
+#[tokio::test]
+async fn plan_discovery_uses_only_declared_targets_and_keeps_keys_separate() {
+    let mock = Mock::new(vec![
+        anthropic_page(&[("MiniMax-M4", "M4")], false, Some("MiniMax-M4")),
+        anthropic_page(&[("other", "Other")], false, Some("other")),
+    ])
+    .await;
+    let mut plugin = plans_plugin();
+    let unsupported = mock.base_path("/unsupported");
+    let unsupported_plan = plugin
+        .plans
+        .iter_mut()
+        .find(|p| p.id == "kimi-code")
+        .unwrap();
+    unsupported_plan.base_url = unsupported.clone();
+    unsupported_plan.model_discovery = None;
+    let url = mock.base_path("/anthropic/v1");
+    let plan = plugin
+        .plans
+        .iter_mut()
+        .find(|p| p.id == "minimax-m-plan")
+        .unwrap();
+    plan.base_url = url.clone();
+    let mut provider = saved_definition(&url, Profile::OpenAi);
+    provider.provider_version = Some(2);
+    provider.plugin = Some(plugin.id.clone());
+    let (registry, reads) = counting_registry(catalog_with(provider));
+    registry.set_provider_plugins(&[]);
+    assert!(run(&registry, saved("saved")).await.is_err());
+    registry.set_provider_plugins(std::slice::from_ref(&plugin));
+    let plan_draft = |url: &str| {
+        let mut params = draft("new", Profile::OpenAi, url, Some("draft-key"));
+        params.plugin = Some(plugin.id.clone());
+        params
+    };
+    assert!(
+        run(&registry, plan_draft(&mock.base_path("/other")))
+            .await
+            .is_err()
+    );
+    assert!(run(&registry, plan_draft(&unsupported)).await.is_err());
+    assert!(
+        run(&registry, draft("saved", Profile::OpenAi, &url, None))
+            .await
+            .is_err()
+    );
+    assert!(mock.requests().is_empty());
+    let result = run(&registry, plan_draft(&url)).await.unwrap();
+    assert_eq!(result.profile, Profile::OpenAi);
+    assert_eq!(result.models[0].wire_model, "MiniMax-M4");
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    let saved_result = run(&registry, saved("saved")).await.unwrap();
+    assert_eq!(saved_result.models[0].wire_model, "other");
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].headers["x-api-key"], "draft-key");
+    assert_eq!(requests[1].headers["x-api-key"], SECRET);
+    for request in requests {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.uri, "/anthropic/v1/models?limit=1000");
+        assert!(!request.headers.contains_key("authorization"));
+    }
+}
+
 #[tokio::test]
 async fn anthropic_pagination_sends_limit_and_after_id_with_protocol_auth() {
     let mock = Mock::new(vec![
@@ -999,6 +1173,8 @@ async fn quote_heavy_858_models_are_bounded_to_the_report_headroom() {
                 wire_model,
                 display_name,
                 suggested_id,
+                context_window: None,
+                supports_image_input: None,
             }
         })
         .collect();

@@ -33,6 +33,17 @@ pub(crate) struct PluginCapabilities {
 }
 
 impl PluginCapabilities {
+    pub(super) fn plan_discovery(
+        &self,
+        url: &str,
+    ) -> Option<&crate::plugin_registry::PlanDiscovery> {
+        self.plans
+            .iter()
+            .find(|plan| plan.base_url == url)?
+            .model_discovery
+            .as_ref()
+    }
+
     pub(super) fn supports_endpoint(&self, url: &str) -> bool {
         self.id != PRESET_CODING_PLANS_ID || self.plans.iter().any(|plan| plan.base_url == url)
     }

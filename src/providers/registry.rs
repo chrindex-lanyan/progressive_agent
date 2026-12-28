@@ -20,7 +20,7 @@ use super::discovery::{self, DiscoverModelsParams, DiscoveryReport};
 use super::plugin::Route;
 use super::search::{PluginSearch, SearchPolicyReview, SearchProvider};
 use crate::journal::ModelSelection;
-use crate::plugin_registry::{PRESET_CODING_PLANS_ID, PluginProviderDeclaration};
+use crate::plugin_registry::{PRESET_CODING_PLANS_ID, PlanDiscovery, PluginProviderDeclaration};
 use crate::wire::{CONFLICT, NOT_FOUND, NOT_READY, RpcError};
 
 #[derive(Clone)]
@@ -755,6 +755,7 @@ impl ProviderRegistry {
     ) -> Result<DiscoveryReport, RpcError> {
         let DiscoverModelsParams {
             provider_id,
+            plugin,
             profile,
             base_url,
             api_key,
@@ -763,12 +764,6 @@ impl ProviderRegistry {
             return Err(discovery_parameter_error("invalid_provider_id"));
         }
         let saved = self.catalog.providers.get(&provider_id);
-        if saved.is_some_and(|provider| provider.provider_version == Some(2)) {
-            return Err(configuration_error(fail(
-                "unsupported",
-                "plugin_discovery_unavailable",
-            )));
-        }
         let draft = match (profile, base_url) {
             (None, None) => None,
             (Some(profile), Some(base_url)) => {
@@ -776,6 +771,51 @@ impl ProviderRegistry {
                 Some((profile, base_url))
             }
             _ => return Err(discovery_parameter_error("target_fields_required")),
+        };
+        // Only the active manifest can select a plan's discovery protocol and path.
+        let saved_v2 = saved.filter(|p| p.provider_version == Some(2));
+        let plan = if saved_v2.is_some() || plugin.is_some() {
+            let unavailable =
+                || configuration_error(fail("unsupported", "plugin_discovery_unavailable"));
+            let url = match (&draft, plugin.as_deref()) {
+                (Some((Profile::OpenAi, url)), Some(PRESET_CODING_PLANS_ID)) => url,
+                (None, None) => {
+                    &saved_v2
+                        .filter(|p| p.plugin.as_deref() == Some(PRESET_CODING_PLANS_ID))
+                        .ok_or_else(unavailable)?
+                        .base_url
+                }
+                _ => return Err(unavailable()),
+            };
+            let mode = self
+                .plugins()
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|row| {
+                            row.id == PRESET_CODING_PLANS_ID && row.profile == Profile::OpenAi
+                        })
+                        .and_then(|row| row.plan_discovery(url))
+                        .cloned()
+                })
+                .ok_or_else(unavailable)?;
+            if let PlanDiscovery::OpenCodeGo { path } = mode {
+                if api_key.is_some() {
+                    return Err(discovery_parameter_error("unexpected_api_key"));
+                }
+                // This public list needs no account or credential lookup.
+                let config = match (saved_v2, &draft) {
+                    (Some(provider), None) => discovery::provider_config(provider),
+                    _ => discovery::draft_config(Profile::OpenAi, url.clone()),
+                };
+                return discovery::discover_go(&config, &path, provider_id, cancel)
+                    .await
+                    .map_err(|error| {
+                        provider_error(NOT_READY, "provider model discovery failed", error)
+                    });
+            }
+            Some(mode)
+        } else {
+            None
         };
         if draft.is_none() && api_key.is_some() {
             // Saved-target mode is exactly {provider_id}; a one-time key only
@@ -795,7 +835,7 @@ impl ProviderRegistry {
             }
             (None, Some(_)) => false,
         };
-        if !saved_target && explicit_key.is_none() {
+        if (!saved_target || plugin.is_some()) && explicit_key.is_none() {
             // Fail before any credential lookup, client construction or network.
             return Err(discovery_parameter_error("discovery_key_required"));
         }
@@ -813,7 +853,7 @@ impl ProviderRegistry {
             let client = self
                 .cached(&key)?
                 .ok_or_else(|| RpcError::new(NOT_READY, "legacy provider client unavailable"))?;
-            return discovery::discover(&client, provider_id, cancel)
+            return discovery::discover(&client, provider_id, None, cancel)
                 .await
                 .map_err(|error| {
                     provider_error(NOT_READY, "provider model discovery failed", error)
@@ -835,8 +875,10 @@ impl ProviderRegistry {
         // Saved transport/timeouts are reused only for the exact saved target.
         // A new or changed target gets default transport and default timeouts;
         // it can never inherit saved headers or proxy credentials.
-        let (config, transport) = match (saved, draft) {
-            (Some(provider), None) | (Some(provider), Some(_)) if saved_target => {
+        let (mut config, transport) = match (saved, draft) {
+            (Some(provider), None) | (Some(provider), Some(_))
+                if saved_target && plugin.is_none() =>
+            {
                 (discovery::provider_config(provider), provider.transport())
             }
             (_, Some((profile, base_url))) => (
@@ -845,6 +887,10 @@ impl ProviderRegistry {
             ),
             _ => return Err(discovery_unknown_provider()),
         };
+        let catalog_profile = config.profile;
+        if matches!(plan, Some(PlanDiscovery::AnthropicMessages)) {
+            config.profile = Profile::AnthropicMessages;
+        }
         let client =
             match ChatClient::new_with_transport_lookup(config, credential, transport, &|name| {
                 (self.key_lookup)(name)
@@ -853,9 +899,11 @@ impl ProviderRegistry {
                 Err(error) if draft_mode => return Err(discovery_target_error(error)),
                 Err(error) => return Err(configuration_error(error)),
             };
-        discovery::discover(&client, provider_id, cancel)
+        let mut report = discovery::discover(&client, provider_id, plan.as_ref(), cancel)
             .await
-            .map_err(|error| provider_error(NOT_READY, "provider model discovery failed", error))
+            .map_err(|error| provider_error(NOT_READY, "provider model discovery failed", error))?;
+        report.profile = catalog_profile;
+        Ok(report)
     }
 }
 

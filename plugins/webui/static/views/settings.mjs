@@ -12,6 +12,55 @@ import {adapterThinkingPolicy,createModelThinkingEditor,usableThinkingLevel} fro
 import {OPENAI_OAUTH,createOpenAiOAuth,isOpenAiOAuth,oauthError,validAccount} from './openai-oauth.mjs';
 import {bindDialogFocusTrap} from '../dialog-focus.mjs';
 
+// Probe only on entry to System. The renderer belongs to this client, even
+// when Core is remote. Neither the renderer nor the driver is sent to Core.
+export function renderGraphicsDiagnostics(doc, win) {
+  const grid=doc.getElementById('settings-system-graphics');
+  if (!grid) return;
+  grid.replaceChildren();
+  const metric=(name,value)=>{
+    const item=el(doc,'div','usage-metric');
+    const detail=el(doc,'dd','',value);
+    item.append(el(doc,'dt','',name),detail);
+    grid.append(item);
+    return detail;
+  };
+  const webkit=win?.__PA_WEBKIT_GRAPHICS__;
+  if (webkit) {
+    const backend=webkit.backend==='GdkWaylandDisplay'?'Wayland':webkit.backend==='GdkX11Display'?'X11':'';
+    metric('显示环境',backend?'WebKitGTK · '+backend:'WebKitGTK');
+    metric('硬件加速策略',({always:'请求始终启用','on-demand':'按需启用',never:'已禁用'})[webkit.policy]??'未知');
+    metric('DMA-BUF 渲染器',webkit.dmabufDisabled?'已禁用':'沿用系统设置');
+  }
+  let gl, release, renderer='';
+  try {
+    const canvas=doc.createElement('canvas');
+    canvas.width=canvas.height=1;
+    gl=canvas.getContext('webgl2')||canvas.getContext('webgl');
+    release=gl?.getExtension('WEBGL_lose_context');
+    const info=gl?.getExtension('WEBGL_debug_renderer_info');
+    if (info) renderer=gl.getParameter(info.UNMASKED_RENDERER_WEBGL)||'';
+  } catch {
+    // Some browsers restrict WebGL or mask the renderer for privacy.
+  } finally {
+    release?.loseContext();
+  }
+  // WebKitGTK reports "Apple GPU" even with llvmpipe on Linux.
+  if (/^(Apple GPU|WebKit WebGL)$/i.test(renderer)) renderer='';
+  const software=/llvmpipe|softpipe|swiftshader|software rasterizer|microsoft basic render|lavapipe|\bwarp\b/i.test(renderer);
+  const hardware=!software&&/nvidia|geforce|radeon|intel|adreno|mali|apple m\d|videocore|powervr/i.test(renderer);
+  const status=metric('WebGL 硬件加速',software?'软件渲染':hardware?'检测到 GPU 渲染':gl?'无法确认':'WebGL 不可用');
+  if (software||hardware) status.dataset.rendering=software?'software':'hardware';
+  if (renderer) metric('WebGL 渲染器',renderer);
+  const handler=win?.webkit?.messageHandlers?.paDesktopWindow;
+  if (webkit && handler?.postMessage) {
+    const button=el(doc,'button','', '查看 WebKit 图形详情');
+    button.type='button';
+    button.addEventListener('click',()=>handler.postMessage('graphics-info'));
+    metric('原生诊断','').append(button);
+  }
+}
+
 export const SETTINGS_CAPABILITIES = Object.freeze([
   'provider.settings.get', 'provider.settings.save', 'provider.settings.reset',
 ]);
@@ -3677,6 +3726,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     } else {
       return withVisiblePanel(tab, () => {
         const reads = [];
+        if (tab === 'system') renderGraphicsDiagnostics(document,globalThis.window);
         harness.render();
         if (!harness.isLoaded() && !harness.isBusy()) reads.push(harness.load());
         if (tab === 'tools' && harness.isDetectedSupported()) reads.push(harness.refreshDetectedExecutors());

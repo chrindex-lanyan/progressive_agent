@@ -2,8 +2,45 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createState,HARNESS_CAPABILITIES,harnessSupported,INGRESS_CAPABILITIES,ingressSupported,ingressOperationSupported} from '../../static/state.mjs';
-import {createSettingsView, settingsSupported, SETTINGS_CAPABILITIES} from '../../static/views/settings.mjs';
+import {createSettingsView, renderGraphicsDiagnostics, settingsSupported, SETTINGS_CAPABILITIES} from '../../static/views/settings.mjs';
 import {Node, descendants} from './fake-dom.mjs';
+
+test('graphics diagnostics separate WebKit policy from WebGL without retaining a context', () => {
+  const grid=new Node('dl');
+  let renderer='llvmpipe (LLVM 17)', released=0;
+  const gl={
+    getExtension(name) {
+      if(name==='WEBGL_lose_context') return {loseContext(){released++;}};
+      if(name==='WEBGL_debug_renderer_info'&&renderer) return {UNMASKED_RENDERER_WEBGL:1};
+    },
+    getParameter:()=>renderer,
+  };
+  const doc={getElementById:()=>grid,createElement:tag=>tag==='canvas'?{getContext:()=>gl}:new Node(tag)};
+  const win={__PA_WEBKIT_GRAPHICS__:{policy:'always',backend:'GdkWaylandDisplay',dmabufDisabled:true}};
+  renderGraphicsDiagnostics(doc,win);
+  assert.match(grid.textContent,/WebKitGTK · Wayland.*始终启用.*DMA-BUF 渲染器已禁用.*软件渲染.*llvmpipe/);
+  renderer='Mesa Intel(R) UHD Graphics';
+  renderGraphicsDiagnostics(doc,win);
+  assert.match(grid.textContent,/检测到 GPU 渲染/);
+  assert.doesNotMatch(grid.textContent,/llvmpipe/);
+  const actions=[];
+  win.webkit={messageHandlers:{paDesktopWindow:{postMessage:action=>actions.push(action)}}};
+  renderer='Apple GPU';
+  win.__PA_WEBKIT_GRAPHICS__.policy='never';
+  renderGraphicsDiagnostics(doc,win);
+  assert.match(grid.textContent,/硬件加速策略已禁用.*无法确认/);
+  assert.doesNotMatch(grid.textContent,/Apple GPU|检测到 GPU 渲染/);
+  assert.deepEqual(actions,[]);
+  descendants(grid).find(node=>node.tagName==='BUTTON').dispatch('click');
+  assert.deepEqual(actions,['graphics-info']);
+  renderer='';
+  renderGraphicsDiagnostics(doc,{});
+  assert.match(grid.textContent,/无法确认/);
+  assert.doesNotMatch(grid.textContent,/WebKitGTK/);
+  assert.equal(released,4);
+  renderGraphicsDiagnostics({...doc,createElement:tag=>new Node(tag)},{});
+  assert.match(grid.textContent,/WebGL 不可用/);
+});
 
 const providerCatalog = {default: null, providers: {legacy: {name: 'Legacy', enabled: true,
   profile: 'deep_seek', base_url: 'https://api.deepseek.com', api_key_env: '', api_key_file: '',

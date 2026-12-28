@@ -655,13 +655,71 @@ fn configure_linux_font_rendering() -> Option<String> {
     ))
 }
 
+/// Report the WebView's own policy. DMA-BUF controls buffer sharing and
+/// disabling it alone does not establish that rendering is software-only.
+#[cfg(target_os = "linux")]
+fn linux_graphics_script(settings: &webkit2gtk::Settings) -> webkit2gtk::UserScript {
+    use gtk::prelude::ObjectExt;
+    use webkit2gtk::{
+        HardwareAccelerationPolicy, SettingsExt, UserContentInjectedFrames, UserScriptInjectionTime,
+    };
+
+    let policy = match settings.hardware_acceleration_policy() {
+        HardwareAccelerationPolicy::Always => "always",
+        HardwareAccelerationPolicy::OnDemand => "on-demand",
+        HardwareAccelerationPolicy::Never => "never",
+        _ => "unknown",
+    };
+    let backend = gdk::Display::default().map(|display| display.type_().name());
+    let info = serde_json::json!({
+        "policy": policy,
+        "backend": backend,
+        "dmabufDisabled": std::env::var(shell::WEBKIT_DISABLE_DMABUF_RENDERER).as_deref() == Ok("1"),
+    });
+    webkit2gtk::UserScript::new(
+        &format!("window.__PA_WEBKIT_GRAPHICS__ = {info};"),
+        UserContentInjectedFrames::TopFrame,
+        UserScriptInjectionTime::Start,
+        &[],
+        &[],
+    )
+}
+
+/// WebKit can mask the WebGL renderer even on software-only machines. Keep
+/// the native diagnostic page separate from WebUI and its script handlers.
+#[cfg(target_os = "linux")]
+fn show_linux_graphics(view: &webkit2gtk::WebView) {
+    use gtk::prelude::*;
+    use webkit2gtk::WebViewExt;
+
+    let Some(parent) = view
+        .toplevel()
+        .and_then(|w| w.downcast::<gtk::Window>().ok())
+    else {
+        return;
+    };
+    let dialog = gtk::Window::builder()
+        .title("WebKitGTK 图形诊断")
+        .transient_for(&parent)
+        .destroy_with_parent(true)
+        .modal(true)
+        .default_width(800)
+        .default_height(600)
+        .build();
+    let report = webkit2gtk::WebView::new();
+    dialog.add(&report);
+    report.load_uri("webkit://gpu");
+    dialog.show_all();
+}
+
 /// Window controls and the native clipboard file chooser for the Linux shell.
 ///
 /// The WebUI is served from the loopback origin and has no Tauri IPC access.
-/// A dedicated WebKit script message handler keeps the bridge to four fixed
+/// A dedicated WebKit script message handler keeps the bridge to fixed
 /// actions with no arguments and no page-controlled target.
 #[cfg(target_os = "linux")]
 fn attach_linux_webview(window: &tauri::WebviewWindow, state: Arc<ShellState>) {
+    use gtk::prelude::ObjectExt;
     use javascriptcore::ValueExt;
     use webkit2gtk::{SettingsExt, UserContentManagerExt, WebViewExt};
 
@@ -670,26 +728,36 @@ fn attach_linux_webview(window: &tauri::WebviewWindow, state: Arc<ShellState>) {
     let fallback_window = window.clone();
     if let Err(error) = window.with_webview(move |platform| {
         let webview = platform.inner();
-        linux_clipboard::attach(&webview, state);
+        linux_clipboard::attach(&webview, state.clone());
+        let Some(manager) = webview.user_content_manager() else {
+            let _ = control_window.set_decorations(true);
+            return;
+        };
         if let Some(settings) = WebViewExt::settings(&webview) {
             // Native-browser wheel responsiveness: WebKitGTK animates wheel
             // scrolling by default, which feels laggy under software/remote
             // compositing compared with Firefox/Chromium.
             settings.set_enable_smooth_scrolling(false);
+            manager.add_script(&linux_graphics_script(&settings));
         }
-        let Some(manager) = webview.user_content_manager() else {
-            let _ = control_window.set_decorations(true);
-            return;
-        };
         if !manager.register_script_message_handler(HANDLER) {
             let _ = control_window.set_decorations(true);
             return;
         }
+        let main_view = webview.downgrade();
         manager.connect_script_message_received(Some(HANDLER), move |_, result| {
             let Some(value) = result.js_value() else {
                 return;
             };
             match value.to_str().as_str() {
+                "graphics-info" => {
+                    if let Some(view) = main_view.upgrade()
+                        && let Some(url) = view.uri().and_then(|uri| Url::parse(&uri).ok())
+                        && state.origin().as_deref() == Some(&url.origin().ascii_serialization())
+                    {
+                        show_linux_graphics(&view);
+                    }
+                }
                 "minimize" => {
                     let _ = control_window.minimize();
                 }

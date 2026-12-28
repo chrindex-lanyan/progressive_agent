@@ -19,7 +19,7 @@
 
 use super::*;
 use crate::plugin_registry::PluginProviderDeclaration;
-use crate::providers::catalog::{ProviderCatalog, ProviderDefinition};
+use crate::providers::catalog::{MaxOutputSource, ProviderCatalog, ProviderDefinition};
 use crate::wire::STORAGE_ERROR;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -264,6 +264,53 @@ fn credential_states(catalog: &ProviderCatalog) -> Value {
     json!(states)
 }
 
+// The editable catalog retains its numeric shape for older clients. Tell the
+// editor which ceilings to leave blank without guessing from their values.
+fn automatic_output_models(catalog: &ProviderCatalog) -> BTreeMap<&str, Vec<&str>> {
+    let mut automatic = BTreeMap::<&str, Vec<&str>>::new();
+    for (id, provider) in &catalog.providers {
+        for (name, model) in &provider.models {
+            if model.max_output_source == MaxOutputSource::DefaultFallback {
+                automatic.entry(id).or_default().push(name);
+            }
+        }
+    }
+    automatic
+}
+
+// Validate at edit time only. Older catalogs can still load, and changing
+// credentials or labels must not force a rewrite of an existing budget.
+fn validate_model_budgets(
+    catalog: &ProviderCatalog,
+    previous: &ProviderCatalog,
+) -> Result<(), RpcError> {
+    for (id, provider) in &catalog.providers {
+        let prior = previous.providers.get(id);
+        for (name, model) in &provider.models {
+            let output = model.output_reserve();
+            if prior.and_then(|p| p.models.get(name)).is_some_and(|old| {
+                old.context_window == model.context_window && old.output_reserve() == output
+            }) {
+                continue;
+            }
+            if crate::compaction::ContextBudget::new(model.context_window, output, None)
+                .send_limit()
+                == 0
+            {
+                return Err(RpcError::invalid_params(
+                    "model output leaves no input space; reduce output_tokens or increase context_window",
+                )
+                .with_data(json!({
+                    "code": "model_input_budget_exhausted",
+                    "provider_id": id,
+                    "model_id": name,
+                })));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build_provider_settings_view(
     registry: &ProviderRegistry,
     source: CatalogSource,
@@ -292,6 +339,7 @@ fn build_provider_settings_view(
         "credential_state": credential_state,
         "credentials_supported": provider_settings.is_some(),
         "defaults": {
+            "automatic_output_models": automatic_output_models(registry.catalog()),
             "preset_plugins": enabled_provider_plugins.iter().map(|plugin| &plugin.id).collect::<Vec<_>>(),
             "provider": crate::providers::catalog::ProviderDefinition::default(),
             "model": crate::providers::catalog::ModelDefinition::default(),
@@ -412,6 +460,20 @@ impl RuntimeService {
         credentials: BTreeMap<String, String>,
         clear_credentials: Vec<String>,
     ) -> Result<Value, RpcError> {
+        self.provider_settings_save_request(crate::core::SaveProviderSettings {
+            catalog,
+            explicit_output_limits: false,
+            expected_revision,
+            credentials,
+            clear_credentials,
+        })
+        .await
+    }
+
+    pub(crate) async fn provider_settings_save_request(
+        &self,
+        args: crate::core::SaveProviderSettings,
+    ) -> Result<Value, RpcError> {
         self.check_catalog_settings_available()?;
         let provider_settings = self
             .provider_settings
@@ -427,12 +489,7 @@ impl RuntimeService {
             &provider_settings,
             &live_catalog,
             self.enabled_provider_plugins().as_deref(),
-            crate::core::SaveProviderSettings {
-                catalog,
-                expected_revision,
-                credentials,
-                clear_credentials,
-            },
+            args,
             Some(self.tools.as_ref()),
             || self.poison(),
         )
@@ -563,8 +620,9 @@ impl RuntimeService {
             &normalized,
             &clear,
         );
-        effective.inherit_unchanged_fallbacks(live_catalog);
+        effective.inherit_unchanged_fallbacks(live_catalog, args.explicit_output_limits);
         let mut registry = ProviderRegistry::new(effective)?;
+        validate_model_budgets(registry.catalog(), live_catalog)?;
         // Save must not persist a default that every new turn would reject.
         // Empty/no-default and fully disabled catalogs remain saveable as long
         // as they do not claim an unusable default.

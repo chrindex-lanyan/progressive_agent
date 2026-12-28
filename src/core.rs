@@ -3042,14 +3042,7 @@ impl Core {
             }
             "provider.settings.save" => {
                 let args: SaveProviderSettings = object(params)?;
-                self.runtime()?
-                    .provider_settings_save_credentials(
-                        args.catalog,
-                        args.expected_revision,
-                        args.credentials,
-                        args.clear_credentials,
-                    )
-                    .await
+                self.runtime()?.provider_settings_save_request(args).await
             }
             "provider.settings.reset" => {
                 let args: ResetProviderSettings = object(params)?;
@@ -4992,6 +4985,9 @@ struct ResetWorkspaceSettings {
 #[serde(deny_unknown_fields)]
 pub(crate) struct SaveProviderSettings {
     pub(crate) catalog: ProviderCatalog,
+    /// Clients which omit automatic ceilings can explicitly declare the old fallback value.
+    #[serde(default)]
+    pub(crate) explicit_output_limits: bool,
     #[serde(default)]
     pub(crate) expected_revision: Option<String>,
     #[serde(default)]

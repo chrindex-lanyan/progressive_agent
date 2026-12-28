@@ -407,14 +407,41 @@ function oauthControl(f, action) {
   const id = 'settings-provider-' + f.view.draft().providers.at(-1).key + '-' + action;
   return descendants(f.node('settings-providers')).find(node => node.id === id);
 }
-async function openOAuth(t, auth) {
-  const f = fixture(t, {capabilities:[...SETTINGS_CAPABILITIES, 'provider.auth'], adapters:oauthAdapter, auth});
+async function openOAuth(t, auth, options = {}) {
+  const f = fixture(t, {capabilities:[...SETTINGS_CAPABILITIES, 'provider.auth'], adapters:oauthAdapter, auth, ...options});
   await f.view.load();
   f.view.open();
   f.view.addProviderPreset('plugin:openai-oauth');
   await flush();
   return f;
 }
+
+test('OAuth discovery leaves automatic output unset for small models with a 128K template', async t => {
+  const defaults = clone(providerDefaults);
+  Object.assign(defaults.model, {context_window:1000000, max_output_tokens:128000, output_tokens:null});
+  const f = await openOAuth(t, ({action}) => {
+    if (action === 'status') return loggedIn;
+    if (action === 'models') return {models:[{id:'gpt-small', context_window:65536, thinking_levels:[]}]};
+    throw new Error('unexpected auth action');
+  }, {defaults, limits:{...providerLimits, default_output_tokens:131072}});
+  oauthControl(f,'bind').onclick();
+  oauthControl(f,'discover').onclick();
+  await f.view.startDiscovery();
+  select(boxes(f)[0]);
+  assert.equal(f.view.addDiscoverySelection(), true);
+  const draft = f.view.draft().providers.at(-1).models[0];
+  const input = descendants(f.node('settings-providers')).find(node => node.id === 'settings-model-' + draft.key + '-output_tokens');
+  assert.equal(input.placeholder, '16384');
+  await f.view.save();
+  const params = f.calls.find(call => call.method === 'provider.settings.save')?.params;
+  assert.ok(params, f.node('settings-status').textContent);
+  const model = params.catalog.providers['openai-oauth'].models['gpt-small'];
+  assert.equal(Object.hasOwn(params, 'explicit_output_limits'), false, 'old Core has no support signal');
+  assert.equal(model.context_window, 65536);
+  assert.equal(Object.hasOwn(model, 'max_output_tokens'), false);
+  assert.equal(model.output_tokens, null);
+  assert.equal(params.catalog.providers.legacy.models.default.max_output_tokens, 8192);
+});
 
 test('OpenAI OAuth device login, discovery and save preserve legacy API models and never save device credentials', async t => {
   let account = loggedOut;
@@ -1167,7 +1194,7 @@ test('merge uses the Core model template and never infers capabilities from name
   assert.equal(model.vision, false);
   assert.equal(model.thinking, false);
   assert.equal(model.context_window, '32768');
-  assert.equal(model.max_output_tokens, '4096');
+  assert.equal(model.max_output_tokens, '');
   assert.equal(model.tools, true);
   assert.equal(Object.hasOwn(model.extra, 'vision_enabled'), false);
 });

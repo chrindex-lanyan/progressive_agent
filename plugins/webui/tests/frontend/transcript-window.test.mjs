@@ -156,6 +156,7 @@ test('history navigation jumps to earliest and back to latest without page butto
   assert.equal(state.timeline.archive.before,null);
   assert.equal(state.timeline.archive.after,null,'overlapping live tail closes archive gap cleanly');
   assert.equal(earliest.getAttribute('aria-disabled'),'true');
+  assert.equal(earliest.hidden,true,'no redundant disabled button at the first page');
   assert.equal(latest.hidden,false,'jump to latest appears while viewing earliest');
   assert.match(transcript.textContent,/reply 1/);
   assert.equal(descendants(transcript).filter(row=>row.className.includes('tool-card')).length,0,'folded tool calls stay unmaterialized');
@@ -169,10 +170,13 @@ test('history navigation jumps to earliest and back to latest without page butto
   assert.equal(earliest.getAttribute('aria-disabled'),'true');
   latest.onclick();
   assert.match(transcript.textContent,/reply 7/);
-  assert.doesNotMatch(transcript.textContent,/reply 1/);
-  assert.equal(state.timeline.archive,null);
+  assert.match(transcript.textContent,/reply 1/,'contiguous archive stays cached when jumping to the tail');
+  assert.equal(state.timeline.archive.after,null);
   assert.equal(latest.hidden,true);
   assert.equal(earliest.getAttribute('aria-disabled'),'false');
+  earliest.onclick();
+  assert.equal(scroller.scrollTop,0);
+  assert.deepEqual(requests,['0'],'returning to cached history does not reload it');
 });
 test('completed model steps replace live thinking with a closed, reopenable transcript card',async t=>{
   const nodes=new Map([['live-reasoning',doc.createElement('details')],['preview-reasoning',doc.createElement('pre')]]);
@@ -309,9 +313,9 @@ test('malformed or foreign historical results leave the archive and live cursor 
   f.history.delete(first);await f.controller.loadOlder();
   assert.equal(f.state.timeline.archive.before,seq(9992));assert.equal(f.state.timeline.error,'');
 });
-function longFixture(){
-  const base=1000,seq=n=>String(n),index=s=>Number(s);
-  const head=1000,state=createState(),errors=[],deferredAfter=new Map();
+function longFixture(head=1000){
+  const seq=n=>String(n),index=s=>Number(s);
+  const state=createState(),errors=[],deferredAfter=new Map();
   state.authenticated=true;state.capabilities.add(TRANSCRIPT_WINDOW);selectSession(state,{id:'s'});
   const record=n=>({seq:seq(n),event_id:'m'+n,type:'model.response',message:{role:'assistant',content:'reply '+n}});
   const page=(first,last)=>Array.from({length:Math.max(0,last-first+1)},(_,i)=>record(first+i));
@@ -338,19 +342,20 @@ function longFixture(){
 }
 
 test('loadNewer refills a trimmed archive gap, retries failures, and showLatest discards stale work',async()=>{
-  const f=longFixture();await f.controller.reconcile();
+  const head=HISTORY_MESSAGES.count+200,edge=head-105;
+  const f=longFixture(head);await f.controller.reconcile();
   const pagesToTrim=Math.floor(HISTORY_MESSAGES.count/100)+1;
   for(let i=0;i<pagesToTrim;i++)await f.controller.loadOlder();
   let archive=f.state.timeline.archive;
   assert.equal(archive.messages.size,HISTORY_MESSAGES.count);
-  assert.equal(archive.after,'895','trimmed newest history opens a refill gap');
+  assert.equal(archive.after,String(edge),'trimmed newest history opens a refill gap');
   assert.equal(archive.before,'96');
-  const failed=deferred();f.deferredAfter.set('after:895',failed);
+  const failed=deferred();f.deferredAfter.set('after:'+edge,failed);
   const step=f.controller.loadNewer();
-  failed.resolve({...f.page(896,1000),session_id:'other-session'});await step;
+  failed.resolve({...f.page(edge+1,head),session_id:'other-session'});await step;
   assert.match(f.state.timeline.error,/请重试/);
   assert.equal(f.state.timeline.archive,archive);
-  f.deferredAfter.delete('after:895');
+  f.deferredAfter.delete('after:'+edge);
   await f.controller.loadNewer();
   archive=f.state.timeline.archive;
   assert.equal(f.state.timeline.error,'');
@@ -360,11 +365,11 @@ test('loadNewer refills a trimmed archive gap, retries failures, and showLatest 
   assert.equal(f.state.messages.size,5,'live tail remains independent of the archive window');
   // Create another gap, then cancel the in-flight newer page with showLatest.
   await f.controller.loadOlder();
-  assert.equal(f.state.timeline.archive.after,'895');
-  const stale=deferred();f.deferredAfter.set('after:895',stale);
+  assert.equal(f.state.timeline.archive.after,String(edge));
+  const stale=deferred();f.deferredAfter.set('after:'+edge,stale);
   const inflight=f.controller.loadNewer();
   f.controller.showLatest();
-  stale.resolve(f.page(896,1000));await inflight;
+  stale.resolve(f.page(edge+1,head));await inflight;
   assert.equal(f.state.timeline.archive,null);
   assert.equal(f.state.timeline.request,null);
   assert.deepEqual(f.errors,[]);
@@ -390,6 +395,7 @@ test('live retention trimming while the first older page is pending opens the ar
   const pending=deferred();f.history.set(before,pending);
   const loading=f.controller.loadOlder();
   f.advance(10_900);await f.controller.reconcile();
+  f.advance(10_000+LIVE_MESSAGES.count+100);await f.controller.reconcile();
   assert.ok(f.state.timeline.liveBefore!==before,'live retention advanced while the older page was pending');
   pending.resolve(f.oldPage(index(before)));await loading;
   const archive=f.state.timeline.archive;

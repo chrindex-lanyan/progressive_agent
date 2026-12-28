@@ -11,8 +11,8 @@ import {createTranscriptPreview} from './transcript-preview.mjs';
 import {modelFailureTags,runNotices,renderActivitySignal,runNoticeNode} from './run-notices.mjs';
 import {compactionReason} from './usage.mjs';
 export const TRANSCRIPT_ROW_LIMIT=800;
-export const TURN_FOLD_BATCH=48;
-export const TURN_FOLD_WINDOW=144;
+export const TURN_FOLD_BATCH=64;
+export const TURN_FOLD_WINDOW=192;
 export {TURN_LIVE_TAIL,selectLiveTailRange};
 export const TURN_RULER_LIMIT=10;
 export const HISTORY_EDGE_THRESHOLD=192;
@@ -1197,7 +1197,9 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       observeOuterScroll();
       const direction=before===undefined||lastTop===before?null:(scroller.scrollTop<before?'up':scroller.scrollTop>before?'down':null);
       maybeScrollLoad(direction);
-      maybeSlideFoldWindows(direction);
+      // Jumps and anchor corrections also dispatch scroll after we remember
+      // their offset. They must not page an expanded fold back off its edge.
+      if(direction)maybeSlideFoldWindows(direction);
     }else if(nestedViewport(event.target)===event.target){
       // Rendering a streaming thought may drive its inner scroll itself.
       const box=event.target;
@@ -1669,7 +1671,9 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         olderChainToken++;
         olderChainActive=false;
         pendingJump='latest';following=true;reader=null;pinnedRuler=null;
-        if(state.timeline.archive||state.timeline.request||state.timeline.error){
+        // Keep contiguous history and its open disclosures available for the
+        // return trip. Only a gap or unfinished request needs cancelling.
+        if(gapAvailable()||state.timeline.request||state.timeline.error){
           if(showLatest)void showLatest();
           else{
             state.timeline.archive=null;state.timeline.request=null;state.timeline.requestDirection=null;
@@ -1690,15 +1694,16 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     syncHistoryEdges();
     if(!historyNavigation)return;
     const {nav,earliest,latest,notice}=historyNavigation;
-    const timeline=state.timeline,archive=timeline.archive;
+    const timeline=state.timeline;
     const paging=windowedHistory(),loading=!!timeline.request||olderChainActive,direction=timeline.requestDirection;
     const focusedEarliest=document.activeElement===earliest;
     const focusedLatest=document.activeElement===latest;
     const canFetchOlder=!!(paging&&(loadEarliest||loadOlder)&&olderAvailable());
     const atEarliestTop=lastWindow.start===0&&(scroller.scrollTop??0)<=4;
     const canLocalTop=lastWindow.start>0||(scroller.scrollTop??0)>4;
-    const earliestHidden=!state.session||!(canFetchOlder||canLocalTop||(archive&&paging)||direction==='earliest'||timeline.errorDirection==='earliest');
-    const latestHidden=!state.session||(following&&!pendingJump&&!gapAvailable()&&!timeline.error);
+    const earliestHidden=!state.session||!(canFetchOlder||canLocalTop||direction==='earliest'||timeline.errorDirection==='earliest');
+    const fits=(scroller.clientHeight??0)>0&&bottom()===0&&atDataTail()&&!state.data?.active_run_id;
+    const latestHidden=!state.session||((following||fits)&&!pendingJump&&!gapAvailable()&&!timeline.error);
     earliest.hidden=earliestHidden;
     latest.hidden=latestHidden;
     nav.hidden=earliestHidden&&latestHidden&&!timeline.error&&!direction;
@@ -1819,6 +1824,19 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       const turnGroupKeys=new Set();
       for(const [key,bucket] of groups){
         if(bucket.spec.finalRowKey===null||bucket.final)turnGroupKeys.add(key);
+        // Prepending an older page can change the first step (the fold key).
+        // Retain the existing disclosure and its viewport via a shared step.
+        if(!turnGroupsByKey.has(key)){
+          const shared=bucket.work.find(entry=>entry.old?.annotation?.role==='work');
+          const priorKey=shared?.old.annotation.group.key??bucket.final?.old?.annotation?.group?.key;
+          const prior=turnGroupsByKey.get(priorKey);
+          if(prior&&!groups.has(priorKey)){
+            turnGroupsByKey.delete(priorKey);
+            turnGroupsByKey.set(key,prior);
+            prior.groupKey=key;
+            if(turnFoldOpen.delete(priorKey))turnFoldOpen.set(key,prior.details.open);
+          }
+        }
       }
       const units=[],emittedGroups=new Set();
       for(const entry of allEntries){
@@ -2111,6 +2129,12 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           if((foldDirection===null||foldDirection==='up')&&near(cached.earlierEdge)){shiftFoldWindow(cached,'earlier');continue;}
         }
       }};
+      // A plain answer or a gap is a boundary too. Don't reach across either
+      // to change the open steps of a different turn.
+      const content=unit=>unit.type!=='entry'||unit.entry.row.item?.type!=='runtime.notice';
+      const jumpFold=pendingJump==='latest'?units.findLast(content):
+        pendingJump==='earliest'&&!earliestInFlight&&!timeline.error
+          ?units.find((unit,i)=>content(unit)&&(i>0||!unit.entry?.turnMeta.userTurn)):null;
       const buildTurnGroup=(spec,bucket)=>{
         const reasoningKey=spec.splitReasoning&&spec.finalItem?'turn-reasoning:'+spec.finalItem.event_id:null;
         if(!bucket.work.length&&!reasoningKey)return null;
@@ -2166,6 +2190,11 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
                 if(hadFocus)summary.focus?.({preventScroll:true});
               }
             }
+            // The native toggle runs after click and may clamp the viewport.
+            // Refresh navigation against the final height, even without scroll.
+            syncHistoryControls();
+            syncTurnRulerActive();
+            rememberScroll();
           });
           turnGroupsByKey.set(spec.key,cached);
         }
@@ -2197,15 +2226,32 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         cached.details.open=open;
         cached.summary.setAttribute('aria-expanded',String(open));
         const total=bucket.work.length;
-        if(open&&cached.foldStart!==undefined&&cached.foldEnd!==undefined){
+        if(open&&total<=FOLD_BATCH){
+          cached.foldStart=0;cached.foldEnd=total;
+        }else if(open&&cached.foldStart!==undefined&&cached.foldEnd!==undefined){
           const previousLength=previousSource?.entries.length??total;
-          if(previousSource&&cached.foldEnd===previousLength&&total>previousLength){
+          if(previousSource&&previousSource.entries[0]?.key!==bucket.work[0]?.key){
+            const first=previousSource.entries[cached.foldStart]?.key;
+            const next=bucket.work.findIndex(entry=>entry.key===first);
+            const span=cached.foldEnd-cached.foldStart;
+            cached.foldStart=Math.max(0,next);
+            cached.foldEnd=Math.min(total,cached.foldStart+span);
+          }else if(previousSource&&cached.foldEnd===previousLength&&total>previousLength){
             cached.foldEnd=total;
             if(cached.foldEnd-cached.foldStart>FOLD_WINDOW)cached.foldStart=cached.foldEnd-FOLD_WINDOW;
           }
           cached.foldStart=Math.max(0,Math.min(cached.foldStart,total));
           cached.foldEnd=Math.max(cached.foldStart,Math.min(cached.foldEnd,total));
           if(cached.foldEnd===cached.foldStart&&total>0){cached.foldStart=0;cached.foldEnd=Math.min(total,FOLD_BATCH);}
+        }
+        // Jump only the fold at the destination. Keep other reading positions
+        // and batches that already include the requested edge.
+        if(open&&spec.key===jumpFold?.groupKey){
+          if(pendingJump==='latest'&&cached.foldEnd!==total){
+            cached.foldStart=Math.max(0,total-FOLD_BATCH);cached.foldEnd=total;
+          }else if(pendingJump==='earliest'&&cached.foldStart!==0){
+            cached.foldStart=0;cached.foldEnd=Math.min(total,FOLD_BATCH);
+          }
         }
         if(open){
           renderFoldBody(cached);
@@ -2339,7 +2385,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       renderTurnRuler(allEntries);
     }
     initialHistory(scroller,transcript,session);
-    const archiveView=state.timeline.archive;
+    const archiveView=state.timeline.archive&&(!following||gapAvailable());
     $('transcript-status').textContent=session&&timeline.messageReady?(archiveView?'历史窗口':'实时窗口')+' · '+records.length+' 条'+(!archiveView?' · seq '+state.transcriptCursor:'')
       +(timeline.legacyLimited?' · 旧版 Core 不支持倒序查阅历史；积压记录会分批追赶，完整历史可导出。':'')
       +(!archiveView&&timeline.lateLimited?' · 迟到消息补齐已达上限；完整记录可导出。':''):'';

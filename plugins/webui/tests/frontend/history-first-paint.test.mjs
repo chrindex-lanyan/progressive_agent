@@ -34,7 +34,7 @@ const eventPage={events:[],next_seq:'0'};
 test('first history paints while workspace, raw ring and session state are still pending',async t=>{
   const transcript=Promise.withResolvers(),workspace=Promise.withResolvers(),events=Promise.withResolvers(),status=Promise.withResolvers(),order=[];
   const f=fixture(t,(method,args)=>{
-    order.push(method);assert.equal(args.tail,true);assert.equal(args.limit,100);
+    order.push(method);assert.equal(args.tail,true);assert.equal(args.limit,method==='session.transcript'?128:100);
     return method==='session.transcript'?transcript.promise:events.promise;
   },{readState:()=>status.promise,reconcileWorkspace:()=>{order.push('workspace');return workspace.promise;}});
   f.select('a');const run=f.controller.reconcile();

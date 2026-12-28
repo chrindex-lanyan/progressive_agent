@@ -1,5 +1,6 @@
 import {context,current,decimal,mergeRecords,retainRecords,acceptPreview,clearPreview,retainInterruptedPreview,publishedResponse,committedModelResponse,approvalChecks,pendingApprovalId,isTerminalApprovalStatus,TRANSCRIPT_WINDOW,LIVE_EVENTS,LIVE_MESSAGES,HISTORY_MESSAGES} from './state.mjs';
 const PAGE_LIMIT=100;
+const TRANSCRIPT_PAGE_LIMIT=128;
 const POLL_INTERVAL=5000;
 // Coalesce same-tick bursts without adding a perceptible pause before
 // reconciling a mutation or a durable notification.
@@ -12,9 +13,9 @@ const DISCONNECT_NOTICE_DELAY=3000;
 const RECONNECT_BASE_MS=500;
 const RECONNECT_FACTOR=2;
 const RECONNECT_MAX_MS=10_000;
-function pageRecords(result,field,low,high){
+function pageRecords(result,field,low,high,limit=TRANSCRIPT_PAGE_LIMIT){
   const records=result[field];
-  if(!Array.isArray(records)||records.length>PAGE_LIMIT)throw new Error('分页响应缺少有效的 '+field);
+  if(!Array.isArray(records)||records.length>limit)throw new Error('分页响应缺少有效的 '+field);
   let previous=low;
   for(const record of records){
     const seq=decimal(record.seq);
@@ -34,18 +35,19 @@ export async function readPages({rpc,state,ctx,method,field,map,cursor,maxPages=
   const transcript=field==='messages', limits=transcript?LIVE_MESSAGES:LIVE_EVENTS;
   const ready=transcript?'messageReady':'eventReady';
   const windowed=state.capabilities.has(TRANSCRIPT_WINDOW), timeline=state.timeline;
+  const limit=windowed&&transcript?TRANSCRIPT_PAGE_LIMIT:PAGE_LIMIT;
   const legacy=!windowed&&legacyBounded;
   if(legacy&&now()<(timeline.legacyNextRead[field]??0))return false;
   let more=false;
   for(let page=0;page<(legacy?1:maxPages);page++) {
     const after=state[cursor],tail=windowed&&!timeline[ready];
-    const result=await rpc.call(method,{session_id:ctx.session_id,...tail?{tail:true}:{after_seq:after},limit:PAGE_LIMIT,
+    const result=await rpc.call(method,{session_id:ctx.session_id,...tail?{tail:true}:{after_seq:after},limit,
       ...(windowed&&!transcript&&!tail?{window:true}:{})});
     if(!isCurrent()) return false;
     if(result.session_id!==undefined&&result.session_id!==ctx.session_id)throw new Error('会话响应不匹配');
     const high=decimal(result.next_seq),low=tail?0n:decimal(after);
     if(high<low||(Array.isArray(result[field])&&result[field].length&&high===low))throw new Error('分页游标未推进');
-    const records=pageRecords(result,field,low,high);
+    const records=pageRecords(result,field,low,high,limit);
     const before=tail&&transcript?olderCursor(result,high+1n):null;
     more=!tail&&(typeof result.has_more==='boolean'?result.has_more:!transcript&&records.length===PAGE_LIMIT);
     if(more&&high<=low)throw new Error('分页游标未推进');
@@ -241,7 +243,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     if(before===null||before===undefined)return;
     const request={};timeline.request=request;timeline.requestDirection='older';timeline.error='';timeline.errorDirection=null;onChange();
     try{
-      const result=await rpc.call('session.transcript',{session_id:ctx.session_id,before_seq:before,limit:PAGE_LIMIT});
+      const result=await rpc.call('session.transcript',{session_id:ctx.session_id,before_seq:before,limit:TRANSCRIPT_PAGE_LIMIT});
       if(!observing(ctx)||timeline.request!==request)return;
       if(result.session_id!==undefined&&result.session_id!==ctx.session_id)throw new Error('会话响应不匹配');
       const boundary=decimal(before);
@@ -267,7 +269,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     const archive=timeline.archive,after=archive.after;
     const request={};timeline.request=request;timeline.requestDirection='newer';timeline.error='';timeline.errorDirection=null;onChange();
     try{
-      const result=await rpc.call('session.transcript',{session_id:ctx.session_id,after_seq:after,limit:PAGE_LIMIT});
+      const result=await rpc.call('session.transcript',{session_id:ctx.session_id,after_seq:after,limit:TRANSCRIPT_PAGE_LIMIT});
       if(!observing(ctx)||timeline.request!==request)return;
       if(result.session_id!==undefined&&result.session_id!==ctx.session_id)throw new Error('会话响应不匹配');
       const low=decimal(after),high=decimal(result.next_seq);
@@ -292,7 +294,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     try{
       let after='0',applied=false;
       for(let page=0;page<1000;page++){
-        const result=await rpc.call('session.transcript',{session_id:ctx.session_id,after_seq:after,limit:PAGE_LIMIT});
+        const result=await rpc.call('session.transcript',{session_id:ctx.session_id,after_seq:after,limit:TRANSCRIPT_PAGE_LIMIT});
         if(!observing(ctx)||timeline.request!==request)return;
         if(result.session_id!==undefined&&result.session_id!==ctx.session_id)throw new Error('会话响应不匹配');
         const low=decimal(after),high=decimal(result.next_seq);

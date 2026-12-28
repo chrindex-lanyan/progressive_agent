@@ -384,8 +384,35 @@ test('older history merges with live rows while preserving live fold expansion a
   assert.doesNotMatch(back.textContent,/更早回答/);
 });
 
+test('prepending steps to an expanded turn preserves its disclosure and already visible work',t=>{
+  const f=fixture(t);addWorkTurn(f);
+  const page=new Map();
+  for(const id of ['u1','m1','r1']){
+    page.set(id,f.state.messages.get(id));f.state.messages.delete(id);
+  }
+  f.set('m0','model.response',4,{run_id:'run-1',message:{role:'assistant',reasoning_content:'继续核对',content:'',
+    tool_calls:[{id:'call-2',function:{name:'file_read',arguments:'{"path":"second.txt"}'}}]}});
+  f.set('r0','tool.result',5,{message:{role:'tool',tool_call_id:'call-2',content:'更多内容'}});
+  const initial=f.work(f.render());
+  const disclosure=initial.details[0];
+  disclosure.open=true;disclosure.dispatch('toggle');
+  const step=initial.body[0].children[0];
+  f.state.timeline.archive={messages:page,before:null,after:null};
+  const expanded=f.work(f.render());
+  assert.equal(expanded.details[0],disclosure);
+  assert.ok(disclosure.open);
+  assert.ok(expanded.body[0].contains(step));
+  assert.match(expanded.body[0].textContent,/先读取文件.*继续核对/s);
+  disclosure.open=false;disclosure.dispatch('toggle');
+  assert.equal(f.work(f.render()).details[0].open,false);
+});
+
 test('a long expanded turn materializes process in sliding batches and releases on collapse',t=>{
   const f=fixture(t);
+  const scroller=f.node('conversation-scroll');
+  const stage=new Node('div');
+  scroller.parentNode={insertBefore:n=>stage.append(n)};
+  Object.assign(scroller,{scrollHeight:2000,clientHeight:400});
   f.state.messages.clear();
   f.set('u1','user.message',1,{turn_index:1,message:{role:'user',content:'批量检查'}});
   const pairs=120,total=pairs*2,last=pairs-1;
@@ -417,12 +444,32 @@ test('a long expanded turn materializes process in sliding batches and releases 
   assert.ok(earlier,'trimmed head offers reloading earlier work');
   assert.ok(body.children.length<=TURN_FOLD_WINDOW+2,'fold DOM stays inside the sliding window');
   assert.doesNotMatch(body.textContent,/思考 0\b/,'oldest batch was trimmed from DOM');
+  const nav=stage.children[0];
+  scroller.scrollTop=700;scroller.dispatch('scroll',{target:scroller});
+  nav.children[0].onclick();
+  assert.match(body.textContent,/思考 0\b/);
+  nav.children[1].onclick();
+  assert.match(body.textContent,new RegExp(`思考 ${last}\\b`));
+  assert.equal(work.details[0].open,true);
+  assert.ok(body.children.length<=TURN_FOLD_WINDOW+2);
   for(let step=0;step<5&&!/思考 0\b/.test(body.textContent);step++){
     const next=edge('earlier');if(!next)break;next.onclick();
   }
   assert.match(body.textContent,/思考 0\b/,'scrolling back reloads earlier work');
+  // A later turn with no tool calls must not move this fold to another batch.
+  f.set('u2','user.message',++seq,{turn_index:2,message:{role:'user',content:'再看一眼'}});
+  f.set('a2','model.response',++seq,{run_id:'run-2',message:{role:'assistant',content:'直接回答'}});
+  f.render();
+  const firstStep=body.children[0];
+  nav.children[1].onclick();
+  assert.ok(body.children[0]===firstStep,'jumping to a newer plain answer preserves the previous turn');
+  assert.match(body.textContent,/思考 0\b/);
+  scroller.scrollHeight=scroller.clientHeight;scroller.scrollTop=0;
   work.details[0].open=false;work.details[0].dispatch('toggle');
   assert.equal(body.children.length,0,'collapsing releases the fold window');
+  assert.ok(nav.hidden,'when a finished turn fits after collapse there is no jump to offer');
+  nav.children[0].onclick();nav.children[1].onclick();
+  assert.equal(body.children.length,0,'jumping leaves a closed group closed');
 });
 
 test('a trailing plain-answer turn does not make the completed work turn look active',t=>{
@@ -601,11 +648,11 @@ test('long running, failed, stopped, and mid-turn tail windows stay bounded to t
   assert.equal(running.tail[0].children.length, TURN_LIVE_TAIL);
   assert.equal(running.details[0].children[0].textContent, '正在工作 · 已收起 117 步（共 120 步）');
 
-  // Expanding a long running turn opens only the latest TURN_FOLD_BATCH (48), never all 120.
+  // Expanding a long running turn opens only the latest batch.
   running.details[0].open = true;
   running.details[0].dispatch('toggle');
   assert.ok(running.body[0].children.length <= TURN_FOLD_BATCH + 2);
-  assert.match(running.body[0].textContent, /加载更早过程（还有 72 步）/);
+  assert.ok(running.body[0].textContent.includes(`加载更早过程（还有 ${120-TURN_FOLD_BATCH} 步）`));
   assert.match(running.body[0].textContent, /步骤结果 59\b/);
   assert.doesNotMatch(running.body[0].textContent, /步骤思考 0\b/);
 

@@ -1854,19 +1854,27 @@ impl Inner {
         root_dir: &Dir,
         relative: &Path,
         root_id: Identity,
-        allow_root_git: bool,
+        whole_workspace_writable: bool,
         remaining: &mut usize,
         check: &impl Fn() -> Result<(), ToolError>,
     ) -> Result<Option<&'static str>, ToolError> {
         // Do not follow symlinks. Direct aliases to outside inodes and filesystem
         // endpoints are unsupported. The trusted host must not insert these or
         // move/copy private files into the mounted tree during execution.
+        // Cargo and other build tools hard-link outputs inside the checkout.
+        // A full writable mount is safe only if every name for such an inode
+        // is accounted for by this scan. Filtered views stay conservative.
+        let mut links = BTreeMap::new();
         let mut dirs = vec![(PathBuf::from("."), root_id)];
         while let Some((subdir, expected_id)) = dirs.pop() {
             check()?;
             let dir = root_dir.open_dir(&subdir).map_err(|_| unsupported())?;
             let expected_path = relative.join(&subdir);
-            self.check_scanned_handle_location(dir.as_raw_fd(), &expected_path, allow_root_git)?;
+            self.check_scanned_handle_location(
+                dir.as_raw_fd(),
+                &expected_path,
+                whole_workspace_writable,
+            )?;
             if identity(&dir.dir_metadata().map_err(|_| unsupported())?) != expected_id {
                 return Err(err("conflict"));
             }
@@ -1875,18 +1883,31 @@ impl Inner {
                 let entry = entry.map_err(|_| unsupported())?;
                 let name = entry.file_name();
                 if let Some(reason) = name_exclusion(&name)
-                    && !(allow_root_git && subdir == Path::new(".") && name == ".git")
+                    && !(whole_workspace_writable && subdir == Path::new(".") && name == ".git")
                 {
                     return Ok(Some(reason));
                 }
                 let m = dir.symlink_metadata(&name).map_err(|_| unsupported())?;
                 if m.is_dir() {
                     dirs.push((subdir.join(name), identity(&m)));
+                } else if whole_workspace_writable && m.is_file() && m.nlink() > 1 {
+                    let (expected, seen) = links.entry(identity(&m)).or_insert((m.nlink(), 0u64));
+                    if *expected != m.nlink() {
+                        return Err(err("conflict"));
+                    }
+                    *seen += 1;
                 } else if !(m.is_symlink() || m.is_file() && m.nlink() == 1) {
                     return Ok(Some("workspace_sandbox_scope_unsupported"));
                 }
             }
-            self.check_scanned_handle_location(dir.as_raw_fd(), &expected_path, allow_root_git)?;
+            self.check_scanned_handle_location(
+                dir.as_raw_fd(),
+                &expected_path,
+                whole_workspace_writable,
+            )?;
+        }
+        if links.values().any(|(expected, seen)| expected != seen) {
+            return Ok(Some("workspace_sandbox_scope_unsupported"));
         }
         check()?;
         Ok(None)

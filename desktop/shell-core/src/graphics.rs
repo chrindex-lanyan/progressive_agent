@@ -1,16 +1,11 @@
-//! Linux graphics-environment detection for the WebView runtime.
-//!
-//! WebKitGTK 4.1's DMA-BUF renderer fails to allocate GBM buffers on the
-//! NVIDIA proprietary driver (`nv_common_gbm_create_device failed`, then the
-//! DRM dumb-buffer fallback is rejected with EACCES), leaving the WebView
-//! blank. It also causes compositing glitches on Wayland. When either
-//! condition is detected and the user has not set an explicit value, the
-//! shell exports `WEBKIT_DISABLE_DMABUF_RENDERER=1`; other systems keep the
-//! default accelerated path.
+//! Linux WebView graphics preferences, resolved before GTK starts.
 
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 pub const WEBKIT_DISABLE_DMABUF_RENDERER: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
 pub const FONTCONFIG_PATH: &str = "FONTCONFIG_PATH";
@@ -101,20 +96,117 @@ pub fn default_linux_freetype_properties(
     Some(LINUX_DEFAULT_FREETYPE_PROPERTIES)
 }
 
-/// Decide whether the shell should export `WEBKIT_DISABLE_DMABUF_RENDERER=1`.
-///
-/// An explicit value from the caller's environment always wins. Otherwise the
-/// workaround applies on Wayland sessions and whenever NVIDIA's DRM driver is
-/// active, including X11 sessions where the same GBM failure reproduces.
-pub fn should_disable_dmabuf_renderer(
-    env: impl Fn(&str) -> Option<OsString>,
-    nvidia_drm: bool,
-) -> bool {
-    if env(WEBKIT_DISABLE_DMABUF_RENDERER).is_some() {
-        return false;
+const GRAPHICS_FILE: &str = "desktop-graphics.json";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GraphicsMode {
+    #[default]
+    Auto,
+    Shm,
+    Software,
+}
+
+impl GraphicsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Shm => "shm",
+            Self::Software => "software",
+        }
     }
-    let wayland = env("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty());
-    wayland || nvidia_drm
+}
+
+#[derive(Deserialize, Serialize)]
+struct GraphicsConfig {
+    mode: GraphicsMode,
+}
+
+pub fn load_graphics_mode(data_dir: &Path) -> io::Result<GraphicsMode> {
+    match fs::read(data_dir.join(GRAPHICS_FILE)) {
+        Ok(bytes) => Ok(serde_json::from_slice::<GraphicsConfig>(&bytes)?.mode),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(GraphicsMode::Auto),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn save_graphics_mode(data_dir: &Path, mode: GraphicsMode) -> io::Result<()> {
+    crate::ensure_private_dir(data_dir).map_err(io::Error::other)?;
+    let bytes = serde_json::to_vec(&GraphicsConfig { mode })?;
+    crate::desktop_entry::write_file_atomic_if_changed(&data_dir.join(GRAPHICS_FILE), &bytes)?;
+    Ok(())
+}
+
+// Debian's NVIDIA check can disable the backing store before WebKit tests
+// FORCE_SHM. Opt in to the renderer, then limit its transport to shared memory.
+const SHM_ENV: &[&str] = &[
+    "WEBKIT_FORCE_DMABUF_RENDERER",
+    "WEBKIT_DMABUF_RENDERER_FORCE_SHM",
+];
+const SOFTWARE_ENV: &[&str] = &[
+    "WEBKIT_DISABLE_COMPOSITING_MODE",
+    "WEBKIT_SKIA_ENABLE_CPU_RENDERING",
+];
+
+#[derive(Clone, Copy, Debug)]
+pub struct GraphicsStartup {
+    pub mode: GraphicsMode,
+    pub nvidia: bool,
+    pub overridden: bool,
+}
+
+impl GraphicsStartup {
+    pub fn resolve(
+        mode: GraphicsMode,
+        nvidia: bool,
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> Self {
+        // Explicit zeroes are meaningful. Do not mix a caller-selected path
+        // with half of a desktop profile.
+        let overridden = SHM_ENV
+            .iter()
+            .chain(SOFTWARE_ENV)
+            .chain(&[
+                WEBKIT_DISABLE_DMABUF_RENDERER,
+                "WEBKIT_FORCE_COMPOSITING_MODE",
+                "WEBKIT_DMABUF_RENDERER_DISABLE_GBM",
+            ])
+            .any(|key| env(key).is_some());
+        Self {
+            mode,
+            nvidia,
+            overridden,
+        }
+    }
+
+    fn resolved_mode(&self) -> GraphicsMode {
+        match self.mode {
+            GraphicsMode::Auto if self.nvidia => GraphicsMode::Shm,
+            mode => mode,
+        }
+    }
+
+    /// The selected startup policy. Actual compositing is reported by WebKit.
+    pub fn profile(&self) -> &'static str {
+        if self.overridden {
+            return "external";
+        }
+        match self.resolved_mode() {
+            GraphicsMode::Auto => "default",
+            mode => mode.as_str(),
+        }
+    }
+
+    pub fn enabled_variables(&self) -> &'static [&'static str] {
+        if self.overridden {
+            return &[];
+        }
+        match self.resolved_mode() {
+            GraphicsMode::Auto => &[],
+            GraphicsMode::Shm => SHM_ENV,
+            GraphicsMode::Software => SOFTWARE_ENV,
+        }
+    }
 }
 
 /// Detect whether the NVIDIA proprietary kernel DRM driver is in use.
@@ -165,7 +257,7 @@ mod tests {
     use std::ffi::OsString;
     use std::fs;
 
-    use super::{nvidia_drm_active_in, should_disable_dmabuf_renderer};
+    use super::*;
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
         move |name| {
@@ -177,30 +269,81 @@ mod tests {
     }
 
     #[test]
-    fn explicit_user_setting_is_never_overridden() {
-        let vars = env(&[
+    fn explicit_renderer_variables_override_the_whole_profile() {
+        for (key, value) in [
             ("WEBKIT_DISABLE_DMABUF_RENDERER", "0"),
-            ("WAYLAND_DISPLAY", "wayland-0"),
-        ]);
-        assert!(!should_disable_dmabuf_renderer(vars, true));
+            ("WEBKIT_FORCE_DMABUF_RENDERER", "1"),
+            ("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "0"),
+            ("WEBKIT_DISABLE_COMPOSITING_MODE", "1"),
+            ("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "0"),
+            ("WEBKIT_FORCE_COMPOSITING_MODE", "0"),
+            ("WEBKIT_DMABUF_RENDERER_DISABLE_GBM", "1"),
+        ] {
+            for mode in [
+                GraphicsMode::Auto,
+                GraphicsMode::Shm,
+                GraphicsMode::Software,
+            ] {
+                let startup = GraphicsStartup::resolve(mode, true, env(&[(key, value)]));
+                assert_eq!(startup.profile(), "external");
+                assert!(startup.enabled_variables().is_empty());
+            }
+        }
     }
 
     #[test]
-    fn wayland_session_disables_dmabuf_renderer() {
-        assert!(should_disable_dmabuf_renderer(
-            env(&[("WAYLAND_DISPLAY", "wayland-0")]),
-            false
-        ));
-        assert!(!should_disable_dmabuf_renderer(
-            env(&[("WAYLAND_DISPLAY", "")]),
-            false
-        ));
+    fn automatic_graphics_only_selects_shm_on_nvidia() {
+        for display in ["", "wayland-0"] {
+            let vars = [("WAYLAND_DISPLAY", display)];
+            let system = GraphicsStartup::resolve(GraphicsMode::Auto, false, env(&vars));
+            assert_eq!(system.profile(), "default");
+            assert!(system.enabled_variables().is_empty());
+            let nvidia = GraphicsStartup::resolve(GraphicsMode::Auto, true, env(&vars));
+            assert_eq!(nvidia.profile(), "shm");
+            assert_eq!(
+                nvidia.enabled_variables(),
+                &[
+                    "WEBKIT_FORCE_DMABUF_RENDERER",
+                    "WEBKIT_DMABUF_RENDERER_FORCE_SHM"
+                ]
+            );
+        }
     }
 
     #[test]
-    fn nvidia_drm_disables_dmabuf_renderer_on_x11() {
-        assert!(should_disable_dmabuf_renderer(env(&[]), true));
-        assert!(!should_disable_dmabuf_renderer(env(&[]), false));
+    fn saved_mode_applies_to_the_next_launch_only_in_its_pa_data_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let pa = root.path().join("pa");
+        assert_eq!(load_graphics_mode(&pa).unwrap(), GraphicsMode::Auto);
+        assert!(!pa.exists());
+        let start =
+            |nvidia| GraphicsStartup::resolve(load_graphics_mode(&pa).unwrap(), nvidia, env(&[]));
+        save_graphics_mode(&pa, GraphicsMode::Shm).unwrap();
+        let running = start(false);
+        assert_eq!(running.enabled_variables(), SHM_ENV);
+        save_graphics_mode(&pa, GraphicsMode::Software).unwrap();
+        assert_eq!(running.profile(), "shm");
+        assert_eq!(start(true).profile(), "software");
+        assert_eq!(
+            start(true).enabled_variables(),
+            &[
+                "WEBKIT_DISABLE_COMPOSITING_MODE",
+                "WEBKIT_SKIA_ENABLE_CPU_RENDERING"
+            ]
+        );
+        assert_eq!(load_graphics_mode(root.path()).unwrap(), GraphicsMode::Auto);
+        save_graphics_mode(&pa, GraphicsMode::Auto).unwrap();
+        assert_eq!(start(false).profile(), "default");
+    }
+
+    #[test]
+    fn unreadable_graphics_setting_can_be_replaced_from_the_tray() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(GRAPHICS_FILE);
+        fs::write(&path, b"not json").unwrap();
+        assert!(load_graphics_mode(dir.path()).is_err());
+        save_graphics_mode(dir.path(), GraphicsMode::Software).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), r#"{"mode":"software"}"#);
     }
 
     #[cfg(unix)]

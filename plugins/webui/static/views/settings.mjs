@@ -12,25 +12,73 @@ import {adapterThinkingPolicy,createModelThinkingEditor,usableThinkingLevel} fro
 import {OPENAI_OAUTH,createOpenAiOAuth,isOpenAiOAuth,oauthError,validAccount} from './openai-oauth.mjs';
 import {bindDialogFocusTrap} from '../dialog-focus.mjs';
 
+const graphicsModes={auto:'自动',shm:'兼容加速（SHM）',software:'软件渲染'};
+
+// The native window and tray share a local preference. Only acknowledge
+// persisted values. Saving never changes the active WebKit process.
+function bindGraphicsMode(doc,win,handler,field) {
+  const note=el(doc,'span','hint');
+  note.setAttribute('role','status');
+  const buttons=Object.entries(graphicsModes).map(([mode,label])=>{
+    const button=el(doc,'button','',label);
+    button.type='button';
+    button.addEventListener('click',()=>{
+      const current=win.__PA_WEBKIT_GRAPHICS__;
+      if (mode===current.mode && !current.error) return;
+      try { handler.postMessage('graphics-mode-'+mode); }
+      catch { update('无法保存图形模式，请重试。'); }
+    });
+    field.append(button);
+    return {button,mode};
+  });
+  field.append(note);
+  function update(error) {
+    const current=win.__PA_WEBKIT_GRAPHICS__;
+    for (const {button,mode} of buttons) button.setAttribute('aria-pressed',mode===current.mode);
+    const failure=error||current.error;
+    note.className=failure?'is-error':'hint';
+    note.textContent=failure||(current.profile==='external'
+      ?'环境变量优先。选择后自动保存，移除 WebKit 图形环境变量并重启 PA 后生效。'
+      :current.mode!==current.startupMode
+      ?'已保存，完全退出 PA 并重新启动后生效。'
+      :'更改自动保存，完全退出 PA 并重新启动后生效。');
+  }
+  const refresh=()=>update();
+  refresh();
+  win.addEventListener('pa-graphics-changed',refresh);
+  return ()=>win.removeEventListener('pa-graphics-changed',refresh);
+}
+
 // Probe only on entry to System. The renderer belongs to this client, even
 // when Core is remote. Neither the renderer nor the driver is sent to Core.
 export function renderGraphicsDiagnostics(doc, win) {
   const grid=doc.getElementById('settings-system-graphics');
   if (!grid) return;
   grid.replaceChildren();
-  const metric=(name,value)=>{
-    const item=el(doc,'div','usage-metric');
+  const metric=(name,value,cls='usage-metric')=>{
+    const item=el(doc,'div',cls);
     const detail=el(doc,'dd','',value);
     item.append(el(doc,'dt','',name),detail);
     grid.append(item);
     return detail;
   };
   const webkit=win?.__PA_WEBKIT_GRAPHICS__;
+  const handler=win?.webkit?.messageHandlers?.paDesktopWindow;
+  let detach;
   if (webkit) {
+    if (handler?.postMessage && Object.hasOwn(graphicsModes,webkit.mode)) {
+      detach=bindGraphicsMode(doc,win,handler,metric('图形模式','','usage-metric settings-graphics-mode'));
+    }
     const backend=webkit.backend==='GdkWaylandDisplay'?'Wayland':webkit.backend==='GdkX11Display'?'X11':'';
-    metric('显示环境',backend?'WebKitGTK · '+backend:'WebKitGTK');
+    const engine=['WebKitGTK',webkit.webkitVersion].filter(Boolean).join(' ');
+    metric('显示环境',[engine,backend,webkit.nvidia?'检测到 NVIDIA':''].filter(Boolean).join(' · '));
+    if (webkit.profile) {
+      const profile=({default:'WebKit 默认',external:'环境变量优先',shm:graphicsModes.shm,software:graphicsModes.software})[webkit.profile];
+      const automatic=webkit.startupMode==='auto' && webkit.profile!=='external';
+      metric('本次启动',automatic?'自动 · '+profile:profile);
+    }
     metric('硬件加速策略',({always:'请求始终启用','on-demand':'按需启用',never:'已禁用'})[webkit.policy]??'未知');
-    metric('DMA-BUF 渲染器',webkit.dmabufDisabled?'已禁用':'沿用系统设置');
+    metric('DMA-BUF 渲染器',webkit.dmabufDisabled?'已禁用':webkit.forceShm?'指定共享内存（SHM）':'沿用系统设置');
   }
   let gl, release, renderer='';
   try {
@@ -52,13 +100,13 @@ export function renderGraphicsDiagnostics(doc, win) {
   const status=metric('WebGL 硬件加速',software?'软件渲染':hardware?'检测到 GPU 渲染':gl?'无法确认':'WebGL 不可用');
   if (software||hardware) status.dataset.rendering=software?'software':'hardware';
   if (renderer) metric('WebGL 渲染器',renderer);
-  const handler=win?.webkit?.messageHandlers?.paDesktopWindow;
   if (webkit && handler?.postMessage) {
     const button=el(doc,'button','', '查看 WebKit 图形详情');
     button.type='button';
     button.addEventListener('click',()=>handler.postMessage('graphics-info'));
     metric('原生诊断','').append(button);
   }
+  return detach;
 }
 
 export const SETTINGS_CAPABILITIES = Object.freeze([
@@ -1278,6 +1326,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     ]);
   }
   let harness, mcp, ingress, pluginStatus, pluginManager;
+  let detachGraphics;
   const workspaceLifecycle = createWorkspaceLifecycle(state, {rpc, onChange});
   const archive = createWorkspaceArchive({available:archiveAvailable,
     active:() => isOpen() && activeTab === 'archive',
@@ -3744,6 +3793,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     scrollTabIntoStrip($('settings-tabs'), $('settings-tab-' + tab));
   }
   function activateTab(tab) {
+    detachGraphics?.();
+    detachGraphics=undefined;
     revealActiveTab(tab);
     if (tab === 'global') {
       return globalSettings.activate();
@@ -3781,7 +3832,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     } else {
       return withVisiblePanel(tab, () => {
         const reads = [];
-        if (tab === 'system') renderGraphicsDiagnostics(document,globalThis.window);
+        if (tab === 'system') detachGraphics=renderGraphicsDiagnostics(document,globalThis.window);
         harness.render();
         if (!harness.isLoaded() && !harness.isBusy()) reads.push(harness.load());
         if (tab === 'tools' && harness.isDetectedSupported()) reads.push(harness.refreshDetectedExecutors());
@@ -3998,6 +4049,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     });
     dialog.addEventListener('close', () => {
       if (isOpen()) return;
+      detachGraphics?.();
+      detachGraphics=undefined;
       harness?.lockRuntime();
       $('settings-btn')?.setAttribute('aria-expanded', 'false');
       if (state.authenticated) $(returnFocus)?.focus?.();

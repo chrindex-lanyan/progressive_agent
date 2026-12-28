@@ -1216,6 +1216,12 @@ div.settings-toggle-row{cursor:default}
 .settings-system-grid dd{margin:3px 0 0;overflow-wrap:anywhere;font-size:12.5px}
 #settings-system-graphics [data-rendering="hardware"]{color:var(--ok)}
 #settings-system-graphics [data-rendering="software"]{color:var(--warn)}
+.settings-graphics-mode{grid-column:1/-1}
+.settings-graphics-mode dd{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+#settings-system-graphics .settings-graphics-mode button{font-size:12px;padding:4px 10px;min-height:30px}
+#settings-system-graphics .settings-graphics-mode button[aria-pressed=true]{color:var(--blue);border-color:currentColor;background:var(--tint)}
+.settings-graphics-mode [role=status]{margin:0;font-weight:400}
+.settings-graphics-mode .is-error{color:var(--danger)}
 .settings-system-grid dt{font-size:var(--text-xs);color:var(--muted);overflow-wrap:anywhere;word-break:break-word}
 .settings-warning{color:var(--warn);font-size:12px;padding:7px 0;border-bottom:1px dashed var(--line);overflow-wrap:anywhere}
 #settings-system-warnings .empty{list-style:none}

@@ -37,7 +37,7 @@ fn main() -> ExitCode {
     }
 
     #[cfg(target_os = "linux")]
-    {
+    let graphics = {
         if std::env::var_os("APPDIR").is_some_and(|v| !v.is_empty()) {
             for (key, value) in shell::missing_host_fontconfig_env(
                 |name| std::env::var_os(name),
@@ -69,20 +69,27 @@ fn main() -> ExitCode {
         ) {
             eprintln!("progressive-agent-desktop: skipped AppImage desktop entry sync: {error}");
         }
-        if shell::should_disable_dmabuf_renderer(
-            |name| std::env::var_os(name),
-            shell::nvidia_drm_active(),
-        ) {
-            // SAFETY: Called at process entry before any threads or GTK/WebKitGTK
-            // subsystems are initialized. Mitigates WebKitGTK 4.1 DMABUF compositing
-            // corruption on Wayland and GBM allocation failures on NVIDIA drivers
-            // while still honoring explicit user overrides.
+        let mode = shell::DesktopPaths::from_launch_options(&options)
+            .and_then(|paths| shell::load_graphics_mode(&paths.data_dir).map_err(Into::into))
+            .unwrap_or_else(|error| {
+                eprintln!("progressive-agent-desktop: using automatic graphics after settings read failed: {error}");
+                shell::GraphicsMode::Auto
+            });
+        let startup = shell::GraphicsStartup::resolve(mode, shell::nvidia_drm_active(), |name| {
+            std::env::var_os(name)
+        });
+        for key in startup.enabled_variables() {
+            // SAFETY: Still at process entry, before any threads or GTK/WebKitGTK initialization.
             unsafe {
-                std::env::set_var(shell::WEBKIT_DISABLE_DMABUF_RENDERER, "1");
+                std::env::set_var(key, "1");
             }
         }
-    }
+        startup
+    };
 
+    #[cfg(target_os = "linux")]
+    progressive_agent_desktop::run(options, graphics);
+    #[cfg(not(target_os = "linux"))]
     progressive_agent_desktop::run(options);
     ExitCode::SUCCESS
 }

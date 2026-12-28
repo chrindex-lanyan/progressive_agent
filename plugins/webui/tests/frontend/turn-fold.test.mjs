@@ -486,7 +486,7 @@ test('a long expanded turn materializes process in sliding batches and releases 
   Object.assign(scroller,{scrollHeight:2000,clientHeight:400});
   f.state.messages.clear();
   f.set('u1','user.message',1,{turn_index:1,message:{role:'user',content:'批量检查'}});
-  const pairs=120,total=pairs*2,last=pairs-1;
+  const pairs=(TURN_FOLD_WINDOW+TURN_FOLD_BATCH)/2,total=pairs*2,last=pairs-1;
   let seq=2;
   for(let i=0;i<pairs;i++){
     f.set('m'+i,'model.response',seq++,{run_id:'run-1',request_duration_ms:100,message:{role:'assistant',reasoning_content:'思考 '+i,content:'',

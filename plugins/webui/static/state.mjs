@@ -1,6 +1,6 @@
 export const TRANSCRIPT_WINDOW='session.transcript.window';
 export const LIVE_MESSAGES=Object.freeze({count:1200,bytes:12*1024*1024});
-export const HISTORY_MESSAGES=Object.freeze({count:1200,bytes:12*1024*1024});
+export const HISTORY_MESSAGES=Object.freeze({count:1600,bytes:16*1024*1024});
 export const LIVE_EVENTS=Object.freeze({count:1000,bytes:4*1024*1024});
 const RECENT_TRANSCRIPTS=3; // Includes the selected session.
 const timeline=(workspaceId=null)=>({workspaceId,resumed:false,eventReady:false,messageReady:false,legacyLimited:false,legacyNextRead:{},lateLimited:false,liveBefore:null,

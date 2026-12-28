@@ -98,7 +98,7 @@ test('scrolling to the top loads older pages continuously, keeps memory bounded,
   // Keep pulling older pages until the bounded archive trims newest history.
   const pagesToTrim=Math.floor(HISTORY_MESSAGES.count/100)+1;
   for(let next=1;next<pagesToTrim;next++){
-    f.scroller.scrollTop=0;f.scroller.dispatch('scroll',{target:f.scroller});await tick();await tick();
+    f.scroller.scrollTop=0;f.scroller.dispatch('wheel',{deltaY:-100,target:f.scroller});await tick();await tick();
   }
   assert.equal(f.state.timeline.archive.messages.size,HISTORY_MESSAGES.count);
   const trimmedAfter=f.state.timeline.archive.after;
@@ -132,46 +132,36 @@ test('scrolling to the top loads older pages continuously, keeps memory bounded,
   assert.ok(f.transcript.textContent.includes('message '+f.head));
 });
 
-test('wheel scrolling uses top pull headroom before loading older history and never triggers prematurely mid-pane',async t=>{
+test('scrolling up prefetches history before hitting the top without pull gestures or duplicate loads',async t=>{
   const f=serverFixture(t);
   await f.controller.reconcile();
   const topEdge=f.scroller.children.find(node=>node.className==='history-edge history-edge-top');
-  assert.ok(topEdge,'top pull headroom exists inside scroller');
-  assert.equal(topEdge.hidden,false,'headroom stays mounted while older history exists');
   assert.equal(topEdge.dataset.level,'idle');
-  // Track inline CSS custom property updates for elastic pull space.
-  const vars=new Map();
-  topEdge.style={setProperty(k,v){vars.set(k,v);}};
-  // Wheeling up at scrollTop=120 must NOT fire loadOlder prematurely.
   const reqBefore=f.requests.length;
+  const wheel=deltaY=>f.scroller.dispatch('wheel',{deltaY,target:f.scroller});
+  f.scroller.scrollTop=650;
+  wheel(-100);
+  assert.equal(f.requests.length,reqBefore,'no prefetch mid-pane');
   f.scroller.scrollTop=120;
-  f.scroller.dispatch('wheel',{deltaY:-120,target:f.scroller});
-  await tick();
-  assert.equal(f.requests.length,reqBefore,'mid-pane wheel up does not trigger older history fetch');
-  // Reached top (scrollTop=0): first gentle wheel notch pulls headroom open without jumping straight to load.
-  f.scroller.scrollTop=0;
-  f.scroller.dispatch('wheel',{deltaY:-100,target:f.scroller});
-  assert.equal(topEdge.dataset.level,'pulling');
-  assert.ok(parseInt(vars.get('--history-pull')||'0',10)>0,'pulling expands top headroom');
-  assert.equal(f.requests.length,reqBefore,'single small pull notch waits for pull threshold');
-  // Second wheel notch crosses pull threshold and starts loading with spinner level, without duplicating bottom-right text.
-  f.scroller.dispatch('wheel',{deltaY:-120,target:f.scroller});
+  wheel(80);
+  assert.equal(f.requests.length,reqBefore,'only load toward the older edge');
+  wheel(-12);
   assert.equal(topEdge.dataset.level,'loading');
-  assert.equal(f.nav.children[2].textContent,'','bottom-right nav notice does not duplicate top older-loading pill');
+  wheel(-120);
+  assert.equal(f.nav.children[2].textContent,'');
   await tick();await tick();
-  assert.equal(f.requests.length,reqBefore+1,'pull past threshold loads older page once');
+  assert.equal(f.requests.length,reqBefore+1,'one request even during a burst');
   assert.equal(f.state.timeline.archive.messages.size,100);
+  assert.equal(topEdge.dataset.level,'idle','no delay after a fast request');
   const earliest=f.nav.children.find(node=>node.className.includes('history-earliest'));
-  assert.equal(earliest.getAttribute('aria-disabled'),'false','earliest button re-enables immediately after older load settles');
-  // Scrolling downward near top (0 -> 3px) must not trigger an older history fetch.
-  const reqAfter=f.requests.length;
-  f.scroller.scrollTop=0;f.scroller.dispatch('scroll',{target:f.scroller});
-  await tick();
-  const reqBeforeDown=f.requests.length;
+  assert.equal(earliest.getAttribute('aria-disabled'),'false');
+  f.scroller.scrollTop=0;
+  wheel(-10);
+  await tick();await tick();
+  assert.equal(f.requests.length,reqBefore+2,'can immediately continue towards earlier messages');
   f.scroller.scrollTop=3;f.scroller.dispatch('scroll',{target:f.scroller});
   await tick();
-  assert.equal(f.requests.length,reqBeforeDown,'scrolling downward near top does not trigger loadOlder');
-  assert.ok(reqAfter>=reqBefore+1);
+  assert.equal(f.requests.length,reqBefore+2);
   const styles=readFileSync(new URL('../../static/styles.css',import.meta.url),'utf8');
   assert.match(styles,/\.history-edge\[data-level="loading"\] \.history-edge-icon\{[^}]*animation:operation-spin/);
 });

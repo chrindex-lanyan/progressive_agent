@@ -246,7 +246,7 @@ impl Ledger {
                     || admission.run_id.is_nil()
                     || !matches!(
                         admission.purpose.as_str(),
-                        "main" | "context_summary" | "member"
+                        "main" | "context_summary" | "member" | "title"
                     )
                     || admission.request_bytes == 0
                     || admission.output_tokens == 0

@@ -2,18 +2,25 @@
 use super::*;
 use crate::budget::{Admission, Ledger, Settlement};
 
+impl Session {
+    pub(super) fn allows_auxiliary_send(&self) -> bool {
+        !self.controls.user_stopped
+            && !self.controls.needs_review
+            && !self.controls.budget_exhausted
+            && self.management.is_none()
+            && self.is_active()
+    }
+}
+
 impl RuntimeService {
     pub(super) fn member_send_allowed(&self, session: Uuid) -> bool {
         let coordinator = self.lock();
         !self.closing.load(Ordering::SeqCst)
             && !self.is_poisoned()
-            && coordinator.sessions.get(&session).is_none_or(|s| {
-                !s.controls.user_stopped
-                    && !s.controls.needs_review
-                    && !s.controls.budget_exhausted
-                    && s.management.is_none()
-                    && s.is_active()
-            })
+            && coordinator
+                .sessions
+                .get(&session)
+                .is_none_or(Session::allows_auxiliary_send)
     }
 
     /// Wait briefly if a member send is blocked solely by a transient session
@@ -184,6 +191,19 @@ impl RuntimeService {
                 {
                     return Err(problem("session controls refuse cumulative admission"));
                 }
+                // The completed turn still owns the session until title work
+                // finishes. Give already queued user input first claim.
+                if admission.purpose == "title"
+                    && (admission.max_requests.is_some() || admission.max_tokens.is_some())
+                    && store
+                        .pending_inputs(session)?
+                        .iter()
+                        .any(|i| i.origin.is_user())
+                {
+                    return Err(problem(
+                        "queued user input takes priority over title inference",
+                    ));
+                }
                 let mut ledger = Ledger::default();
                 store.visit_observed_journal(session, |event| {
                     ledger.observe(event).map_err(problem)
@@ -225,7 +245,10 @@ impl RuntimeService {
                 Ok(())
             }
             Err(error) => {
-                if error.data.as_ref().is_some_and(|v| v["kind"] == "budget") {
+                // A title can always fall back locally. Refusing that optional
+                // request must not put a completed conversation on hold.
+                if purpose != "title" && error.data.as_ref().is_some_and(|v| v["kind"] == "budget")
+                {
                     self.flag(session, ControlFlag::BudgetExhausted).await?;
                 }
                 Err(error)

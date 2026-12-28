@@ -648,7 +648,7 @@ test('large usage counts and cumulative budgets preserve all exact values and cu
   const usage = clone(fullUsage);
   usage.requests=12000;usage.missing_usage=10001;
   usage.budget.configured_context_budget_tokens=1000000;
-  usage.cumulative={requests:12000,max_requests:20000,pending_requests:2,failed_requests:4,not_sent_requests:2,recorded_retry_requests:6,by_purpose:{main:8,member:3},legacy_requests:11989,legacy_reported_tokens:37,legacy_unknown_usage_requests:1,reported_tokens:39736008,estimated_tokens:12000,charged_tokens:39748008,max_tokens:100000000,unknown_usage_requests:1,cost_status:'estimated',cost_estimates:[{currency:'USD',total:12345.123456}]};
+  usage.cumulative={requests:12000,max_requests:20000,pending_requests:2,failed_requests:4,not_sent_requests:2,recorded_retry_requests:6,by_purpose:{main:8,title:1,member:2},legacy_requests:11989,legacy_reported_tokens:37,legacy_unknown_usage_requests:1,reported_tokens:39736008,estimated_tokens:12000,charged_tokens:39748008,max_tokens:100000000,unknown_usage_requests:1,cost_status:'estimated',cost_estimates:[{currency:'USD',total:12345.123456}]};
   const f=fixture(t,{usage});
   assert.equal(f.node('usage-requests').hidden,true,'hides duplicate request count when cumulative card matches');
   assert.equal(f.node('usage-missing').hidden,false);
@@ -657,7 +657,7 @@ test('large usage counts and cumulative budgets preserve all exact values and cu
   assert.equal(f.node('usage-cumulative-requests').textContent,'1.2万（12,000） / 2万（20,000）');
   assert.equal(f.node('usage-cumulative-tokens-value').textContent,'3974.8万（39,748,008） / 1亿（100,000,000）');
   assert.equal(f.node('usage-cumulative-counts').hidden,false);
-  assert.match(f.node('usage-cumulative-counts').textContent,/主模型 8 · 团队成员 3.*未结算 2.*失败 4.*未发出 2.*重试 6.*预算前结转 1\.2万（11,989）/);
+  assert.match(f.node('usage-cumulative-counts').textContent,/主模型 8 · 自动标题 1 · 团队成员 2.*未结算 2.*失败 4.*未发出 2.*重试 6.*预算前结转 1\.2万（11,989）/);
   assert.equal(f.node('usage-cumulative-tokens').hidden,false);
   assert.match(f.node('usage-cumulative-tokens').textContent,/预算前：已报告 37，缺用量 1 次/);
   for(const exact of ['39,736,008','12,000'])assert.ok(f.node('usage-cumulative-tokens').textContent.includes('（'+exact+'）'));

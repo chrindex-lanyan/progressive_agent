@@ -103,8 +103,7 @@ async fn infer_out_of_context(
     runtime: &RuntimeService,
     session: Uuid,
     run: Uuid,
-    client: Arc<ChatClient>,
-    base_config: ProviderConfig,
+    mut model: ActiveModel,
 ) -> Option<String> {
     if !runtime.available() {
         return None;
@@ -118,29 +117,69 @@ async fn infer_out_of_context(
         excerpt.push_str("\n\nAssistant reply:\n");
         excerpt.push_str(&reply);
     }
-    let mut config = crate::compaction::l2_summary_provider_config(&base_config);
-    config.max_output_tokens = config.max_output_tokens.clamp(32, 128);
-    let aux_client = client.with_generation_config(config.clone()).ok()?;
+    model.config = crate::compaction::l2_summary_provider_config(&model.config);
+    model.config.max_output_tokens = model.config.max_output_tokens.min(128);
+    model.client = Arc::new(
+        model
+            .client
+            .with_generation_config(model.config.clone())
+            .ok()?,
+    );
     let messages = vec![
         json!({"role": "system", "content": TITLE_INFER_SYSTEM}),
         json!({"role": "user", "content": excerpt}),
     ];
-    let body = crate::providers::chat::build_request(&config, &messages, &[]).ok()?;
-    let cancel = runtime.shutdown_token.child_token();
-    let completion = tokio::time::timeout(
+    let body = chat::build_request(&model.config, &messages, &[]).ok()?;
+    let cancel = runtime.token(session, run).ok()?.child_token();
+    let request_id = Uuid::new_v4();
+    runtime
+        .admit_budget(session, run, request_id, "title", &model, &body)
+        .await
+        .ok()?;
+    // The provider may negotiate a plugin before reaching its send boundary.
+    // Check this run again there, including a stop still being persisted.
+    let sent = AtomicBool::new(false);
+    let admission = || {
+        if !runtime.available()
+            || !runtime.lock().sessions.get(&session).is_some_and(|s| {
+                s.allows_auxiliary_send()
+                    && !s.control_pending
+                    && s.owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.run == run && !owner.cancel.is_cancelled())
+            })
+        {
+            return Err(chat::ProviderError::admission_refused());
+        }
+        sent.store(true, Ordering::Relaxed);
+        Ok(())
+    };
+    let result = tokio::time::timeout(
         TITLE_INFER_TIMEOUT,
-        aux_client.complete_for(
+        model.client.complete_for(
             chat::CompletionMode::StandaloneText,
             Some(session),
             body,
             cancel,
             None,
-            None,
+            Some(&admission),
         ),
     )
-    .await
-    .ok()?
-    .ok()?;
+    .await;
+    let (status, usage) = match &result {
+        Ok(Ok(completion)) => ("completed", completion.usage.clone()),
+        _ if !sent.load(Ordering::Relaxed) => ("not_sent", None),
+        Ok(Err(error)) => (
+            "failed",
+            error.partial().and_then(|p| p.get("usage")).cloned(),
+        ),
+        Err(_) => ("failed", None),
+    };
+    runtime
+        .settle_budget(session, request_id, status, usage)
+        .await
+        .ok()?;
+    let completion = result.ok()?.ok()?;
     let content = completion.message["content"].as_str()?;
     clean_inferred_title(content)
 }
@@ -169,8 +208,7 @@ pub(super) fn spawn_mid_run_inference(
     runtime: Arc<RuntimeService>,
     session: Uuid,
     run: Uuid,
-    client: Arc<ChatClient>,
-    config: ProviderConfig,
+    model: ActiveModel,
 ) {
     tokio::spawn(async move {
         if !runtime.available() {
@@ -190,7 +228,7 @@ pub(super) fn spawn_mid_run_inference(
         }
         // Mid-run inference skips local fallback on transient provider failure
         // so run completion still gets a clean chance to infer a better title.
-        if let Some(title) = infer_out_of_context(&runtime, session, run, client, config).await
+        if let Some(title) = infer_out_of_context(&runtime, session, run, model).await
             && runtime.available()
         {
             commit_automatic_title(&runtime, session, title).await;
@@ -202,7 +240,7 @@ pub(super) async fn finish_automatic(
     runtime: &RuntimeService,
     session: Uuid,
     run: Uuid,
-    model: Option<(Arc<ChatClient>, ProviderConfig)>,
+    model: Option<ActiveModel>,
 ) {
     if !runtime.available() {
         return;
@@ -225,8 +263,8 @@ pub(super) async fn finish_automatic(
     if !pending {
         return;
     }
-    if let Some((client, config)) = model
-        && let Some(title) = infer_out_of_context(runtime, session, run, client, config).await
+    if let Some(model) = model
+        && let Some(title) = infer_out_of_context(runtime, session, run, model).await
         && runtime.available()
         && commit_automatic_title(runtime, session, title).await
     {

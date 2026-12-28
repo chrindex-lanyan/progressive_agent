@@ -2582,20 +2582,26 @@ async fn responses_empty_reasoning_retries_without_committing_a_phantom_turn() {
 
 #[tokio::test]
 async fn responses_finished_text_without_replay_item_gets_one_protocol_retry() {
-    let missing = sse(&[
-        json!({"type":"response.output_text.done","item_id":"m","output_index":1,
-            "content_index":0,"text":"UNCOMMITTED_TEXT"}),
-        json!({"type":"response.completed","response":{"status":"completed",
-            "output":[reasoning_output("only","UNCOMMITTED_STATE")],"usage":usage()}}),
-    ]);
-    for recover in [true, false] {
+    for (part_only, recover) in [(false, true), (false, false), (true, true), (true, false)] {
+        let text = if part_only {
+            json!({"type":"response.content_part.done","item_id":"m","output_index":1,
+                "content_index":0,"part":{"type":"output_text","text":"UNCOMMITTED_TEXT"}})
+        } else {
+            json!({"type":"response.output_text.done","item_id":"m","output_index":1,
+                "content_index":0,"text":"UNCOMMITTED_TEXT"})
+        };
+        let missing = sse(&[
+            text,
+            json!({"type":"response.completed","response":{"status":"completed",
+                "output":[reasoning_output("only","UNCOMMITTED_STATE")],"usage":usage()}}),
+        ]);
         let second = if recover {
             continuation_reply("ok", false, "FINAL")
         } else {
             missing.clone()
         };
         let f = fixture_with_effort(
-            vec![missing.clone(), second],
+            vec![missing, second],
             RuntimeSettings {
                 model_retry_limit: 5,
                 ..Default::default()

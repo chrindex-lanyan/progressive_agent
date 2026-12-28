@@ -14,7 +14,7 @@
 //! profile, so its catalog deserialization fails closed instead of silently
 //! routing the provider through Chat Completions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -939,6 +939,7 @@ struct Collector {
     text_item: String,
     text_completed: String,
     text_done_events: HashMap<TextDoneKey, String>,
+    completed_parts: BTreeMap<(Option<u64>, Option<u64>), String>,
     item_done_messages: HashSet<String>,
     item_done_message_ids: HashMap<String, String>,
     weak_text_events: usize,
@@ -963,6 +964,7 @@ impl Collector {
             text_item: String::new(),
             text_completed: String::new(),
             text_done_events: HashMap::new(),
+            completed_parts: BTreeMap::new(),
             item_done_messages: HashSet::new(),
             item_done_message_ids: HashMap::new(),
             weak_text_events: 0,
@@ -1126,10 +1128,29 @@ impl Collector {
                 }
                 Ok(())
             }
-            "response.content_part.added" | "response.content_part.done" => Ok(()),
+            "response.content_part.added" => Ok(()),
             "response.output_text.delta" => {
                 if let Some(delta) = optional_string(root, "delta")? {
                     self.text_delta.push_str(delta);
+                }
+                Ok(())
+            }
+            "response.content_part.done" => {
+                // A gateway may omit output_text.done. Keep the alternative
+                // representation separate so it cannot duplicate or invalidate it.
+                let Some(part) = root.get("part") else {
+                    return Ok(());
+                };
+                if part["type"] == "refusal" {
+                    self.refused = true;
+                } else if part["type"] == "output_text"
+                    && let Some(text) = part["text"].as_str().filter(|s| !s.is_empty())
+                {
+                    let key = (
+                        root.get("output_index").and_then(Value::as_u64),
+                        root.get("content_index").and_then(Value::as_u64),
+                    );
+                    self.completed_parts.insert(key, text.to_owned());
                 }
                 Ok(())
             }
@@ -1537,6 +1558,25 @@ impl Collector {
         }
         if response.get("error").is_some_and(|value| !value.is_null()) {
             return Err(failed_reason(Some(response), root));
+        }
+        // Parts provide text evidence, never a replayable assistant item.
+        // Merge only by explicit position when both representations are present.
+        if !self.completed_parts.is_empty() {
+            let mut parts = std::mem::take(&mut self.completed_parts);
+            if self.text_done.is_empty() {
+                self.text_done = parts.into_values().collect();
+            } else if self.weak_text_events == 0
+                && parts
+                    .keys()
+                    .all(|(out, part)| out.is_some() && part.is_some())
+            {
+                for ((_, output, content), text) in self.text_done_events.drain() {
+                    if !text.is_empty() {
+                        parts.insert((output, content), text);
+                    }
+                }
+                self.text_done = parts.into_values().collect();
+            }
         }
         if let Some(stream) = &mut self.continuation {
             let text_only = self.calls.is_empty() && !self.refused;

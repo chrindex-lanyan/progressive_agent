@@ -21,6 +21,7 @@ pub mod jobs;
 pub mod journal;
 pub(crate) mod local_terminal;
 pub mod mcp;
+mod network;
 pub(crate) mod office_inspect;
 pub mod permission;
 pub mod plan;

@@ -407,14 +407,67 @@ function oauthControl(f, action) {
   const id = 'settings-provider-' + f.view.draft().providers.at(-1).key + '-' + action;
   return descendants(f.node('settings-providers')).find(node => node.id === id);
 }
-async function openOAuth(t, auth) {
-  const f = fixture(t, {capabilities:[...SETTINGS_CAPABILITIES, 'provider.auth'], adapters:oauthAdapter, auth});
+async function openOAuth(t, auth, options = {}) {
+  const f = fixture(t, {capabilities:[...SETTINGS_CAPABILITIES, 'provider.auth'], adapters:oauthAdapter, auth, ...options});
   await f.view.load();
   f.view.open();
   f.view.addProviderPreset('plugin:openai-oauth');
   await flush();
   return f;
 }
+
+test('OAuth discovery leaves automatic output unset for small models with a 128K template', async t => {
+  const defaults = clone(providerDefaults);
+  Object.assign(defaults.model, {context_window:1000000, max_output_tokens:128000, output_tokens:null});
+  const f = await openOAuth(t, ({action}) => {
+    if (action === 'status') return loggedIn;
+    if (action === 'models') return {models:[{id:'gpt-small', context_window:65536, thinking_levels:[]}]};
+    throw new Error('unexpected auth action');
+  }, {defaults, limits:{...providerLimits, default_output_tokens:131072}});
+  oauthControl(f,'bind').onclick();
+  oauthControl(f,'discover').onclick();
+  await f.view.startDiscovery();
+  select(boxes(f)[0]);
+  assert.equal(f.view.addDiscoverySelection(), true);
+  const draft = f.view.draft().providers.at(-1).models[0];
+  const input = descendants(f.node('settings-providers')).find(node => node.id === 'settings-model-' + draft.key + '-output_tokens');
+  assert.equal(input.placeholder, '16384');
+  await f.view.save();
+  const params = f.calls.find(call => call.method === 'provider.settings.save')?.params;
+  assert.ok(params, f.node('settings-status').textContent);
+  const model = params.catalog.providers['openai-oauth'].models['gpt-small'];
+  assert.equal(Object.hasOwn(params, 'explicit_output_limits'), false, 'old Core has no support signal');
+  assert.equal(model.context_window, 65536);
+  assert.equal(Object.hasOwn(model, 'max_output_tokens'), false);
+  assert.equal(model.output_tokens, null);
+  assert.equal(params.catalog.providers.legacy.models.default.max_output_tokens, 8192);
+});
+
+test('OpenAI device code errors describe the HTTP failure without assuming account settings', async t => {
+  let status,code='oauth_device_unavailable';
+  const f = await openOAuth(t, ({action}) => {
+    if (action === 'status') return loggedOut;
+    assert.equal(action, 'begin');
+    throw Object.assign(new Error('raw private message'), {data:{code,http_status:status}});
+  });
+  for (const {http,expected} of [
+    {http:403,expected:/HTTP 403.*访问被拒绝/},
+    {http:404,expected:/HTTP 404.*不提供设备码/},
+    {http:429,expected:/HTTP 429.*频繁/},
+    {http:502,expected:/HTTP 502.*暂时不可用/},
+    {http:undefined,expected:/设备码申请失败/},
+  ]) {
+    status = http;
+    oauthControl(f,'login').onclick();
+    await flush();
+    assert.match(allDomText(f),expected);
+    assert.doesNotMatch(allDomText(f),/raw private message|设备码登录设置/);
+  }
+  code='oauth_unsupported_region';
+  oauthControl(f,'login').onclick();
+  await flush();
+  assert.match(allDomText(f),/HTTP 403.*地区不受支持/);
+});
 
 test('OpenAI OAuth device login, discovery and save preserve legacy API models and never save device credentials', async t => {
   let account = loggedOut;
@@ -494,6 +547,28 @@ test('OpenAI OAuth can reuse a recent account only after user selection and neve
   assert.equal(provider.account_ref, loggedIn.account_ref);
   assert.equal(f.node('settings-discovery-start').disabled, true);
   assert.doesNotMatch(allDomText(f),/internal secret/);
+});
+
+test('OpenAI OAuth stops polling on an explicit region denial and clears the code', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  let polls = 0;
+  const f = await openOAuth(t, ({action}) => {
+    if (action === 'status') return loggedOut;
+    if (action === 'begin') return pendingLogin;
+    assert.equal(action,'poll');
+    polls++;
+    throw Object.assign(new Error('private'), {data:{code:'oauth_unsupported_region'}});
+  });
+  oauthControl(f,'login').onclick();
+  await flush();
+  t.mock.timers.tick(1000);
+  await flush();
+  assert.match(allDomText(f), /设备登录失败.*HTTP 403.*地区不受支持/);
+  assert.doesNotMatch(allDomText(f), /private|ABCD-1234/);
+  t.mock.timers.tick(10000);
+  await flush();
+  assert.equal(polls,1);
+  assert.ok(oauthControl(f,'login'));
 });
 
 test('OpenAI OAuth retries interrupted device polls and refreshes other bindings of the same account', async t => {
@@ -1167,7 +1242,7 @@ test('merge uses the Core model template and never infers capabilities from name
   assert.equal(model.vision, false);
   assert.equal(model.thinking, false);
   assert.equal(model.context_window, '32768');
-  assert.equal(model.max_output_tokens, '4096');
+  assert.equal(model.max_output_tokens, '');
   assert.equal(model.tools, true);
   assert.equal(Object.hasOwn(model.extra, 'vision_enabled'), false);
 });

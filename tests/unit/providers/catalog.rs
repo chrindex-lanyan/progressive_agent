@@ -2,6 +2,26 @@ use super::super::chat::build_request;
 use super::*;
 
 #[test]
+fn small_model_window_only_scales_an_omitted_ceiling() {
+    let provider = ProviderDefinition::default();
+    for (ceiling, requested, expected) in [
+        (None, None, 16_384),
+        (Some(128_000), None, 128_000),
+        (Some(128_000), Some(8_192), 8_192),
+        (None, Some(32_768), 32_768),
+    ] {
+        let mut json = json!({"context_window":65_536,"output_tokens":requested});
+        if let Some(cap) = ceiling {
+            json["max_output_tokens"] = json!(cap);
+        }
+        let model: ModelDefinition = serde_json::from_value(json).unwrap();
+        let config = provider.config(&model);
+        assert_eq!(config.max_output_tokens, expected);
+        assert_eq!(config.max_output_tokens_declared, ceiling.is_some());
+    }
+}
+
+#[test]
 fn catalog_output_budget_uses_declared_cap_and_preserves_overrides() {
     let provider = ProviderDefinition::default();
     for (ceiling, requested, expected) in [

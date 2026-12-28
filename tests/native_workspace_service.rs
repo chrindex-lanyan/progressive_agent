@@ -255,6 +255,14 @@ async fn coding_plan_presets_and_managed_keys_round_trip_through_a_workspace() {
         .as_array()
         .unwrap();
     assert_eq!(plans.len(), 4);
+    // A draft without a key exercises manifest routing without an external request.
+    let draft = json!({
+        "provider_id":"draft", "plugin":"coding-plans", "profile":"open_ai",
+        "base_url":plans.iter().find(|p| p["id"] == "minimax-m-plan").unwrap()["base_url"]
+    });
+    let discover = "workbench.provider.models.discover";
+    let first = client.call(None, discover, draft.clone()).await;
+    assert_eq!(first["error"]["data"]["code"], "discovery_key_required");
     let mut catalog = initial["catalog"].clone();
     let mut credentials = json!({});
     for plan in plans {
@@ -316,6 +324,24 @@ async fn coding_plan_presets_and_managed_keys_round_trip_through_a_workspace() {
             saved["catalog"]["providers"][id]["base_url"],
             plan["base_url"]
         );
+    }
+    for (change, expected) in [
+        (None, "discovery_key_required"),
+        (
+            Some("workbench.plugin.disable"),
+            "plugin_discovery_unavailable",
+        ),
+        (Some("workbench.plugin.enable"), "discovery_key_required"),
+    ] {
+        if let Some(method) = change {
+            client
+                .success(None, method, json!({"id":"coding-plans"}))
+                .await;
+        }
+        let response = client
+            .call(Some(&workspace), "provider.models.discover", draft.clone())
+            .await;
+        assert_eq!(response["error"]["data"]["code"], expected, "{response}");
     }
     service.close().await;
 }
@@ -2433,13 +2459,13 @@ async fn provider_plugin_changes_refresh_running_workers_without_editing_the_cat
             .await;
         assert_eq!(view["revision"], original["revision"]);
         assert_eq!(view["catalog"], original["catalog"]);
-        assert_eq!(
-            view["adapter_capabilities"]["plugins"]
-                .as_array()
-                .unwrap()
-                .len(),
-            usize::from(enabled)
-        );
+        let mut expected = original["adapter_capabilities"]["plugins"].clone();
+        let plugins = expected.as_array_mut().unwrap();
+        assert!(plugins.iter().any(|row| row["id"] == "deepseek"));
+        if !enabled {
+            plugins.retain(|row| row["id"] != "deepseek");
+        }
+        assert_eq!(view["adapter_capabilities"]["plugins"], expected);
         for workspace in &scopes {
             let catalog = client
                 .success(Some(workspace), "provider.catalog", json!({}))
@@ -2451,6 +2477,76 @@ async fn provider_plugin_changes_refresh_running_workers_without_editing_the_cat
     }
     drop(client);
     native.close().await;
+}
+
+#[tokio::test]
+async fn global_proxy_routes_host_discovery_and_running_workspace_requests() {
+    let fixture = Fixture::new("http://provider.invalid");
+    let native = fixture.start().await;
+    let mut client = Client::connect(&native).await;
+    let mut session = None;
+    let mut servers = Vec::new();
+    for revision in 0..2 {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let model = Arc::new(HotReloadModel::default());
+        let router = Router::new()
+            .route(
+                "/models",
+                get(
+                    move || async move { Json(json!({"data":[{"id":format!("via-{revision}")}]})) },
+                ),
+            )
+            .route("/chat/completions", post(hot_reload_chat))
+            .with_state(model.clone());
+        servers.push(tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap()
+        }));
+        client
+            .success(
+                None,
+                "workbench.settings.save",
+                json!({
+                    "expected_revision":revision, "web_read_proxy":url
+                }),
+            )
+            .await;
+        let models = client
+            .success(
+                None,
+                "workbench.provider.models.discover",
+                json!({"provider_id":"local"}),
+            )
+            .await;
+        assert_eq!(models["models"][0]["wire_model"], format!("via-{revision}"));
+        if session.is_none() {
+            let workspace = client
+                .success(None, "workbench.add", json!({"directory":fixture.a}))
+                .await["workspace"]["id"]
+                .clone();
+            // A fixed title keeps automatic title generation out of the request count.
+            let id = client
+                .success(
+                    Some(&workspace),
+                    "session.create",
+                    json!({"title":"proxy test","operation_id":Uuid::new_v4()}),
+                )
+                .await["id"]
+                .clone();
+            session = Some((workspace, id));
+        }
+        let (workspace, id) = session.as_ref().unwrap();
+        run_one_turn(&mut client, workspace, id, revision + 1, "hello").await;
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].to_string().contains(&url));
+    }
+    native.close().await;
+    for server in servers {
+        server.abort();
+    }
 }
 
 #[tokio::test]

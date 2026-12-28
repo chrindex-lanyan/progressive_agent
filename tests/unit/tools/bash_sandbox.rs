@@ -618,6 +618,41 @@ fn bash_workspace_root_scan_budget_does_not_rule_out_a_verified_explicit_cwd() {
 }
 
 #[tokio::test]
+async fn workspace_build_links_keep_git_and_manifest_visible_only_when_all_links_are_local() {
+    if !available() {
+        eprintln!("Bubblewrap unavailable: skipping live workspace link test");
+        return;
+    }
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    bash_view_git(root, &["init", "--quiet"]);
+    std::fs::create_dir(root.join("member")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"member\"]\n").unwrap();
+    // A Cargo build links its executable into both debug/ and debug/deps/.
+    let output = root.join("target/debug");
+    std::fs::create_dir_all(output.join("deps")).unwrap();
+    std::fs::write(output.join("deps/demo-123"), "binary").unwrap();
+    std::fs::hard_link(output.join("deps/demo-123"), output.join("demo")).unwrap();
+    let host = bash_view_host(root, None);
+    let prepare = |cwd| {
+        let check = "test -f ../Cargo.toml && test -d ../.git && git rev-parse --show-toplevel";
+        permission_prepare(&host, "command.execute", PermissionMode::WorkspaceWrite,
+            json!([bash_view_item("-c", check, cwd)]))
+    };
+    let plan = prepare("member").unwrap();
+    let result = host.execute(plan, CancellationToken::new(), Box::new(|| Ok(()))).await;
+    let script = &result.result["scripts"][0];
+    assert_eq!(script["execution_boundary"], BASH_WORKSPACE_BOUNDARY, "{}", result.result);
+    assert_eq!(script["stdout"]["preview"], "/workspace\n");
+    assert_eq!(result.result["business_success"], true);
+
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::hard_link(output.join("demo"), outside.path().join("alias")).unwrap();
+    assert_eq!(prepare(".").unwrap_err().code, "workspace_sandbox_scope_unsupported");
+    assert_eq!(host.approval_command_execution_boundaries(&prepare("member").unwrap()).unwrap(), [BASH_CWD_BOUNDARY]);
+}
+
+#[tokio::test]
 async fn git_branch_from_child_reports_root_rejection_and_requires_explicit_host_approval() {
     if !available() {
         eprintln!("Bubblewrap runtime unavailable: skipping live Git branch test");

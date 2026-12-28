@@ -199,6 +199,145 @@ async fn create_title_session(f: &Fixture, title: Option<&'static str>, interact
         .unwrap()
 }
 
+#[tokio::test]
+async fn optional_title_leaves_the_last_request_for_the_main_turn() {
+    for limit in [1, title_tools::STEP_TITLE_TRIGGER] {
+        let mut replies = Vec::new();
+        for step in 1..limit {
+            replies.push(calls(&[(
+                &format!("list-{step}"),
+                "file.list",
+                json!({"path":".","limit":step}),
+            )]));
+        }
+        replies.push(text("done"));
+        replies.push(text("over budget title"));
+        let mut settings = RuntimeSettings::default();
+        settings.cumulative.max_requests = Some(u64::from(limit));
+        let mut f = fixture(replies, settings).await;
+        f.session = create_title_session(&f, None, true).await;
+        submit(&f).await;
+        done(&f).await;
+
+        let state = f.runtime.state(f.session).await.unwrap();
+        let budget = &state["usage"]["cumulative"];
+        assert_eq!(budget["last_run"]["result"]["status"], "completed");
+        assert_eq!(state["controls"]["budget_exhausted"], false);
+        assert_eq!(
+            state["session"]["title"],
+            "Please perform this bounded test"
+        );
+        assert_eq!(budget["by_purpose"], json!({"main":limit}));
+        assert_eq!(f.mock.requests.lock().unwrap().len(), limit as usize);
+    }
+}
+
+#[tokio::test]
+async fn optional_title_leaves_budget_for_a_queued_user_input() {
+    let mut settings = RuntimeSettings::default();
+    settings.cumulative.max_requests = Some(2);
+    let mut f = fixture(vec![text("first reply"), text("second reply")], settings).await;
+    f.session = create_title_session(&f, None, true).await;
+    let gate = Arc::new(ModelAdmissionGate {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    *f.mock.hold_reply.lock().unwrap() = Some((1, gate.clone()));
+    submit(&f).await;
+    gate.entered.notified().await;
+    f.runtime
+        .submit(f.session, Uuid::new_v4(), "And one more".into())
+        .await
+        .unwrap();
+    gate.release.notify_one();
+    done(&f).await;
+
+    let state = f.runtime.state(f.session).await.unwrap();
+    let budget = &state["usage"]["cumulative"];
+    assert_eq!(budget["by_purpose"], json!({"main":2}));
+    assert_eq!(budget["last_run"]["result"]["status"], "completed");
+    assert_eq!(state["controls"]["budget_exhausted"], false);
+    assert_eq!(
+        state["session"]["title"],
+        "Please perform this bounded test"
+    );
+}
+
+#[tokio::test]
+async fn auxiliary_title_reserves_its_own_output_and_settles_success_or_failure() {
+    for (reply, expected, failed, reported) in [
+        (text("model title"), "model title", 0, 4),
+        ((503, Value::Null), "Please perform this bounded test", 1, 2),
+    ] {
+        let mut settings = RuntimeSettings::default();
+        settings.cumulative.max_requests = Some(2);
+        let (mut f, _) = fixture_profile_seeded_with_output(
+            vec![text("plain reply"), reply],
+            settings,
+            Profile::OpenAi,
+            4096,
+            None,
+            |_| (),
+        )
+        .await;
+        f.session = create_title_session(&f, None, true).await;
+        submit(&f).await;
+        done(&f).await;
+
+        let state = f.runtime.state(f.session).await.unwrap();
+        let budget = &state["usage"]["cumulative"];
+        assert_eq!(state["session"]["title"], expected);
+        assert_eq!(budget["by_purpose"], json!({"main":1,"title":1}));
+        assert_eq!(budget["pending_requests"], 0);
+        assert_eq!(budget["failed_requests"], failed);
+        assert_eq!(budget["reported_tokens"], reported);
+        let history = events(&f).await;
+        let title = history
+            .iter()
+            .find(|event| event.kind == "budget.admitted" && event.payload["purpose"] == "title")
+            .unwrap();
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["max_completion_tokens"], 4096);
+        assert_eq!(requests[1]["max_completion_tokens"], 128);
+        assert_eq!(title.payload["output_tokens"], 128);
+    }
+}
+
+#[tokio::test]
+async fn boundary_stop_allows_the_main_reply_but_only_a_local_title() {
+    let mut f = fixture(
+        vec![text("plain reply"), text("unexpected title")],
+        RuntimeSettings::default(),
+    )
+    .await;
+    f.session = create_title_session(&f, None, true).await;
+    let gate = Arc::new(ModelAdmissionGate {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    *f.mock.hold_reply.lock().unwrap() = Some((1, gate.clone()));
+    submit(&f).await;
+    gate.entered.notified().await;
+    f.runtime.stop(f.session, StopMode::Boundary).await.unwrap();
+    gate.release.notify_one();
+    done(&f).await;
+
+    // Stop publishes its state before the background local fallback runs.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(event) = events(&f).await.into_iter().find(|e| e.kind == TITLE_EVENT) {
+                assert_eq!(event.payload["title"], "Please perform this bounded test");
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+}
+
 fn has_title_tool(request: &Value) -> bool {
     request["tools"].as_array().is_some_and(|tools| {
         tools

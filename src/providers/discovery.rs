@@ -216,7 +216,7 @@ pub(crate) async fn discover(
     }
     let request = match client.config.profile {
         Profile::AnthropicMessages => client
-            .http
+            .http()?
             .get(endpoint)
             .header(
                 super::anthropic::API_KEY_HEADER,
@@ -227,7 +227,7 @@ pub(crate) async fn discover(
             )
             .header(super::anthropic::VERSION_HEADER, super::anthropic::VERSION),
         _ => client
-            .http
+            .http()?
             .get(endpoint)
             .header(AUTHORIZATION, client.authorization.clone()),
     };
@@ -244,17 +244,17 @@ pub(crate) async fn discover(
 pub(super) async fn discover_go(
     config: &ProviderConfig,
     path: &str,
+    network: &crate::network::NetworkProxy,
     provider_id: String,
     cancel: CancellationToken,
 ) -> Result<DiscoveryReport, ProviderError> {
     let mut url = config.endpoint()?;
     url.set_path(path);
-    let request = reqwest::Client::builder()
-        .no_proxy()
+    let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
-        .build()
+        .connect_timeout(Duration::from_millis(config.connect_timeout_ms));
+    let request = crate::network::build_http(builder, network.route(&url, None).get().as_deref())
         .map_err(|_| fail("configuration", "http_client_initialization"))?
         .get(url);
     discover_request(

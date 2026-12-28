@@ -218,7 +218,7 @@ impl RuntimeService {
     }
 
     pub(super) async fn runner(self: Arc<Self>, session: Uuid, run: Uuid) {
-        let mut last_model: Option<(Arc<ChatClient>, ProviderConfig)> = None;
+        let mut last_model = None;
         let result = self.turn_inner(session, run, &mut last_model).await;
         let continuation_failure = result
             .as_ref()
@@ -350,7 +350,7 @@ impl RuntimeService {
         let stopped_for_title =
             finish_committed && reconciliation_ok && self.available() && status == "stopped";
         if completed_for_title {
-            super::title_tools::finish_automatic(&self, session, run, last_model.clone()).await;
+            super::title_tools::finish_automatic(&self, session, run, last_model).await;
         }
         let (attempted_inputs, work_tools, auto_started_here) = {
             let c = self.lock();
@@ -384,13 +384,12 @@ impl RuntimeService {
         if let Ok(state) = self.state_window(session).await {
             self.emit("session.state", state);
         }
-        // On operator Stop, release leadership and publish `stopped` first so
-        // Stop never stalls on a slow/dead provider; finish automatic titling
-        // asynchronously in the background if the runtime is still open.
+        // A stopped run may still get a local title, but must never start a
+        // provider call, even if the operator resumes before this task runs.
         if stopped_for_title && self.available() {
             let runtime = self.clone();
             tokio::spawn(async move {
-                super::title_tools::finish_automatic(&runtime, session, run, last_model).await;
+                super::title_tools::finish_automatic(&runtime, session, run, None).await;
             });
         }
         // Read AFTER releasing leadership: submission racing turn completion
@@ -667,7 +666,7 @@ impl RuntimeService {
         self: &Arc<Self>,
         session: Uuid,
         run: Uuid,
-        last_model: &mut Option<(Arc<ChatClient>, ProviderConfig)>,
+        last_model: &mut Option<ActiveModel>,
     ) -> Result<TurnOutcome, RpcError> {
         let pending = self.db(move |s| s.pending_inputs(session)).await?;
         {
@@ -719,14 +718,18 @@ impl RuntimeService {
                 None => self.begin_step(session, run).await?,
             };
             steps_in_run = steps_in_run.saturating_add(1);
-            *last_model = Some((step.model.client.clone(), step.model.config.clone()));
-            if steps_in_run == super::title_tools::STEP_TITLE_TRIGGER {
+            *last_model = Some(step.model.clone());
+            // With a finite budget, give the main steps first claim on it.
+            // A pending title gets its chance when the turn finishes.
+            if steps_in_run == super::title_tools::STEP_TITLE_TRIGGER
+                && step.settings.cumulative.max_requests.is_none()
+                && step.settings.cumulative.max_tokens.is_none()
+            {
                 super::title_tools::spawn_mid_run_inference(
                     self.clone(),
                     session,
                     run,
-                    step.model.client.clone(),
-                    step.model.config.clone(),
+                    step.model.clone(),
                 );
             }
             let inputs = self.db(move |s| s.pending_inputs(session)).await?;

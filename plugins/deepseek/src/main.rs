@@ -369,11 +369,13 @@ fn parse_transport(params: &Map<String, Value>) -> Result<Transport, PluginError
     let proxy = match params.get("proxy") {
         None | Some(Value::Null) => None,
         Some(Value::String(raw)) => {
-            // Preserve the preset transport policy: reject non-http proxy schemes
-            // (including https:// proxies) before opening any socket or sending proxy auth.
+            // Workbench HTTP(S) proxies have no userinfo. Keep the previous
+            // credential-bearing proxy policy for provider-specific routes.
             let parsed =
                 Url::parse(raw).map_err(|_| PluginError::code("unsupported_proxy_scheme"))?;
-            if parsed.scheme() != "http" {
+            if parsed.scheme() != "http"
+                && (parsed.scheme() != "https" || authority_has_userinfo(raw))
+            {
                 return Err(PluginError::code("unsupported_proxy_scheme"));
             }
             Some(
@@ -757,6 +759,16 @@ mod tests {
             read_frame(&mut float_id).await,
             Err(PluginError::code("invalid_frame"))
         );
+    }
+
+    #[test]
+    fn https_proxy_without_credentials_is_a_valid_workbench_route() {
+        let params = json!({
+            "endpoint": "https://api.example.org/chat/completions",
+            "api_key":"fixture",
+            "proxy":"https://proxy.example.org:8443"
+        });
+        assert!(parse_transport(params.as_object().unwrap()).is_ok());
     }
 
     #[test]

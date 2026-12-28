@@ -2407,7 +2407,7 @@ test('provider and model labels use Chinese business names, not raw keys', async
   const labels = descendants(f.node('settings-providers'))
     .filter(node => node.tagName === 'LABEL').map(node => node.textContent);
   for (const text of ['服务商 ID', '显示名称', '协议类型', '接口地址', 'API 密钥（直填）',
-    '连接超时（毫秒）', '上下文窗口（输入上限）', '最大输出词元数', '请求模型名']) {
+    '连接超时（毫秒）', '上下文窗口（输入与输出合计）', '最大输出词元数', '请求模型名']) {
     assert.ok(labels.some(label => label.includes(text)), 'missing label ' + text);
   }
   const draftModel = f.view.draft().providers[0].models[0];
@@ -3541,6 +3541,31 @@ test('superseded read-back cannot replace a newer editable catalog or its CAS re
   });
 });
 
+test('model budgets distinguish omitted and declared ceilings without blocking unrelated legacy edits', () => {
+  const limits = {...providerLimits, default_output_tokens:131072};
+  const catalog = clone(editable);
+  const model = catalog.providers.legacy.models.default;
+  Object.assign(model,{context_window:65536,max_output_tokens:128000,output_tokens:null});
+  const saved = fromEditableCatalog(catalog);
+  const draft = clone(saved);
+  draft.providers[0].name = 'Renamed';
+  assert.deepEqual(validateDraft(draft, limits, null, saved), []);
+  assert.equal(toEditableCatalog(draft).providers.legacy.models.default.max_output_tokens, 128000);
+  const entry = draft.providers[0].models[0];
+  assert.match(validateDraft(draft, limits).join(' '), /输入空间/);
+  entry.context_window = '128256';
+  assert.match(validateDraft(draft, limits, null, saved).join(' '), /输入空间/);
+  entry.context_window = '128257';
+  assert.deepEqual(validateDraft(draft, limits, null, saved), []);
+  entry.context_window = '65536';
+  entry.extra.output_tokens = 8192;
+  assert.deepEqual(validateDraft(draft, limits), []);
+  assert.equal(toEditableCatalog(draft).providers.legacy.models.default.output_tokens, 8192);
+  const automatic = fromEditableCatalog(catalog, {automatic_output_models:{legacy:['default']}});
+  assert.deepEqual(validateDraft(automatic, limits), []);
+  assert.equal(Object.hasOwn(toEditableCatalog(automatic).providers.legacy.models.default,'max_output_tokens'), false);
+});
+
 test('output token placeholders track context_window without mutating unset values', async t => {
   assert.equal(suggestedOutputTokens(1000000, 128000), '128000');
   assert.equal(suggestedOutputTokens(500000, 128000), '125000');
@@ -3561,6 +3586,7 @@ test('output token placeholders track context_window without mutating unset valu
   const coreDefaults = clone(providerDefaults);
   coreDefaults.model.context_window = 1000000;
   coreDefaults.model.max_output_tokens = 128000;
+  coreDefaults.automatic_output_models = {legacy:['default']};
   const cat = clone(editable);
   cat.providers.legacy.profile = 'anthropic_messages';
   cat.providers.legacy.models.default.context_window = 1000000;
@@ -3576,6 +3602,7 @@ test('output token placeholders track context_window without mutating unset valu
       return {catalog: clone(cat), source: 'config', settings_file: 'provider-catalog.json', defaults: clone(coreDefaults), limits: clone(coreLimits)};
     }
     if (method === 'provider.settings.save') {
+      assert.equal(params.explicit_output_limits, true);
       savedCatalog = clone(params.catalog);
       return {catalog: clone(sanitized), source: 'settings', defaults: clone(coreDefaults), limits: clone(coreLimits)};
     }
@@ -3587,29 +3614,34 @@ test('output token placeholders track context_window without mutating unset valu
   const winInput = byId('settings-model-' + model.key + '-context_window');
   const maxInput = byId('settings-model-' + model.key + '-max_output_tokens');
   const outInput = byId('settings-model-' + model.key + '-output_tokens');
-  assert.equal(maxInput.placeholder, '128000');
+  assert.equal(maxInput.value, '');
   assert.equal(outInput.placeholder, '128000');
   assert.equal(outInput.value, '');
 
   winInput.value = '500000';
   winInput.oninput({target: winInput});
-  assert.equal(maxInput.placeholder, '125000');
   assert.equal(outInput.placeholder, '125000');
   assert.equal(f.view.draft().providers[0].models[0].extra.output_tokens, null);
 
   winInput.value = '256000';
   winInput.oninput({target: winInput});
-  assert.equal(maxInput.placeholder, '64000');
   assert.equal(outInput.placeholder, '64000');
 
-  // Smaller declared max_output_tokens caps the optional output_tokens hint.
+  // A declared ceiling does not receive the automatic quarter-window cap.
+  maxInput.value = '96000';
+  maxInput.oninput({target:maxInput});
+  assert.equal(outInput.placeholder, '96000');
   maxInput.value = '16000';
   maxInput.oninput({target: maxInput});
-  assert.equal(maxInput.placeholder, '64000');
   assert.equal(outInput.placeholder, '16000');
 
+  // Typing the previous automatic ceiling explicitly must survive the save.
+  maxInput.value = '128000';
+  maxInput.oninput({target:maxInput});
+  assert.equal(outInput.placeholder, '128000');
   // Empty output_tokens must remain null on save (never serialize placeholder).
   await f.view.save();
+  assert.equal(savedCatalog.providers.legacy.models.default.max_output_tokens, 128000);
   assert.equal(savedCatalog.providers.legacy.models.default.output_tokens, null);
   assert.deepEqual(f.errors, []);
 });

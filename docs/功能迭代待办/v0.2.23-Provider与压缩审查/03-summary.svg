@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1460" viewBox="0 0 1200 1460" role="img" aria-labelledby="title desc"><title id="title">03   /   摘要如何生成、复用和回放</title><desc id="desc">PA   /   v0.2.23      ·      左侧处理历史和复用，中间生成摘要，右侧处理失败与回退。</desc><defs><marker id="tip0" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#617895"/></marker><marker id="tip1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#b8792d"/></marker></defs><rect width="100%" height="100%" fill="#fbfcfe"/><g font-family="Microsoft YaHei, Noto Sans CJK SC, PingFang SC, sans-serif"><polyline points="600,208 600,259" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,347 600,398" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,486 600,537" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,625 600,676" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,764 600,815" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,903 600,954" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,1042 600,1093" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="600,1181 600,1232" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="775,164 835,164" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="775,303 835,303" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="775,581 835,581" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="775,720 835,720" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="775,998 835,998" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="775,1276 835,1276" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="425,442 365,442" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="202.5,486 202.5,998 425,998" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="425,1276 365,1276" fill="none" stroke="#617895" stroke-width="1.9" stroke-linejoin="round" marker-end="url(#tip0)"/><polyline points="997.5,676 997.5,650 680,650 680,625" fill="none" stroke="#b8792d" stroke-width="1.9" stroke-linejoin="round" stroke-dasharray="6 5" marker-end="url(#tip1)"/>
+<text x="41" y="39" font-size="28" font-weight="700" fill="#142c46" text-anchor="start" dy="0.35em">03   /   摘要如何生成、复用和回放</text>
+<text x="42" y="82" font-size="16" font-weight="400" fill="#45607b" text-anchor="start" dy="0.35em">PA   /   v0.2.23      ·      左侧处理历史和复用，中间生成摘要，右侧处理失败与回退。</text>
+<rect x="425" y="120" width="350" height="88" rx="12" fill="#edf4ff" stroke="#93b8e7" stroke-width="1.5"/>
+<text x="600" y="141" font-size="17" font-weight="700" fill="#14477c" text-anchor="middle" dy="0.35em">选择可替换区间   ·   F4</text>
+<text x="600" y="167" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">最近消息以外，按完整工具组截取</text>
+<text x="600" y="187" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">检查续接依赖、未知结果、图片</text>
+<rect x="835" y="120" width="325" height="88" rx="12" fill="#f4f6fa" stroke="#b5c2d2" stroke-width="1.5"/>
+<text x="997.5" y="141" font-size="17" font-weight="700" fill="#33475f" text-anchor="middle" dy="0.35em">无合法范围</text>
+<text x="997.5" y="167" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">记录保留原因或计划失败</text>
+<text x="997.5" y="187" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">不向摘要模型发请求</text>
+<rect x="425" y="259" width="350" height="88" rx="12" fill="#fff5df" stroke="#dfb464" stroke-width="1.5"/>
+<text x="600" y="280" font-size="17" font-weight="700" fill="#88460d" text-anchor="middle" dy="0.35em">生成无工具请求   ·   F10</text>
+<text x="600" y="306" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">按合法边界缩小范围，校验序列化请求</text>
+<text x="600" y="326" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">沿用主模型输出预留，关闭思考参数</text>
+<rect x="835" y="259" width="325" height="88" rx="12" fill="#f4f6fa" stroke="#b5c2d2" stroke-width="1.5"/>
+<text x="997.5" y="280" font-size="17" font-weight="700" fill="#33475f" text-anchor="middle" dy="0.35em">仍放不下</text>
+<text x="997.5" y="306" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">停止本次计划</text>
+<text x="997.5" y="326" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">回图 02 判断主请求能否发送</text>
+<rect x="425" y="398" width="350" height="88" rx="12" fill="#edf4ff" stroke="#93b8e7" stroke-width="1.5"/>
+<text x="600" y="419" font-size="17" font-weight="700" fill="#14477c" text-anchor="middle" dy="0.35em">能直接沿用候选吗</text>
+<text x="600" y="445" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">校验覆盖范围、请求与模型设置</text>
+<text x="600" y="465" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">还要求客户端实例标识相同</text>
+<rect x="40" y="398" width="325" height="88" rx="12" fill="#e7f7f3" stroke="#68bcb1" stroke-width="1.5"/>
+<text x="202.5" y="419" font-size="17" font-weight="700" fill="#006454" text-anchor="middle" dy="0.35em">命中已有候选</text>
+<text x="202.5" y="445" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">读已验证的摘要资产</text>
+<text x="202.5" y="465" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">不另发摘要请求</text>
+<rect x="425" y="537" width="350" height="88" rx="12" fill="#edf4ff" stroke="#93b8e7" stroke-width="1.5"/>
+<text x="600" y="558" font-size="17" font-weight="700" fill="#14477c" text-anchor="middle" dy="0.35em">冻结并发出一次摘要请求</text>
+<text x="600" y="584" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">按独立尝试准入与结算</text>
+<text x="600" y="604" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">推理使用 StandaloneText</text>
+<rect x="835" y="537" width="325" height="88" rx="12" fill="#fff5df" stroke="#dfb464" stroke-width="1.5"/>
+<text x="997.5" y="558" font-size="17" font-weight="700" fill="#88460d" text-anchor="middle" dy="0.35em">调用失败   ·   F8</text>
+<text x="997.5" y="584" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">记录失败，结束本次尝试</text>
+<text x="997.5" y="604" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">后续软压力可再次触发</text>
+<rect x="425" y="676" width="350" height="88" rx="12" fill="#edf4ff" stroke="#93b8e7" stroke-width="1.5"/>
+<text x="600" y="697" font-size="17" font-weight="700" fill="#14477c" text-anchor="middle" dy="0.35em">验证结构化摘要</text>
+<text x="600" y="723" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">校验 JSON、字段和体积</text>
+<text x="600" y="743" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">输出上限 32 KiB</text>
+<rect x="835" y="676" width="325" height="88" rx="12" fill="#fff5df" stroke="#dfb464" stroke-width="1.5"/>
+<text x="997.5" y="697" font-size="17" font-weight="700" fill="#88460d" text-anchor="middle" dy="0.35em">格式错且还有名额</text>
+<text x="997.5" y="723" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">允许重试时按同一输入再发一次</text>
+<text x="997.5" y="743" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">占用本可用于扩展或分段的名额</text>
+<rect x="425" y="815" width="350" height="88" rx="12" fill="#edf4ff" stroke="#93b8e7" stroke-width="1.5"/>
+<text x="600" y="836" font-size="17" font-weight="700" fill="#14477c" text-anchor="middle" dy="0.35em">写入摘要候选</text>
+<text x="600" y="862" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">记录请求、来源、摘要资产</text>
+<text x="600" y="882" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">此时仍可能不被主投影采用</text>
+<rect x="425" y="954" width="350" height="88" rx="12" fill="#edf4ff" stroke="#93b8e7" stroke-width="1.5"/>
+<text x="600" y="975" font-size="17" font-weight="700" fill="#14477c" text-anchor="middle" dy="0.35em">替换区间并重测</text>
+<text x="600" y="1001" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">只改变供模型使用的视图</text>
+<text x="600" y="1021" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">比较缩减效果及是否可发</text>
+<rect x="835" y="954" width="325" height="88" rx="12" fill="#f4f6fa" stroke="#b5c2d2" stroke-width="1.5"/>
+<text x="997.5" y="975" font-size="17" font-weight="700" fill="#33475f" text-anchor="middle" dy="0.35em">不足或仍有可扩展空间</text>
+<text x="997.5" y="1001" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">允许且有名额时再尝试扩展或分段</text>
+<text x="997.5" y="1021" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">否则按已有结果回到图 02</text>
+<rect x="425" y="1093" width="350" height="88" rx="12" fill="#e7f7f3" stroke="#68bcb1" stroke-width="1.5"/>
+<text x="600" y="1114" font-size="17" font-weight="700" fill="#006454" text-anchor="middle" dy="0.35em">采用并持久化</text>
+<text x="600" y="1140" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">含摘要的 v4 主快照</text>
+<text x="600" y="1160" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">或独立手动检查点，保留原始事件</text>
+<rect x="425" y="1232" width="350" height="88" rx="12" fill="#fff5df" stroke="#dfb464" stroke-width="1.5"/>
+<text x="600" y="1253" font-size="17" font-weight="700" fill="#88460d" text-anchor="middle" dy="0.35em">下一步加载已提交摘要   ·   F5</text>
+<text x="600" y="1279" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">按历史快照验证资产和来源</text>
+<text x="600" y="1299" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">判断是否直接用作检查点</text>
+<rect x="40" y="1232" width="325" height="88" rx="12" fill="#e7f7f3" stroke="#68bcb1" stroke-width="1.5"/>
+<text x="202.5" y="1253" font-size="17" font-weight="700" fill="#006454" text-anchor="middle" dy="0.35em">直接带入检查点</text>
+<text x="202.5" y="1279" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">手动、续接、换路由、大段等情况</text>
+<text x="202.5" y="1299" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">保留摘要并追加后缀</text>
+<rect x="835" y="1232" width="325" height="88" rx="12" fill="#fff5df" stroke="#dfb464" stroke-width="1.5"/>
+<text x="997.5" y="1253" font-size="17" font-weight="700" fill="#88460d" text-anchor="middle" dy="0.35em">短自动摘要可能不被提升</text>
+<text x="997.5" y="1279" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">回到旧检查点或原始历史</text>
+<text x="997.5" y="1299" font-size="14" font-weight="400" fill="#213d54" text-anchor="middle" dy="0.35em">新客户端可能再次请求相同摘要</text>
+<text x="670" y="511" font-size="14" font-weight="400" fill="#465f78" text-anchor="middle" dy="0.35em">未命中</text>
+<text x="239" y="538" font-size="14" font-weight="400" fill="#465f78" text-anchor="middle" dy="0.35em">复用</text>
+<text x="663" y="789" font-size="14" font-weight="400" fill="#465f78" text-anchor="middle" dy="0.35em">通过</text>
+<text x="655" y="1067" font-size="14" font-weight="400" fill="#465f78" text-anchor="middle" dy="0.35em">采用</text>
+<text x="600" y="1384" font-size="14" font-weight="400" fill="#465f78" text-anchor="middle" dy="0.35em">单次规划最多新发两次摘要请求。主请求重试、摘要格式重试和超窗恢复分别计数。</text>
+</g></svg>

@@ -758,7 +758,7 @@ export function cumulativeView(value) {
     : tokenText(c.charged_tokens);
   const duration = formatDuration(c.observed_wall_ms);
 
-  const purposes = {main:'主模型', context_summary:'摘要', auto_approval:'自动审批', member:'团队成员', subagent:'子代理'};
+  const purposes = {main:'主模型', context_summary:'摘要', title:'自动标题', auto_approval:'自动审批', member:'团队成员', subagent:'子代理'};
   const countDetails = [];
   const registered = objectValue(c.by_purpose);
   if (registered) {

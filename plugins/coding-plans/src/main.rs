@@ -99,8 +99,12 @@ async fn infer(mut params: Value, emit: impl FnMut(Event)) -> Result<(), Value> 
     let invalid = || json!({"code":INVALID});
     let input = serde_json::from_value(params["request"].take()).map_err(|_| invalid())?;
     let timeout = |key: &str| Duration::from_millis(params[key].as_u64().unwrap_or(30000));
-    let client = Client::builder()
-        .no_proxy()
+    let mut builder = Client::builder().no_proxy();
+    if !params["proxy"].is_null() {
+        let url = params["proxy"].as_str().ok_or_else(invalid)?;
+        builder = builder.proxy(reqwest::Proxy::all(url).map_err(|_| invalid())?);
+    }
+    let client = builder
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(timeout("connect_timeout_ms"))

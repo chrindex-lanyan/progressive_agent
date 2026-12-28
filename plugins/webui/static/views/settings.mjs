@@ -6,6 +6,7 @@ import {$,status,option} from './dom.mjs';
 import {displayedHarnessCapabilities,harnessSupported,mcpSupported,mcpRefreshSupported,ingressSupported,ingressOperationSupported,pluginStatusSupported,pluginRegistrySupported,hasHostCapability,hasScopedCapability,hasHostCapabilities,hasGlobalOrScopedCapability,hasGlobalOrScopedCapabilities} from '../state.mjs';
 import {callGlobalOrScopedRpc,humanizeError,isRevisionConflict} from '../rpc.mjs';
 import {createWorkspaceLifecycle,workspaceLifecycleSupported,createWorkspaceArchive} from './workspace-lifecycle.mjs';
+import {COMPACTION_FIXED_WIRE_MARGIN} from './harness-settings.mjs';
 import {searchRoutes,adapterPlugins,adapterRoute,renderAdapterCapabilities} from './provider-capabilities.mjs';
 import {adapterThinkingPolicy,createModelThinkingEditor,usableThinkingLevel} from './model-thinking.mjs';
 import {OPENAI_OAUTH,createOpenAiOAuth,isOpenAiOAuth,oauthError,validAccount} from './openai-oauth.mjs';
@@ -101,7 +102,7 @@ const GLOBAL_REMINDER_FIELDS = Object.freeze([
   ['progress_reminder_steps', 'global-settings-progress-reminder-steps', '主模型步骤（步）'],
 ]);
 
-function parseWebReadProxy(raw) {
+function parseNetworkProxy(raw) {
   const trimmed = String(raw ?? '').trim();
   if (!trimmed) return {ok: true, value: null};
   if (bytes(trimmed) > 2048 || /[\u0000-\u001f\u007f\s]/.test(trimmed)) {
@@ -156,7 +157,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
   const proxyDirty = () => proxySupported() && (draft.web_read_proxy ?? '') !== (baseline.values.web_read_proxy ?? '');
   const proxyError = () => {
     if (!proxyDirty()) return '';
-    const parsed = parseWebReadProxy(draft.web_read_proxy);
+    const parsed = parseNetworkProxy(draft.web_read_proxy);
     return parsed.ok ? '' : parsed.error;
   };
   const reminderPatch = () => baseline?.source != null &&
@@ -287,7 +288,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     const patch = saving ? Object.fromEntries(switches.filter(([key]) => Object.hasOwn(previous.values, key)
       && draft[key] !== previous.values[key]).map(([key]) => [key, draft[key]])) : {};
     if (saving && proxyDirty()) {
-      const parsed = parseWebReadProxy(draft.web_read_proxy);
+      const parsed = parseNetworkProxy(draft.web_read_proxy);
       if (!parsed.ok) { note(parsed.error, 'is-error'); return false; }
       patch.web_read_proxy = parsed.value;
     }
@@ -327,14 +328,14 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
           + (Object.hasOwn(patch, 'blackboard_enabled_by_default') ? '大黑板默认值仅对新会话生效。' : '')
           + (Object.hasOwn(patch, 'ai_approval') ? 'AI 自动审批从下一模型步骤生效。' : '')
           + (Object.hasOwn(patch, 'web_read_proxy')
-            ? (patch.web_read_proxy ? '网页读取代理已更新并立即生效。' : '网页读取代理已清除，恢复直连。')
+            ? (patch.web_read_proxy ? '全局代理已更新，对新请求生效。' : '全局代理已清除，默认直连。')
             : ''), 'is-ok');
       } else if (hasDirty()) {
         const setting = value => value ? '开启' : '关闭';
         const actual = '新会话默认启用团队：' + setting(latest.values.team_enabled_by_default)
           + (Object.hasOwn(latest.values, 'blackboard_enabled_by_default') ? '；新会话默认启用大黑板：' + setting(latest.values.blackboard_enabled_by_default) : '')
           + (Object.hasOwn(latest.values, 'ai_approval') ? '；AI 自动审批：' + setting(latest.values.ai_approval) : '')
-          + (Object.hasOwn(latest.values, 'web_read_proxy') ? '；网页读取代理：' + (latest.values.web_read_proxy || '直连') : '') + '。';
+          + (Object.hasOwn(latest.values, 'web_read_proxy') ? '；全局代理：' + (latest.values.web_read_proxy || '直连') : '') + '。';
         note('服务端当前：' + actual + '草稿已保留，请核对后保存或放弃。', 'is-ok', {autoClearMs: 0});
       } else {
         note();
@@ -518,14 +519,14 @@ function reviewedTransportIdentity(transport) {
 function searchReviewHelp(review) {
   if (!review) return '尚未核对可信任的搜索配置。\n请先以 Ask 保存搜索目标并重新读取，核对端点、请求头 ENV 引用和代理后再开启。';
   const headers = Object.entries(review.transport.headers).map(([name, ref]) => name + ' → ' + ref).join('；') || '无';
-  const proxy = review.transport.proxy?.url_env ? 'ENV ' + review.transport.proxy.url_env : review.transport.proxy?.url || '无';
+  const proxy = review.transport.proxy?.url_env ? 'ENV ' + review.transport.proxy.url_env : review.transport.proxy?.url || '跟随全局网络设置';
   return [
     '已保存的搜索端点：' + review.endpoint,
     '请求头 ENV 引用：' + headers,
     '代理：' + proxy,
     '',
     '开启后，该服务商的网页搜索可跳过常规审批。',
-    '此信任仅对应以上已保存配置；修改端点、请求头或代理后，需要重新保存并核对。',
+    '修改端点、请求头或服务商代理后，需要重新保存并核对。',
     'ENV 引用的实际值由服务启动环境管理，仅更换值不会取消信任。',
   ].join('\n');
 }
@@ -587,21 +588,12 @@ export function suggestedOutputTokens(contextWindow, fallbackCap = 128000) {
   if (!Number.isSafeInteger(win) || win < 1) return String(cap);
   return String(Math.min(cap, Math.max(1, Math.floor(win / 4))));
 }
-function defaultOutputCap(limits, defaults) {
-  const limitDefault = limitValue(limits, 'default_output_tokens');
-  const modelDefault = intOf(defaults?.model?.max_output_tokens, 0);
-  if (limitDefault !== null && modelDefault > 0) return Math.min(limitDefault, modelDefault);
-  if (modelDefault > 0) return modelDefault;
-  return limitDefault ?? 128000;
+function modelOutputCap(model, defaults) {
+  return model.max_output_tokens === '' ? intOf(defaults?.model?.max_output_tokens, 128000) : Number(model.max_output_tokens);
 }
-function outputBudgetPlaceholder(model, cap) {
-  const suggested = Number(suggestedOutputTokens(model.context_window, cap));
-  const raw = String(model.max_output_tokens ?? '').trim();
-  if (/^(0|[1-9][0-9]*)$/.test(raw)) {
-    const declared = Number(raw);
-    if (Number.isSafeInteger(declared) && declared > 0) return String(Math.min(declared, suggested));
-  }
-  return String(suggested);
+function automaticOutput(model, limits, defaults) {
+  const cap = Math.min(modelOutputCap(model, defaults), limitValue(limits, 'default_output_tokens') ?? 4096);
+  return model.max_output_tokens === '' ? Number(suggestedOutputTokens(model.context_window, cap)) : cap;
 }
 
 const CODING_PLANS = 'coding-plans';
@@ -611,7 +603,7 @@ export function emptyModelDraft(defaults = {}, id = 'model-1', key = 'm-new') {
   const d = plain(defaults) ? defaults : {};
   return {key, id, wire_model: textOf(d.wire_model), label: textOf(d.label), enabled: boolOf(d.enabled, true),
     context_window: String(intOf(d.context_window, 0)),
-    max_output_tokens: String(intOf(d.max_output_tokens, 0)),
+    max_output_tokens: '',
     vision: boolOf(d.vision, false), thinking: boolOf(d.thinking, false),
     thinking_levels: Array.isArray(d.thinking_levels) ? d.thinking_levels.filter(level => typeof level === 'string').join(', ') : '',
     default_thinking_level: textOf(d.default_thinking_level),
@@ -729,6 +721,7 @@ export function fromEditableCatalog(catalog, defaults = {}) {
       models: []};
     const rawModels = rawProvider.models === undefined || rawProvider.models === null ? {} : rawProvider.models;
     if (!plain(rawModels)) throw new Error('服务商 的 models 必须是 JSON 对象');
+    const automaticOutputs = defaults?.automatic_output_models?.[id];
     for (const [modelId, rawModel] of Object.entries(rawModels)) {
       if (!plain(rawModel)) throw new Error('模型条目必须是 JSON 对象');
       const model = {key: nextKey('m'), id: modelId,
@@ -736,7 +729,8 @@ export function fromEditableCatalog(catalog, defaults = {}) {
         label: textOf(rawModel.label, textOf(modelDefaults.label)),
         enabled: boolOf(rawModel.enabled, boolOf(modelDefaults.enabled, true)),
         context_window: String(intOf(rawModel.context_window, intOf(modelDefaults.context_window, 0))),
-        max_output_tokens: String(intOf(rawModel.max_output_tokens, intOf(modelDefaults.max_output_tokens, 0))),
+        max_output_tokens: Array.isArray(automaticOutputs) && automaticOutputs.includes(modelId)
+          ? '' : textOf(rawModel.max_output_tokens),
         vision: boolOf(rawModel.vision, boolOf(modelDefaults.vision, false)),
         thinking: boolOf(rawModel.thinking, boolOf(modelDefaults.thinking, false)),
         thinking_levels: Array.isArray(rawModel.thinking_levels)
@@ -778,10 +772,12 @@ export function toEditableCatalog(draft) {
     for (const model of provider.models ?? []) {
       const mapped = {wire_model: textOf(model.wire_model), label: textOf(model.label),
         enabled: !!model.enabled, context_window: Number(model.context_window),
-        max_output_tokens: Number(model.max_output_tokens), vision: !!model.vision,
+        vision: !!model.vision,
         thinking: !!model.thinking, thinking_levels: levelList(model.thinking_levels),
         default_thinking_level: textOf(model.default_thinking_level).trim() || null,
         thinking_level_map: parseThinkingMap(model.thinking_level_mapText), tools: !!model.tools};
+      // An omitted ceiling enables Core's window-aware default. Never serialize the template as a declaration.
+      if (model.max_output_tokens !== '') mapped.max_output_tokens = Number(model.max_output_tokens);
       if (Object.hasOwn(model.extra ?? {}, 'output_tokens')) mapped.output_tokens = model.extra.output_tokens;
       if (Object.hasOwn(model.extra ?? {}, 'vision_enabled')) mapped.vision_enabled = !!model.extra.vision_enabled;
       if (Object.hasOwn(model.extra ?? {}, 'responses_dynamic_tools')) mapped.responses_dynamic_tools = !!model.extra.responses_dynamic_tools;
@@ -846,7 +842,7 @@ function samePluginMapping(mapping, prior) {
     && (mapping.reasoning_effort ?? null) === (prior.reasoning_effort ?? null);
 }
 
-export function validateDraft(draft, limits = null, adapters = null, saved = null) {
+export function validateDraft(draft, limits = null, adapters = null, saved = null, defaults = null) {
   const errors = [];
   const maxProviders = limitValue(limits, 'max_providers');
   const maxModels = limitValue(limits, 'max_models');
@@ -865,7 +861,8 @@ export function validateDraft(draft, limits = null, adapters = null, saved = nul
   for (const provider of draft.providers) {
     const label = '服务商「' + shown(provider.id || provider.name || '未命名') + '」';
     const plugins = adapterPlugins(adapters, provider.profile);
-    const previous = saved?.providers.find(item => item.enabled && item.id === provider.id && item.profile === provider.profile);
+    const savedProvider = saved?.providers.find(item => item.id === provider.id);
+    const previous = savedProvider?.enabled && savedProvider.profile === provider.profile ? savedProvider : null;
     const missingPlugin = plugins && provider.plugin && !plugins.some(row => row.id === provider.plugin);
     if (isOpenAiOAuth(provider) && (provider.provider_version !== 2 || !validAccount(provider.account_ref))) {
       errors.push(label + ' 请先登录 ChatGPT 并选择账号');
@@ -918,7 +915,7 @@ export function validateDraft(draft, limits = null, adapters = null, saved = nul
       if (typeof model.wire_model !== 'string' || model.wire_model === '') errors.push(modelLabel + ' 的 wire_model 不能为空');
       if (!validLabel(model.label, maxLabelBytes)) errors.push(modelLabel + ' 的 label 超过 Core 上限或包含控制字符');
       checkInteger(model.context_window, 1, maxTokens, modelLabel + ' 的 context_window', errors);
-      checkInteger(model.max_output_tokens, 1, maxTokens, modelLabel + ' 的 max_output_tokens', errors);
+      if (model.max_output_tokens !== '') checkInteger(model.max_output_tokens, 1, maxTokens, modelLabel + ' 的 max_output_tokens', errors);
       const extra = model.extra ?? {};
       const thinkingPolicy = modelThinkingPolicy(adapters, provider, model);
       const pluginModel = plugins && provider.plugin && provider.enabled && model.enabled;
@@ -928,9 +925,17 @@ export function validateDraft(draft, limits = null, adapters = null, saved = nul
         errors.push(modelLabel + ' 的预置插件未启用，无法启用该模型。');
       }
       if (Object.hasOwn(extra, 'output_tokens') && extra.output_tokens !== null) {
-        const maximum = Number(model.max_output_tokens);
+        const maximum = modelOutputCap(model, defaults);
         checkInteger(extra.output_tokens, 1, Number.isSafeInteger(maximum) && maximum > 0 ? maximum : maxTokens,
           modelLabel + ' 的 output_tokens', errors);
+      }
+      const maxOutput = extra.output_tokens ?? automaticOutput(model, limits, defaults);
+      if (Number(model.context_window) <= maxOutput + COMPACTION_FIXED_WIRE_MARGIN) {
+        const prior = savedProvider?.models.find(item => item.id === model.id);
+        if (!prior || prior.context_window !== model.context_window
+            || (prior.extra?.output_tokens ?? automaticOutput(prior, limits, defaults)) !== maxOutput) {
+          errors.push(modelLabel + ' 的输出预算未留出输入空间，请降低输出词元预算或增大上下文窗口');
+        }
       }
       if (extra.vision_enabled === true && !model.vision) errors.push(modelLabel + ' 设置了 vision_enabled，但未声明 vision');
       if (pluginModel && extra.vision_enabled && !original?.extra?.vision_enabled && !imageInputAllowed(provider, adapters)) {
@@ -991,17 +996,13 @@ export function validateDraft(draft, limits = null, adapters = null, saved = nul
                 && !['low', 'medium', 'high', 'xhigh', 'max'].includes(mapping.reasoning_effort))) {
               errors.push(modelLabel + ' 的 Anthropic 思考映射不接受 thinking 布尔值或该 effort');
             }
-            const output = extra.output_tokens == null || extra.output_tokens === ''
-              ? Math.min(Number(model.max_output_tokens), limitValue(limits, 'default_output_tokens') ?? 4096) : Number(extra.output_tokens);
-            if (mapping.anthropic_thinking?.type === 'enabled' && mapping.anthropic_thinking.budget_tokens >= output) {
+            if (mapping.anthropic_thinking?.type === 'enabled' && mapping.anthropic_thinking.budget_tokens >= maxOutput) {
               errors.push(modelLabel + ' 的 Anthropic 思考预算必须小于实际输出预算');
             }
           }
         }
       }
       const defaultLevel = textOf(model.default_thinking_level).trim();
-      const defaultOutput = limitValue(limits,'default_output_tokens') ?? 4096;
-      const maxOutput = model.extra?.output_tokens ?? Math.min(Number(model.max_output_tokens),defaultOutput);
       const checkThinking = plugins && provider.plugin ? pluginModel : thinkingPolicy && thinkingPolicy.mode !== 'unsupported';
       if (map && model.thinking && checkThinking) {
         // A plugin can lose capabilities. Keep untouched levels, and allow individual removals.
@@ -2212,11 +2213,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     if (field === 'profile' || field === 'plugin') $(fieldId(provider, field))?.focus?.({preventScroll:true});
   }
   function syncModelOutputPlaceholders(model) {
-    const cap = defaultOutputCap(providerLimits, providerDefaults);
-    const maxOut = $(fieldId(model, 'max_output_tokens'));
-    if (maxOut) maxOut.placeholder = suggestedOutputTokens(model.context_window, cap);
     const budget = $(fieldId(model, 'output_tokens'));
-    if (budget) budget.placeholder = outputBudgetPlaceholder(model, cap);
+    if (budget) budget.placeholder = String(automaticOutput(model, providerLimits, providerDefaults));
   }
   function updateModelField(providerKey, modelKey, field, value) {
     if (busy) return;
@@ -2533,7 +2531,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
         '仅支持 { "value_env": "变量名" }。');
       textareaField(credentialAdvanced, fieldId(provider, 'proxyText'), '代理 JSON', provider.proxyText,
         value => updateProviderField(provider.key, 'proxyText', value),
-        '支持 url 或 url_env；null 表示不用代理。');
+        '支持 url 或 url_env，null 跟随全局网络设置。');
     }
     if (!subscription) advanced.append(credentialAdvanced);
     setup.append(advanced);
@@ -2678,21 +2676,20 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     textField(names, fieldId(model, 'id'), '模型 ID', model.id,
       value => updateModelField(provider.key, model.key, 'id', value), {hint: automaticModelIds.has(model)
         ? '根据请求模型名生成。手动修改后固定。' : '用于本地引用，修改时请留意已有配置。', maxLength: limitValue(providerLimits, 'max_id_bytes')});
-    textField(grid, fieldId(model, 'context_window'), '上下文窗口（输入上限）', model.context_window,
+    textField(grid, fieldId(model, 'context_window'), '上下文窗口（输入与输出合计）', model.context_window,
       value => updateModelField(provider.key, model.key, 'context_window', value),
       {type: 'number', min: 1, max: limitValue(providerLimits, 'max_tokens')});
-    const outputCap = defaultOutputCap(providerLimits, providerDefaults);
     textField(grid, fieldId(model, 'max_output_tokens'), '最大输出词元数', model.max_output_tokens,
       value => updateModelField(provider.key, model.key, 'max_output_tokens', value),
       {type: 'number', min: 1, max: limitValue(providerLimits, 'max_tokens'),
-        placeholder: suggestedOutputTokens(model.context_window, outputCap)});
+        placeholder: '自动', hint: '模型声明的输出上限，未知时留空。'});
     if (Object.hasOwn(model.extra, 'output_tokens')) {
       textField(grid, fieldId(model, 'output_tokens'), '输出词元预算',
         model.extra.output_tokens === null ? '' : String(model.extra.output_tokens),
         value => updateModelField(provider.key, model.key, 'output_tokens', value),
         {type: 'number', min: 1, max: limitValue(providerLimits, 'max_tokens'),
-          placeholder: outputBudgetPlaceholder(model, outputCap),
-          hint: '留空取默认值（' + (limitValue(providerLimits, 'default_output_tokens') ?? 4096) + '，受窗口与最大输出限制）。'});
+          placeholder: String(automaticOutput(model, providerLimits, providerDefaults)),
+          hint: '每次请求预留的输出词元，留空使用框内的自动值。'});
     }
     const checks = el(doc, 'div', 'settings-model-checks'); panes.base.append(checks);
     checkField(checks, fieldId(model, 'enabled'), '启用该模型', model.enabled,
@@ -2745,7 +2742,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
         prefix:fieldId(model,'reasoning'),policy,report:reportThinking,
         initial:pausedThinking.get(model) ?? {enabled:model.thinking,levels:levelList(model.thinking_levels),map:mappings,defaultLevel:model.default_thinking_level},
         canEdit:()=>!busy,maxLevels:limitValue(providerLimits,'max_levels')??32,
-        maxOutput:()=>model.extra?.output_tokens??Math.min(Number(model.max_output_tokens),limitValue(providerLimits,'default_output_tokens')??4096),
+        maxOutput:()=>model.extra?.output_tokens ?? automaticOutput(model, providerLimits, providerDefaults),
         update:value=>{
           // Turning thinking off sends no levels. Keep the previous choices only
           // while editing this draft, including through a provider re-render.
@@ -2818,7 +2815,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
         thinking = buildThinkingEditor();
         panes.thinking.replaceChildren(thinking.section);
       }
-      if (field==='max_output_tokens' || field==='output_tokens') thinking.sync?.();
+      if (field==='context_window' || field==='max_output_tokens' || field==='output_tokens') thinking.sync?.();
     }
     modelViews.set(provider.key + '\u0000' + model.key, {card, body, toggle, setCollapsed, refresh});
     refresh();
@@ -2838,7 +2835,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     if (model.vision) parts.push('视觉');
     if (model.tools) parts.push('工具');
     if (model.context_window) parts.push('上下文 ' + model.context_window);
-    if (model.max_output_tokens) parts.push('输出 ' + model.max_output_tokens);
+    parts.push('预留输出 ' + (model.extra?.output_tokens ?? automaticOutput(model, providerLimits, providerDefaults)));
     return name + '：' + parts.join(' · ');
   }
   function cancelNewProvider(providerKey) {
@@ -3320,8 +3317,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     const hasDefault = Boolean(textOf(draft.default?.provider_id).trim() || textOf(draft.default?.model_id).trim());
     const autoDefault = hasDefault ? null : firstEnabledDefault(draft, adapterCapabilities, pendingKeys, clearCredentialKeys);
     const draftToSave = autoDefault ? {...draft, default: autoDefault} : draft;
-    const saved = adapterCapabilities?.plugins && baseline ? JSON.parse(baseline) : null;
-    const errors = validateDraft(draftToSave, providerLimits, adapterCapabilities, saved);
+    const saved = baseline ? JSON.parse(baseline) : null;
+    const errors = validateDraft(draftToSave, providerLimits, adapterCapabilities, saved, providerDefaults);
     if (errors.length) {
       status('settings-status', '本地校验未通过：' + errors.slice(0, 8).join('；') + (errors.length > 8 ? '；……' : ''), 'is-error');
       return;
@@ -3330,6 +3327,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     try { catalog = toEditableCatalog(draftToSave); }
     catch (error) { onError(error, 'settings-status'); return; }
     const params = {catalog};
+    if (plain(providerDefaults?.automatic_output_models)) params.explicit_output_limits = true;
     if (providerRevision !== null) params.expected_revision = providerRevision;
     const credentialProviderIds = new Set(), clearProviderIds = new Set();
     if (credentialsAvailable()) {

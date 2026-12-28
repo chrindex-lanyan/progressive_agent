@@ -65,7 +65,7 @@ function serverFixture(t){
   const state=createState(),errors=[],requests=[];
   state.authenticated=true;state.capabilities.add(TRANSCRIPT_WINDOW);selectSession(state,{id:'server'});
   state.data={session:{id:'server'},active_run_id:null,controls:{},runs:[]};
-  const head=1200;
+  const head=HISTORY_MESSAGES.count+400;
   const message=n=>({seq:String(n),event_id:'m'+n,type:'model.response',message:{role:'assistant',content:'message '+n}});
   const page=(first,last)=>Array.from({length:Math.max(0,last-first+1)},(_,i)=>message(first+i));
   const rpc={async call(method,args){
@@ -82,7 +82,7 @@ function serverFixture(t){
   let view;
   const controller=createEvents({state,rpc,onChange:()=>view?.render(),onError:e=>errors.push(e)});
   view=createWorkspaceView(state,()=>{},null,null,{loadOlder:controller.loadOlder,loadNewer:controller.loadNewer,loadEarliest:controller.loadEarliest,showLatest:controller.showLatest});
-  return {state,errors,requests,controller,view,scroller,transcript,get nav(){return nav;}};
+  return {state,errors,requests,controller,view,scroller,transcript,head,get nav(){return nav;}};
 }
 
 test('scrolling to the top loads older pages continuously, keeps memory bounded, and the gap refills on demand',async t=>{
@@ -91,10 +91,10 @@ test('scrolling to the top loads older pages continuously, keeps memory bounded,
   assert.equal(f.transcript.children.length,50);
   f.scroller.scrollTop=0;f.scroller.dispatch('scroll',{target:f.scroller});
   await tick();await tick();
-  assert.ok(f.requests.some(args=>args.before_seq==='1151'));
+  assert.ok(f.requests.some(args=>args.before_seq===String(f.head-49)));
   assert.equal(f.state.timeline.archive.messages.size,100);
-  assert.match(f.transcript.textContent,/message 1051/);
-  assert.match(f.transcript.textContent,/message 1200/);
+  assert.ok(f.transcript.textContent.includes('message '+(f.head-149)));
+  assert.ok(f.transcript.textContent.includes('message '+f.head));
   // Keep pulling older pages until the bounded archive trims newest history.
   const pagesToTrim=Math.floor(HISTORY_MESSAGES.count/100)+1;
   for(let next=1;next<pagesToTrim;next++){
@@ -117,19 +117,19 @@ test('scrolling to the top loads older pages continuously, keeps memory bounded,
   assert.equal(f.state.timeline.archive.after,null,'gap refilled to the live tail');
   assert.equal(f.state.timeline.archive.before,'351');
   assert.equal(descendants(f.transcript).find(node=>node.className==='history-gap'),undefined);
-  assert.match(f.transcript.textContent,/message 1051/);
+  assert.ok(f.transcript.textContent.includes('message '+(f.head-149)));
   assert.deepEqual(f.errors,[]);
-  // Reading upward re-exposes jump-to-latest; clicking it drops the archive
-  // and follows the live tail again.
-  f.scroller.scrollTop=0;f.scroller.dispatch('scroll',{target:f.scroller});
+  // Returning to the tail of a contiguous range keeps the archive cached.
+  const cached=f.state.timeline.archive;
+  f.scroller.scrollTop=450;f.scroller.dispatch('scroll',{target:f.scroller});
   const latest=f.nav.children.find(node=>node.className.includes('history-latest'));
   assert.equal(latest.hidden,false);
   latest.onclick();
-  assert.equal(f.state.timeline.archive,null);
+  assert.equal(f.state.timeline.archive,cached);
   assert.equal(latest.hidden,true);
-  assert.doesNotMatch(f.transcript.textContent,/message 1051/);
-  assert.match(f.transcript.textContent,/message 1151/);
-  assert.match(f.transcript.textContent,/message 1200/);
+  assert.ok(f.transcript.textContent.includes('message '+(f.head-149)));
+  assert.ok(f.transcript.textContent.includes('message '+(f.head-49)));
+  assert.ok(f.transcript.textContent.includes('message '+f.head));
 });
 
 test('wheel scrolling uses top pull headroom before loading older history and never triggers prematurely mid-pane',async t=>{

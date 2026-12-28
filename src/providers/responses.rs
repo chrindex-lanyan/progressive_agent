@@ -1964,7 +1964,7 @@ pub(super) async fn complete(
         .ok_or_else(|| fail("configuration", "invalid_timeout"))?;
     validate_body(config, &body)?;
     let request = client
-        .http
+        .http()?
         .post(client.endpoint.clone())
         .header(AUTHORIZATION, client.authorization.clone())
         .header(ACCEPT, "text/event-stream")

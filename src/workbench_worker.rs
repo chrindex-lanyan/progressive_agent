@@ -754,6 +754,9 @@ async fn client_control(
                     "worker binding identity changed during settings reload",
                 )
             })?;
+            if let Some(proxy) = args.web_read_proxy {
+                core.set_web_read_proxy(proxy);
+            }
             if args.provider {
                 core.reload_provider_settings_from_disk(|path| {
                     binding.check_credential(path).map_err(|_| {
@@ -768,9 +771,6 @@ async fn client_control(
             if args.mcp || args.mcp_refresh_server.is_some() {
                 core.reload_mcp_settings_from_disk(args.mcp_refresh_server.as_deref())
                     .await?;
-            }
-            if let Some(proxy) = args.web_read_proxy {
-                core.set_web_read_proxy(proxy);
             }
             Ok(json!({}))
         }

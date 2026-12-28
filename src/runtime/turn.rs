@@ -1731,6 +1731,7 @@ impl RuntimeService {
                     None
                 },
             )
+            .inspect_err(|error| base_detail["l1_error"] = json!(error.code()))
             .ok()
             .flatten()
             .unwrap_or_default();

@@ -4,6 +4,7 @@
 //! Uses only existing workspace crates (`tokio`, `reqwest`, `futures-util`,
 //! `serde_json`) and enforces strict byte, page, and timeout bounds.
 use super::settings::{McpServerConfig, McpTransportKind};
+use crate::network::{NetworkProxy, RoutedHttp};
 use futures_util::StreamExt;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
@@ -171,7 +172,7 @@ impl Drop for LegacySseState {
 }
 
 struct HttpTransport {
-    client: reqwest::Client,
+    client: Arc<RoutedHttp>,
     url: Url,
     base_headers: HeaderMap,
     session_id: tokio::sync::Mutex<Option<String>>,
@@ -185,11 +186,26 @@ impl McpClient {
         inline_bearer_override: Option<String>,
         cancel: CancellationToken,
     ) -> Result<(Self, McpInitializeInfo, Vec<McpToolInfo>), McpTransportError> {
+        Self::connect_via(
+            config,
+            inline_bearer_override,
+            cancel,
+            &NetworkProxy::default(),
+        )
+        .await
+    }
+
+    pub(super) async fn connect_via(
+        config: &McpServerConfig,
+        inline_bearer_override: Option<String>,
+        cancel: CancellationToken,
+        network: &NetworkProxy,
+    ) -> Result<(Self, McpInitializeInfo, Vec<McpToolInfo>), McpTransportError> {
         let timeout = config.effective_timeout();
         let transport = match config.resolved_transport() {
             McpTransportKind::Stdio => Transport::Stdio(StdioTransport::spawn(config)?),
             McpTransportKind::Http => {
-                Transport::Http(HttpTransport::new(config, inline_bearer_override)?)
+                Transport::Http(HttpTransport::new(config, inline_bearer_override, network)?)
             }
         };
         let client = Self {
@@ -603,6 +619,7 @@ impl HttpTransport {
     fn new(
         config: &McpServerConfig,
         inline_bearer_override: Option<String>,
+        network: &NetworkProxy,
     ) -> Result<Self, McpTransportError> {
         let raw_url = config
             .url
@@ -638,13 +655,10 @@ impl HttpTransport {
             })?;
             base_headers.insert(AUTHORIZATION, hval);
         }
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|err| McpTransportError::Http {
-                status: None,
-                message: format!("failed to build HTTP client: {err}"),
-            })?;
+        let client = RoutedHttp::new(network.route(&url, None), || {
+            reqwest::Client::builder().connect_timeout(Duration::from_secs(10))
+        })
+        .map_err(Self::client_error)?;
         Ok(Self {
             client,
             url,
@@ -653,6 +667,10 @@ impl HttpTransport {
             protocol_version: tokio::sync::Mutex::new(PROTOCOL_VERSION.to_owned()),
             legacy_sse: tokio::sync::Mutex::new(None),
         })
+    }
+
+    fn client_error(_: reqwest::Error) -> McpTransportError {
+        McpTransportError::InvalidConfig("could not build MCP HTTP client".into())
     }
 
     fn post_headers(&self) -> HeaderMap {
@@ -665,7 +683,11 @@ impl HttpTransport {
         headers
     }
 
-    async fn build_post(&self, url: &Url, payload: &Value) -> reqwest::RequestBuilder {
+    async fn build_post(
+        &self,
+        url: &Url,
+        payload: &Value,
+    ) -> Result<reqwest::RequestBuilder, McpTransportError> {
         let mut headers = self.post_headers();
         let ver = self.protocol_version.lock().await.clone();
         if let Ok(hv) = HeaderValue::from_str(&ver) {
@@ -676,7 +698,13 @@ impl HttpTransport {
         {
             headers.insert(HeaderName::from_static("mcp-session-id"), hv);
         }
-        self.client.post(url.clone()).headers(headers).json(payload)
+        Ok(self
+            .client
+            .client()
+            .map_err(Self::client_error)?
+            .post(url.clone())
+            .headers(headers)
+            .json(payload))
     }
 
     async fn request(
@@ -691,7 +719,7 @@ impl HttpTransport {
         }
         let resp = self
             .build_post(&self.url, &payload)
-            .await
+            .await?
             .send()
             .await
             .map_err(|err| McpTransportError::Http {
@@ -775,7 +803,7 @@ impl HttpTransport {
         };
         let resp = self
             .build_post(&target_url, &payload)
-            .await
+            .await?
             .send()
             .await
             .map_err(|err| McpTransportError::Http {
@@ -797,6 +825,8 @@ impl HttpTransport {
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         let resp = self
             .client
+            .client()
+            .map_err(Self::client_error)?
             .get(self.url.clone())
             .headers(headers)
             .send()
@@ -871,7 +901,9 @@ impl HttpTransport {
                     } else if matches!(event.event.as_deref(), None | Some("message"))
                         && let Ok(msg) = serde_json::from_str::<Value>(&event.data)
                     {
-                        if let (Some(url), Some(reply)) = (&post_url, server_request_reply(&msg)) {
+                        if let (Some(url), Some(reply)) = (&post_url, server_request_reply(&msg))
+                            && let Ok(client) = client.client()
+                        {
                             let _ = client
                                 .post(url.clone())
                                 .headers(post_headers.clone())
@@ -943,7 +975,7 @@ impl HttpTransport {
         };
         let resp = self
             .build_post(&post_url, &payload)
-            .await
+            .await?
             .send()
             .await
             .map_err(|err| McpTransportError::Http {
@@ -986,14 +1018,16 @@ impl HttpTransport {
                 &empty,
             );
         }
-        if let Some(sid) = self.session_id.lock().await.take() {
+        if let Some(sid) = self.session_id.lock().await.take()
+            && let Ok(client) = self.client.client()
+        {
             let mut headers = self.base_headers.clone();
             if let Ok(hv) = HeaderValue::from_str(&sid) {
                 headers.insert(HeaderName::from_static("mcp-session-id"), hv);
             }
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
-                self.client.delete(self.url.clone()).headers(headers).send(),
+                client.delete(self.url.clone()).headers(headers).send(),
             )
             .await;
         }
@@ -1450,6 +1484,38 @@ fn trim_ascii_whitespace(bytes: &[u8]) -> &[u8] {
         .rposition(|b| !b.is_ascii_whitespace())
         .map_or(start, |p| p + 1);
     &bytes[start..end]
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+    use axum::{Router, http::Uri, routing::post};
+
+    #[tokio::test]
+    async fn saved_http_session_follows_proxy_changes_without_sending_settings_to_the_server() {
+        let network = NetworkProxy::default();
+        let config = McpServerConfig {
+            url: Some("http://mcp.invalid/mcp".into()),
+            ..Default::default()
+        };
+        let transport = HttpTransport::new(&config, None, &network).unwrap();
+        for number in 1..=2 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            network.set(Some(format!("http://{}", listener.local_addr().unwrap())));
+            let router = Router::new().route(
+                "/mcp",
+                post(
+                    move |uri: Uri, axum::Json(msg): axum::Json<Value>| async move {
+                        assert_eq!(uri.to_string(), "http://mcp.invalid/mcp");
+                        assert_eq!(msg, json!({"number":number}));
+                    },
+                ),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            transport.notify(json!({"number":number})).await.unwrap();
+            server.abort();
+        }
+    }
 }
 
 #[cfg(test)]

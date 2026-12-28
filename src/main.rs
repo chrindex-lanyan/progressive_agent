@@ -559,7 +559,10 @@ async fn run(arguments: Arguments) -> Result<()> {
         .unwrap_or(&config.data_dir);
     let mcp_manager =
         progressive_agent::mcp::McpManager::new(provider_data.to_path_buf(), config.mcp.clone());
-    mcp_manager.spawn_connect_all_enabled();
+    // Workers receive the host's proxy over the private settings channel first.
+    if worker.is_none() {
+        mcp_manager.spawn_connect_all_enabled();
+    }
     core.configure_mcp_manager(std::sync::Arc::clone(&mcp_manager))?;
     let mut provider_settings =
         ProviderSettings::new(provider_data.to_path_buf(), base_catalog.clone());

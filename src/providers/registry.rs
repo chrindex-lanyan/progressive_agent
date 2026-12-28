@@ -20,6 +20,7 @@ use super::discovery::{self, DiscoverModelsParams, DiscoveryReport};
 use super::plugin::Route;
 use super::search::{PluginSearch, SearchPolicyReview, SearchProvider};
 use crate::journal::ModelSelection;
+use crate::network::NetworkProxy;
 use crate::plugin_registry::{PRESET_CODING_PLANS_ID, PlanDiscovery, PluginProviderDeclaration};
 use crate::wire::{CONFLICT, NOT_FOUND, NOT_READY, RpcError};
 
@@ -57,6 +58,7 @@ struct ClientCacheKey {
 
 pub struct ProviderRegistry {
     catalog: ProviderCatalog,
+    network: OnceLock<NetworkProxy>,
     // Captured catalogs keep their credentials and endpoint, but a pending
     // search must also observe a plugin disabled while awaiting approval.
     plugins: OnceLock<Arc<RwLock<Vec<PluginCapabilities>>>>,
@@ -80,13 +82,22 @@ impl fmt::Debug for ProviderRegistry {
 }
 
 impl ProviderRegistry {
+    pub(crate) fn network(&self) -> &NetworkProxy {
+        self.network.get_or_init(Default::default)
+    }
+
+    pub(crate) fn bind_network(&self, network: &NetworkProxy) {
+        self.network.get_or_init(|| network.clone());
+    }
+
     pub(crate) fn set_provider_plugins(&self, declarations: &[PluginProviderDeclaration]) {
         let capabilities = declarations.iter().filter_map(effective_plugin).collect();
         let plugins = self.plugins.get_or_init(Default::default);
         *plugins.write().unwrap_or_else(|error| error.into_inner()) = capabilities;
     }
 
-    pub(crate) fn inherit_plugins(&self, previous: &Self) {
+    pub(crate) fn inherit_services(&self, previous: &Self) {
+        self.bind_network(previous.network());
         if let Some(plugins) = previous.plugins.get() {
             let _ = self.plugins.set(Arc::clone(plugins));
         }
@@ -195,11 +206,12 @@ impl ProviderRegistry {
             self.key_lookup.as_ref(),
         )?
         .materialize()?;
-        ChatClient::new_with_transport_lookup(
+        ChatClient::with_network(
             provider.config(&super::catalog::ModelDefinition::default()),
             credential.value,
             provider.transport(),
             &|name| (self.key_lookup)(name),
+            self.network(),
         )
         .map(|client| PluginSearch::with_route(client, route))
         .map_err(configuration_error)
@@ -221,6 +233,7 @@ impl ProviderRegistry {
         }
         Ok(Self {
             catalog,
+            network: OnceLock::new(),
             plugins: OnceLock::new(),
             clients: Mutex::new(BTreeMap::new()),
             key_lookup,
@@ -248,6 +261,7 @@ impl ProviderRegistry {
         }
         Self {
             catalog,
+            network: OnceLock::new(),
             plugins: OnceLock::new(),
             clients: Mutex::new(clients),
             key_lookup: Arc::new(|_| None),
@@ -576,11 +590,12 @@ impl ProviderRegistry {
             return Ok(active_model(resolved, client));
         }
         let candidate = Arc::new(
-            ChatClient::new_with_transport_lookup(
+            ChatClient::with_network(
                 resolved.config.clone(),
                 credential.value,
                 resolved.transport.clone(),
                 &|name| (self.key_lookup)(name),
+                self.network(),
             )
             .and_then(|client| client.use_plugin(route))
             .map_err(configuration_error)?,
@@ -807,7 +822,7 @@ impl ProviderRegistry {
                     (Some(provider), None) => discovery::provider_config(provider),
                     _ => discovery::draft_config(Profile::OpenAi, url.clone()),
                 };
-                return discovery::discover_go(&config, &path, provider_id, cancel)
+                return discovery::discover_go(&config, &path, self.network(), provider_id, cancel)
                     .await
                     .map_err(|error| {
                         provider_error(NOT_READY, "provider model discovery failed", error)
@@ -891,14 +906,17 @@ impl ProviderRegistry {
         if matches!(plan, Some(PlanDiscovery::AnthropicMessages)) {
             config.profile = Profile::AnthropicMessages;
         }
-        let client =
-            match ChatClient::new_with_transport_lookup(config, credential, transport, &|name| {
-                (self.key_lookup)(name)
-            }) {
-                Ok(client) => client,
-                Err(error) if draft_mode => return Err(discovery_target_error(error)),
-                Err(error) => return Err(configuration_error(error)),
-            };
+        let client = match ChatClient::with_network(
+            config,
+            credential,
+            transport,
+            &|name| (self.key_lookup)(name),
+            self.network(),
+        ) {
+            Ok(client) => client,
+            Err(error) if draft_mode => return Err(discovery_target_error(error)),
+            Err(error) => return Err(configuration_error(error)),
+        };
         let mut report = discovery::discover(&client, provider_id, plan.as_ref(), cancel)
             .await
             .map_err(|error| provider_error(NOT_READY, "provider model discovery failed", error))?;

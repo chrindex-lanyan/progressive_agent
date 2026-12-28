@@ -401,14 +401,7 @@ impl ProviderDefinition {
             } else {
                 self.api_key_env.clone()
             },
-            max_output_tokens: model.output_tokens.unwrap_or_else(|| {
-                let fallback = model.max_output_tokens.min(DEFAULT_OUTPUT_TOKENS);
-                if model.max_output_source == MaxOutputSource::DefaultFallback {
-                    fallback.min((model.context_window / 4).max(1))
-                } else {
-                    fallback
-                }
-            }),
+            max_output_tokens: model.output_reserve(),
             max_output_tokens_declared: matches!(
                 model.max_output_source,
                 MaxOutputSource::Declared
@@ -467,6 +460,17 @@ impl ProviderDefinition {
 }
 
 impl ModelDefinition {
+    pub(crate) fn output_reserve(&self) -> u32 {
+        self.output_tokens.unwrap_or_else(|| {
+            let fallback = self.max_output_tokens.min(DEFAULT_OUTPUT_TOKENS);
+            if self.max_output_source == MaxOutputSource::DefaultFallback {
+                fallback.min((self.context_window / 4).max(1))
+            } else {
+                fallback
+            }
+        })
+    }
+
     pub(super) fn deepseek_level<'a>(
         &'a self,
         level: &'a str,
@@ -888,11 +892,15 @@ impl ProviderCatalog {
         json!({ "default": default, "providers": providers })
     }
 
-    /// The settings UI submits a complete numeric model shape and drops internal
+    /// Older settings clients submit a complete numeric model shape without
     /// provenance. Preserve only a previous fallback for the same provider/model
     /// whose corresponding value is unchanged. New models and edited numbers
     /// remain declarations; an old declared overlay is never reclassified.
-    pub(crate) fn inherit_unchanged_fallbacks(&mut self, previous: &Self) {
+    pub(crate) fn inherit_unchanged_fallbacks(
+        &mut self,
+        previous: &Self,
+        explicit_output_limits: bool,
+    ) {
         for (provider_id, provider) in &mut self.providers {
             let Some(previous_provider) = previous.providers.get(provider_id) else {
                 continue;
@@ -907,7 +915,8 @@ impl ProviderCatalog {
                 {
                     model.context_window_source = ContextWindowSource::DefaultFallback;
                 }
-                if model.max_output_source == MaxOutputSource::Declared
+                if !explicit_output_limits
+                    && model.max_output_source == MaxOutputSource::Declared
                     && previous_model.max_output_source == MaxOutputSource::DefaultFallback
                     && model.max_output_tokens == previous_model.max_output_tokens
                 {

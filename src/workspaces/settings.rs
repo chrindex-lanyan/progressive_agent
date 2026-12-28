@@ -11,7 +11,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -77,7 +77,7 @@ fn normalize_proxy_patch(raw: Option<String>) -> Result<Option<String>, RpcError
     if trimmed.is_empty() {
         return Ok(None);
     }
-    crate::web_read::validate_proxy_url(trimmed)
+    crate::network::validate_proxy_url(trimmed)
         .map(Some)
         .map_err(|code| {
             RpcError::invalid_params("invalid web_read_proxy URL")
@@ -118,7 +118,8 @@ pub(super) struct Settings {
     registry: Arc<Registry>,
     team_enabled_by_default: AtomicBool,
     blackboard_enabled_by_default: AtomicBool,
-    web_read_proxy: RwLock<Option<String>>,
+    // Keep web_read_proxy on disk and on the wire for existing installations.
+    pub(super) network: crate::network::NetworkProxy,
 }
 
 impl Settings {
@@ -159,7 +160,7 @@ impl Settings {
             state: Mutex::new(snapshot.map_or(Publication::Unavailable, Publication::Ready)),
             team_enabled_by_default: AtomicBool::new(team),
             blackboard_enabled_by_default: AtomicBool::new(blackboard),
-            web_read_proxy: RwLock::new(proxy),
+            network: crate::network::NetworkProxy::new(proxy),
         }
     }
 
@@ -172,10 +173,7 @@ impl Settings {
     }
 
     pub fn web_read_proxy(&self) -> Option<String> {
-        self.web_read_proxy
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        self.network.get()
     }
 
     pub fn get(&self) -> Result<Snapshot, RpcError> {
@@ -293,10 +291,8 @@ impl Settings {
             self.team_enabled_by_default.store(false, Ordering::Release);
             self.blackboard_enabled_by_default
                 .store(false, Ordering::Release);
-            *self
-                .web_read_proxy
-                .write()
-                .unwrap_or_else(|error| error.into_inner()) = None;
+            // Keep the last published route, as the running workers do.
+            // A failed settings save must not silently switch to direct HTTP.
             return Err(
                 RpcError::new(wire::STORAGE_ERROR, "global settings durability unknown")
                     .with_data(json!({"code": "settings_durability_unknown"})),
@@ -307,10 +303,7 @@ impl Settings {
             .store(next.team_enabled_by_default, Ordering::Release);
         self.blackboard_enabled_by_default
             .store(next.blackboard_enabled_by_default, Ordering::Release);
-        *self
-            .web_read_proxy
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = next.web_read_proxy.clone();
+        self.network.set(next.web_read_proxy.clone());
         Ok(next)
     }
 
@@ -418,10 +411,7 @@ impl Settings {
             .store(next.team_enabled_by_default, Ordering::Release);
         self.blackboard_enabled_by_default
             .store(next.blackboard_enabled_by_default, Ordering::Release);
-        *self
-            .web_read_proxy
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = next.web_read_proxy.clone();
+        self.network.set(next.web_read_proxy.clone());
         Ok(next)
     }
 }
@@ -441,7 +431,7 @@ fn parse_settings_file(file: File, uid: u32) -> io::Result<Snapshot> {
         return Err(invalid());
     }
     let web_read_proxy = match disk.web_read_proxy {
-        Some(raw) => Some(crate::web_read::validate_proxy_url(&raw).map_err(|_| invalid())?),
+        Some(raw) => Some(crate::network::validate_proxy_url(&raw).map_err(|_| invalid())?),
         None => None,
     };
     Ok(Snapshot {
@@ -657,10 +647,16 @@ mod tests {
     fn directory_sync_failure_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         let settings = open(registry(dir.path()), true);
+        let previous = "http://127.0.0.1:7889";
+        patch(
+            &settings,
+            json!({"expected_revision":0, "web_read_proxy":previous}),
+        )
+        .unwrap();
         let err = settings
             .save_with_directory_sync(
                 Save {
-                    expected_revision: 0,
+                    expected_revision: 1,
                     team_enabled_by_default: Some(false),
                     blackboard_enabled_by_default: None,
                     web_read_proxy: Some(Some("http://127.0.0.1:7890".into())),
@@ -671,7 +667,7 @@ mod tests {
         assert_eq!(err.code, wire::STORAGE_ERROR);
         assert!(!settings.team_enabled());
         assert!(!settings.blackboard_enabled());
-        assert_eq!(settings.web_read_proxy(), None);
+        assert_eq!(settings.web_read_proxy().as_deref(), Some(previous));
         assert!(settings.get().is_err());
     }
 }

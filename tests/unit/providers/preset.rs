@@ -443,7 +443,7 @@ async fn preset_http_errors_never_echo_supplier_body() {
 }
 
 #[tokio::test]
-async fn preset_https_proxy_is_rejected_for_both_routes_before_network() {
+async fn preset_rejects_credentialed_https_proxy_for_both_routes_before_network() {
     let transport = TransportConfig {
         proxy: Some(ProxyConfig {
             url: None,

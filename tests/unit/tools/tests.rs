@@ -3403,8 +3403,9 @@ fn command_and_job_definitions_explain_linux_bash_boundaries() {
     }
     let job = function("job.start");
     let description = job["description"].as_str().unwrap();
-    assert!(description.contains("command.execute policy"));
-    assert!(description.contains("Bash /workspace cwd rules"));
+    assert!(description.contains("command_execute policy"));
+    assert!(description.contains("Bash /workspace"));
+    assert!(description.contains("Sandbox loopback is private"));
     assert_eq!(
         command["parameters"]["properties"]["timeout_ms"]["maximum"],
         300_000

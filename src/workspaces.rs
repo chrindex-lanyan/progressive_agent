@@ -301,6 +301,7 @@ struct Host {
     harness_gen: AtomicU64,
     mcp_gen: AtomicU64,
     global_gen: AtomicU64,
+    proxy_write_lock: tokio::sync::Mutex<()>,
     credential_reservations: Vec<(PathBuf, PathBuf)>,
     remove_env: Vec<String>,
     slots: Mutex<HashMap<Uuid, Arc<Slot>>>,
@@ -401,7 +402,9 @@ impl Host {
         let mut h_seen = self.harness_gen.load(Ordering::SeqCst);
         let mut m_seen = self.mcp_gen.load(Ordering::SeqCst);
         let mut g_seen = self.global_gen.load(Ordering::SeqCst);
-        let mut synced_proxy: Option<String> = None;
+        // Send an explicit initial value, including direct, before the worker
+        // starts outbound MCP connections or serves its first request.
+        let mut synced_proxy: Option<Option<String>> = None;
         let worker = Worker::start(self, record).await?;
         loop {
             if self.stop.is_cancelled() {
@@ -420,7 +423,7 @@ impl Host {
                     && h_now == h_seen
                     && m_now == m_seen
                     && g_now == g_seen
-                    && desired_proxy == synced_proxy
+                    && synced_proxy.as_ref() == Some(&desired_proxy)
                 {
                     *live = Some(worker.clone());
                     *current = Some(worker.clone());
@@ -431,7 +434,7 @@ impl Host {
             // A provider, harness, MCP, or global write committed before/during worker startup
             // (or reloading). Sync BEFORE publishing into `slot.live` so inline reload_settings
             // is the single writer for `web_read_proxy`.
-            let proxy_changed = g_now != g_seen || desired_proxy != synced_proxy;
+            let proxy_changed = g_now != g_seen || synced_proxy.as_ref() != Some(&desired_proxy);
             let proxy_update = proxy_changed.then(|| desired_proxy.clone());
             if let Err(error) = worker
                 .reload_settings(
@@ -451,7 +454,7 @@ impl Host {
             m_seen = m_now;
             g_seen = g_now;
             if proxy_changed {
-                synced_proxy = desired_proxy;
+                synced_proxy = Some(desired_proxy);
             }
         }
     }
@@ -665,6 +668,7 @@ impl Host {
         mut receipt: Value,
         referenced: BTreeSet<PathBuf>,
     ) -> Value {
+        registry.inherit_services(&self.provider.registry());
         self.provider.install(Arc::new(registry), source);
         self.provider_gen.fetch_add(1, Ordering::SeqCst);
         // Reload all running workers before pruning superseded managed key files.
@@ -991,7 +995,12 @@ impl Host {
             ))
             .await;
         }
-        if previous.is_some_and(|before| before != registry.enabled_provider_plugins()) {
+        if let Some(before) = previous {
+            let current = registry.enabled_provider_plugins();
+            if current == before {
+                return Ok(result);
+            }
+            self.provider.registry().set_provider_plugins(&current);
             self.provider_gen.fetch_add(1, Ordering::SeqCst);
             if !self
                 .broadcast_settings_reload(true, false, false, None, None)
@@ -1073,6 +1082,7 @@ impl Host {
                 crate::providers::plugin::provider_auth(
                     self.plugin_supervisor.registry(),
                     params,
+                    self.settings.network.get(),
                     client.closed.clone(),
                 )
                 .await
@@ -1213,6 +1223,8 @@ impl Host {
             "workbench.settings.save" => {
                 let args: settings::Save = parse(params)?;
                 let proxy_touched = args.touches_web_read_proxy();
+                // Commit and deliver proxy edits in the same order to live workers.
+                let _guard = self.proxy_write_lock.lock().await;
                 let settings = self.settings.clone();
                 let view = tokio::task::spawn_blocking(move || {
                     settings.save(args).map(|snapshot| settings.view(snapshot))
@@ -2090,6 +2102,12 @@ pub async fn run(
         options.team_enabled_by_default,
         options.blackboard_enabled_by_default,
     ));
+    provider.registry().bind_network(&settings.network);
+    let mcp_manager = crate::mcp::McpManager::with_network(
+        host_settings_dir.clone(),
+        base_config.mcp.clone(),
+        settings.network.clone(),
+    );
     let (listener, socket) = socket::bind(&registry).await?;
     let host = Arc::new(Host {
         clients: Mutex::default(),
@@ -2106,12 +2124,13 @@ pub async fn run(
             ) {
                 log::warn!("preset plugin bootstrap warning: {warning}");
             }
+            // The host handles model discovery even before the first worker starts.
+            provider
+                .registry()
+                .set_provider_plugins(&plugin_registry.enabled_provider_plugins());
             crate::plugin_supervisor::PluginSupervisor::new(plugin_registry)
         },
-        mcp_manager: crate::mcp::McpManager::new(
-            host_settings_dir.clone(),
-            base_config.mcp.clone(),
-        ),
+        mcp_manager,
         host_settings_dir,
         provider,
         harness,
@@ -2120,6 +2139,7 @@ pub async fn run(
         harness_gen: AtomicU64::new(0),
         mcp_gen: AtomicU64::new(0),
         global_gen: AtomicU64::new(0),
+        proxy_write_lock: tokio::sync::Mutex::new(()),
         credential_reservations,
         remove_env: options.remove_env,
         slots: Mutex::default(),

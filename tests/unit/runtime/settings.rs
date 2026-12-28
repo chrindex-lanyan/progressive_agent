@@ -390,6 +390,10 @@ label = "Model alpha"
     // provider.settings.get and the UI both carry full numeric values, but no
     // internal provenance fields. An unrelated edit must not promote them.
     let get = fixture.runtime.provider_settings_get().await.unwrap();
+    assert_eq!(
+        get["defaults"]["automatic_output_models"]["alpha"],
+        json!(["m"])
+    );
     let mut ui_payload = get["catalog"].clone();
     let model = &mut ui_payload["providers"]["alpha"]["models"]["m"];
     assert_eq!(model["context_window"], 1_000_000);
@@ -449,6 +453,70 @@ label = "Model alpha"
         ContextWindowSource::Declared
     );
     assert_eq!(capabilities.max_output_source, MaxOutputSource::Declared);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn editor_preserves_automatic_output_and_checks_only_new_or_changed_budgets() {
+    let mut catalog = json_value(&catalog_for("alpha", "Alpha", ENDPOINT));
+    let model = &mut catalog["providers"]["alpha"]["models"]["m"];
+    model["context_window"] = json!(65_536);
+    // An old, explicitly declared ceiling matching the default must stay explicit.
+    model["max_output_tokens"] = json!(128_000);
+    let fixture = fixture_with_base(true, serde_json::from_value(catalog.clone()).unwrap());
+    let runtime = &fixture.runtime;
+    let settings = fixture.settings.as_ref().unwrap();
+    catalog["providers"]["alpha"]["name"] = json!("Renamed");
+    catalog["providers"]["alpha"]["models"]["small"] = json!({
+        "wire_model": "small", "context_window": 65_536, "output_tokens": null,
+    });
+    runtime
+        .provider_settings_save(serde_json::from_value(catalog.clone()).unwrap(), None)
+        .await
+        .unwrap();
+    let get = runtime.provider_settings_get().await.unwrap();
+    assert_eq!(
+        get["defaults"]["automatic_output_models"]["alpha"],
+        json!(["small"])
+    );
+    let reloaded = settings.load().unwrap().unwrap();
+    let models = &reloaded.providers["alpha"].models;
+    assert_eq!(models["m"].max_output_source, MaxOutputSource::Declared);
+    assert_eq!(models["m"].output_reserve(), 128_000);
+    assert_eq!(
+        models["small"].max_output_source,
+        MaxOutputSource::DefaultFallback
+    );
+    assert_eq!(models["small"].output_reserve(), 16_384);
+
+    let request = |catalog: &Value| {
+        serde_json::from_value(json!({"catalog": catalog, "explicit_output_limits":true})).unwrap()
+    };
+    // The full 256-token margin must still leave input space.
+    let small = &mut catalog["providers"]["alpha"]["models"]["small"];
+    small["max_output_tokens"] = json!(128_000);
+    small["output_tokens"] = json!(65_280);
+    let error = runtime
+        .provider_settings_save_request(request(&catalog))
+        .await
+        .unwrap_err();
+    assert_eq!(error.data.unwrap()["code"], "model_input_budget_exhausted");
+    assert_eq!(
+        settings.revision().unwrap(),
+        get["revision"].as_str().unwrap()
+    );
+    catalog["providers"]["alpha"]["models"]["small"]["output_tokens"] = json!(8192);
+    runtime
+        .provider_settings_save_request(request(&catalog))
+        .await
+        .unwrap();
+    let reloaded = settings.load().unwrap().unwrap();
+    let small = &reloaded.providers["alpha"].models["small"];
+    assert_eq!(small.output_reserve(), 8192);
+    // This explicit value equals the previous fallback, but must stay declared.
+    assert_eq!(small.max_output_tokens, 128_000);
+    assert_eq!(small.max_output_source, MaxOutputSource::Declared);
+    let get = runtime.provider_settings_get().await.unwrap();
+    assert_eq!(get["defaults"]["automatic_output_models"], json!({}));
 }
 
 #[tokio::test(flavor = "current_thread")]

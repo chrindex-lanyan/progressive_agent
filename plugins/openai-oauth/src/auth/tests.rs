@@ -23,6 +23,95 @@ async fn server(app: Router) -> String {
 }
 
 #[tokio::test]
+async fn device_login_begin_keeps_http_status_without_leaking_response_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Client::builder().no_proxy().build().unwrap();
+    for (status, body, code) in [
+        (
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"code":"unsupported_country_region_territory","message":"private"}}"#,
+            "oauth_unsupported_region",
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"type":"unsupported_country_region_territory"}}"#,
+            "oauth_unsupported_region",
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"message":"unsupported_country_region_territory"}}"#,
+            "oauth_forbidden",
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "untrusted private server message",
+            "oauth_forbidden",
+        ),
+        (StatusCode::NOT_FOUND, "private", "oauth_request"),
+        (StatusCode::TOO_MANY_REQUESTS, "private", "oauth_rate_limit"),
+        (StatusCode::BAD_GATEWAY, "private", "oauth_server"),
+    ] {
+        let issuer = server(Router::new().route(
+            "/api/accounts/deviceauth/usercode",
+            post(move || async move { (status, body) }),
+        ))
+        .await;
+        let flow = OAuth {
+            dir: dir.path(),
+            client: &client,
+            issuer: &issuer,
+        };
+        let failure = flow.action(&json!({"action":"begin"})).await.unwrap_err();
+        assert_eq!(failure.code, code);
+        assert_eq!(failure.http_status, Some(status.as_u16()));
+        assert!(!serde_json::to_string(&failure).unwrap().contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn device_poll_distinguishes_pending_from_explicit_region_denial() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Client::builder().no_proxy().build().unwrap();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let issuer = server(
+        Router::new()
+            .route(
+                "/api/accounts/deviceauth/usercode",
+                post(|| async { Json(json!({"device_auth_id":"private","usercode":"mock-code"})) }),
+            )
+            .route(
+                "/api/accounts/deviceauth/token",
+                post(move || {
+                    let i = polls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let code = if i == 0 {
+                            "authorization_pending"
+                        } else {
+                            "unsupported_country_region_territory"
+                        };
+                        (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({"error":{"code":code,"message":"private"}})),
+                        )
+                    }
+                }),
+            ),
+    )
+    .await;
+    let flow = OAuth {
+        dir: dir.path(),
+        client: &client,
+        issuer: &issuer,
+    };
+    let start = flow.action(&json!({"action":"begin"})).await.unwrap();
+    let poll = json!({"action":"poll","login_id":start["login_id"]});
+    assert_eq!(flow.action(&poll).await.unwrap()["state"], "pending");
+    let denied = flow.action(&poll).await.unwrap_err();
+    assert_eq!(denied.code, "oauth_unsupported_region");
+    assert!(!serde_json::to_string(&denied).unwrap().contains("private"));
+}
+
+#[tokio::test]
 async fn login_rotate_once_across_clients_and_expire() {
     let polls = Arc::new(AtomicUsize::new(0));
     let refreshes = Arc::new(AtomicUsize::new(0));
@@ -116,7 +205,7 @@ async fn login_rotate_once_across_clients_and_expire() {
             json!({"state":"pending","interval_seconds":3})
         );
     }
-    assert_eq!(flow.action(&poll).await.unwrap_err(), NETWORK);
+    assert_eq!(flow.action(&poll).await.unwrap_err().code, NETWORK);
     let view = flow.action(&poll).await.unwrap();
     let account_ref = view["account_ref"].as_str().unwrap();
     assert_eq!(
@@ -128,7 +217,7 @@ async fn login_rotate_once_across_clients_and_expire() {
         )
     );
     assert!(!account_ref.contains("workspace"));
-    assert_eq!(flow.action(&poll).await.unwrap_err(), LOGIN_EXPIRED);
+    assert_eq!(flow.action(&poll).await.unwrap_err().code, LOGIN_EXPIRED);
     let status = json!({"action":"status"});
     assert_eq!(flow.action(&status).await.unwrap(), view);
     assert_eq!(
@@ -254,7 +343,7 @@ async fn delayed_device_code_cannot_replace_a_newer_login_or_undo_cancellation()
             release.notify_one();
             active
         });
-        assert_eq!(late.unwrap_err(), LOGIN_EXPIRED);
+        assert_eq!(late.unwrap_err().code, LOGIN_EXPIRED);
         let store = Store::load(dir.path()).unwrap();
         if cancel {
             assert!(store.pending.is_none());

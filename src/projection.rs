@@ -10,7 +10,7 @@ pub(crate) use checkpoint::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
 fn problem(message: &str) -> RpcError {
@@ -1609,28 +1609,11 @@ pub(crate) fn verify_l2_summary(
 }
 
 fn closed_l2_tool_group(entries: &[Value]) -> bool {
-    let mut open = BTreeSet::new();
-    for entry in entries {
-        let message = &entry["message"];
-        if let Some(calls) = message["tool_calls"].as_array() {
-            for call in calls {
-                let Some(id) = call["id"].as_str() else {
-                    return false;
-                };
-                if !open.insert(id) {
-                    return false;
-                }
-            }
-        }
-        if message["role"] == "tool"
-            && !message["tool_call_id"]
-                .as_str()
-                .is_some_and(|id| open.remove(id))
-        {
-            return false;
-        }
-    }
-    open.is_empty()
+    let mut pending = BTreeMap::new();
+    entries
+        .iter()
+        .all(|entry| crate::compaction::track_tool_calls(&mut pending, &entry["message"]).is_ok())
+        && pending.is_empty()
 }
 
 /// Applies a frozen L2 segment to an already-L1-transformed message list.
@@ -1675,6 +1658,9 @@ fn apply_l2_context(
         .filter(|boundary| *boundary <= ids.len())
         .ok_or_else(|| problem("L2 coverage touches the protected recent window"))?;
 
+    // The interval itself must contain complete pairs. Later calls in the
+    // retained tail may reuse provider IDs from those closed groups.
+    let mut pending = BTreeMap::new();
     let mut entries = source.as_ref().map(|_| Vec::with_capacity(count));
     for (offset, expected) in covered.messages.iter().enumerate() {
         let id = ids[start + offset];
@@ -1704,6 +1690,23 @@ fn apply_l2_context(
         {
             return Err(problem("L2 coverage message digest mismatch"));
         }
+        if let Some(call) = crate::compaction::track_tool_calls(&mut pending, message)
+            .map_err(|_| problem("L2 coverage breaks a tool call/result pair"))?
+        {
+            if kind != "tool.result" || event.payload["provider_tool_id"] != call["id"] {
+                return Err(problem("L2 coverage breaks a tool call/result pair"));
+            }
+            if !crate::compaction::l2_outcome_is_resolved(
+                event.payload["status"].as_str().unwrap_or(""),
+                event.payload["effect"].as_str().unwrap_or(""),
+            ) {
+                return Err(problem("L2 coverage includes a protected unknown effect"));
+            }
+        } else if kind == "tool.result"
+            || (kind != "model.response" && message["tool_calls"].is_array())
+        {
+            return Err(problem("L2 coverage breaks a tool call/result pair"));
+        }
         if let Some(entries) = &mut entries {
             entries.push(crate::compaction::l2_summary_entry(message, id, seq, kind));
         }
@@ -1714,42 +1717,7 @@ fn apply_l2_context(
         }
     }
 
-    // L1 changes only a tool result's content. Assistant call IDs in the
-    // verified message view and provider IDs on result events still match it.
-    let mut calls: HashMap<&str, bool> = HashMap::new();
-    for (index, event) in frozen.iter().enumerate().skip(start) {
-        let inside = index < end;
-        if inside && event.kind == "model.response" {
-            for id in messages[index + 1]["tool_calls"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|call| call["id"].as_str())
-            {
-                calls.insert(id, false);
-            }
-        }
-        if event.kind != "tool.result" {
-            continue;
-        }
-        let provider_id = event.payload["provider_tool_id"].as_str();
-        if inside {
-            if !crate::compaction::l2_outcome_is_resolved(
-                event.payload["status"].as_str().unwrap_or(""),
-                event.payload["effect"].as_str().unwrap_or(""),
-            ) {
-                return Err(problem("L2 coverage includes a protected unknown effect"));
-            }
-            let id = provider_id.ok_or_else(|| problem("L2 tool result has no provider id"))?;
-            let matched = calls
-                .get_mut(id)
-                .ok_or_else(|| problem("L2 coverage breaks a tool call/result pair"))?;
-            *matched = true;
-        } else if provider_id.is_some_and(|id| calls.contains_key(id)) {
-            return Err(problem("L2 coverage breaks a tool call/result pair"));
-        }
-    }
-    if calls.values().any(|matched| !matched) {
+    if !pending.is_empty() {
         return Err(problem(
             "L2 coverage includes an assistant tool call without results",
         ));

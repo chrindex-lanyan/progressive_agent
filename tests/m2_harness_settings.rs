@@ -1131,11 +1131,19 @@ async fn m2_l2_invalid_summary_blocks_without_publishing_a_v4_request() {
         h.wait_state(&session, |state| ended(state, "failed", 5))
             .await;
 
+        let requests = mock.requests();
         assert_eq!(
-            mock.requests().len(),
-            5,
-            "only four seeded requests plus one invalid summary attempt"
+            requests.len(),
+            6,
+            "four seeded requests and one format retry"
         );
+        assert!(
+            requests[4]["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("You are producing a bounded")
+        );
+        assert_eq!(requests[4]["messages"], requests[5]["messages"]);
         let events = h
             .rpc(
                 "session.events",
@@ -1148,7 +1156,12 @@ async fn m2_l2_invalid_summary_blocks_without_publishing_a_v4_request() {
             .iter()
             .filter(|e| e["type"] == "request.snapshot")
             .collect();
-        assert_eq!(snapshots.len(), 5);
+        assert_eq!(snapshots.len(), 6);
+        assert!(
+            snapshots[4..]
+                .iter()
+                .all(|s| s["payload"]["purpose"] == "context_summary")
+        );
         assert!(
             snapshots
                 .iter()

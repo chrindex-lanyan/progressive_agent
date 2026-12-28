@@ -7,7 +7,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::network::{NetworkProxy, RoutedHttp};
 
 use futures_util::StreamExt;
 pub(super) use pa_plugin_protocol::inference_error::provider_error_code;
@@ -1088,7 +1091,7 @@ pub struct ChatClient {
     // Visible to the sibling protocol adapters only; never re-exported.
     pub(super) config: ProviderConfig,
     pub(super) endpoint: reqwest::Url,
-    pub(super) http: reqwest::Client,
+    http: Arc<RoutedHttp>,
     pub(super) authorization: HeaderValue,
     /// Present only for the anthropic_messages profile. The Messages adapter
     /// sends this as x-api-key instead of the OpenAI authorization header.
@@ -1244,6 +1247,16 @@ impl ChatClient {
     where
         F: Fn(&str) -> Option<String>,
     {
+        Self::with_network(config, api_key, transport, lookup, &NetworkProxy::default())
+    }
+
+    pub(super) fn with_network(
+        config: ProviderConfig,
+        api_key: String,
+        transport: TransportConfig,
+        lookup: &impl Fn(&str) -> Option<String>,
+        network: &NetworkProxy,
+    ) -> Result<Self, ProviderError> {
         config.validate()?;
         let (headers, proxy) = transport.materialize(lookup)?;
         let account = config
@@ -1274,31 +1287,24 @@ impl ChatClient {
         let endpoint = config.endpoint()?;
         let mut plugin_transport = json!({
             "headers":headers.iter().map(|(name,value)| (name.as_str().to_owned(),String::from_utf8_lossy(value.as_bytes()).into_owned())).collect::<BTreeMap<_,_>>(),
-            "proxy":proxy,"idle_timeout_ms":config.idle_timeout_ms,"connect_timeout_ms":config.connect_timeout_ms});
+            "idle_timeout_ms":config.idle_timeout_ms,"connect_timeout_ms":config.connect_timeout_ms});
         if let Some(alias) = account {
             plugin_transport["account_ref"] = json!(alias);
         } else {
             plugin_transport["api_key"] = api_key.into();
         }
-        let mut builder = reqwest::Client::builder()
-            .use_rustls_tls()
-            // Never inherit HTTP_PROXY/HTTPS_PROXY/ALL_PROXY from the host.
-            .no_proxy()
-            .default_headers(headers)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .tcp_keepalive(Duration::from_secs(30))
-            .pool_idle_timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_millis(config.connect_timeout_ms));
-        if let Some(proxy) = proxy {
-            builder = builder.proxy(
-                reqwest::Proxy::all(&proxy)
-                    .map_err(|_| fail("configuration", "invalid_proxy_url"))?,
-            );
-        }
-        let http = builder
-            .build()
-            .map_err(|_| fail("configuration", "http_client_initialization"))?;
+        let timeout = Duration::from_millis(config.connect_timeout_ms);
+        let http = RoutedHttp::new(network.route(&endpoint, proxy), move || {
+            reqwest::Client::builder()
+                .use_rustls_tls()
+                .default_headers(headers.clone())
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .tcp_keepalive(Duration::from_secs(30))
+                .pool_idle_timeout(Duration::from_secs(30))
+                .connect_timeout(timeout)
+        })
+        .map_err(|_| fail("configuration", "http_client_initialization"))?;
         Ok(Self {
             transport_instance_id: uuid::Uuid::new_v4(),
             plugin: None,
@@ -1309,6 +1315,18 @@ impl ChatClient {
             authorization,
             x_api_key,
         })
+    }
+
+    pub(super) fn http(&self) -> Result<reqwest::Client, ProviderError> {
+        self.http
+            .client()
+            .map_err(|_| fail("configuration", "http_client_initialization"))
+    }
+
+    pub(super) fn plugin_params(&self) -> Value {
+        let mut params = self.plugin_transport.clone();
+        params["proxy"] = json!(self.http.proxy.get());
+        params
     }
 
     /// The Messages adapter credential header. Only the anthropic_messages
@@ -1383,9 +1401,11 @@ impl ChatClient {
     }
 
     pub(super) fn validate_plugin_transport(&self) -> Result<(), ProviderError> {
-        if self.plugin_transport["proxy"]
-            .as_str()
-            .is_some_and(|proxy| reqwest::Url::parse(proxy).is_ok_and(|url| url.scheme() != "http"))
+        // A global route never carries credentials. Keep credential-bearing
+        // HTTPS proxies unsupported for the preset plugin.
+        if let Some(proxy) = self.http.proxy.get()
+            && proxy.starts_with("https://")
+            && proxy.contains('@')
         {
             return Err(fail("unsupported", "preset_proxy_scheme"));
         }
@@ -1420,14 +1440,14 @@ impl ChatClient {
                     .x_api_key
                     .clone()
                     .ok_or_else(|| fail("configuration", "invalid_api_key_header"))?;
-                self.http
+                self.http()?
                     .get(endpoint)
                     .header(super::anthropic::API_KEY_HEADER, key)
                     .header(super::anthropic::VERSION_HEADER, super::anthropic::VERSION)
                     .header(ACCEPT, "application/json")
             }
             _ => self
-                .http
+                .http()?
                 .get(endpoint)
                 .header(AUTHORIZATION, self.authorization.clone())
                 .header(ACCEPT, "application/json"),
@@ -1618,7 +1638,7 @@ impl ChatClient {
                 .await;
         }
         let request = self
-            .http
+            .http()?
             .post(self.endpoint.clone())
             .header(AUTHORIZATION, self.authorization.clone())
             .header(ACCEPT, "text/event-stream")
@@ -1703,7 +1723,7 @@ impl ChatClient {
         deadline: Instant,
         admission: Admission<'_>,
     ) -> Result<Completion, ProviderError> {
-        let mut params = self.plugin_transport.clone();
+        let mut params = self.plugin_params();
         let mut ordered = if self.config.provider_v2.is_some() {
             params["base_url"] = self.config.base_url.clone().into();
             Some(semantic_v2::Output::new(&body)?)

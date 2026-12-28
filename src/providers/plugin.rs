@@ -392,6 +392,7 @@ async fn next_frame<R: tokio::io::AsyncRead + Unpin>(
 const AUTH_ERRORS: &[&str] = &[
     "oauth_login_expired",
     "oauth_device_unavailable",
+    "oauth_unsupported_region",
     "oauth_exchange_failed",
     "oauth_network",
     "oauth_invalid_response",
@@ -404,6 +405,7 @@ const AUTH_ERRORS: &[&str] = &[
 pub(crate) async fn provider_auth(
     registry: &crate::plugin_registry::PluginRegistry,
     params: Value,
+    proxy: Option<String>,
     cancel: CancellationToken,
 ) -> Result<Value, crate::wire::RpcError> {
     use crate::plugin_registry::PRESET_OPENAI_OAUTH_ID;
@@ -421,7 +423,11 @@ pub(crate) async fn provider_auth(
     if args.plugin != PRESET_OPENAI_OAUTH_ID {
         return Err(invalid());
     }
+    let requesting_device_code = args.action == "begin";
     let mut request = json!({"action":args.action});
+    if let Some(proxy) = proxy {
+        request["proxy"] = proxy.into();
+    }
     match args.action.as_str() {
         "begin" => (),
         "poll" | "cancel" => request["login_id"] = args.login_id.ok_or_else(invalid)?.into(),
@@ -454,6 +460,11 @@ pub(crate) async fn provider_auth(
     )
     .await
     .map_err(|e| {
+        if requesting_device_code && let Some(status) = e.http_status() {
+            let code = "oauth_device_unavailable";
+            return RpcError::new(NOT_READY, code)
+                .with_data(json!({"code":code, "http_status":status}));
+        }
         if e.http_status() == Some(403) {
             return error("oauth_forbidden");
         }
@@ -546,6 +557,17 @@ fn plugin_error(error: &Value) -> ProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_login_preserves_known_region_denial_and_generic_http_status() {
+        let denied = plugin_error(&json!({"data":{
+            "code":"oauth_unsupported_region","http_status":403
+        }}));
+        assert_eq!(denied.code(), "oauth_unsupported_region");
+        let generic = plugin_error(&json!({"data":{"code":"private","http_status":403}}));
+        assert_eq!(generic.http_status(), Some(403));
+        assert_eq!(generic.code(), "http_status");
+    }
 
     #[test]
     fn only_argument_errors_use_the_one_retry_tool_policy() {

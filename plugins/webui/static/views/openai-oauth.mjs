@@ -10,7 +10,8 @@ const errors = new Map([
   ['oauth_forbidden', '无法访问模型目录，请检查账号的 Codex 权限。'],
   ['oauth_rate_limit', '请求过于频繁，请稍后重试。'],
   ['oauth_models_empty', '该账号未返回支持的 Codex 模型。'],
-  ['oauth_device_unavailable', '设备登录不可用，请检查 ChatGPT 账号的设备码登录设置。'],
+  ['oauth_device_unavailable', '设备码申请失败，请检查当前网络能否直连 OpenAI。'],
+  ['oauth_unsupported_region', '设备登录失败（HTTP 403）。OpenAI 判定当前网络所在地区不受支持。'],
   ['oauth_exchange_failed', '授权失败，请重新登录。'],
   ['oauth_network', '无法连接 OpenAI，请检查网络。'],
   ['oauth_invalid_response', 'OpenAI 返回了无效响应。'],
@@ -20,7 +21,18 @@ const errors = new Map([
   ['oauth_plugin_unavailable', '请先在插件管理中启用 OpenAI OAuth。'],
 ]);
 export function oauthError(error) {
-  return errors.get(error?.data?.code ?? error?.message) ?? 'OpenAI 账号请求失败，请稍后重试。';
+  const code = error?.data?.code ?? error?.message;
+  const status = error?.data?.http_status;
+  if (code === 'oauth_device_unavailable' && Number.isInteger(status) && status >= 300 && status <= 599) {
+    const reason = status === 429 ? '请求过于频繁，请稍后重试。'
+      : status >= 500 ? '登录服务暂时不可用，请稍后重试。'
+      : status === 403 ? '访问被拒绝，请检查直连网络或访问策略。'
+      : status === 404 ? '当前登录地址不提供设备码服务。'
+      : status < 400 ? '登录地址被重定向，请检查网络。'
+      : '登录服务未接受请求。';
+    return `设备码申请失败（HTTP ${status}）。${reason}`;
+  }
+  return errors.get(code) ?? 'OpenAI 账号请求失败，请稍后重试。';
 }
 
 // The plugin owns the login transaction and credentials. Only the account

@@ -1518,7 +1518,7 @@ impl Engine {
                                 .settle_budget(self.session, request_id, "failed", usage)
                                 .await?;
                         }
-                        let retryable = super::retry::should_retry_provider(
+                        let delay = super::retry::provider_retry_delay(
                             &error,
                             attempt,
                             attempts,
@@ -1526,13 +1526,12 @@ impl Engine {
                             &mut empty_replies,
                             self.settings.empty_reply_limit,
                         );
-                        let retry_after = error.retry_after();
                         let error = provider_error(error);
                         self.record_step(step_index, None, Some(&error)).await?;
-                        if !retryable {
+                        let Some(delay) = delay else {
                             return Err(error);
-                        }
-                        if super::retry::wait_retry_backoff(&self.token, attempt, retry_after)
+                        };
+                        if super::retry::wait_retry_backoff(&self.token, delay)
                             .await
                             .is_err()
                         {
@@ -1568,8 +1567,7 @@ impl Engine {
                             .await?;
                         if super::retry::wait_retry_backoff(
                             &self.token,
-                            empty_replies.saturating_sub(1),
-                            None,
+                            super::retry::empty_reply_delay(empty_replies, None),
                         )
                         .await
                         .is_err()

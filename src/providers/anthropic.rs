@@ -30,10 +30,10 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::chat::{
-    ChatClient, Completion, Profile, ProviderConfig, ProviderError, classify_provider_error,
-    classify_untyped_gateway_error, fail, function_name, inference_http_error, nonempty_string,
-    object, project_tools, provider_error_code, sse_error, tool_call_protocol_error,
-    transport_error,
+    ChatClient, Completion, CompletionMode, Profile, ProviderConfig, ProviderError,
+    classify_provider_error, classify_untyped_gateway_error, fail, function_name,
+    inference_http_error, nonempty_string, object, project_tools, provider_error_code, sse_error,
+    tool_call_protocol_error, transport_error,
 };
 use super::sse::{Decoder, SseEvent};
 use crate::compaction::{L2_SUMMARY_PREFIX, L2_SYNTHETIC_REASONING};
@@ -891,6 +891,7 @@ enum OpenBlock {
 }
 
 struct Collector {
+    mode: CompletionMode,
     started: bool,
     terminal: bool,
     blocks: usize,
@@ -1035,6 +1036,7 @@ fn thinking_display_is_exact_utf8_suffix_of_preview() {
 impl Collector {
     fn new() -> Self {
         Self {
+            mode: CompletionMode::Conversation,
             started: false,
             terminal: false,
             blocks: 0,
@@ -1244,8 +1246,14 @@ impl Collector {
         if event.event.as_deref() == Some("error") {
             return Err(provider_error_event(data));
         }
-        let value: Value =
-            serde_json::from_str(data).map_err(|_| fail("protocol", "invalid_json"))?;
+        let value: Value = serde_json::from_str(data).map_err(|error| {
+            let failure = fail("protocol", "invalid_json");
+            if error.is_eof() {
+                failure.retry_once()
+            } else {
+                failure
+            }
+        })?;
         let root = object(&value)?;
         let data_type = root.get("type").and_then(Value::as_str);
         let kind = match (event.event.as_deref(), data_type) {
@@ -1651,9 +1659,6 @@ impl Collector {
         if !self.started {
             return Err(fail("protocol", "event_before_message_start"));
         }
-        if !self.open.is_empty() {
-            return Err(fail("protocol", "message_delta_with_open_block"));
-        }
         self.message_delta_seen = true;
         self.merge_usage(root.get("usage"))?;
         let delta = object(
@@ -1675,7 +1680,26 @@ impl Collector {
                 None => self.stop_reason = Some(stop_reason.to_owned()),
             }
         }
+        if !self.open.is_empty() {
+            // A missing block stop must not turn an explicit refusal or
+            // exhausted output budget into a transient stream failure.
+            return Err(match self.stop_reason.as_deref() {
+                None | Some("end_turn" | "stop_sequence" | "tool_use") => {
+                    fail("protocol", "message_delta_with_open_block").retry_once()
+                }
+                Some(reason) => Self::stop_error(reason),
+            });
+        }
         Ok(())
+    }
+
+    fn stop_error(reason: &str) -> ProviderError {
+        match reason {
+            "max_tokens" => fail("incomplete", "output_length"),
+            "refusal" => fail("incomplete", "restricted_output"),
+            "model_context_window_exceeded" => fail("incomplete", "context_window_exceeded"),
+            _ => fail("unsupported", "stop_reason"),
+        }
     }
 
     fn message_stop(&mut self) -> Result<(), ProviderError> {
@@ -1683,7 +1707,7 @@ impl Collector {
             return Err(fail("protocol", "event_before_message_start"));
         }
         if !self.open.is_empty() {
-            return Err(fail("protocol", "unclosed_content_block"));
+            return Err(fail("protocol", "unclosed_content_block").retry_once());
         }
         let reason = self
             .stop_reason
@@ -1697,15 +1721,10 @@ impl Collector {
             }
             "tool_use" => {
                 if self.calls.is_empty() {
-                    return Err(fail("protocol", "missing_tool_calls"));
+                    return Err(fail("protocol", "missing_tool_calls").retry_once());
                 }
             }
-            "max_tokens" => return Err(fail("incomplete", "output_length")),
-            "refusal" => return Err(fail("incomplete", "restricted_output")),
-            "model_context_window_exceeded" => {
-                return Err(fail("incomplete", "context_window_exceeded"));
-            }
-            _ => return Err(fail("unsupported", "stop_reason")),
+            _ => return Err(Self::stop_error(&reason)),
         }
         self.terminal = true;
         Ok(())
@@ -1753,6 +1772,15 @@ impl Collector {
             return Err(self.attach(fail("protocol", "inconsistent_finish_reason")));
         }
         let content = self.text_content();
+        // A terminal Messages response can contain only thinking, blank text,
+        // or no blocks. Classify it here, before constructing replay history.
+        // Persisted continuation validation remains strict.
+        if self.mode == CompletionMode::Conversation
+            && calls.is_empty()
+            && content.as_str().is_none_or(|text| text.trim().is_empty())
+        {
+            return Err(self.attach(fail("incomplete", "continuation_missing_visible_output")));
+        }
         let mut message = json!({ "role": "assistant", "content": content });
         if !calls.is_empty() {
             message["tool_calls"] = Value::Array(calls);
@@ -1822,6 +1850,7 @@ fn provider_error_map(root: &Map<String, Value>) -> ProviderError {
 /// stream and no background reader is spawned.
 pub(super) async fn complete(
     client: &ChatClient,
+    mode: CompletionMode,
     body: Value,
     cancel: CancellationToken,
     deltas: Option<Sender<Value>>,
@@ -1861,6 +1890,7 @@ pub(super) async fn complete(
     }
     let mut stream = response.bytes_stream();
     let mut collector = Collector::for_request(config, &body)?;
+    collector.mode = mode;
     let mut decoder = Decoder::new(MAX_EVENT_BYTES);
     let mut total = 0usize;
     loop {

@@ -65,6 +65,20 @@ test('one visible retry row follows a frozen request without changing transcript
   assert.equal(f.state.messages.size,2);
 });
 
+test('empty retries show the tighter remaining budget, including mixed errors',t=>{
+  const f=noticeFixture(t);
+  const failed={purpose:'main',snapshot_event_id:'s',retryable:true,max_attempts:6,empty_reply_limit:3};
+  f.emit(2,'model.failed',{...failed,attempt:0,empty_replies:1});
+  f.render();
+  assert.match(f.node('run-activity-label').textContent,/正在重试（1\/2）/);
+  f.emit(3,'model.failed',{...failed,attempt:1,empty_replies:2});
+  f.render();
+  assert.match(f.node('run-activity-label').textContent,/正在重试（2\/2）/);
+  f.emit(4,'model.failed',{...failed,attempt:2,empty_replies:2,max_attempts:4});
+  f.render();
+  assert.match(f.node('run-activity-label').textContent,/正在重试（3\/3）/);
+});
+
 test('run failure stays at its original turn with only the linked error tags',t=>{
   const f=noticeFixture(t);
   f.emit(2,'model.failed',{purpose:'main',snapshot_event_id:'s',attempt_id:'a',retryable:true});

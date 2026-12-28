@@ -1583,6 +1583,50 @@ async fn anthropic_text_resume_without_input_keeps_the_existing_prefill_path() {
 }
 
 #[tokio::test]
+async fn anthropic_only_thinking_or_blank_retries_without_replaying_the_failed_response() {
+    for thinking in [true, false] {
+        let first = if thinking {
+            signed_reply(text_reply(""), "OPAQUE_EMPTY")
+        } else {
+            text_reply("   ")
+        };
+        let f = fixture_with_thinking(
+            vec![first, text_reply("recovered")],
+            RuntimeSettings {
+                empty_reply_limit: 2,
+                model_retry_limit: 1,
+                ..Default::default()
+            },
+            thinking,
+        )
+        .await;
+        submit(&f, "start").await;
+        done(&f).await;
+        let requests = f.mock.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+        assert!(!requests[1].to_string().contains("OPAQUE_EMPTY"));
+        let events = history(&f);
+        let failure = &events
+            .iter()
+            .find(|e| e.kind == "model.failed")
+            .unwrap()
+            .payload;
+        assert_eq!(failure["kind"], "incomplete");
+        assert_eq!(failure["code"], "continuation_missing_visible_output");
+        assert_eq!(failure["empty_replies"], 1);
+        assert_eq!(failure["retryable"], true);
+        assert_eq!(failure["usage"]["completion_tokens"], 3);
+        assert_eq!(model_responses(&events).len(), 1);
+        assert!(!events.iter().any(|e| e.kind == "tool.started"));
+        assert_eq!(
+            f.runtime.replay(f.session).await.unwrap()["replayable"],
+            true
+        );
+    }
+}
+
+#[tokio::test]
 async fn anthropic_stream_transient_errors_retry_within_model_retry_limit() {
     for (error_type, kind) in [
         ("overloaded_error", "server"),

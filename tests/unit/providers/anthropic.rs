@@ -1373,6 +1373,14 @@ fn stop_reasons_map_and_tool_call_consistency_is_preserved() {
         let error = collect(text_reply("answer", reason, json!(null))).unwrap_failure();
         assert_eq!(error.kind(), kind, "{reason}");
         assert_eq!(error.code(), code, "{reason}");
+        let open = collect(vec![
+            start(json!(null)),
+            text_start(0),
+            delta(json!(reason), json!(null)),
+        ])
+        .unwrap_failure();
+        assert_eq!(open.code(), code, "{reason}");
+        assert!(!open.is_retryable(), "{reason}");
     }
 
     let missing_calls = collect(vec![
@@ -1385,6 +1393,10 @@ fn stop_reasons_map_and_tool_call_consistency_is_preserved() {
     ])
     .unwrap_failure();
     assert_eq!(missing_calls.code(), "missing_tool_calls");
+    assert_eq!(
+        missing_calls.retry_policy(),
+        crate::providers::chat::RetryPolicy::Once
+    );
 
     let extra_calls = collect(vec![
         start(json!(null)),
@@ -1447,11 +1459,54 @@ fn stop_reasons_map_and_tool_call_consistency_is_preserved() {
     ])
     .unwrap_failure();
     assert_eq!(open_delta.code(), "message_delta_with_open_block");
+    assert!(open_delta.is_retryable());
 
     let stop_before_start = collect(vec![stop()]).unwrap_failure();
     assert_eq!(stop_before_start.code(), "event_before_message_start");
     let delta_before_start = collect(vec![delta(json!("end_turn"), json!(null))]).unwrap_failure();
     assert_eq!(delta_before_start.code(), "event_before_message_start");
+}
+
+#[test]
+fn blank_summary_keeps_its_format_retry_instead_of_using_conversation_retries() {
+    let mut summary = Collector::new();
+    summary.mode = CompletionMode::StandaloneText;
+    for event in text_reply("  ", "end_turn", json!(null)) {
+        summary.event(&event).unwrap();
+    }
+    let message = summary.complete().unwrap().message;
+    assert_eq!(
+        crate::compaction::parse_l2_reply(message["content"].as_str().unwrap()),
+        Err("invalid_json")
+    );
+    let blank = collect(text_reply("  ", "end_turn", json!(null))).unwrap_failure();
+    assert_eq!(
+        blank.retry_policy(),
+        crate::providers::chat::RetryPolicy::Empty
+    );
+}
+
+#[test]
+fn truncated_messages_json_retries_once_but_invalid_syntax_does_not() {
+    for (data, retry) in [(r#"{"type":"message_st"#, true), ("{!}", false)] {
+        let error = collect(vec![SseEvent {
+            event: None,
+            data: data.into(),
+        }])
+        .unwrap_failure();
+        assert_eq!(error.code(), "invalid_json");
+        assert_eq!(error.is_retryable(), retry);
+    }
+    let empty = collect(vec![
+        start(json!(null)),
+        delta(json!("end_turn"), json!(null)),
+        stop(),
+    ])
+    .unwrap_failure();
+    assert_eq!(
+        empty.retry_policy(),
+        crate::providers::chat::RetryPolicy::Empty
+    );
 }
 
 // ---------------------------------------------------------------------------

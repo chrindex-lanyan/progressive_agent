@@ -267,7 +267,7 @@ test('local validation rejects bounds, prompt size and malformed tools', () => {
   draft.tools.executors[0].program = 'relative/path';
   draft.tools.executors[0].envText = 'BAD-NAME';
   const errors = validateHarness(draft, {schema: getResult.schema}).join(' ');
-  for (const fragment of ['连续空回复上限', '全局提示', '工具结果预览大小', '绝对路径', '环境变量']) {
+  for (const fragment of ['空回复上限（含首次）', '全局提示', '工具结果预览大小', '绝对路径', '环境变量']) {
     assert.ok(errors.includes(fragment), errors);
   }
 });
@@ -727,7 +727,7 @@ test('harness defaults fill only missing fields and schema bounds can widen', as
   wide.fields['runtime.empty_reply_limit'].max = 200;
   const changed = clone(draft);
   changed.runtime.empty_reply_limit = '150';
-  assert.ok(validateHarness(changed, {schema: getResult.schema}).some(error => error.includes('连续空回复上限')));
+  assert.ok(validateHarness(changed, {schema: getResult.schema}).some(error => error.includes('空回复上限（含首次）')));
   assert.deepEqual(validateHarness(changed, {schema: wide}), []);
 
   const f = fixture(t, (method) => {

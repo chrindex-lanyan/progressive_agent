@@ -963,6 +963,13 @@ fn anthropic_compat_rejects_malformed_streams_and_non_success_terminals() {
             Err(error) => error,
         };
         assert_eq!(error.code(), expected, "{case}");
+        if case == "no_visible_output" {
+            assert_eq!(error.kind(), "incomplete");
+            assert_eq!(
+                error.retry_policy(),
+                crate::providers::chat::RetryPolicy::Empty
+            );
+        }
         let partial = error.partial().unwrap().to_string();
         for hidden in ["PRIVATE", "OPAQUE_REAL", FIELD, COMPAT_WARNING_FIELD] {
             assert!(!partial.contains(hidden), "{case}");

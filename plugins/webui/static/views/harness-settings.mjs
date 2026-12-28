@@ -392,8 +392,8 @@ export function toHarnessSettings(draft) {
 const FIELD_LABELS = {
   ...Object.fromEntries(Object.entries(REMINDER_FIELDS).map(([field, {label}]) => ['runtime.' + field, label])),
   'runtime.context_budget_tokens': '上下文词元预算',
-  'runtime.empty_reply_limit': '连续空回复上限',
-  'runtime.model_retry_limit': '模型重试上限',
+  'runtime.empty_reply_limit': '空回复上限（含首次）',
+  'runtime.model_retry_limit': '模型重试上限（不含首次）',
   'runtime.approval_timeout_seconds': '审批时限',
   'runtime.tool_failure_help_threshold': '连续失败提醒阈值',
   'runtime.max_team_members': '团队子智能体上限',

@@ -4226,7 +4226,7 @@ impl RuntimeService {
                     // malformed response tool call may use one additional
                     // recovery attempt because no assistant message or tool was
                     // committed. Both reuse the same frozen request.
-                    let retryable = retry::should_retry_provider(
+                    let delay = retry::provider_retry_delay(
                         &error,
                         attempt,
                         attempts,
@@ -4240,8 +4240,12 @@ impl RuntimeService {
                     };
                     let mut failure = json!({"run_id":run,"step_id":step.id,"purpose":purpose,"attempt_id":attempt_id,
                         "snapshot_event_id":snapshot.0,"kind":error.kind(),"code":error.code(),"http_status":error.http_status(),
-                        "usage":usage,"partial_audit_asset":partial,"retryable":retryable,
+                        "usage":usage,"partial_audit_asset":partial,"retryable":delay.is_some(),
                         "attempt":attempt,"max_attempts":attempts});
+                    if error.retry_policy() == chat::RetryPolicy::Empty {
+                        failure["empty_replies"] = empty_replies.into();
+                        failure["empty_reply_limit"] = step.settings.empty_reply_limit.into();
+                    }
                     if let Some(counts) = error
                         .partial()
                         .and_then(|p| p["metadata"].get("responses_output"))
@@ -4249,7 +4253,7 @@ impl RuntimeService {
                         failure["responses_output"] = counts.clone();
                     }
                     self.append(session, "model.failed", failure).await?;
-                    if !retryable {
+                    let Some(delay) = delay else {
                         let mut data = json!({"model_failure_attempt_id": attempt_id});
                         if purpose == "context_summary" {
                             data["summary_provider_error"] = json!({
@@ -4260,10 +4264,10 @@ impl RuntimeService {
                             data["provider_code"] = json!(error.code());
                         }
                         return Err(problem("model attempt failed").with_data(data));
-                    }
+                    };
                     // A retry is the same frozen body/clock, a new admission and
                     // budgeted attempt. Cancellation interrupts backoff immediately.
-                    retry::wait_retry_backoff(&cancel, attempt, error.retry_after()).await?;
+                    retry::wait_retry_backoff(&cancel, delay).await?;
                 }
             }
         }

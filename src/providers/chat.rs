@@ -1621,7 +1621,7 @@ impl ChatClient {
             return super::responses::complete(self, mode, body, cancel, deltas, admission).await;
         }
         if self.config.profile == Profile::AnthropicMessages {
-            return super::anthropic::complete(self, body, cancel, deltas, admission).await;
+            return super::anthropic::complete(self, mode, body, cancel, deltas, admission).await;
         }
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(self.config.total_timeout_ms))

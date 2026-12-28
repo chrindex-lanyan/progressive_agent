@@ -502,8 +502,19 @@ export function explainRunFailure(run, events) {
     else if (status===413) message='模型服务商拒绝了主请求的大小。请缩短输入后重试。';
     else if (status===400||status===422) message='模型服务商不接受本次请求。请核对模型协议、输入和模型能力。';
     else if (failure.code==='plugin_session_expired') message='服务商的远程会话已过期，本地历史已保留。请先在「服务商与模型」中重新登录该账号。若仍无法继续，可新建会话或切换模型。';
-    else if (failure.code==='responses_empty_output') message='Responses 请求已结束，未收到正文或工具调用。请核对输出用量和思考挡位，或切换模型后恢复。';
-    else if (failure.code==='continuation_missing_visible_output') message='模型续接缺少完整的正文或工具调用。已保留原会话，请检查网关转发的输出项是否完整。';
+    else if (failure.code==='output_length') message='模型已达到单次输出上限。请提高最大输出长度或降低思考挡位后恢复运行。';
+    else if (failure.code==='responses_empty_output'||(failure.kind==='incomplete'&&failure.code==='continuation_missing_visible_output')) {
+      const output=failure.responses_output;
+      const reasoning=output?.completed_reasoning===true||output?.terminal?.reasoning>0||output?.done?.reasoning>0;
+      message=reasoning?'Responses 仅返回了推理，未收到正文或工具调用。':'模型请求已结束，未收到正文或工具调用。';
+      if(Number.isSafeInteger(failure.empty_reply_limit)&&failure.empty_replies>=failure.empty_reply_limit){
+        message+='已达到空回复上限（'+failure.empty_reply_limit+' 次，含首次）。';
+      }else if(Number.isSafeInteger(failure.max_attempts)&&failure.attempt===failure.max_attempts-1){
+        message+='已达到模型重试上限。';
+      }
+      message+='可稍后恢复运行。';
+    }
+    else if (failure.code==='continuation_missing_visible_output'||failure.code==='continuation_output_missing') message='模型续接缺少完整的正文或工具调用。已保留原会话，请检查网关转发的输出项是否完整。';
     else if (failure.code==='duplicate_input_item_id') message='Responses 会话历史中仍有重复的输出项 ID，本次请求未发送。请保留原会话，可先在新会话中继续。不要重复执行已完成的工具。';
     else if (failure.code==='duplicate_output_item') message='Responses 输出项 ID 重复。冲突可能来自会话历史或本次响应。请保留原会话，确认 Core 已更新后再继续。';
     else if (failure.code==='response_continuation_not_supported') message='Responses 返回了当前模式无法续接的思考或压缩状态。若该模型支持思考，请在模型设置中声明思考能力、选定端点支持的默认思考挡位后开启新会话。接口必须返回可用于续接的加密思考状态。';

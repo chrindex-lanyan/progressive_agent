@@ -43,40 +43,50 @@ pub(super) fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Durati
     Duration::from_millis(wait_ms.min(RETRY_MAX_WAIT_MS))
 }
 
-/// Apply `RetryPolicy` to the configured attempt budget. `Once` consumes its
-/// one safe protocol recovery only when another attempt is actually available.
-pub(super) fn should_retry_provider(
+/// Empty completions often arrive in bursts. Count only empty replies when
+/// pacing them, even if a transport error intervened.
+pub(super) fn empty_reply_delay(empty_replies: u32, retry_after: Option<Duration>) -> Duration {
+    let seconds = match empty_replies {
+        1 => 1,
+        2 => 5,
+        3 => 10,
+        4 => 20,
+        _ => 30,
+    };
+    let delay = Duration::from_secs(seconds).max(retry_after.unwrap_or_default());
+    delay
+        .saturating_add(Duration::from_millis(jitter_millis(500)))
+        .min(Duration::from_millis(RETRY_MAX_WAIT_MS))
+}
+
+/// A scheduled delay means both the policy and the attempt budget allow a retry.
+pub(super) fn provider_retry_delay(
     error: &ProviderError,
     attempt: u32,
     attempts: u32,
     protocol_retry_used: &mut bool,
     empty_replies: &mut u32,
     empty_reply_limit: u32,
-) -> bool {
+) -> Option<Duration> {
+    let remaining = attempt.saturating_add(1) < attempts;
     match error.retry_policy() {
-        RetryPolicy::Never => false,
-        RetryPolicy::Bounded => attempt.saturating_add(1) < attempts,
+        RetryPolicy::Never => return None,
         RetryPolicy::Empty => {
             *empty_replies += 1;
-            *empty_replies < empty_reply_limit && attempt.saturating_add(1) < attempts
+            return (remaining && *empty_replies < empty_reply_limit)
+                .then(|| empty_reply_delay(*empty_replies, error.retry_after()));
         }
-        RetryPolicy::Once => {
-            if *protocol_retry_used || attempt.saturating_add(1) >= attempts {
-                false
-            } else {
-                *protocol_retry_used = true;
-                true
-            }
-        }
+        RetryPolicy::Once if *protocol_retry_used || !remaining => return None,
+        RetryPolicy::Once => *protocol_retry_used = true,
+        RetryPolicy::Bounded => {}
     }
+    remaining.then(|| retry_delay(attempt, error.retry_after()))
 }
 
 pub(super) async fn wait_retry_backoff(
     cancel: &CancellationToken,
-    attempt: u32,
-    retry_after: Option<Duration>,
+    delay: Duration,
 ) -> Result<(), RpcError> {
-    let delay = retry_delay(attempt, retry_after);
     tokio::select! { biased;
         _ = cancel.cancelled() => Err(problem("retry cancelled")),
         _ = tokio::time::sleep(delay) => Ok(()),
@@ -100,6 +110,37 @@ mod tests {
         assert_eq!(retry_backoff(5), Duration::from_millis(16_000));
         assert_eq!(retry_backoff(10), Duration::from_millis(30_000));
         assert_eq!(retry_backoff(64), Duration::from_millis(30_000));
+    }
+
+    #[test]
+    fn empty_reply_delay_spreads_retries_and_honors_server_hints() {
+        for (count, seconds) in [(1, 1), (2, 5), (3, 10), (100, 30)] {
+            let base = Duration::from_secs(seconds);
+            assert!(
+                (base..=base + Duration::from_millis(500))
+                    .contains(&empty_reply_delay(count, None))
+            );
+        }
+        let hint = Duration::from_secs(12);
+        assert!(
+            (hint..=hint + Duration::from_millis(500)).contains(&empty_reply_delay(1, Some(hint)))
+        );
+        assert_eq!(
+            empty_reply_delay(2, Some(Duration::from_secs(300))),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_reply_wait_is_cancellable() {
+        let cancel = CancellationToken::new();
+        let wait = wait_retry_backoff(&cancel, empty_reply_delay(2, None));
+        let stop = async {
+            tokio::task::yield_now().await;
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(wait, stop);
+        assert!(result.is_err());
     }
 
     #[test]

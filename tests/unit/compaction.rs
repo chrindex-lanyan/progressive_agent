@@ -45,6 +45,7 @@ fn facts(call_id: Uuid, provider_call_id: &str, status: &str, effect: &str) -> T
         status: status.into(),
         effect: effect.into(),
         verified: false,
+        observed: false,
     }
 }
 
@@ -417,6 +418,25 @@ fn protected_set_refuses_recent_unknown_and_already_compacted_results() {
         )
         .unwrap()
         .is_some()
+    );
+
+    unknown.sources[2].tool_result.as_mut().unwrap().observed = true;
+    let draft = plan_l1(
+        &unknown.messages,
+        &unknown.sources,
+        &limits(),
+        &BTreeSet::new(),
+        &contract(),
+    )
+    .unwrap()
+    .unwrap();
+    let ids: Vec<_> = unknown.sources.iter().map(|s| s.event_id).collect();
+    draft.apply(&mut unknown.messages, &ids).unwrap();
+    assert!(
+        unknown.messages[3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("outcome unknown")
     );
 
     let mut compacted = selectable_view(&content);

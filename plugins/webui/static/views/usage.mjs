@@ -382,7 +382,7 @@ const COMPACTION_REASONS = {
   request_wire_limit: '主请求大小超过本地字节上限',
   no_legal_transform: '可用的压缩方式无法让主请求满足发送限制',
   l2_no_legal_coverage: '保留近期消息和完整工具调用后，暂无可压缩的历史',
-  l2_protected_tool: '历史中有执行效果未知的工具，已保留完整的工具调用和结果',
+  l2_protected_tool: '历史中有执行效果未知的工具，主模型尚未回应这条结果，已保留完整的工具调用和结果',
   l2_input_limit: '待压缩的历史超出摘要模型的输入上限',
   l2_recent_window: '需保留近期保护窗口内的消息及配对的工具调用',
   l2_no_new_history: '上次压缩后没有新增可摘要的历史',

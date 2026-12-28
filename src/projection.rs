@@ -572,6 +572,69 @@ fn periodic_snapshot_matches(event: &JournalEvent, snapshot: &JournalEvent) -> b
         && event.seq.parse::<u64>().unwrap_or(u64::MAX) < snapshot.seq.parse::<u64>().unwrap_or(0)
 }
 
+pub(crate) fn is_unknown_result(event: &JournalEvent) -> bool {
+    event.kind == "tool.result"
+        && crate::compaction::unknown_outcome(
+            event.payload["status"].as_str().unwrap_or(""),
+            event.payload["effect"].as_str().unwrap_or(""),
+        )
+}
+
+/// Only a committed main response proves the model received a result.
+/// A failed send, acknowledgement or summary request cannot release it.
+pub(crate) fn observed_unknown_results(history: &[JournalEvent]) -> HashSet<Uuid> {
+    let mut pending = HashMap::new();
+    let mut snapshots = HashMap::new();
+    let mut observed = HashSet::new();
+    for event in history {
+        if is_unknown_result(event) {
+            pending.insert(event.event_id.to_string(), event.event_id);
+        } else if !pending.is_empty() && event.payload["purpose"] == "main" {
+            match event.kind.as_str() {
+                "request.snapshot" => {
+                    snapshots.insert(event.event_id, event);
+                }
+                "model.response" => {
+                    // Older conversations and Chat Completions can journal an
+                    // empty turn before the runtime requests another reply.
+                    if let Some(message) = event.payload.get("message")
+                        && message["content"]
+                            .as_str()
+                            .is_none_or(|s| s.trim().is_empty())
+                        && message["tool_calls"].as_array().is_none_or(Vec::is_empty)
+                    {
+                        continue;
+                    }
+                    let Some(snapshot) = event.payload["snapshot_event_id"]
+                        .as_str()
+                        .and_then(|id| Uuid::parse_str(id).ok())
+                        .and_then(|id| snapshots.remove(&id))
+                    else {
+                        continue;
+                    };
+                    if event.payload["run_id"] != snapshot.payload["run_id"]
+                        || event.payload["step_id"] != snapshot.payload["step_id"]
+                    {
+                        continue;
+                    }
+                    for id in snapshot.payload["context_event_ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                    {
+                        if let Some(id) = pending.remove(id) {
+                            observed.insert(id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    observed
+}
+
 /// A periodic notice is staged until the first main response bound to its own
 /// frozen request. Refused requests remain replayable without advancing cadence.
 pub(crate) fn delivered_periodic_notices(history: &[JournalEvent]) -> HashMap<Uuid, &JournalEvent> {
@@ -1425,7 +1488,7 @@ fn project_snapshot_inner(
                 read,
                 l2,
                 &ids,
-                &frozen_history,
+                (&frozen_history, &history[..before_snapshot]),
                 &mut messages,
                 &config,
                 (source.as_deref(), checkpoint),
@@ -1619,13 +1682,13 @@ fn closed_l2_tool_group(entries: &[Value]) -> bool {
 /// Applies a frozen L2 segment to an already-L1-transformed message list.
 /// Covered ids must form one contiguous interval in the frozen view, match the
 /// frozen seq/message digests, stay outside the recent window and never split a
-/// tool call/result pair or cover an unknown effect. The summary asset is read
+/// tool call/result pair or cover an unseen unknown result. The summary asset is read
 /// and hash-verified before a single read-only summary message is inserted.
 fn apply_l2_context(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     l2: &crate::compaction::PlanL2,
     ids: &[Uuid],
-    frozen: &[&JournalEvent],
+    (frozen, prior): (&[&JournalEvent], &[JournalEvent]),
     messages: &mut Vec<Value>,
     config: &ProviderConfig,
     (source, checkpoint): (Option<&[L2SummarySource]>, Option<&ContextCheckpoint>),
@@ -1662,6 +1725,7 @@ fn apply_l2_context(
     // retained tail may reuse provider IDs from those closed groups.
     let mut pending = BTreeMap::new();
     let mut entries = source.as_ref().map(|_| Vec::with_capacity(count));
+    let mut observed = None;
     for (offset, expected) in covered.messages.iter().enumerate() {
         let id = ids[start + offset];
         if id != expected.event_id {
@@ -1696,7 +1760,12 @@ fn apply_l2_context(
             if kind != "tool.result" || event.payload["provider_tool_id"] != call["id"] {
                 return Err(problem("L2 coverage breaks a tool call/result pair"));
             }
-            if !crate::compaction::l2_outcome_is_resolved(
+            if is_unknown_result(event) {
+                let seen = observed.get_or_insert_with(|| observed_unknown_results(prior));
+                if !seen.contains(&id) {
+                    return Err(problem("L2 coverage includes a protected unknown effect"));
+                }
+            } else if !crate::compaction::l2_outcome_is_resolved(
                 event.payload["status"].as_str().unwrap_or(""),
                 event.payload["effect"].as_str().unwrap_or(""),
             ) {
@@ -1708,7 +1777,13 @@ fn apply_l2_context(
             return Err(problem("L2 coverage breaks a tool call/result pair"));
         }
         if let Some(entries) = &mut entries {
-            entries.push(crate::compaction::l2_summary_entry(message, id, seq, kind));
+            entries.push(crate::compaction::l2_summary_entry(
+                message,
+                id,
+                seq,
+                kind,
+                is_unknown_result(event),
+            ));
         }
     }
     for id in &l2.protected_event_ids {

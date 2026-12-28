@@ -321,6 +321,7 @@ async fn summary_replaces_the_completed_turn_without_replaying_its_cursor() {
         uuid::Uuid::new_v4(),
         "2",
         "model.response",
+        false,
     );
     assert!(entry["message"].get(continuation::FIELD).is_none());
     assert_eq!(entry["message"]["tool_calls"][0]["id"], "call1");

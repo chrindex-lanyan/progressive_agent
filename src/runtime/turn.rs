@@ -3301,6 +3301,7 @@ impl RuntimeService {
             .map(|event| (event.event_id, event))
             .collect();
         let mut sources = Vec::with_capacity(ids.len());
+        let observed = crate::projection::observed_unknown_results(history);
         for id in ids {
             let event = events
                 .get(id)
@@ -3322,6 +3323,7 @@ impl RuntimeService {
                     status,
                     effect,
                     verified: false,
+                    observed: observed.contains(id),
                 })
             } else {
                 None

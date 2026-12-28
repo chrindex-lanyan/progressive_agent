@@ -4396,6 +4396,76 @@ async fn l2_summary_and_main_ignore_retired_request_limit() {
 }
 
 #[tokio::test]
+async fn manual_compact_replays_a_reused_tool_id_on_both_sides_of_the_checkpoint() {
+    let list = || calls(&[("call_1", "file.list", json!({"path":".","limit":1}))]);
+    let mut f = fixture(
+        vec![
+            list(),
+            text("first"),
+            list(),
+            text("second"),
+            l2_reply("saved first turn"),
+            text("continued"),
+        ],
+        RuntimeSettings {
+            compaction: crate::compaction::CompactionSettings {
+                l1_keep_recent_messages: 3,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.activate();
+    for input in ["previous user notes ".repeat(300), "next".into()] {
+        f.runtime
+            .submit(f.session, Uuid::new_v4(), input)
+            .await
+            .unwrap();
+        done(&f).await;
+    }
+    f.runtime.request_compact(f.session).await.unwrap();
+    done(&f).await;
+    let history = events(&f).await;
+    let results: Vec<_> = history.iter().filter(|e| e.kind == "tool.result").collect();
+    assert_eq!(results.len(), 2);
+    assert_ne!(results[0].payload["call_id"], results[1].payload["call_id"]);
+    let summary = history
+        .iter()
+        .find(|e| e.kind == "context.summary")
+        .unwrap();
+    let covered = summary.payload["covered_event_ids"].as_array().unwrap();
+    assert!(covered.contains(&json!(results[0].event_id)));
+    assert!(!covered.contains(&json!(results[1].event_id)));
+    assert!(
+        history
+            .iter()
+            .any(|e| e.kind == crate::projection::CHECKPOINT_KIND)
+    );
+
+    reopen_fixture(&mut f).await;
+    submit(&f).await;
+    done(&f).await;
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    let messages = &requests[5]["messages"];
+    assert!(messages.to_string().contains("saved first turn"));
+    assert_eq!(
+        messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["tool_call_id"] == "call_1")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn manual_compact_forces_l2_on_a_fitting_request_and_replays_v4() {
     let f = fixture(
         vec![l2_reply("manual summary"), text("manual done")],

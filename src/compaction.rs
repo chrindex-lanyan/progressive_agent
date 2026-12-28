@@ -532,6 +532,32 @@ pub struct ToolResultFacts {
     pub verified: bool,
 }
 
+/// Provider IDs identify outstanding calls. A later assistant response may
+/// reuse an ID once the matching result has consumed it. Durable references
+/// still use the result event and PA's call UUID.
+pub(crate) fn track_tool_calls<'a>(
+    pending: &mut BTreeMap<&'a str, &'a Value>,
+    message: &'a Value,
+) -> Result<Option<&'a Value>, PlanError> {
+    if message["role"] == "tool" {
+        let id = message["tool_call_id"]
+            .as_str()
+            .ok_or(PlanError::Structure)?;
+        return pending.remove(id).map(Some).ok_or(PlanError::Structure);
+    }
+    if message["role"] == "assistant"
+        && let Some(calls) = message["tool_calls"].as_array()
+    {
+        for call in calls {
+            let id = call["id"].as_str().ok_or(PlanError::Structure)?;
+            if id.is_empty() || pending.insert(id, call).is_some() {
+                return Err(PlanError::Structure);
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtectedReason {
     ProtectedRole,
@@ -572,59 +598,24 @@ impl ProtectedSet {
             return Err(PlanError::Structure);
         }
         let history_len = sources.len();
-        let mut call_names: BTreeMap<String, String> = BTreeMap::new();
-        let mut call_positions: BTreeMap<String, usize> = BTreeMap::new();
-        for (index, message) in messages[1..].iter().enumerate() {
-            if message["role"] != "assistant" {
-                continue;
-            }
-            if let Some(calls) = message["tool_calls"].as_array() {
-                for call in calls {
-                    let id = call["id"].as_str().ok_or(PlanError::Structure)?;
-                    let name = call["function"]["name"]
-                        .as_str()
-                        .ok_or(PlanError::Structure)?;
-                    if id.is_empty() || name.is_empty() || call_names.contains_key(id) {
-                        return Err(PlanError::Structure);
-                    }
-                    call_names.insert(id.to_owned(), name.to_owned());
-                    call_positions.insert(id.to_owned(), index);
-                }
-            }
-        }
-
-        let mut tool_positions: BTreeMap<String, usize> = BTreeMap::new();
+        let mut pending = BTreeMap::new();
         let mut flags = Vec::with_capacity(history_len);
         let mut tool_names = Vec::with_capacity(history_len);
         let recent_start = history_len.saturating_sub(keep_recent_messages);
         for (index, message) in messages[1..].iter().enumerate() {
             let source = &sources[index];
-            let role = message["role"].as_str().unwrap_or("");
             let mut name = None;
             let mut protected = None;
-            if role != "tool" {
-                protected = Some(ProtectedReason::ProtectedRole);
-            } else {
+            if let Some(call) = track_tool_calls(&mut pending, message)? {
                 let facts = source.tool_result.as_ref().ok_or(PlanError::Structure)?;
-                let call_id = message["tool_call_id"]
+                if call["id"] != facts.provider_tool_id {
+                    return Err(PlanError::Structure);
+                }
+                let wire_name = call["function"]["name"]
                     .as_str()
+                    .filter(|name| !name.is_empty())
                     .ok_or(PlanError::Structure)?;
-                if call_id != facts.provider_tool_id {
-                    return Err(PlanError::Structure);
-                }
-                let wire_name = call_names
-                    .get(call_id)
-                    .cloned()
-                    .ok_or(PlanError::Structure)?;
-                let call_index = call_positions
-                    .get(call_id)
-                    .copied()
-                    .ok_or(PlanError::Structure)?;
-                if call_index >= index || tool_positions.insert(call_id.to_owned(), index).is_some()
-                {
-                    return Err(PlanError::Structure);
-                }
-                name = Some(wire_name);
+                name = Some(wire_name.to_owned());
                 let content = message["content"].as_str().unwrap_or("");
                 if index >= recent_start {
                     protected = Some(ProtectedReason::RecentWindow);
@@ -633,14 +624,14 @@ impl ProtectedSet {
                 } else if is_unknown_effect(facts) && !verified_calls.contains(&facts.call_id) {
                     protected = Some(ProtectedReason::UnknownEffect);
                 }
+            } else {
+                protected = Some(ProtectedReason::ProtectedRole);
             }
             flags.push(protected);
             tool_names.push(name);
         }
         // Every assistant tool call must have exactly one later tool result.
-        if call_names.len() != tool_positions.len()
-            || call_names.keys().any(|id| !tool_positions.contains_key(id))
-        {
+        if !pending.is_empty() {
             return Err(PlanError::Structure);
         }
         Ok(Self { flags, tool_names })
@@ -1723,8 +1714,7 @@ pub(crate) fn plan_l2_coverage_for_model(
             )
     };
     let mut size = encode_l2_summary_entries(&[], prior.map(|(_, summary)| summary))?.len();
-    let mut calls = BTreeSet::new();
-    let mut unresolved_calls = BTreeSet::new();
+    let mut unresolved_calls = BTreeMap::new();
     let mut selected_end = 0;
     let mut new_ends = Vec::new();
     for (index, (message, source)) in messages[1..].iter().zip(sources).enumerate() {
@@ -1736,32 +1726,16 @@ pub(crate) fn plan_l2_coverage_for_model(
         {
             limit = limit.min(index);
         }
-        match message["role"].as_str().unwrap_or("") {
-            "assistant" => {
-                if let Some(call_list) = message["tool_calls"].as_array() {
-                    for call in call_list {
-                        let id = call["id"].as_str().ok_or(PlanError::Structure)?;
-                        if id.is_empty() || !calls.insert(id) {
-                            return Err(PlanError::Structure);
-                        }
-                        unresolved_calls.insert(id);
-                    }
-                }
+        if let Some(call) = track_tool_calls(&mut unresolved_calls, message)? {
+            let facts = source.tool_result.as_ref().ok_or(PlanError::Structure)?;
+            if call["id"] != facts.provider_tool_id {
+                return Err(PlanError::Structure);
             }
-            "tool" => {
-                let id = message["tool_call_id"]
-                    .as_str()
-                    .ok_or(PlanError::Structure)?;
-                let facts = source.tool_result.as_ref().ok_or(PlanError::Structure)?;
-                if facts.provider_tool_id != id || !unresolved_calls.remove(id) {
-                    return Err(PlanError::Structure);
-                }
-                if !l2_outcome_is_resolved(&facts.status, &facts.effect) {
-                    limit = limit.min(index);
-                }
+            if !l2_outcome_is_resolved(&facts.status, &facts.effect) {
+                limit = limit.min(index);
             }
-            "user" => {}
-            _ => return Err(PlanError::Structure),
+        } else if !matches!(message["role"].as_str(), Some("assistant" | "user")) {
+            return Err(PlanError::Structure);
         }
         // Crossing a protection or input bound ends measurement, not validation.
         if index < limit && index + 1 == prior_count {

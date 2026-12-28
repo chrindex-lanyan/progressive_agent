@@ -436,6 +436,55 @@ fn protected_set_refuses_recent_unknown_and_already_compacted_results() {
 }
 
 #[test]
+fn reused_provider_ids_bind_to_each_completed_tool_group() {
+    let content = big_content();
+    let mut view = selectable_view(&content);
+    let first = view.sources[2].tool_result.as_ref().unwrap().call_id;
+    let second = Uuid::new_v4();
+    view.messages.extend([
+        assistant_call("call-1", "file.list"),
+        tool_message("call-1", &content),
+        json!({"role":"assistant","content":"done"}),
+        json!({"role":"user","content":"continue"}),
+    ]);
+    view.sources.extend([
+        source("model.response", 6, None),
+        source(
+            "tool.result",
+            7,
+            Some(facts(second, "call-1", "completed", "read")),
+        ),
+        source("model.response", 8, None),
+        source("user.message", 9, None),
+    ]);
+    let plan = plan_for(&view);
+    let transforms = &plan.l1.transforms;
+    assert_eq!(transforms.len(), 2);
+    for (transform, index, call_id, name) in [
+        (&transforms[0], 2, first, "file.read"),
+        (&transforms[1], 6, second, "file.list"),
+    ] {
+        assert_eq!(transform.target_event_id, view.sources[index].event_id);
+        assert_eq!(transform.call_id, call_id);
+        assert_eq!(transform.tool, name);
+    }
+    let cover = |sources: &[MessageSource]| {
+        plan_l2_coverage(&view.messages, sources, 2, &[], L2_SUMMARY_INPUT_MAX_BYTES)
+            .unwrap()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(cover(&view.sources), 7);
+    // The first call's verification cannot release the second call's evidence.
+    view.sources[6].tool_result.as_mut().unwrap().effect = "unknown".into();
+    let protected =
+        ProtectedSet::build(&view.messages, &view.sources, 2, &BTreeSet::from([first])).unwrap();
+    assert_eq!(protected.reason(2), None);
+    assert_eq!(protected.reason(6), Some(ProtectedReason::UnknownEffect));
+    assert_eq!(cover(&view.sources), 5);
+}
+
+#[test]
 fn pairing_violations_refuse_the_whole_transform() {
     let content = big_content();
     let call = Uuid::new_v4();
@@ -478,6 +527,37 @@ fn pairing_violations_refuse_the_whole_transform() {
         ProtectedSet::build(&messages, &sources, 2, &BTreeSet::new()).unwrap_err(),
         PlanError::Structure
     );
+
+    // Repeated results remain invalid, even with two matching IDs in the
+    // same assistant batch. Validate the tail outside the coverage boundary too.
+    let mut view = selectable_view(&content);
+    view.messages.insert(4, tool_message("call-1", &content));
+    view.sources.insert(
+        3,
+        source(
+            "tool.result",
+            4,
+            Some(facts(Uuid::new_v4(), "call-1", "completed", "read")),
+        ),
+    );
+    for batch in [assistant_call("call-1", "a"), messages[1].clone()] {
+        view.messages[2] = batch;
+        assert_eq!(
+            ProtectedSet::build(&view.messages, &view.sources, 3, &BTreeSet::new()).unwrap_err(),
+            PlanError::Structure
+        );
+        assert_eq!(
+            plan_l2_coverage(
+                &view.messages,
+                &view.sources,
+                3,
+                &[],
+                L2_SUMMARY_INPUT_MAX_BYTES
+            )
+            .unwrap_err(),
+            PlanError::Structure
+        );
+    }
 }
 
 #[test]

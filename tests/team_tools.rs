@@ -2430,7 +2430,11 @@ async fn stop_during_second_provider_writes_one_stopped_completion_and_no_late_c
 
 #[tokio::test]
 async fn empty_final_text_fails_after_tool_evidence() {
-    let fixture = fixture().await;
+    let fixture = fixture_with(RuntimeSettings {
+        empty_reply_limit: 3,
+        ..Default::default()
+    })
+    .await;
     fixture.start_team().await;
     let session = fixture.session().await;
     let member = fixture.member(session, "alpha", "tools", "alpha").await;
@@ -2439,10 +2443,9 @@ async fn empty_final_text_fails_after_tool_evidence() {
         "file_list",
         json!({}),
     )]));
-    // Exhaust the default empty_reply_limit (3) so repeated empty completions fail.
-    fixture.mock.push(text_message(""));
-    fixture.mock.push(text_message(""));
-    fixture.mock.push(text_message(""));
+    for _ in 0..fixture.settings.empty_reply_limit {
+        fixture.mock.push(text_message(""));
+    }
 
     let error = fixture
         .call(

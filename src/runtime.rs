@@ -191,7 +191,7 @@ impl Default for RuntimeSettings {
             max_turn_seconds: 0,
             context_budget_tokens: None,
             cumulative: crate::budget::BudgetSettings::default(),
-            empty_reply_limit: 3,
+            empty_reply_limit: 5,
             model_retry_limit: 5,
             tool_failure_help_threshold: 5,
             clock_notice_enabled: false,

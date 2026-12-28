@@ -270,7 +270,11 @@ async fn submit(f: &Fixture, text: &str) {
 }
 
 async fn done(f: &Fixture) {
-    f.runtime.drain(Duration::from_secs(8)).await;
+    done_within(f, Duration::from_secs(8)).await;
+}
+
+async fn done_within(f: &Fixture, timeout: Duration) {
+    f.runtime.drain(timeout).await;
     assert!(
         f.runtime
             .lock()
@@ -2637,6 +2641,23 @@ async fn responses_finished_text_without_replay_item_gets_one_protocol_retry() {
 }
 
 #[tokio::test]
+async fn responses_empty_default_recovers_on_fourth_or_fifth_attempt() {
+    let empty = sse(&[json!({"type":"response.completed","response":{
+        "status":"completed","usage":usage(),"output":[reasoning_output("empty","NOT_FOR_REPLAY")]
+    }})]);
+    let recover = async |attempt: usize| {
+        let mut replies = vec![empty.clone(); attempt - 1];
+        replies.push(continuation_reply("ok", false, "FINAL"));
+        let f = fixture_with_effort(replies, RuntimeSettings::default(), Some("high")).await;
+        submit(&f, "begin").await;
+        done_within(&f, Duration::from_secs(50)).await;
+        assert_eq!(f.mock.requests.lock().unwrap().len(), attempt);
+        assert_eq!(model_responses(&history(&f)).len(), 1);
+    };
+    tokio::join!(recover(4), recover(5));
+}
+
+#[tokio::test]
 async fn responses_empty_default_retries_then_resumes_without_committing_empty_messages() {
     let blank = sse(&[json!({"type":"response.completed","response":{
         "status":"completed","usage":usage(),"output":[]
@@ -2646,6 +2667,8 @@ async fn responses_empty_default_retries_then_resumes_without_committing_empty_m
     }})]);
     let f = fixture_with_effort(
         vec![
+            blank.clone(),
+            thinking.clone(),
             blank.clone(),
             thinking,
             blank,
@@ -2658,27 +2681,27 @@ async fn responses_empty_default_retries_then_resumes_without_committing_empty_m
     let wire = f.mock.retry_bodies.get_or_init(Default::default);
     let start = tokio::time::Instant::now();
     submit(&f, "begin").await;
-    done(&f).await;
-    assert!(start.elapsed() >= Duration::from_secs(6));
+    done_within(&f, Duration::from_secs(50)).await;
+    assert!(start.elapsed() >= Duration::from_secs(36));
     let events = history(&f);
     let failures: Vec<_> = events.iter().filter(|e| e.kind == "model.failed").collect();
-    assert_eq!(failures.len(), 3);
+    assert_eq!(failures.len(), 5);
     for (index, failure) in failures.iter().enumerate() {
         assert_eq!(failure.payload["code"], "responses_empty_output");
         assert_eq!(failure.payload["empty_replies"], index + 1);
-        assert_eq!(failure.payload["empty_reply_limit"], 3);
-        assert_eq!(failure.payload["retryable"], index < 2);
+        assert_eq!(failure.payload["empty_reply_limit"], 5);
+        assert_eq!(failure.payload["retryable"], index < 4);
     }
     assert!(model_responses(&events).is_empty());
     assert!(!events.iter().any(|e| e.kind == "tool.started"));
     {
         let bodies = wire.lock().unwrap();
-        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies.len(), 5);
         assert!(bodies.windows(2).all(|pair| pair[0] == pair[1]));
     }
     f.runtime.resume(f.session, false).await.unwrap();
     done(&f).await;
-    assert_eq!(wire.lock().unwrap().len(), 4);
+    assert_eq!(wire.lock().unwrap().len(), 6);
     assert_eq!(model_responses(&history(&f)).len(), 1);
 }
 
@@ -2687,7 +2710,9 @@ async fn responses_empty_reasoning_stops_at_either_configured_limit() {
     let empty = sse(&[json!({"type":"response.completed","response":{
         "status":"completed","output":[reasoning_output("empty","OPAQUE")]
     }})]);
-    for (empty_reply_limit, model_retry_limit, expected) in [(2, 5, 2), (3, 0, 1), (1, 5, 1)] {
+    for (empty_reply_limit, model_retry_limit, expected) in
+        [(2, 5, 2), (3, 0, 1), (1, 5, 1), (3, 5, 3)]
+    {
         let f = fixture_with_effort(
             vec![empty.clone(); 3],
             RuntimeSettings {

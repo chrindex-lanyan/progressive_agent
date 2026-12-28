@@ -279,9 +279,8 @@ impl Connection {
             .map_or_else(
                 || dispatch_timeout(&request),
                 |method| match method {
-                    "workbench.open" | "workbench.add" | "workbench.add_ssh" => {
-                        Duration::from_secs(60)
-                    }
+                    "workbench.open" | "workbench.add" | "workbench.add_ssh"
+                    | "workbench.delete" => Duration::from_secs(60),
                     "workbench.ssh.config" => Duration::from_secs(10),
                     "workbench.ssh.probe" => Duration::from_secs(40),
                     "workbench.ssh.browse" => Duration::from_secs(35),

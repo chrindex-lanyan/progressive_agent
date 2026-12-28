@@ -25,7 +25,6 @@ use std::{
 };
 
 const MAX_STATE: u64 = 1024 * 1024;
-const MAX_WORKSPACES: usize = 128;
 const MAX_ROOTS: usize = 32;
 const MAX_CHILDREN: usize = 256;
 const MAX_SCANNED: usize = 4096;
@@ -75,6 +74,8 @@ pub(super) struct Record {
     pub lifecycle: Option<Lifecycle>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub default: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleting: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<pa_plugin_protocol::workspace::SshTarget>,
 }
@@ -85,6 +86,22 @@ pub(super) struct Lifecycle {
     pub archived: bool,
 }
 impl Record {
+    pub fn require_deletable(&self, revision: u64) -> Result<(), RpcError> {
+        if self.default
+            || self.lifecycle
+                != Some(Lifecycle {
+                    archived: true,
+                    revision,
+                })
+        {
+            return Err(RpcError::new(
+                pa_plugin_protocol::CONFLICT,
+                "workspace archive changed or protected",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn location(&self) -> crate::workspace_backend::WorkspaceLocation {
         if let Some(ssh) = &self.ssh
             && let Ok(loc) = crate::workspace_backend::WorkspaceLocation::ssh(
@@ -128,6 +145,9 @@ impl Record {
             "connection_state": connection_state,
             "archived": self.lifecycle.is_some_and(|l| l.archived),
         });
+        if let Some(lifecycle) = self.lifecycle {
+            row["revision"] = json!(lifecycle.revision);
+        }
         if let Some(ssh) = &self.ssh {
             row["ssh"] = json!({
                 "connection_id": ssh.connection_id,
@@ -139,6 +159,9 @@ impl Record {
         }
         if self.default {
             row["default"] = json!(true);
+        }
+        if self.deleting {
+            row["deleting"] = json!(true);
         }
         row
     }
@@ -596,11 +619,10 @@ impl Registry {
                     return Ok(());
                 };
                 anyhow::ensure!(
-                    state.records.len() < MAX_WORKSPACES
-                        && state.records.values().all(|record| record.id != default.id
-                            && record.core_id != Some(default.id)
-                            && record.identity != root_identity
-                            && !overlap(&record.path, &default.root)),
+                    state.records.values().all(|record| record.id != default.id
+                        && record.core_id != Some(default.id)
+                        && record.identity != root_identity
+                        && !overlap(&record.path, &default.root)),
                     "default workspace conflicts with an existing registry entry"
                 );
                 let record = Record {
@@ -610,6 +632,7 @@ impl Registry {
                     core_id: Some(default.id),
                     lifecycle: None,
                     default: true,
+                    deleting: false,
                     ssh: None,
                 };
                 let mut records = state.records.clone();
@@ -689,10 +712,7 @@ impl Registry {
         let value =
             super::strict_json::parse(&bytes).map_err(|_| anyhow::anyhow!("invalid registry"))?;
         let disk: Disk = serde_json::from_value(value)?;
-        anyhow::ensure!(
-            disk.version == 1 && disk.records.len() <= MAX_WORKSPACES,
-            "invalid registry version or size"
-        );
+        anyhow::ensure!(disk.version == 1, "invalid registry version");
         let mut records = BTreeMap::<Uuid, Record>::new();
         let mut identities = HashSet::new();
         let mut core_ids = HashSet::new();
@@ -707,6 +727,8 @@ impl Registry {
                         .core_id
                         .is_none_or(|id| !id.is_nil() && core_ids.insert(id))
                     && (record.lifecycle.is_none() || record.core_id.is_some())
+                    && (!record.deleting
+                        || (!record.default && record.lifecycle.is_some_and(|l| l.archived)))
                     && (!record.default
                         || (record.core_id == Some(record.id)
                             && !found_default
@@ -960,12 +982,26 @@ impl Registry {
             json!({"current":current,"parent":parent,"directories":children,"selectable":selectable}),
         )
     }
-    pub fn list(&self) -> Result<Vec<Record>, RpcError> {
-        let state = self.state.lock().unwrap();
+    pub fn list(&self, after: Option<Uuid>, archived_only: bool) -> Result<Vec<Record>, RpcError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let state = self.state.lock().map_err(|_| storage_unavailable())?;
         if state.poisoned {
             return Err(storage_unavailable());
         }
-        Ok(state.records.values().cloned().collect())
+        // One extra item tells the host whether it needs another archive page.
+        let limit = if archived_only {
+            super::ARCHIVE_PAGE_SIZE + 1
+        } else {
+            usize::MAX
+        };
+        Ok(state
+            .records
+            .range((Excluded(after.unwrap_or_default()), Unbounded))
+            .map(|(_, record)| record)
+            .filter(|record| !archived_only || record.lifecycle.is_some_and(|l| l.archived))
+            .take(limit)
+            .cloned()
+            .collect())
     }
     pub fn get(&self, id: Uuid) -> Result<Record, RpcError> {
         let state = self.state.lock().unwrap();
@@ -1020,9 +1056,6 @@ impl Registry {
         {
             return Ok(record.clone());
         }
-        if state.records.len() == MAX_WORKSPACES {
-            return Err(RpcError::new(-32001, "workspace registry full"));
-        }
         let id = Uuid::new_v4();
         let record = Record {
             id,
@@ -1031,6 +1064,7 @@ impl Registry {
             core_id: Some(id),
             lifecycle: None,
             default: false,
+            deleting: false,
             ssh: None,
         };
         let mut next = state.records.clone();
@@ -1089,9 +1123,6 @@ impl Registry {
             return Ok(updated);
         }
 
-        if state.records.len() == MAX_WORKSPACES {
-            return Err(RpcError::new(-32001, "workspace registry full"));
-        }
         let id = Uuid::new_v4();
         let ssh_roots = self.ssh_roots_dir();
         create_private(&ssh_roots, self.uid).map_err(|_| storage_unavailable())?;
@@ -1107,15 +1138,24 @@ impl Registry {
             core_id: Some(id),
             lifecycle: None,
             default: false,
+            deleting: false,
             ssh: Some(target),
         };
         let mut next = state.records.clone();
         next.insert(id, record.clone());
-        self.commit(&mut state, next)?;
+        if let Err(error) = self.commit(&mut state, next) {
+            if !state.poisoned {
+                let _ = fs::remove_dir(&stub);
+            }
+            return Err(error);
+        }
         Ok(record)
     }
 
     pub fn verify(&self, record: &Record) -> Result<(), RpcError> {
+        if record.deleting {
+            return Err(cleanup_pending());
+        }
         self.verify_private_dirs()
             .map_err(|_| storage_unavailable())?;
         if record.ssh.is_some() {
@@ -1168,6 +1208,97 @@ impl Registry {
                 || self.workers.join(id.to_string()),
                 |store| store.data.clone(),
             )
+    }
+
+    // Archive management must work even if the project was moved or the SSH
+    // server is offline. Never resolve a project path as the deletion target.
+    fn archive_store(&self, record: &Record) -> io::Result<PathBuf> {
+        if record.default || !record.lifecycle.is_some_and(|l| l.archived) {
+            return Err(mode_error());
+        }
+        self.verify_private_dirs()?;
+        let store = self.workers.join(record.id.to_string());
+        check_private(&store, self.uid)?;
+        if !already_canonical(&store) {
+            return Err(mode_error());
+        }
+        Ok(store)
+    }
+
+    pub fn archive_usage(&self, record: &Record) -> io::Result<Value> {
+        let mut dirs = vec![self.archive_store(record)?];
+        let mut bytes = 0u64;
+        let mut remaining = MAX_SCANNED;
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir)? {
+                if remaining == 0 {
+                    return Ok(json!({"bytes":bytes,"partial":true}));
+                }
+                remaining -= 1;
+                let entry = entry?;
+                let md = entry.metadata()?;
+                if crate::platform::is_reparse_point(&md) {
+                    continue;
+                }
+                if md.is_dir() {
+                    dirs.push(entry.path());
+                } else if md.is_file() {
+                    bytes = bytes.saturating_add(md.len());
+                }
+            }
+        }
+        Ok(json!({"bytes":bytes,"partial":false}))
+    }
+
+    pub fn delete_archived(&self, id: Uuid, revision: u64) -> Result<Value, RpcError> {
+        let record = self.get(id)?;
+        record.require_deletable(revision)?;
+        if !record.deleting {
+            let store = self
+                .archive_store(&record)
+                .map_err(|_| storage_unavailable())?;
+            let _lock = crate::storage::Storage::lock_archived_workspace(
+                &store,
+                &record.path,
+                record.core_id.ok_or_else(storage_unavailable)?,
+                revision,
+            )
+            .map_err(|_| {
+                RpcError::new(
+                    pa_plugin_protocol::CONFLICT,
+                    "workspace archive verification failed",
+                )
+            })?;
+            let mut state = self.state.lock().map_err(|_| storage_unavailable())?;
+            let mut next = state.records.clone();
+            let entry = next.get_mut(&id).ok_or_else(storage_unavailable)?;
+            entry.require_deletable(revision)?;
+            // Keep a durable retry target. A partial cleanup may already have
+            // removed the database, so this store must never be opened again.
+            entry.deleting = true;
+            self.commit(&mut state, next)?;
+        }
+        match self.archive_store(&record) {
+            Ok(store) => fs::remove_dir_all(store).map_err(|_| cleanup_pending())?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(cleanup_pending()),
+        }
+        if record.ssh.is_some() {
+            // Only the empty local mount placeholder, never the remote project.
+            let roots = self.ssh_roots_dir();
+            check_private(&roots, self.uid).map_err(|_| cleanup_pending())?;
+            if let Err(error) = fs::remove_dir(roots.join(id.to_string()))
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                return Err(cleanup_pending());
+            }
+        }
+        let mut state = self.state.lock().map_err(|_| cleanup_pending())?;
+        let mut next = state.records.clone();
+        next.remove(&id);
+        self.commit(&mut state, next)
+            .map_err(|_| cleanup_pending())?;
+        Ok(json!({"workspace_id":id,"cleaned":true}))
     }
 
     /// Locate a registered store without creating a directory or starting a worker.
@@ -1236,7 +1367,7 @@ impl Registry {
             return Err(storage_unavailable());
         }
         let record = state.records.get(&id).ok_or_else(storage_unavailable)?;
-        if record.core_id != Some(core_id) {
+        if record.deleting || record.core_id != Some(core_id) {
             return Err(storage_unavailable());
         }
         if let Some(old) = record.lifecycle {
@@ -1252,6 +1383,14 @@ impl Registry {
         self.commit(&mut state, next)
     }
 }
+fn cleanup_pending() -> RpcError {
+    RpcError::new(
+        pa_plugin_protocol::STORAGE_ERROR,
+        "workspace cleanup pending",
+    )
+    .with_data(json!({"code":"workspace_cleanup_pending"}))
+}
+
 fn archived_conflict() -> RpcError {
     RpcError::new(
         pa_plugin_protocol::CONFLICT,
@@ -1268,6 +1407,129 @@ fn too_many_dirs() -> RpcError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn more_than_128_projects_survive_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("registry");
+        let root = tmp.path().join("projects");
+        fs::create_dir(&root).unwrap();
+        let open = || Registry::open(&data, vec![root.clone()], vec![], None).unwrap();
+        let registry = open();
+        for i in 0..129 {
+            let project = root.join(i.to_string());
+            fs::create_dir(&project).unwrap();
+            registry.add(project.to_str().unwrap()).unwrap();
+        }
+        drop(registry);
+        let reopened = open();
+        let rows = reopened.list(None, false).unwrap();
+        assert_eq!(rows.len(), 129);
+        for record in rows.iter().take(super::super::ARCHIVE_PAGE_SIZE + 2) {
+            reopened
+                .observe(
+                    record.id,
+                    record.id,
+                    Lifecycle {
+                        revision: 2,
+                        archived: true,
+                    },
+                )
+                .unwrap();
+        }
+        let first = reopened.list(None, true).unwrap();
+        let last = super::super::ARCHIVE_PAGE_SIZE - 1;
+        assert_eq!(first.len(), last + 2);
+        let second = reopened.list(Some(first[last].id), true).unwrap();
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0].id, first[last + 1].id);
+        assert_eq!(
+            reopened.list(Some(rows[127].id), false).unwrap()[0].id,
+            rows[128].id
+        );
+    }
+
+    #[test]
+    fn delete_checks_database_even_if_project_is_gone_and_registry_is_stale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("projects");
+        let project = root.join("a");
+        fs::create_dir_all(&project).unwrap();
+        let registry = Registry::open(&tmp.path().join("reg"), vec![root], vec![], None).unwrap();
+        let row = registry.add(project.to_str().unwrap()).unwrap();
+        let store = registry.worker_dir(row.id).unwrap();
+        let mut db =
+            crate::storage::Storage::open_fixed_workspace(&store, &row.path, row.id).unwrap();
+        let change = |db: &mut crate::storage::Storage, archived| {
+            let expected_revision = db.workspace_info().unwrap()["revision"].as_u64().unwrap();
+            let result = db
+                .change_workspace(
+                    crate::storage::WorkspaceActionArgs {
+                        workspace_id: row.id,
+                        expected_revision,
+                        operation_id: Uuid::new_v4(),
+                        confirm: true,
+                    },
+                    archived,
+                    "operator",
+                )
+                .unwrap();
+            if let Some(guard) = result.guard {
+                guard.finish().unwrap();
+            }
+            expected_revision + 1
+        };
+        let old = change(&mut db, true);
+        registry
+            .observe(
+                row.id,
+                row.id,
+                Lifecycle {
+                    archived: true,
+                    revision: old,
+                },
+            )
+            .unwrap();
+        change(&mut db, false);
+        drop(db);
+        assert!(registry.delete_archived(row.id, old).is_err());
+        assert!(store.join("storage.sqlite3").exists());
+        let mut db =
+            crate::storage::Storage::open_fixed_workspace(&store, &row.path, row.id).unwrap();
+        let revision = change(&mut db, true);
+        registry
+            .observe(
+                row.id,
+                row.id,
+                Lifecycle {
+                    archived: true,
+                    revision,
+                },
+            )
+            .unwrap();
+        assert!(registry.delete_archived(row.id, revision).is_err());
+        drop(db);
+        fs::write(project.join("marker"), "preserved").unwrap();
+        let moved = tmp.path().join("moved");
+        fs::rename(project, &moved).unwrap();
+        #[cfg(unix)]
+        {
+            let record = registry.get(row.id).unwrap();
+            let before = registry.archive_usage(&record).unwrap();
+            std::os::unix::fs::symlink(&moved, store.join("link")).unwrap();
+            assert_eq!(before, registry.archive_usage(&record).unwrap());
+        }
+        assert_eq!(
+            registry.delete_archived(row.id, revision).unwrap()["cleaned"],
+            true
+        );
+        assert!(!store.exists());
+        assert!(registry.get(row.id).is_err());
+        assert_eq!(
+            fs::read_to_string(moved.join("marker")).unwrap(),
+            "preserved"
+        );
+    }
 
     #[test]
     fn registry_restart_releases_lock_while_duplicate_descriptor_is_still_open() {
@@ -1340,11 +1602,64 @@ mod ssh_registry_tests {
 
         // Reloading registry from disk preserves SSH record cleanly
         drop(reg);
-        let reloaded = Registry::open(&data, vec![root], Vec::new(), None).unwrap();
+        let reloaded = Registry::open(&data, vec![root.clone()], Vec::new(), None).unwrap();
         let loaded = reloaded.get(rec.id).unwrap();
         assert_eq!(loaded.location().wire_location(), "remote");
         assert_eq!(loaded.ssh.as_ref().unwrap().port, 2200);
         reloaded.verify(&loaded).unwrap();
+
+        // Offline deletion touches only the local PA database and empty stub.
+        let store = reloaded.worker_dir(loaded.id).unwrap();
+        let mut worker =
+            crate::storage::Storage::open_fixed_workspace(&store, &loaded.path, loaded.id).unwrap();
+        let revision = worker.workspace_info().unwrap()["revision"]
+            .as_u64()
+            .unwrap();
+        let result = worker
+            .change_workspace(
+                crate::storage::WorkspaceActionArgs {
+                    workspace_id: loaded.id,
+                    operation_id: Uuid::new_v4(),
+                    expected_revision: revision,
+                    confirm: true,
+                },
+                true,
+                "operator",
+            )
+            .unwrap();
+        if let Some(guard) = result.guard {
+            guard.finish().unwrap();
+        }
+        drop(worker);
+        reloaded
+            .observe(
+                loaded.id,
+                loaded.id,
+                Lifecycle {
+                    archived: true,
+                    revision: revision + 1,
+                },
+            )
+            .unwrap();
+        // A nonempty local stub must not be removed recursively. Simulate an
+        // interrupted cleanup, then retry after restarting without a database.
+        let blocker = loaded.path.join("keep.txt");
+        fs::write(&blocker, "preserve").unwrap();
+        assert!(reloaded.delete_archived(loaded.id, revision + 1).is_err());
+        assert!(!store.exists());
+        drop(reloaded);
+        let reloaded = Registry::open(&data, vec![root], Vec::new(), None).unwrap();
+        let pending = reloaded.get(loaded.id).unwrap();
+        assert!(pending.deleting);
+        assert!(reloaded.verify(&pending).is_err());
+        assert_eq!(fs::read_to_string(&blocker).unwrap(), "preserve");
+        fs::remove_file(blocker).unwrap();
+        assert_eq!(
+            reloaded.delete_archived(loaded.id, revision + 1).unwrap()["cleaned"],
+            true
+        );
+        assert!(!loaded.path.exists());
+        assert!(!store.exists());
     }
 
     trait VerifyHelper {
@@ -1418,5 +1733,24 @@ mod ssh_registry_tests {
                 .is_err()
         );
         assert!(reloaded.verify(&reloaded.get(default_id).unwrap()).is_err());
+        reloaded
+            .observe(
+                default_id,
+                default_id,
+                Lifecycle {
+                    archived: true,
+                    revision: 2,
+                },
+            )
+            .unwrap();
+        assert!(
+            reloaded
+                .get(default_id)
+                .unwrap()
+                .require_deletable(2)
+                .is_err()
+        );
+        assert!(reloaded.delete_archived(default_id, 2).is_err());
+        assert!(ws_data.join("registry.json").exists());
     }
 }

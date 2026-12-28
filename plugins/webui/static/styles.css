@@ -1254,6 +1254,8 @@ div.settings-toggle-row{cursor:default}
 .settings-team-member-head strong,.settings-team-task-head strong{min-width:0;overflow-wrap:anywhere}
 .settings-team-context,.settings-team-task-description{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted);margin:6px 0}
 .settings-panel .card p{overflow-wrap:anywhere}
+#settings-archive-list .actions{align-items:center}
+#settings-archive-list .actions .hint{margin-inline-end:auto}
 .settings-team-task .actions{margin-top:4px}
 .team-observer.settings-dialog{width:min(740px,calc(100% - 24px));color:var(--text)}
 .team-observer .settings-head .hint{margin-bottom:0}

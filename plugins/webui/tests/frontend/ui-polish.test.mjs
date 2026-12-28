@@ -185,7 +185,7 @@ test('settings explanatory copy stays available through hidden help panels', () 
     ['settings-cumulative-price-help', '每项含 selection、version、currency、input_per_million、output_per_million、cached_input_per_million（无则 null）。缺价格或用量时费用未知。'],
     ['settings-tools-executors-help', '未显式配置时使用自动检测结果；显式配置优先。不读取密钥值。'],
     ['settings-ingress-current-help', '只读快照；不显示参数或环境变量值。'],
-    ['settings-archive-help', '归档工作区不显示在主导航，可在对应管理面板恢复。'],
+    ['settings-archive-help', '恢复后会话保持停止。删除仅清理本机专属 PA 数据，保留项目目录和远端文件。大小按文件统计，≥ 表示只统计了部分文件。'],
   ]) {
     const panel = html.match(new RegExp('<span id="' + id + '" class="field-help-panel"[^>]*hidden>([\\s\\S]*?)<\\/span>'));
     assert.ok(panel, 'missing help panel ' + id);

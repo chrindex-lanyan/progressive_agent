@@ -1557,6 +1557,89 @@ async fn long_session_action_receipts_fit_workbench_frames() {
 }
 
 #[tokio::test]
+async fn delete_archived_workspace_reaps_worker_and_preserves_project() {
+    let fixture = Fixture::new("http://127.0.0.1:9");
+    let service = fixture.start().await;
+    let mut client = Client::connect(&service).await;
+    let add = json!({"directory":fixture.a});
+    let row = client.success(None, "workbench.add", add.clone()).await["workspace"].clone();
+    let scope = &row["id"];
+    let transition = |revision: &Value| {
+        json!({
+            "workspace_id":scope, "expected_revision":revision,
+            "operation_id":Uuid::new_v4(), "confirm":true
+        })
+    };
+    let mut delete =
+        json!({"workspace_id":scope,"expected_revision":row["revision"],"confirm":true});
+    assert!(client.call(None, "workbench.delete", delete.clone()).await["error"].is_object());
+    let archived = client
+        .success(
+            Some(scope),
+            "workspace.archive",
+            transition(&row["revision"]),
+        )
+        .await;
+    let list = client
+        .success(None, "workbench.list", json!({"archived_only":true}))
+        .await;
+    let item = &list["workspaces"][0];
+    assert_eq!(&item["id"], scope);
+    assert_eq!(item["revision"], archived["workspace"]["revision"]);
+    assert!(item["usage"]["bytes"].as_u64().unwrap() > 0);
+    assert!(client.call(None, "workbench.delete", delete.clone()).await["error"].is_object());
+    delete["expected_revision"] = item["revision"].clone();
+    delete["confirm"] = json!(false);
+    assert!(client.call(None, "workbench.delete", delete.clone()).await["error"].is_object());
+    delete["confirm"] = json!(true);
+    // A stale settings page must not stop a worker restored by another client.
+    let mut peer = Client::connect(&service).await;
+    let restored = peer
+        .success(
+            Some(scope),
+            "workspace.restore",
+            transition(&item["revision"]),
+        )
+        .await;
+    assert!(client.call(None, "workbench.delete", delete.clone()).await["error"].is_object());
+    assert_eq!(
+        peer.success(Some(scope), "workspace.get", json!({})).await["workspace"]["lifecycle"],
+        "active"
+    );
+    let archived = peer
+        .success(
+            Some(scope),
+            "workspace.archive",
+            transition(&restored["workspace"]["revision"]),
+        )
+        .await;
+    assert!(client.call(None, "workbench.delete", delete.clone()).await["error"].is_object());
+    delete["expected_revision"] = archived["workspace"]["revision"].clone();
+    let result = client.success(None, "workbench.delete", delete).await;
+    assert_eq!(result["cleaned"], true);
+    assert!(
+        !fixture
+            .state
+            .join("workers")
+            .join(scope.as_str().unwrap())
+            .exists()
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.a.join("marker.txt")).unwrap(),
+        "native-a-file"
+    );
+    assert_eq!(
+        client.success(None, "workbench.list", json!({})).await["workspaces"],
+        json!([])
+    );
+    assert_ne!(
+        &client.success(None, "workbench.add", add).await["workspace"]["id"],
+        scope
+    );
+    service.close().await;
+}
+
+#[tokio::test]
 async fn oversized_workbench_response_keeps_the_connection_usable() {
     let fixture = Fixture::new("http://127.0.0.1:9");
     let service = fixture.start().await;

@@ -39,6 +39,7 @@ use uuid::Uuid;
 use worker::{Worker, WorkerClient, read_frame};
 
 const QUEUE_LIMIT: usize = 128;
+const ARCHIVE_PAGE_SIZE: usize = 16;
 const EVENT_LIMIT: usize = 64;
 const CONNECTION_LIMIT: usize = 64;
 // One browser login shares a single Unix socket across tabs and concurrent read
@@ -371,9 +372,11 @@ impl Host {
         if self.stop.is_cancelled() {
             return Err(unavailable());
         }
-        let record = self.registry.get(id)?;
+        self.registry.get(id)?;
         let slot = self.slot(id);
         let mut current = slot.worker.lock().await;
+        // A deletion may have started while this open was waiting for the slot.
+        let record = self.registry.get(id)?;
         if let Err(error) = self.registry.verify(&record) {
             if let Some(worker) = current.as_ref() {
                 worker.bridge.disconnect();
@@ -392,9 +395,6 @@ impl Host {
             *slot.live.lock().unwrap() = None;
             worker.reaped.cancelled().await;
         }
-        // Reload the durable IDs after acquiring the slot to avoid stale state
-        // from a previous successful launch waiting ahead of this caller.
-        let record = self.registry.get(id)?;
         slot.starting.store(true, Ordering::Release);
         slot.attempted.store(true, Ordering::Release);
         let _starting_guard = StartingGuard(&slot.starting);
@@ -469,6 +469,36 @@ impl Host {
             worker.bridge.disconnect();
             worker.reaped.cancelled().await;
         }
+    }
+    async fn delete_archived(&self, args: DeleteArchive) -> Result<Value, RpcError> {
+        if !args.confirm || args.expected_revision == 0 {
+            return Err(RpcError::invalid_params(
+                "archive deletion requires confirmation and revision",
+            ));
+        }
+        let id = args.workspace_id;
+        self.registry
+            .get(id)?
+            .require_deletable(args.expected_revision)?;
+        let slot = self.slot(id);
+        let mut current = slot.worker.lock().await;
+        self.registry
+            .get(id)?
+            .require_deletable(args.expected_revision)?;
+        if let Some(worker) = current.as_ref() {
+            *slot.live.lock().map_err(|_| unavailable())? = None;
+            worker.bridge.disconnect();
+            worker.reaped.cancelled().await;
+            *current = None;
+        }
+        let registry = self.registry.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            registry.delete_archived(id, args.expected_revision)
+        })
+        .await
+        .map_err(|_| storage_unavailable())??;
+        self.slots.lock().map_err(|_| unavailable())?.remove(&id);
+        Ok(result)
     }
     async fn open(&self, id: Uuid, client: &Client) -> Result<Record, RpcError> {
         if client.closed.is_cancelled() {
@@ -613,6 +643,7 @@ impl Host {
     fn workbench_info(&self) -> Value {
         let mut capabilities = vec![
             "workbench.info",
+            "workbench.delete",
             "workbench.settings.get",
             "workbench.settings.save",
             "workbench.provider.auth",
@@ -1270,32 +1301,51 @@ impl Host {
             "workbench.capabilities.manifest" => {
                 self.host_plugin_rpc("capabilities.manifest", params).await
             }
+            "workbench.delete" => self.delete_archived(parse(params)?).await,
             "workbench.list" => {
-                parse::<Empty>(params)?;
+                let args: WorkspaceList = parse(params)?;
                 let registry = self.registry.clone();
-                let listed: Vec<(Record, bool)> = tokio::task::spawn_blocking(move || {
-                    let records = registry.list()?;
-                    Ok::<_, RpcError>(
-                        records
-                            .into_iter()
-                            .map(|record| {
-                                let local_ok =
-                                    record.ssh.is_some() || registry.verify(&record).is_ok();
-                                (record, local_ok)
-                            })
-                            .collect(),
-                    )
+                let (listed, next) = tokio::task::spawn_blocking(move || {
+                    let mut listed = Vec::new();
+                    let mut size = 0;
+                    let mut last = None;
+                    for record in registry.list(args.after, args.archived_only)? {
+                        // Bound each wire response, not the number of registered projects.
+                        let mut row = record.row("stopped", "disconnected");
+                        size += serde_json::to_vec(&row)
+                            .map_err(|_| storage_unavailable())?
+                            .len()
+                            + 128;
+                        if size > wire::MAX_FRAME_BYTES / 2
+                            || (args.archived_only && listed.len() == ARCHIVE_PAGE_SIZE)
+                        {
+                            return Ok::<_, RpcError>((listed, last));
+                        }
+                        if args.archived_only && !record.default && !record.deleting {
+                            row["usage"] = registry.archive_usage(&record).unwrap_or(Value::Null);
+                        }
+                        let local_ok = record.ssh.is_some() || registry.verify(&record).is_ok();
+                        last = Some(record.id);
+                        listed.push((record, local_ok, row));
+                    }
+                    Ok((listed, None))
                 })
                 .await
                 .map_err(|_| storage_unavailable())??;
                 let rows: Vec<_> = listed
-                    .iter()
-                    .map(|(r, local_ok)| {
-                        let conn = self.connection_state_with_local_ok(r, *local_ok);
-                        r.row(self.status(r.id), conn)
+                    .into_iter()
+                    .map(|(r, local_ok, mut row)| {
+                        row["connection_state"] =
+                            json!(self.connection_state_with_local_ok(&r, local_ok));
+                        row["status"] = json!(self.status(r.id));
+                        row
                     })
                     .collect();
-                Ok(json!({"workspaces": rows}))
+                let mut result = json!({"workspaces": rows});
+                if let Some(id) = next {
+                    result["next_after"] = json!(id);
+                }
+                Ok(result)
             }
             "workbench.sessions.page" => self.session_catalog_page(client, parse(params)?).await,
             "workbench.browse" => {
@@ -1674,17 +1724,18 @@ impl Host {
         }
         let (worker, _) = self.ready_worker(id, false).await?;
         let worker_client = client.connect(worker.clone()).await?;
-        let observe = request
-            .get("method")
-            .and_then(Value::as_str)
-            .is_some_and(|name| {
-                matches!(
-                    name,
-                    "workspace.get" | "workspace.archive" | "workspace.restore"
-                )
-            });
+        // Hold the same slot as deletion until a restore/archive receipt has
+        // updated the registry. A stale delete must not stop a restored worker.
+        let changing = changes_lifecycle(&request);
+        let observe = changing || request["method"] == "workspace.get";
+        let slot = changing.then(|| self.slot(id));
+        let _transition = if let Some(slot) = &slot {
+            Some(slot.worker.lock().await)
+        } else {
+            None
+        };
         let reply = tokio::select! { biased;
-            _ = client.closed.cancelled() => return Err(offline()),
+            _ = client.closed.cancelled(), if !changing => return Err(offline()),
             reply = worker.forward(
                 &worker_client,
                 request,
@@ -1716,7 +1767,9 @@ impl Host {
                 );
             }
             if let Some(items) = request.as_array()
-                && items.iter().any(host_intercepted_scoped)
+                && items
+                    .iter()
+                    .any(|item| host_intercepted_scoped(item) || changes_lifecycle(item))
             {
                 let mut responses = Vec::new();
                 for item in items.iter().cloned() {
@@ -1815,6 +1868,20 @@ struct Open {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WorkspaceList {
+    after: Option<Uuid>,
+    #[serde(default)]
+    archived_only: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteArchive {
+    workspace_id: Uuid,
+    expected_revision: u64,
+    confirm: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SessionCatalog {
     workspace_id: String,
     limit: Option<usize>,
@@ -1866,6 +1933,12 @@ fn is_shared_settings_method(method: &str) -> bool {
                 | "mcp.settings.reset"
                 | "mcp.server.refresh"
         )
+}
+fn changes_lifecycle(item: &Value) -> bool {
+    matches!(
+        item.get("method").and_then(Value::as_str),
+        Some("workspace.archive" | "workspace.restore")
+    )
 }
 fn host_intercepted_scoped(item: &Value) -> bool {
     item.get("method")

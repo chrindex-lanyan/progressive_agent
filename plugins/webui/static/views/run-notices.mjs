@@ -99,8 +99,10 @@ export function runNotices(state) {
     const count=Number.isSafeInteger(p.attempt)&&Number.isSafeInteger(p.max_attempts)&&p.attempt>=0&&p.attempt<limit
       ?'（'+(p.attempt+1)+'/'+limit+'）':'';
     const detail=modelFailureTags(p);
-    retry={runId:active,detail:count+'…'+(detail?' · '+detail:'')};
+    retry={runId:active,stepId:p.step_id,detail:count+'…'+(detail?' · '+detail:'')};
   }
+  // The transcript may still be handing off an earlier attempt's preview.
+  if(retry)retry.failedAttempts=new Set(failures.keys());
   for(const row of history){
     // Passive reuse and per-step tool previews would repeat on every request.
     if(!row)continue;

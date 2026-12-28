@@ -816,12 +816,24 @@ export function createRunActivityView(state,{clock=globalThis.window,now=()=>Dat
     if(runId&&typeof clock?.setInterval==='function'&&timer===null)timer=clock.setInterval(update,1000);
     else if(!runId)stopTimer();
   }
+  // A failed attempt's partial preview can still be on screen. Only live
+  // output from another attempt of this step ends the retry indicator.
+  function resumed(item){
+    const frame=state.preview;
+    if(!item?.stepId||!frame?.attempt_id||item.failedAttempts.has(frame.attempt_id)
+      ||frame.session_id!==state.session?.id||frame.run_id!==item.runId||frame.step_id!==item.stepId)return false;
+    const message=frame.preview?.message;
+    return [message?.reasoning_content,message?.content].some(value=>typeof value==='string'&&value.trim());
+  }
+  function preview(){
+    if(resumed(retry)){retry=null;update();}
+  }
   function render(activeSummary=null,activeRetry=null){
     summaryRunId=activeSummary;
-    retry=activeRetry;
+    retry=resumed(activeRetry)?null:activeRetry;
     update();
   }
-  return {render,clear};
+  return {render,clear,preview};
 }
 
 const TITLE_SET='session.title.set';
@@ -2483,6 +2495,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   function flushPreviewFrame(){
     previewRaf=0;
     observeOuterScroll();
+    runActivity.preview();
     renderLivePreview(state.preview);
     finishConversation(awaitingQuestion());
   }

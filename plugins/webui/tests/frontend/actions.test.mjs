@@ -773,6 +773,27 @@ test('late upload success after returning to the same session clears only the un
   }
 });
 
+test('a verified upload receipt stays authoritative when a concurrent retry times out or succeeds',async()=>{
+  for(const duplicate of [true,false]){
+    let accepted=0;
+    const f=pendingImageFixture({accept(){accepted++;}});
+    f.node('composer-input').value='draft';
+    const send=f.actions.send(),data=f.state.data;
+    selectSession(f.state,{id:'b'});selectSession(f.state,{id:'a'});f.state.data=data;
+    const retry=f.actions.retrySubmission();
+    f.replies[0].resolve(uploadAck(f.calls[0].params));await send;
+    assert.equal(f.state.pendingSubmissions.has('a'),false);
+    assert.equal(f.node('composer-input').value,'');
+    f.node('composer-input').value='draft';
+    if(duplicate)f.replies[1].resolve(uploadAck(f.calls[1].params));
+    else f.replies[1].reject(Object.assign(Error('timeout'),{code:'timeout'}));
+    await retry;
+    assert.equal(accepted,1);
+    assert.equal(f.node('composer-input').value,'draft');
+    assert.equal(f.errors.length,0);
+  }
+});
+
 test('an earlier rejection cannot clear an in-flight check after returning to the original session',async()=>{
   const f=pendingImageFixture({
     reject(){assert.fail('the latest attempt still owns the upload');},accept(){}});

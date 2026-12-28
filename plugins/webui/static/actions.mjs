@@ -102,6 +102,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
   }
   function submitDraft(pending,retry=false){
     const ctx=context(state),session=ctx.session_id;
+    let superseded=false;
     function clearAcceptedDraft(){
       imageUploads?.accept(pending.params.images);
       const input=$('composer-input'),paths=$('composer-images');
@@ -116,13 +117,20 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       operation:pending.operation,project:!pending.hasUploads,showSubmitting:false,autoClearMs:0,
       observe(result,error){
         const accepted=!error&&matches(result)&&(!pending.hasUploads||attachmentAckMatches(result,session,pending));
+        // Retries share the immutable request. Either attempt can prove acceptance,
+        // but only the latest attempt can report a failure.
+        const latest=state.pendingSubmissions.get(session);
+        if(pending.hasUploads&&latest!==pending&&!(accepted&&latest?.params===pending.params)){
+          superseded=true;return;
+        }
         const rejected=pending.hasUploads?(!retry&&definitivelyRejected(error)):error?.code===-32602;
         if(accepted)feedback?.update(local,result.queued===true?'queued':'accepted',{inputId:result.input.id});
         else feedback?.update(local,rejected?'failed':'unknown');
-        // A late receipt may arrive after switching away and back. Match the
-        // exact pending attempt and never erase edits or focus another session.
-        if(!pending.hasUploads||(!accepted&&!rejected)||state.pendingSubmissions.get(session)!==pending)return;
+        if(!pending.hasUploads||(!accepted&&!rejected))return;
         state.pendingSubmissions.delete(session);
+        if(accepted&&inputTimeout?.operation===pending.operation){
+          clearInputBanner(inputTimeout.node);inputTimeout=null;
+        }
         if(rejected)imageUploads?.reject?.(session,pending.uploadMetadata);
         else if(state.session?.id!==session){
           if(state.drafts.get(session)===pending.text)state.drafts.delete(session);
@@ -137,6 +145,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       // of leaving the cleared input looking lost (WDC-002).
       message:()=>state.data?.controls?.user_stopped?'会话已停止：消息已排队；点「恢复运行」继续。':'',
       accept(result){
+        if(superseded)return;
         if(pending.hasUploads&&!attachmentAckMatches(result,session,pending)){
           if(!feedback)refresh();
           throw Error('发送响应与原来的附件草稿不匹配，请核对上次发送');
@@ -149,8 +158,9 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
         $('composer-input').focus?.();
       },
       reject(error,target,submittingNode){
+        if(superseded)return;
         if(feedback)refresh();
-        const timedOut=!pending.hasUploads&&error?.code==='timeout';
+        const timedOut=error?.code==='timeout';
         // If timeline reconciliation already removed this send, do not paint an obsolete error.
         if(timedOut&&state.pendingSubmissions.get(session)!==pending){
           clearInputBanner(submittingNode);return;

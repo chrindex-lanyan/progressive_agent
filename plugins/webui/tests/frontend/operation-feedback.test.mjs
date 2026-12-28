@@ -50,6 +50,15 @@ test('a definitive refusal removes the stale card without losing the draft or ac
   assert.match(humanizeError({data:{code:'image_upload_unavailable'}}),/移除/);
 });
 
+test('an attachment check keeps a single feedback card for the original receipt',t=>{
+  const f=fixture(t);
+  const handle=f.feedback.start('input','same',{text:'draft',attachments:1});
+  f.feedback.start('input','same',{text:'draft',attachments:1});
+  f.feedback.update(handle,'queued');f.feedback.render();
+  assert.match(f.root.textContent,/排队中/);
+  assert.equal(f.root.children.length,1);
+});
+
 test('send paints immediately but duplicate text is not evidence of an accepted operation',async t=>{
   const f=fixture(t),draft=f.node('composer-input');draft.value='<img src=x>';
   const send=f.view.send(),request=f.reads[0];assert.equal(request.method,'session.submit');

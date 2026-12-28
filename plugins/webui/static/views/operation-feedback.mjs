@@ -11,8 +11,10 @@ export function createOperationFeedback(state,document,root){
     const key=scope();if(!key)return null;
     const entries=selected()??new Map();scopes.delete(key);scopes.set(key,entries);
     if(scopes.size>12)scopes.delete(scopes.keys().next().value);
-    const handle={kind,id,text:clipped(text,6000),attachments,verb,stage:'sending'};
     const entry=kind+':'+id;
+    // An upload retry checks the same operation; its original receipt may still arrive.
+    const handle=(kind==='input'&&attachments&&entries.get(entry))||{kind,id,text:clipped(text,6000),attachments,verb};
+    handle.stage='sending';
     // Only the most recent locally submitted decision stays in the chat.
     if(kind==='approval')for(const [old,item] of entries)if(item.kind===kind&&item.stage!=='unknown')entries.delete(old);
     entries.delete(entry);entries.set(entry,handle);

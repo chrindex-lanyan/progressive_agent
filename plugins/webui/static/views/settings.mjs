@@ -363,7 +363,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     if (discardButton) { discardButton.hidden = !hasDirty(); discardButton.disabled = busy !== null; }
     if (dirtyNote) {
       dirtyNote.hidden = !hasDirty();
-      dirtyNote.textContent = !hasDirty() ? '' : '有未保存的通用设置修改。切换页签或关闭设置会保留草稿。'
+      dirtyNote.textContent = !hasDirty() ? '' : '有未保存的通用设置修改。'
         + (edits().some(([key]) => !Object.hasOwn(baseline.values, key)) || (applyReminders && !supported)
           ? '当前宿主不支持写入其中部分设置。' : '');
     }
@@ -529,7 +529,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     update();
   };
   sync();
-  return {sync, clear, available, hasDirty, activate, load, save};
+  return {sync, clear, available, hasDirty, isBusy:()=>busy!==null, activate, load, save};
 }
 
 function plain(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
@@ -1436,11 +1436,6 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     for (const [tab, value] of Object.entries(unsaved)) $('settings-tab-' + tab)?.setAttribute('data-dirty', String(value));
     const discard = $('settings-discard');
     if (discard) { discard.hidden = activeTab === 'global' || !hasWorkspaceDirty(); discard.disabled = settingsBusy(); }
-    const closeButton = $('settings-cancel');
-    if (closeButton) {
-      closeButton.textContent = hasDirty() ? '保留草稿并关闭' : '关闭';
-      closeButton.title = '关闭时保留非敏感草稿；未保存的 API 密钥 输入会清空。';
-    }
     const node = $('settings-dirty'); if (!node) return;
     if (activeTab === 'provider') {
       node.textContent = providerRefreshRequired ? '服务商保存结果或目录尚未确认；请重新读取后再写入。' : !loaded ? '' : dirty ? '有未保存修改' : '已同步';
@@ -3638,17 +3633,19 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
   function hasDirty() { return hasWorkspaceDirty() || globalSettings.hasDirty(); }
   function settingsBusy() { return busy !== null || harness?.isBusy() || ingress?.isBusy() || mcp?.isBusy() || workspaceLifecycle.isBusy(); }
   function discardChanges() {
-    if (settingsBusy()) {
+    if (settingsBusy() || globalSettings.isBusy()) {
       status('settings-status', '操作仍在进行中，请等待结果后再放弃草稿。');
       return false;
     }
-    if (!hasWorkspaceDirty()) return false;
-    if (typeof globalThis.confirm === 'function' && !globalThis.confirm('放弃未保存的设置修改并关闭？通用设置草稿和已保存的设置会保留。')) return false;
+    if (!hasDirty()) return false;
+    if (!globalThis.confirm('放弃所有未保存的设置修改并关闭？取消可返回继续编辑。')) return false;
+    globalSettings.clear();
     clear({preserveWork: true});
     return true;
   }
   let returnFocus = 'app-menu-btn';
   function close(force = false) {
+    if (!force && hasDirty()) return discardChanges();
     const dialog = $('settings-dialog'); if (!dialog) return true;
     oauth.retain();
     cancelAutoDiscovery();
@@ -3664,7 +3661,6 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       if (input) input.value = '';
       syncCredentialDot(provider);
     }
-    recomputeDirty();
     $('settings-btn')?.setAttribute('aria-expanded', 'false');
     if (state.authenticated && !isOpen()) $(returnFocus)?.focus?.();
     return true;
@@ -3881,10 +3877,11 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     return pending;
   }
   function clear({preserveWork = false} = {}) {
+    forgetSecrets();
     requestSequence++; busy = null; draft = null; loaded = false; dirty = false; providerRevision = null;
     cancelAutoDiscovery();
     source = null; sourceFile = null; activeTab = 'provider'; hasOpened = false; baseline = null; credentialsSupported = false; providerRefreshRequired = false;
-    pendingKeys.clear(); clearCredentialKeys.clear(); deletedProviders.length = 0; probeStates.clear(); renderUndoBanner(); newProviderKeys.clear(); collapsedProviders.clear(); collapsedModels.clear();
+    newProviderKeys.clear(); collapsedProviders.clear(); collapsedModels.clear();
     providerViews.clear(); modelViews.clear(); modelPanes.clear(); railProviderKey = null;
     providerDefaults = null; providerLimits = null; adapterCapabilities = null;
     savedProviderTargets = new Map(); savedSearchReview = null; searchPolicySupported = false; lastDiscoveryCapability = null; lastMcpRefreshCapability = null; lastConnectionEpoch = null; lastSystemSignature = null;

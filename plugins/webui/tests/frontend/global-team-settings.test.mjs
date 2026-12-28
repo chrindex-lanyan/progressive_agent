@@ -152,20 +152,35 @@ test('host reminder inputs work without a workspace, validate integer bounds and
   assert.equal(f.view.hasDirty(), false);
 });
 
-test('adopting unchanged reminder values is explicit and preserves the pending choice when closing', async t => {
+test('adopting unchanged reminder values is explicit and cancelling close preserves the choice', async t => {
   const f = fixture(t, method => ({result: method === get ? withReminders(1) : withReminders(2, 'global')}));
   await f.view.open();
   assert.equal(f.node('global-settings-apply-reminders-field').hidden, false);
   editReminder(f, 'apply-reminders', true);
   assert.equal(f.view.hasDirty(), true);
   assert.equal(f.submit.disabled, false);
-  f.view.close(); await f.view.open();
+  globalThis.confirm=()=>false;
+  t.after(()=>{delete globalThis.confirm;});
+  assert.equal(f.view.close(),false);
   assert.equal(f.node('global-settings-apply-reminders').checked, true);
   assert.deepEqual(f.requests, [{method:get,params:{}}]);
   assert.equal(await f.submit.onclick(), true);
   assert.deepEqual(f.requests.at(-1), {method:save,params:{expected_revision:1,reminders:defaults}});
   assert.equal(f.view.hasDirty(), false);
   assert.equal(f.node('global-settings-apply-reminders-field').hidden, true);
+  assert.equal(f.view.close(),true);
+});
+
+test('confirming close discards global edits without saving or blocking a workspace switch', async t => {
+  const f=fixture(t,()=>({result:withReminders(1)}));
+  await f.view.open();
+  editReminder(f,'apply-reminders',true);
+  globalThis.confirm=()=>true;
+  t.after(()=>{delete globalThis.confirm;});
+  assert.equal(f.view.close(),true);
+  assert.equal(f.view.hasDirty(),false);
+  assert.equal(f.node('settings-dialog').open,false);
+  assert.deepEqual(f.requests,[{method:get,params:{}}]);
 });
 
 test('a conflicting host save merges only edited reminder fields after explicit reread', async t => {
@@ -263,7 +278,7 @@ test('an incomplete reminder snapshot never enables writes', async t => {
   assert.deepEqual(f.requests, [{method:get,params:{}}]);
 });
 
-test('switching tabs and closing with Escape preserve the global draft and restore menu focus', async t => {
+test('switching tabs preserves global edits and confirmed Escape discards them and returns focus', async t => {
   const f = fixture(t, () => ({result: settings(7, false)}));
   f.state.workspaceId = 'selected-workspace';
   await f.view.open();
@@ -276,14 +291,17 @@ test('switching tabs and closing with Escape preserve the global draft and resto
   assert.equal(f.field.checked, true);
   assert.equal(f.approval.checked, true);
   let prevented = false;
+  globalThis.confirm=()=>true;
+  t.after(()=>{delete globalThis.confirm;});
   f.dialog.dispatch('cancel', {preventDefault() {prevented = true;}});
   assert.equal(prevented, true);
   assert.equal(f.view.isOpen(), false);
-  assert.equal(f.view.hasDirty(), true);
+  assert.equal(f.view.hasDirty(), false);
   assert.equal(f.node('app-menu-btn').focused, true);
-  await f.view.open();
-  assert.equal(f.field.checked, true);
   assert.deepEqual(f.requests, [{method: get, params: {}}]);
+  await f.view.open();
+  assert.equal(f.field.checked, false);
+  f.change(true);
   f.node('global-settings-discard').onclick();
   assert.equal(f.view.hasDirty(), false);
   assert.equal(f.field.checked, false);

@@ -2990,25 +2990,23 @@ test('DeepSeek preset settings round-trip and reject multiple enabled search sup
 });
 
 
-test('closing drops unsaved API keys while preserving ordinary edits', async t => {
+test('cancel keeps the editor intact and confirmed close drops settings including unsaved keys', async t => {
   const f=fixture(t,credentialHandler,{capabilities:[...SETTINGS_CAPABILITIES,'provider.settings.credentials']});
   await f.view.load();
   const key=f.view.draft().providers[0].key;
   f.view.updateProviderField(key,'name','Retained name');
   const input=descendants(f.node('settings-providers')).find(node=>node.id==='settings-provider-'+key+'-api-key');
   input.value='fake-unsaved-key'; input.oninput({target:input});
-  f.view.close();
-  assert.equal(input.value,'', 'closing immediately removes the unsaved secret from the DOM');
-  const dot=descendants(f.node('settings-providers')).find(node=>node.id==='settings-provider-'+key+'-credential-summary');
-  assert.ok(dot,'credential dot missing after close');
-  assert.doesNotMatch(dot.title,/已输入新密钥/);
-  assert.equal(dot.dataset.tone,'ok');
+  globalThis.confirm=()=>false;
+  assert.equal(f.view.close(),false);
+  assert.equal(input.value,'fake-unsaved-key');
   assert.equal(f.view.draft().providers[0].name,'Retained name');
-  assert.equal(f.view.hasDirty(),true);
-  await f.view.save();
-  const save=f.calls.find(call=>call.method==='provider.settings.save');
-  assert.ok(save);
-  assert.equal(JSON.stringify(save).includes('fake-unsaved-key'),false);
+  globalThis.confirm=()=>true;
+  assert.equal(f.view.close(),true);
+  assert.equal(input.value,'');
+  assert.equal(f.view.draft(),null);
+  assert.equal(f.view.hasDirty(),false);
+  assert.equal(f.calls.some(call=>call.method==='provider.settings.save'),false);
 });
 
 

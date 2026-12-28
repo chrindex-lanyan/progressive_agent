@@ -403,6 +403,7 @@ for (const desktop of [true, false]) test('workbench boot loads files and guards
       calls.push(`RPC ${payload.method}`);
       if (payload.method === 'workbench.list') return rpcJson({workspaces: [row]}, payload.id);
       if (payload.method === 'workbench.info') return rpcJson({capabilities: ['workbench.list', 'workbench.info', 'workbench.open']}, payload.id);
+      if (payload.method === 'workbench.settings.get') return rpcJson({revision:1,team_enabled_by_default:false}, payload.id);
       if (payload.method === 'workbench.open') {
         await openGate;
         return rpcJson({workspace: {...row, id: payload.params.workspace_id}}, payload.id);
@@ -500,6 +501,7 @@ for (const desktop of [true, false]) test('workbench boot loads files and guards
     localStorage: win.localStorage,
     sessionStorage: win.sessionStorage,
     matchMedia: win.matchMedia,
+    confirm: message=>win.confirm(message),
     fetch: fakeFetch,
     WebSocket: FakeWebSocket,
     requestAnimationFrame: fn => setTimeout(fn, 0),
@@ -548,12 +550,23 @@ for (const desktop of [true, false]) test('workbench boot loads files and guards
     const first = '59bd3cb2-fa29-405a-b50c-7e784b8960d9';
     const second = '7809361e-2735-4115-bde6-9631e3392d22';
     await switchSession(first);
+    const composer=byId.get('composer-input'), prompt=byId.get('prompt-override');
+    composer.value='first draft';composer.oninput();
+    byId.get('prompt-mode').value='append';
+    prompt.value='first prompt';prompt.oninput();
     await switchSession(second);
+    assert.equal(composer.value,'');
+    assert.equal(prompt.value,'');
+    composer.value='second draft';composer.oninput();
     byId.get('inspector-toggle').click();
     assert.equal(byId.get('inspector').hidden, true);
     await switchSession(first);
+    assert.equal(composer.value,'first draft');
+    assert.equal(prompt.value,'first prompt');
+    assert.equal(byId.get('prompt-mode').value,'append');
     assert.equal(byId.get('inspector').hidden, false, 'restore expanded inspector');
     await switchSession(second);
+    assert.equal(composer.value,'second draft');
     assert.equal(byId.get('inspector').hidden, true, 'restore collapsed inspector');
     await switchSession(first);
     assert.equal(byId.get('wf-shell').hidden, false);
@@ -565,6 +578,22 @@ for (const desktop of [true, false]) test('workbench boot loads files and guards
       return blocked;
     };
     const board = byId.get('blackboard-editor');
+    byId.get('settings-btn').click();
+    await new Promise(resolve=>setTimeout(resolve,0));
+    assert.ok(calls.includes('RPC workbench.settings.get'));
+    byId.get('settings-close').click();
+    assert.equal(unloadBlocked(),false,'opening settings alone never blocks switching');
+    byId.get('settings-btn').click();
+    await new Promise(resolve=>setTimeout(resolve,0));
+    const teamDefault=byId.get('global-settings-team-default');
+    teamDefault.checked=true;teamDefault.onchange();
+    win.confirm=()=>false;
+    byId.get('settings-cancel').click();
+    assert.equal(byId.get('settings-dialog').open,true);
+    win.confirm=()=>true;
+    byId.get('settings-close').click();
+    assert.equal(byId.get('settings-dialog').open,false);
+    assert.equal(unloadBlocked(),false);
     const prompts = [];
     win.confirm = message => { prompts.push(message); return false; };
     byId.get('blackboard-edit-btn').click();
@@ -631,6 +660,7 @@ for (const desktop of [true, false]) test('workbench boot loads files and guards
     assert.equal(board.value, 'board draft');
     assert.equal(editor.value, 'new text');
     if (!desktop) {
+      win.confirm=message=>{prompts.push(message);return message.includes('未保存的系统提示');};
       byId.get('app-menu-btn').click();
       byId.get('logout-btn').click();
       assert.match(prompts.at(-1), /大黑板、工作区文件.*退出/);
@@ -652,6 +682,10 @@ for (const desktop of [true, false]) test('workbench boot loads files and guards
     for (let i = 0; i < 20 && blockedOnSwitch === undefined; i++) await new Promise(r => setTimeout(r, 5));
     assert.equal(confirmations, 1);
     assert.equal(blockedOnSwitch, false, 'confirmed workspace change does not ask twice');
+    const stored=JSON.parse(win.sessionStorage.getItem('pa.workbench.tab.v1')).workspaces[wid];
+    assert.equal(new Map(stored.messages).get(first),'first draft');
+    assert.equal(new Map(stored.messages).get(second),'second draft');
+    assert.deepEqual(new Map(stored.prompts).get(first),{text:'first prompt',mode:'append'});
     assert.equal(unloadBlocked(), true, 'exception is limited to that one reload');
 
     byId.get('app-menu-btn').click();

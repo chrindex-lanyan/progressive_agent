@@ -38,6 +38,10 @@ const TAB_KEY='pa.workbench.tab.v1';
 function validDraftMap(value){
   return new Map(Array.isArray(value)?value.filter(row=>Array.isArray(row)&&workspaceId(row[0])&&typeof row[1]==='string'):[]);
 }
+function promptDrafts(value){
+  return new Map((Array.isArray(value)?value:[]).filter(row=>Array.isArray(row)&&workspaceId(row[0])
+    &&typeof row[1]?.text==='string'&&['override','append'].includes(row[1].mode)));
+}
 function textRetries(value){
   // Preserve only frozen retry identity for text/path submissions, never
   // upload IDs, bytes, permissions, credentials, or automatic send intent.
@@ -55,15 +59,15 @@ export function tabWorkspaceDrafts(storage){
     const inspectors=new Map(Array.isArray(data?.inspectors)?data.inspectors.filter(row=>
       Array.isArray(row)&&workspaceId(row[0])&&typeof row[1]?.open==='boolean'&&
       ['files','session','terminal','browser'].includes(row[1].space)&&typeof row[1].tab==='string'):[]);
-    return {session:workspaceId(data?.session),messages:validDraftMap(data?.messages),images:validDraftMap(data?.images),title:typeof data?.title==='string'?data.title:'',retries:textRetries(data?.retries),inspectors};
+    return {session:workspaceId(data?.session),messages:validDraftMap(data?.messages),images:validDraftMap(data?.images),prompts:promptDrafts(data?.prompts),title:typeof data?.title==='string'?data.title:'',retries:textRetries(data?.retries),inspectors};
   }
-  function save(workspace,{session,messages,images,title,retries=new Map(),inspectors=new Map()}){
+  function save(workspace,{session,messages,images,prompts=new Map(),title,retries=new Map(),inspectors=new Map()}){
     const id=workspaceId(workspace);
     if(!id)return;
     const data=read();
     data.workspaces[id]={session:workspaceId(session),messages:[...validDraftMap([...messages])].filter(([,v])=>v!==''),
       images:[...validDraftMap([...images])].filter(([,v])=>v!==''),title:String(title??'').slice(0,200),
-      inspectors:[...inspectors],
+      prompts:[...promptDrafts([...prompts])],inspectors:[...inspectors],
       retries:[...retries].filter(([id,row])=>workspaceId(id)&&row.hasUploads===false&&workspaceId(row.operation)&&typeof row.signature==='string').map(([id,row])=>[id,row.operation,row.signature])};
     storage.setItem(TAB_KEY,JSON.stringify(data));
   }
@@ -1546,7 +1550,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       searchAutoExpanded:false,searchToggleOverride:null,
       lifecycle:'active',cursor:null,opened:null,sessions:new Map(),activeSessions:[],sessionButtons:new Map(),runningSessions:new Set(),pendingApprovalSessions:new Set()};
     toggle.onclick=()=>toggleBranch(branch);
-    add.onclick=()=>void run(()=>open(item.id),null,{create:true,replace:true});
+    add.onclick=()=>void run(()=>open(item.id),null,{create:true,replace:true,workspaceId:item.id});
     manage.onclick=()=>{manageTrigger=doc.activeElement??null;void manageWorkspace(item.id);};
     reconnect.onclick=()=>void reconnectRemote(branch);
     installHelper.onclick=()=>void installRemoteHelper(branch);
@@ -1705,7 +1709,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     report('正在打开工作区…');
     let finishOpen;
     try{
-      if(!picker)beforeSelect();
+      if(!picker)beforeSelect(workspaceId);
       if(session)finishOpen=beginSessionOpen?.(session,workspaceId);
       const row=await launch();if(!active()||!wanted())return false;
       // Core registers the same directory idempotently; remember whether this
@@ -1722,7 +1726,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       }
       let created=null,record=null,confirmed;
       if(create){
-        beforeSelect();if(isArchivedWorkspace(row))throw new Error('归档工作区不能新建会话。');
+        beforeSelect(row.id);if(isArchivedWorkspace(row))throw new Error('归档工作区不能新建会话。');
         confirmed=beforeCreate(row);
         if(confirmed===false){report('');return false;}
         const operation=createOperations.get(row.id)??newOperation();createOperations.set(row.id,operation);
@@ -1754,7 +1758,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     finally{finishOpen?.();if(active()){selecting=false;pickerSelecting=false;busy();}}
   }
   function switchTo(id,session,failed,wanted){return run(()=>open(id),session,{failed,wanted,replace:true,workspaceId:id});}
-  function manageWorkspace(id,failed){return run(()=>open(id),null,{manage:true,failed,replace:true});}
+  function manageWorkspace(id,failed){return run(()=>open(id),null,{manage:true,failed,replace:true,workspaceId:id});}
   function bindSearch(){
     const search=$('workbench-search');
     if(!search)return;

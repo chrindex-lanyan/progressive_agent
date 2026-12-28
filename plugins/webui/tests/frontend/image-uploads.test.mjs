@@ -204,6 +204,33 @@ test('removing or invalidating an unresolved begin independently cancels its cho
   }
 });
 
+test('ready images stay with their original session until the workspace or connection changes',async()=>{
+  const f=fixture(), data=f.state.data;
+  const switchTo=id=>{
+    selectSession(f.state,{id});
+    f.manager.sync();
+    f.state.data=data;
+    f.manager.sync();
+  };
+  await f.manager.select([file()]);
+  const initial=f.manager.readySources();
+  switchTo(SESSION);
+  assert.deepEqual(f.manager.readySources(),initial,'reselecting the same session preserves its attachment');
+  switchTo(OTHER);
+  assert.deepEqual(f.manager.readySources(),[]);
+  assert.deepEqual(f.rows(),[]);
+  await f.manager.select([file(JPEG,'other.jpg','image/jpeg')]);
+  const other=f.manager.readySources();
+  switchTo(SESSION);
+  assert.deepEqual(f.manager.readySources(),initial);
+  switchTo(OTHER);
+  assert.deepEqual(f.manager.readySources(),other);
+  assert.ok(!f.calls.some(call=>call.method==='cancel'));
+  f.state.connectionEpoch++;
+  switchTo(SESSION);
+  assert.deepEqual(f.manager.readySources(),[]);
+});
+
 test('lifecycle invalidation preserves ids referenced by an ambiguous submission',async()=>{
   const f=fixture();
   await f.manager.select([file(),file(JPEG,'b.jpg','image/jpeg')]);

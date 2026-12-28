@@ -636,13 +636,14 @@ test('OpenAI OAuth cancel and close discard pending codes, including a late begi
   await flush();
   assert.doesNotMatch(allDomText(f), /ABCD-1234/);
   oauthControl(f,'login').onclick();
-  f.view.close();
+  globalThis.confirm=()=>true;
+  assert.equal(f.view.close(),true);
   late.resolve({...pendingLogin, login_id:'b'.repeat(32)});
   await flush();
   assert.deepEqual(f.calls.filter(call => call.params?.action === 'cancel').map(call => call.params.login_id),
     [pendingLogin.login_id, 'b'.repeat(32)]);
   assert.doesNotMatch(allDomText(f), /ABCD-1234/);
-  assert.equal(f.view.draft().providers.at(-1).account_ref, undefined);
+  assert.equal(f.view.hasDirty(),false);
 });
 
 test('old Core and ordinary API selector do not offer the OAuth adapter without auth capability', async t => {

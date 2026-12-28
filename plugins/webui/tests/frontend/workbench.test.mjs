@@ -93,10 +93,14 @@ test('scoped history links and tab-scoped draft persistence do not reuse session
   const storage=()=>{const data=new Map();return {getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,value),removeItem:key=>data.delete(key),data};};
   const tab=storage(),otherTab=storage(),drafts=tabWorkspaceDrafts(tab);
   drafts.save(A,{session:S,messages:new Map([[S,'仅 A 草稿']]),images:new Map([[S,'relative/path.png']]),title:'A draft title',
+    prompts:new Map([[S,{text:'仅 A 提示',mode:'append'}],[B,{text:'',mode:'override'}]]),
     inspectors:new Map([[S,{open:true,space:'session',tab:'task-panel'}],[B,{open:false,space:'files',tab:'usage-panel'}]]),
     retries:new Map([[S,{hasUploads:false,operation:A,signature:'text operation'}],[B,{hasUploads:true,operation:S,signature:'SECRET UPLOAD ID'}]])});
   drafts.save(B,{session:S,messages:new Map([[S,'仅 B 草稿']]),images:new Map(),title:''});
   const reloaded=tabWorkspaceDrafts(tab);
+  assert.deepEqual(reloaded.get(A).prompts.get(S),{text:'仅 A 提示',mode:'append'});
+  assert.deepEqual(reloaded.get(A).prompts.get(B),{text:'',mode:'override'});
+  assert.equal(reloaded.get(B).prompts.size,0);
   assert.deepEqual(reloaded.get(A).inspectors.get(S),{open:true,space:'session',tab:'task-panel'});
   assert.equal(reloaded.get(A).inspectors.get(B).open,false);
   assert.equal(reloaded.get(B).inspectors.size,0);
@@ -227,6 +231,18 @@ test('opening a session signals loading before host RPC and releases it on faile
   assert.equal(await result,false);
   assert.equal(steps.at(-1),'done');
   assert.deepEqual(f.selected,[]);
+});
+
+test('sidebar passes the target workspace to the draft guard before opening a session',async()=>{
+  const targets=[];
+  const f=picker({open:async id=>row(id),verifySession:async()=>({id:S})},{
+    beforeSelect:id=>{targets.push(id);if(id!==A)throw Error('未保存附件');},
+  });
+  f.view.initialize([row(A),row(B)],row(A));await settle();
+  assert.equal(await f.view.switchTo(A,S),true);
+  assert.equal(await f.view.switchTo(B,S),false);
+  assert.deepEqual(targets,[A,B]);
+  assert.deepEqual(f.selected,[[A,S]]);
 });
 
 test('invalid cross-workspace session, late previous navigation and unsaved edits cannot switch the visible view',async()=>{

@@ -612,36 +612,31 @@ test('dirty line tracks the active tab and clear resets both drafts', async t =>
   assert.equal(f.view.draft(), null);
 });
 
-test('closing preserves Provider drafts; explicit discard can be cancelled', async t => {
-  const original = Object.getOwnPropertyDescriptor(globalThis, 'confirm');
-  let answer = false, asks = 0;
-  Object.defineProperty(globalThis, 'confirm', {configurable: true, value: () => { asks++; return answer; }});
-  t.after(() => {
-    if (original) Object.defineProperty(globalThis, 'confirm', original);
-    else delete globalThis.confirm;
-  });
+test('clean settings close silently and dirty Provider settings stay visible until discarded', async t => {
   const f = fixture(t, [...SETTINGS_CAPABILITIES]);
-  f.view.open();
-  await settle();
+  let answer = false;
+  const previous = globalThis.confirm;
+  const ask = globalThis.confirm = t.mock.fn(() => answer);
+  t.after(() => { if (previous) globalThis.confirm=previous; else delete globalThis.confirm; });
+  f.view.open(); await settle();
+  assert.equal(f.view.close(), true);
+  assert.equal(f.view.hasDirty(), false);
+  assert.equal(ask.mock.callCount(), 0);
+  f.view.open(); await settle();
   const key = f.view.draft().providers[0].key;
   f.view.updateProviderField(key, 'name', 'Changed provider');
-  assert.equal(f.view.hasDirty(), true);
-  assert.equal(f.view.close(), true);
-  assert.equal(f.node('settings-dialog').open, false);
-  assert.equal(asks, 0);
-  assert.equal(f.view.draft().providers[0].name, 'Changed provider');
-  f.view.open(); await settle();
-  assert.equal(f.view.discardChanges(), false);
+  assert.equal(f.view.close(), false);
   assert.equal(f.node('settings-dialog').open, true);
   assert.equal(f.view.draft().providers[0].name, 'Changed provider');
   answer = true;
-  assert.equal(f.view.discardChanges(), true);
+  assert.equal(f.view.close(), true);
+  assert.equal(ask.mock.callCount(), 2);
   assert.equal(f.view.hasDirty(), false);
   assert.equal(f.view.draft(), null);
   assert.equal(f.node('settings-dialog').open, false);
   assert.equal(f.calls.filter(call => /\.(save|reset)$/.test(call.method)).length, 0);
 });
-test('closing preserves Harness drafts and explicit discard removes them', async t => {
+test('Escape asks before dropping runtime settings and cancellation keeps editing unlocked', async t => {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'confirm');
   let answer = false, asks = 0;
   Object.defineProperty(globalThis, 'confirm', {configurable: true, value: () => { asks++; return answer; }});
@@ -655,19 +650,15 @@ test('closing preserves Harness drafts and explicit discard removes them', async
   f.node('settings-runtime-empty-reply-limit').value = '4';
   f.node('settings-runtime-empty-reply-limit').oninput();
   assert.equal(f.view.hasDirty(), true);
-  assert.equal(f.view.close(), true);
-  assert.equal(f.node('settings-dialog').open, false);
-  assert.equal(asks, 0);
+  const dialog=f.node('settings-dialog');
+  dialog.dispatch('cancel',{preventDefault(){}});
+  assert.equal(dialog.open,true);
+  assert.equal(asks,1);
   assert.equal(f.view.harnessDraft().runtime.empty_reply_limit, '4');
-  f.view.open(); await settle();
-  assert.equal(f.node('settings-runtime-empty-reply-limit').readOnly, true);
-  assert.equal(f.node('settings-runtime-edit-toggle').textContent, '解锁编辑');
-  await f.view.save(); await f.view.reset();
-  assert.equal(asks, 0);
-  assert.equal(f.view.discardChanges(), false);
-  assert.equal(f.view.harnessDraft().runtime.empty_reply_limit, '4');
+  assert.equal(f.node('settings-runtime-empty-reply-limit').readOnly,false);
   answer = true;
-  assert.equal(f.view.discardChanges(), true);
+  dialog.dispatch('cancel',{preventDefault(){}});
+  assert.equal(asks,2);
   assert.equal(f.view.hasDirty(), false);
   assert.equal(f.node('settings-dialog').open, false);
   assert.equal(f.calls.filter(call => /\.(save|reset)$/.test(call.method)).length, 0);

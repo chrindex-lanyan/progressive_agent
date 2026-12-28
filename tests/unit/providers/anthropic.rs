@@ -1779,6 +1779,27 @@ fn stream_multiple_tool_use_and_empty_deltas_preserve_order() {
 }
 
 #[test]
+fn stream_usage_only_updates_do_not_end_content_or_hide_failure() {
+    let update = event(
+        None,
+        json!({"type":"message_delta","usage":{"output_tokens":9}}),
+    );
+    let mut frames = text_reply("ok", "end_turn", Value::Null);
+    frames.insert(2, update.clone());
+    let reply = collect(frames).unwrap();
+    assert_eq!(reply.message["content"], "ok");
+    assert_eq!(reply.usage.unwrap()["completion_tokens"], 9);
+    let overload = event(
+        None,
+        json!({"type":"error","error":{"type":"overloaded_error"}}),
+    );
+    let error = collect(vec![start(Value::Null), update.clone(), overload]).unwrap_failure();
+    assert_eq!(error.kind(), "server");
+    let error = collect(vec![start(Value::Null), update, stop()]).unwrap_failure();
+    assert_eq!(error.code(), "missing_stop_reason");
+}
+
+#[test]
 fn stream_repeated_message_delta_and_zero_usage_are_stable() {
     let completion = collect(vec![
         start(json!({

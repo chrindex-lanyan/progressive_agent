@@ -1685,7 +1685,9 @@ async fn loopback_non_stream_json_response_and_gateway_error_are_handled() {
         "object": "response",
         "status": "completed",
         "error": null,
-        "output": [message_output("non-stream reply")],
+        // Compatible gateways can omit both message.id and output_text.annotations.
+        "output": [{"type":"message","role":"assistant",
+                    "content":[{"type":"output_text","text":"non-stream reply"}]}],
         "usage": usage(),
     });
     let (base, server) = serve_once(

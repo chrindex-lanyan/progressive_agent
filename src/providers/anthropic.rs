@@ -886,6 +886,7 @@ enum OpenBlock {
     Thinking {
         text: String,
         signature: Option<String>,
+        final_signature_seen: bool,
     },
     Redacted(Value),
 }
@@ -1507,8 +1508,16 @@ impl Collector {
                     Some(Value::String(value)) => Some(value.clone()),
                     _ => return Err(fail("protocol", "continuation_thinking_signature_start")),
                 };
-                self.open
-                    .insert(index, OpenBlock::Thinking { text, signature });
+                // Some gateways supply the signature in the opening block.
+                // Only a signature_delta ends the stream of thinking text.
+                self.open.insert(
+                    index,
+                    OpenBlock::Thinking {
+                        text,
+                        signature,
+                        final_signature_seen: false,
+                    },
+                );
             }
             Some("redacted_thinking") => {
                 let value = Value::Object(block.clone());
@@ -1574,9 +1583,16 @@ impl Collector {
                 }
                 Ok(())
             }
-            (OpenBlock::Thinking { text, signature }, Some("thinking_delta")) => {
+            (
+                OpenBlock::Thinking {
+                    text,
+                    final_signature_seen,
+                    ..
+                },
+                Some("thinking_delta"),
+            ) => {
                 only_keys(delta, &["type", "thinking"], "continuation_unknown_field")?;
-                if signature.is_some() {
+                if *final_signature_seen {
                     return Err(fail("protocol", "continuation_thinking_after_signature"));
                 }
                 text.push_str(
@@ -1587,18 +1603,25 @@ impl Collector {
                 );
                 Ok(())
             }
-            (OpenBlock::Thinking { signature, .. }, Some("signature_delta")) => {
+            (
+                OpenBlock::Thinking {
+                    signature,
+                    final_signature_seen,
+                    ..
+                },
+                Some("signature_delta"),
+            ) => {
                 only_keys(delta, &["type", "signature"], "continuation_unknown_field")?;
-                if signature.is_some() {
+                let value = nonempty_string(
+                    delta.get("signature"),
+                    "continuation_thinking_signature_delta",
+                )?;
+                if *final_signature_seen || signature.as_deref().is_some_and(|start| start != value)
+                {
                     return Err(fail("protocol", "continuation_duplicate_signature"));
                 }
-                *signature = Some(
-                    nonempty_string(
-                        delta.get("signature"),
-                        "continuation_thinking_signature_delta",
-                    )?
-                    .to_owned(),
-                );
+                *signature = Some(value.to_owned());
+                *final_signature_seen = true;
                 Ok(())
             }
             (_, Some(_)) => Err(fail("unsupported", "delta_type")),
@@ -1634,7 +1657,9 @@ impl Collector {
             OpenBlock::Thinking { .. } | OpenBlock::Redacted(_) if self.continuation.is_none() => {
                 return Ok(());
             }
-            OpenBlock::Thinking { text, signature } => {
+            OpenBlock::Thinking {
+                text, signature, ..
+            } => {
                 let signature = match signature {
                     Some(signature) => signature,
                     // Only missing/empty starts without a signature delta reach
@@ -1659,8 +1684,13 @@ impl Collector {
         if !self.started {
             return Err(fail("protocol", "event_before_message_start"));
         }
-        self.message_delta_seen = true;
         self.merge_usage(root.get("usage"))?;
+        // A cumulative usage update carries no block or termination semantics.
+        // In particular it must not mask a subsequent provider error.
+        if !root.contains_key("delta") && root.get("usage").is_some_and(Value::is_object) {
+            return Ok(());
+        }
+        self.message_delta_seen = true;
         let delta = object(
             root.get("delta")
                 .ok_or_else(|| fail("protocol", "missing_delta"))?,

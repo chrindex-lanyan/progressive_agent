@@ -8,6 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::infer::Failure;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ const INVALID: &str = "oauth_invalid_response";
 const EXPIRED: &str = "oauth_session_expired";
 const EXCHANGE: &str = "oauth_exchange_failed";
 const LOGIN_EXPIRED: &str = "oauth_login_expired";
+const UNSUPPORTED_REGION: &str = "oauth_unsupported_region";
 const BAD_REQUEST: &str = "oauth_invalid_request";
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -126,6 +128,18 @@ fn now() -> u64 {
 
 fn nonempty(value: &Value) -> Option<&str> {
     value.as_str().filter(|s| !s.is_empty())
+}
+
+// A 403 during polling also means the user has not confirmed yet. Only
+// recognize the explicit server code, never its free-form message.
+async fn region_denied(response: Response) -> bool {
+    crate::infer::read_json(response, 8192)
+        .await
+        .is_ok_and(|body| {
+            ["code", "type"]
+                .iter()
+                .any(|&key| body["error"][key] == "unsupported_country_region_territory")
+        })
 }
 
 fn seconds(value: &Value) -> Option<u64> {
@@ -244,7 +258,7 @@ impl OAuth<'_> {
             .map_err(|_| NETWORK)
     }
 
-    async fn begin(&self) -> Result<Value> {
+    async fn begin(&self) -> std::result::Result<Value, Failure> {
         // Reserve the single login slot in start order across plugin processes.
         // The device-code request itself must not block cancellation or refresh.
         let login_id = Uuid::new_v4().simple().to_string();
@@ -262,7 +276,13 @@ impl OAuth<'_> {
             .await
             .map_err(|_| NETWORK)?;
         if !response.status().is_success() {
-            return Err("oauth_device_unavailable");
+            // This request only identifies the client. It cannot tell whether
+            // the user has enabled device login on a particular account.
+            let mut failure = crate::infer::http_error(&response);
+            if response.status() == StatusCode::FORBIDDEN && region_denied(response).await {
+                failure.code = UNSUPPORTED_REGION;
+            }
+            return Err(failure);
         }
         let data: Value = response.json().await.map_err(|_| INVALID)?;
         let grant = Grant {
@@ -282,7 +302,7 @@ impl OAuth<'_> {
         });
         let (_guard, mut store) = Store::locked(self.dir).await?;
         if store.starting.as_deref() != Some(&grant.login_id) {
-            return Err(LOGIN_EXPIRED);
+            return Err(LOGIN_EXPIRED.into());
         }
         store.starting = None;
         store.pending = Some(grant);
@@ -307,6 +327,9 @@ impl OAuth<'_> {
         let status = response.status();
         let pending = || json!({"state":"pending","interval_seconds":grant.interval});
         if matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
+            if status == StatusCode::FORBIDDEN && region_denied(response).await {
+                return Err(UNSUPPORTED_REGION);
+            }
             return Ok(pending());
         }
         if status.is_server_error() {
@@ -374,13 +397,13 @@ impl OAuth<'_> {
         Ok(connected(&account_ref))
     }
 
-    async fn action(&self, params: &Value) -> Result<Value> {
+    async fn action(&self, params: &Value) -> std::result::Result<Value, Failure> {
         match params["action"].as_str() {
             Some("begin") => self.begin().await,
-            Some("poll") => {
-                self.poll(nonempty(&params["login_id"]).ok_or(BAD_REQUEST)?)
-                    .await
-            }
+            Some("poll") => self
+                .poll(nonempty(&params["login_id"]).ok_or(BAD_REQUEST)?)
+                .await
+                .map_err(Into::into),
             Some("cancel") => {
                 let id = nonempty(&params["login_id"]).ok_or(BAD_REQUEST)?;
                 let (_guard, mut store) = Store::locked(self.dir).await?;
@@ -405,7 +428,7 @@ impl OAuth<'_> {
                     .map(connected)
                     .unwrap_or_else(disconnected))
             }
-            _ => Err(BAD_REQUEST),
+            _ => Err(BAD_REQUEST.into()),
         }
     }
 
@@ -465,7 +488,11 @@ pub async fn save_lite_models(
     Ok(())
 }
 
-pub async fn action(dir: &Path, client: &Client, params: &Value) -> Result<Value> {
+pub async fn action(
+    dir: &Path,
+    client: &Client,
+    params: &Value,
+) -> std::result::Result<Value, Failure> {
     OAuth {
         dir,
         client,

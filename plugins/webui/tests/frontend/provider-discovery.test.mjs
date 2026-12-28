@@ -443,6 +443,32 @@ test('OAuth discovery leaves automatic output unset for small models with a 128K
   assert.equal(params.catalog.providers.legacy.models.default.max_output_tokens, 8192);
 });
 
+test('OpenAI device code errors describe the HTTP failure without assuming account settings', async t => {
+  let status,code='oauth_device_unavailable';
+  const f = await openOAuth(t, ({action}) => {
+    if (action === 'status') return loggedOut;
+    assert.equal(action, 'begin');
+    throw Object.assign(new Error('raw private message'), {data:{code,http_status:status}});
+  });
+  for (const {http,expected} of [
+    {http:403,expected:/HTTP 403.*访问被拒绝/},
+    {http:404,expected:/HTTP 404.*不提供设备码/},
+    {http:429,expected:/HTTP 429.*频繁/},
+    {http:502,expected:/HTTP 502.*暂时不可用/},
+    {http:undefined,expected:/设备码申请失败/},
+  ]) {
+    status = http;
+    oauthControl(f,'login').onclick();
+    await flush();
+    assert.match(allDomText(f),expected);
+    assert.doesNotMatch(allDomText(f),/raw private message|设备码登录设置/);
+  }
+  code='oauth_unsupported_region';
+  oauthControl(f,'login').onclick();
+  await flush();
+  assert.match(allDomText(f),/HTTP 403.*地区不受支持/);
+});
+
 test('OpenAI OAuth device login, discovery and save preserve legacy API models and never save device credentials', async t => {
   let account = loggedOut;
   const poll = deferred();
@@ -521,6 +547,28 @@ test('OpenAI OAuth can reuse a recent account only after user selection and neve
   assert.equal(provider.account_ref, loggedIn.account_ref);
   assert.equal(f.node('settings-discovery-start').disabled, true);
   assert.doesNotMatch(allDomText(f),/internal secret/);
+});
+
+test('OpenAI OAuth stops polling on an explicit region denial and clears the code', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  let polls = 0;
+  const f = await openOAuth(t, ({action}) => {
+    if (action === 'status') return loggedOut;
+    if (action === 'begin') return pendingLogin;
+    assert.equal(action,'poll');
+    polls++;
+    throw Object.assign(new Error('private'), {data:{code:'oauth_unsupported_region'}});
+  });
+  oauthControl(f,'login').onclick();
+  await flush();
+  t.mock.timers.tick(1000);
+  await flush();
+  assert.match(allDomText(f), /设备登录失败.*HTTP 403.*地区不受支持/);
+  assert.doesNotMatch(allDomText(f), /private|ABCD-1234/);
+  t.mock.timers.tick(10000);
+  await flush();
+  assert.equal(polls,1);
+  assert.ok(oauthControl(f,'login'));
 });
 
 test('OpenAI OAuth retries interrupted device polls and refreshes other bindings of the same account', async t => {

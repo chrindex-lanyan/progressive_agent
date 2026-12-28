@@ -37,7 +37,7 @@ async fn run(
 ) -> Result<Value, Failure> {
     let request = match method {
         "provider.auth" if params["action"] != "models" => {
-            return auth::action(dir, client, &params).await.map_err(Into::into);
+            return auth::action(dir, client, &params).await;
         }
         "provider.auth" => None,
         "provider.infer"

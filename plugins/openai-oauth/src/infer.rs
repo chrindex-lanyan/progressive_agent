@@ -59,7 +59,7 @@ impl From<&'static str> for Failure {
     }
 }
 
-fn http_error(response: &Response) -> Failure {
+pub(crate) fn http_error(response: &Response) -> Failure {
     let status = response.status().as_u16();
     let code = match status {
         401 => "oauth_unauthorized",
@@ -82,7 +82,7 @@ fn http_error(response: &Response) -> Failure {
     }
 }
 
-async fn read_json(mut response: Response, limit: usize) -> Result<Value, &'static str> {
+pub(crate) async fn read_json(mut response: Response, limit: usize) -> Result<Value, &'static str> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(network)? {
         if bytes.len() + chunk.len() > limit {

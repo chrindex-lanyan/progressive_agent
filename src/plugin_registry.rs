@@ -33,6 +33,7 @@ pub const REGISTRY_VERSION: u32 = 1;
 pub const CONFIG_VERSION: u32 = 1;
 pub const BUILTIN_WEBUI_ID: &str = "webui";
 pub const PRESET_SSH_ID: &str = "ssh";
+pub const PRESET_CODING_PLANS_ID: &str = "coding-plans";
 pub const PRESET_OPENAI_OAUTH_ID: &str = "openai-oauth";
 pub const PRESET_DEEPSEEK_ID: &str = "deepseek";
 pub const PRESET_BROWSER_ID: &str = "browser";
@@ -56,6 +57,7 @@ const PRESET_PLUGIN_SPECS: &[(&str, bool)] = &[
     (PRESET_SSH_ID, true),
     (PRESET_DEEPSEEK_ID, false),
     (PRESET_OPENAI_OAUTH_ID, false),
+    (PRESET_CODING_PLANS_ID, false),
     (PRESET_BROWSER_ID, false),
 ];
 
@@ -376,6 +378,38 @@ pub struct PluginToolDeclaration {
     pub builtin_backed: bool,
 }
 
+/// Model listing may use a different API on the same host as inference.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "protocol")]
+pub enum PlanDiscovery {
+    #[serde(rename = "anthropic_messages")]
+    AnthropicMessages,
+    #[serde(rename = "open_ai")]
+    OpenAi {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    #[serde(rename = "opencode_go")]
+    OpenCodeGo { path: String },
+}
+
+/// Preset model values. Nonempty effort lists constrain the exact endpoint and model.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubscriptionPlan {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub context_window: u32,
+    pub vision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_discovery: Option<PlanDiscovery>,
+    /// Additional wire models sharing only the preset's thinking levels.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_thinking_models: Vec<String>,
+    pub thinking_levels: Vec<String>,
+}
+
 /// Populated only from an installed manifest. Catalog entries cannot supply a command.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ProviderProgram {
@@ -388,6 +422,8 @@ pub(crate) struct ProviderProgram {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PluginProviderDeclaration {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plans: Vec<SubscriptionPlan>,
     #[serde(skip)]
     pub(crate) program: Option<ProviderProgram>,
     pub id: String,
@@ -992,6 +1028,10 @@ impl PluginRegistry {
             }
             for mut provider in record.manifest.provides.providers.iter().cloned() {
                 if !model_route(&record.manifest, &provider) {
+                    continue;
+                }
+                if provider.id == PRESET_CODING_PLANS_ID && record.origin != InstalledOrigin::Preset
+                {
                     continue;
                 }
                 if provider.id != PRESET_DEEPSEEK_ID {

@@ -456,7 +456,7 @@ function contextBlockMessage(run, events) {
   let next = '请缩短输入或换用更大窗口的模型后恢复。也可在同一工作区新建会话，查询原会话继续。';
   if (reason === 'compaction_disabled') next = '可开启上下文压缩后点「恢复运行」。';
   else if (reason === 'l2_disabled') next = '可开启 L2 摘要压缩后点「恢复运行」。';
-  else if (reason === 'l2_protected_tool') next = '请核对工具执行结果，避免重复操作。';
+  else if (reason === 'l2_protected_tool') next = '可在同一工作区新建会话，查询原会话继续。';
   else if (reason === 'request_wire_limit') next = '请减少输入或附件大小。';
   else if (reason === 'l2_summary_request_failed' || reason === 'l2_summary_invalid_output') next = '请查看压缩记录，核对模型和服务状态后恢复。也可在同一工作区新建会话，查询原会话继续。';
   return `Core 未发送本次主请求。${explanation}。${detail}${next}`;
@@ -519,6 +519,9 @@ export function explainRunFailure(run, events) {
     } else if (failure.code==='missing_terminal') message='模型响应流提前结束：未收到这个协议要求的结束事件。请核对协议和接口地址（包括网关前缀或 /v1），以及网关是否完整转发 SSE。';
     else if (failure.code==='content_block_type'||failure.code==='delta_type') message='端点返回了当前 Anthropic Messages 适配器不支持的内容块。请核对服务商协议与模型；若只需对话，可在模型设置中关闭工具调用后用新会话试用。这与强制 JSON 回复无关。';
     else if (failure.code==='provider_error'||failure.code==='provider_error_event') message='模型服务商在响应流中返回了错误。请检查服务商状态、模型配置或稍后重试。';
+    else if (failure.code==='invalid_tool_arguments') message='模型返回的工具参数不是有效的 JSON。本次响应中的工具调用未执行，可以重试。';
+    else if (failure.code==='tool_arguments_must_be_object') message='模型返回的工具参数缺少有效的 JSON 对象。本次响应中的工具调用未执行，可以重试。';
+    else if (failure.code==='conflicting_tool_arguments') message='模型分段返回的工具参数互相冲突。本次响应中的工具调用未执行，可以重试。';
     else if (failure.kind==='protocol') message='模型响应未通过协议校验，Core 已丢弃该响应，未提交其中的助手消息或工具调用。请重试；若持续出现，请检查服务商或网关是否完整转发响应流。';
     else if (failure.kind==='transport') message='未能完成与模型服务商的连接或响应读取。请检查网络、Base URL 和超时设置。';
     else message='模型请求失败。服务商未提供更具体的可安全展示的原因。';

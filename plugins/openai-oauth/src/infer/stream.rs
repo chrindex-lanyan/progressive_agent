@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use pa_plugin_protocol::inference_error::{StreamError, stream_error};
-use pa_plugin_protocol::provider::MAX_EVENT_BYTES;
+use pa_plugin_protocol::provider::MAX_RESPONSES_EVENT_BYTES;
 use pa_plugin_protocol::provider::v2::{Block, Event};
 use pa_plugin_protocol::sse::{Decoder, SseError, SseEvent};
 use reqwest::Response;
@@ -51,7 +51,7 @@ pub(super) async fn read(
     mut response: Response,
     mut emit: impl FnMut(Event),
 ) -> Result<(), &'static str> {
-    let mut decoder = Decoder::new(MAX_EVENT_BYTES);
+    let mut decoder = Decoder::new(MAX_RESPONSES_EVENT_BYTES);
     let mut stream = Stream::default();
     loop {
         let chunk = response.chunk().await.map_err(super::network)?;
@@ -198,6 +198,11 @@ impl Stream {
             .or(frame.event.as_deref())
             .ok_or("invalid_json")?;
         let response = &value["response"];
+        if response["usage"].is_object() {
+            emit(Event::Usage {
+                usage: usage(&response["usage"]),
+            });
+        }
         if kind == "error"
             || kind == "response.failed"
             || response["status"] == "failed"
@@ -248,11 +253,6 @@ impl Stream {
             "response.output_item.done" => self.item(index, &value["item"], emit)?,
             "response.refusal.delta" | "response.refusal.done" => self.refused = true,
             "response.completed" | "response.incomplete" | "response.cancelled" => {
-                if response["usage"].is_object() {
-                    emit(Event::Usage {
-                        usage: usage(&response["usage"]),
-                    });
-                }
                 let reason = if kind != "response.completed"
                     || response["status"]
                         .as_str()

@@ -353,7 +353,7 @@ fn deepseek_tool_checkpoint_preserves_tail_reasoning_verbatim() {
         json!({"role":"assistant","content":null,"reasoning_content":" live\n","tool_calls":[call("b")]}),
         json!({"role":"tool","tool_call_id":"b","content":"second"}),
     ];
-    let view = crate::compaction::view_with_l2_summary(&messages, 3, "summary", None, &config);
+    let view = crate::compaction::view_with_l2_summary(&messages, 0..3, "summary", None, &config);
     let body = build_request(&config, &view, &tools()).unwrap();
     assert_eq!(body["messages"][2]["reasoning_content"], " live\n");
     assert_eq!(body["messages"][3], messages[5]);

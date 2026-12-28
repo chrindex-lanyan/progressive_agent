@@ -45,6 +45,7 @@ AMBIENT_STAGE_ENV_VARS = (
     "PA_SSH_PLUGIN",
     "PA_DEEPSEEK_PLUGIN",
     "PA_OPENAI_OAUTH_PLUGIN",
+    "PA_CODING_PLANS_PLUGIN",
     "PA_BROWSER_PLUGIN",
     "PA_HELPER_X86_64",
     "PA_HELPER_AARCH64",
@@ -570,6 +571,7 @@ def _stage_webui_package(
     webui_bin = bin_dir / "webui.exe"
     deepseek_bin = bin_dir / "pa-provider-deepseek.exe"
     openai_oauth_bin = bin_dir / "pa-provider-openai-oauth.exe"
+    coding_plans_bin = bin_dir / "pa-provider-coding-plans.exe"
     browser_bin = bin_dir / "pa-browser.exe"
     ssh_bin = bin_dir / "pa-workspace-ssh.exe"
     ssh_manifest_src = root / "plugins" / "ssh" / "plugin.json"
@@ -578,6 +580,7 @@ def _stage_webui_package(
         ("webui.exe", webui_bin),
         ("pa-provider-deepseek.exe", deepseek_bin),
         ("pa-provider-openai-oauth.exe", openai_oauth_bin),
+        ("pa-provider-coding-plans.exe", coding_plans_bin),
         ("pa-browser.exe", browser_bin),
     ):
         if not path.is_file():
@@ -625,6 +628,7 @@ def _stage_webui_package(
         for plugin, binary in (
             ("deepseek", deepseek_bin),
             ("openai-oauth", openai_oauth_bin),
+            ("coding-plans", coding_plans_bin),
             ("browser", browser_bin),
         ):
             copy_in(binary, f"plugins/{plugin}/{binary.name}")
@@ -661,6 +665,7 @@ def _stage_webui_package(
             f"- Target: `{target}`\n"
             f"- Profile: `{'debug' if debug else 'release'}`\n"
             "- OpenAI OAuth supports ChatGPT device sign-in for eligible Codex accounts.\n"
+            "- Coding plans use subscription keys from the selected service.\n"
             "- The optional browser plugin uses an installed Chrome, Edge or Chromium browser.\n"
             "- Bundled SSH plugin (`plugins/ssh/`): includes Linux `x86_64` and `aarch64` static musl `pa-helper` binaries.\n\n"
             "## Quick Start\n\n"
@@ -763,6 +768,7 @@ def _stage_desktop_portable(
         stage_kwargs: dict[str, Path | None] = {
             "deepseek_plugin": bin_dir / "pa-provider-deepseek.exe",
             "openai_oauth_plugin": bin_dir / "pa-provider-openai-oauth.exe",
+            "coding_plans_plugin": bin_dir / "pa-provider-coding-plans.exe",
             "browser_plugin": bin_dir / "pa-browser.exe",
             "helper_x86_64": helper_x86_64,
             "helper_aarch64": helper_aarch64,
@@ -832,6 +838,8 @@ def _build_desktop_nsis(
         str(bin_dir / "pa-provider-deepseek.exe"),
         "--openai-oauth-plugin",
         str(bin_dir / "pa-provider-openai-oauth.exe"),
+        "--coding-plans-plugin",
+        str(bin_dir / "pa-provider-coding-plans.exe"),
         "--browser-plugin",
         str(bin_dir / "pa-browser.exe"),
         "--dest",

@@ -1,17 +1,17 @@
 # 功能迭代待办
 
-> OpenAI OAuth 已进入订阅插件分支，保留人工验收清单。其他订阅与 OpenHarmony 暂缓。早期方案（[团队协作增强](团队协作增强方案-2026-12-13.md)、[长程任务预算简化](长程任务预算简化方案-2026-12-13.md)、[桌面端实施](桌面端实施方案-2026-12-13.md)、[SSH 远程工作区](SSH远程工作区方案-2026-12-11.md)）保留在同目录供架构决策与设计文档追溯。
+> 订阅适配见第 4 项。保留人工验收清单，OpenHarmony 暂缓。早期方案（[团队协作增强](团队协作增强方案-2026-12-13.md)、[长程任务预算简化](长程任务预算简化方案-2026-12-13.md)、[桌面端实施](桌面端实施方案-2026-12-13.md)、[SSH 远程工作区](SSH远程工作区方案-2026-12-11.md)）保留在同目录供架构决策与设计文档追溯。
 
 | 顺序 | 事项 | 当前状态 | 目标与下一步 |
 | --- | --- | --- | --- |
 | 待验收 | [S1、S2、S3、S5](v0.2.16-功能全景与独立审核.md#design-results) | 已实现黑板草稿保护、自动续跑状态、跨平台检索和桌面退出调整。[S3 集中命中翻页](场景审查试点/README.md#linux-validation)已通过配套版本验收。用户确认 Debian 13 GNOME X11 的托盘误判已解决 | 按[桌面验收项](../../desktop/README.md#实机验收关注项)复核 AppIndicator、无托盘和扩展重启 |
 | 已完成 | [S6 长会话导出](v0.2.16-功能全景与独立审核.md#design) | JSON 和 Markdown 按固定日志边界逐条读取，释放共享存储锁后校验并输出 | 约 15 MiB 合成会话完成并发追加测试，旧快照排除新消息，超过 16 MiB 时两种导出均拒绝 |
 | 待实测 | Responses 旧会话续接 | 已修复跨轮 ID 冲突、同文消息误删及终帧遗漏已完成正文的问题。仅有推理的空回复按限额重试，失败记录含输出项计数 | 在原聚合网关上使用含修复的构建，保留旧会话并验证能连续续跑两步，工具结果只回填一次。见[续接兼容说明](../03-详细设计/模型服务商协议适配说明.md#responses-continuation) |
-| 已完成 | [受保护续接历史压缩](../03-详细设计/上下文压缩设计.md#含模型续接状态的会话) | 支持完整轮次检查点、暂停时独立压缩、发送余量及阻断原因。自动触发条件保持不变 | 已验证 Responses 与 Anthropic 近期输出保留、工具配对、重新打开和回放 |
+| 已完成 | [受保护续接历史压缩](../03-详细设计/上下文压缩设计.md#含模型续接状态的会话) | 支持跨模型复用摘要、订阅模型沿用工具预览和跳过历史未知工具组。自动触发条件保持不变 | 已统一有效历史构建，修复手动分段压缩提前中止和预览回弹。后续按实测评估重建耗时，见[设计复核](上下文压缩设计复核.md) |
 | 已完成 | Provider 协议分层与插件化重构 | 已完成[兼容基线](场景审查试点/README.md#provider-compatibility)、[语义接口 v1](../04-插件接口文档/插件接口参考.md#provider-inference)、S4、DeepSeek 投影与清单能力、搜索和网页提取 | [语义 v2](#provider-evolution) 已用模拟订阅验证有序内容与私有续接。OpenAI OAuth 适配见第 4 项 |
 | 已完成 | 内置浏览器与 Direct CDP（P1/P2） | 常驻工具、截图产物、浏览器插件、按站点审批和接管面板已接入 | 本机隔离浏览器已验证。打包后的跨平台交互留作人工验收 |
 | 待验收 | Windows x64 / Ubuntu 22.04 桌面端实机点验 | Windows 两种便携包及 Debian 12 上的 AppImage 已核对校验值 | 按[实机验收项](../../desktop/README.md#实机验收关注项)核对 Windows 顶栏拖动、托盘、原生对话框、长会话及可选 NSIS 安装包，另在 Ubuntu 22.04 复核 AppImage 的构建与运行 |
-| 4（待实测） | Provider 插件适配 | [OpenAI OAuth](../../readme.md#使用-chatgpt-账号) 已接入设备码登录、刷新、模型发现和语义 v2 推理 | 用具备权限的账号核对模型目录、思考档位、对话和工具续接，验证注销及重登。Kimi Plan、GLM Plan、MiniMax M Plan 仍暂停。见 [dsh 订阅适配](#subscription-reference) |
+| 4（进行中） | [Provider 订阅适配](#subscription-reference) | [OpenAI OAuth](../../readme.md#使用-chatgpt-账号) 与[编程订阅](../../readme.md#使用编程订阅)已接入。MiniMax、千问、Kimi、OpenCode Go 待实测，GLM 仅离线验证 | 使用自有账号验收 OpenAI 与 MiniMax。沿用现有 API 配置和历史会话，按下表逐项推进 |
 | 5（暂停） | OpenHarmony ARM64 平台适配 | 待前置条件确认 | 确定设备、SDK/API 版本、部署形态、权限和验证环境后按[目标平台与验证矩阵](../02-系统规格需求/目标平台与验证矩阵.md)推进 |
 
 ---
@@ -70,7 +70,18 @@
 
 ## 4. Provider 插件适配参考
 
-1 号开发工作区的 `reference/dsh-chatgpt-subscription/src/host/providers/` 下可对照四种订阅实现。OpenAI OAuth 参考 `codex-chatgpt`，Kimi Plan 参考 `kimi-code`，GLM Plan 参考 `glm-coding-plan`，MiniMax M Plan 参考 `minimax-code`。
+本轮参考 1 号开发工作区的 `reference/dsh-chatgpt-subscription/src/host/providers/`。WorkBuddy 不在本轮范围内。
+
+| 顺序 | 服务 | 接入方式与验收重点 |
+| --- | --- | --- |
+| 已接入，待实测 | OpenAI OAuth | 设备授权、模型发现、工具续接、退出后重登，检查旧会话可恢复 |
+| 1 待实测 | [MiniMax M Plan](https://platform.minimax.cn/docs/m-plan/other-tools) | 核对订阅密钥返回的模型列表。长会话复测 DeepSeek-Flash 的工具参数、重试与用量 |
+| 2 待实测 | [千问 AI 平台 Token Plan](https://platform.qianwenai.com/docs/token-plan/overview) | 确认套餐域名的 `/compatible-mode/v1/models` 能用订阅密钥查询，验证思考回填、模型切换。只用于允许的交互场景 |
+| 3 待实测 | [Kimi Code](https://www.kimi.com/code/docs/) | 用会员订阅密钥核对模型目录、上下文与图片能力，验证思考档位及工具结果回填 |
+| 4 待实测 | [OpenCode Go](https://opencode.ai/docs/console/go/) | 公开目录已按 Messages 地址筛选。实测 `minimax-m4` 的工具调用、重启续接、并行会话隔离与限额错误 |
+| 5 暂缓上线 | [GLM Coding Plan](https://docs.bigmodel.cn/cn/coding-plan/tool/others) | 已离线验证 Messages 思考开关和档位。确认 PA 属于官方允许的工具后再开放订阅入口 |
+
+[离线测试](../../plugins/coding-plans/src/tests.rs)覆盖套餐地址、鉴权头、签名和工具回填、用量、配额及断流。接下来优先使用 OpenAI 和 MiniMax 个人账号核对实际对话、工具调用、重启续接及套餐用量。订阅凭据不写入配置快照与会话历史，不向按量计费地址回退。
 
 ### 订阅接入前的协议评估
 

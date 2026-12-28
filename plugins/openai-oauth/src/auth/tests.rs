@@ -47,6 +47,7 @@ async fn login_rotate_once_across_clients_and_expire() {
                             StatusCode::BAD_REQUEST,
                             Json(json!({"error":{"code":"authorization_pending"}})),
                         ),
+                        2 => (StatusCode::SERVICE_UNAVAILABLE, Json(Value::Null)),
                         _ => (
                             StatusCode::OK,
                             Json(json!({"authorization_code":"once", "code_verifier":"verifier"})),
@@ -115,6 +116,7 @@ async fn login_rotate_once_across_clients_and_expire() {
             json!({"state":"pending","interval_seconds":3})
         );
     }
+    assert_eq!(flow.action(&poll).await.unwrap_err(), NETWORK);
     let view = flow.action(&poll).await.unwrap();
     let account_ref = view["account_ref"].as_str().unwrap();
     assert_eq!(
@@ -136,6 +138,9 @@ async fn login_rotate_once_across_clients_and_expire() {
             .access_token,
         "first"
     );
+    save_lite_models(dir.path(), account_ref, BTreeSet::from(["lite".into()]))
+        .await
+        .unwrap();
     let (a, b) = tokio::join!(
         flow.credentials(account_ref, Some("first")),
         flow.credentials(account_ref, Some("first"))
@@ -144,8 +149,15 @@ async fn login_rotate_once_across_clients_and_expire() {
         let credentials = result.unwrap();
         assert_eq!(credentials.access_token, "second");
         assert_eq!(credentials.account_id, "workspace");
+        assert!(credentials.lite_models.contains("lite"));
     }
     assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    assert!(
+        !expire_rejected(dir.path(), account_ref, "first")
+            .await
+            .unwrap()
+    );
+    assert_eq!(flow.action(&status).await.unwrap(), view);
     assert_eq!(
         flow.credentials(account_ref, Some("second")).await.err(),
         Some(NETWORK)
@@ -171,10 +183,99 @@ async fn login_rotate_once_across_clients_and_expire() {
 }
 
 #[tokio::test]
+async fn rejected_current_token_disconnects_only_its_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = Account::from_tokens(&tokens("one"), None).unwrap();
+    let second = Account::from_tokens(&tokens("two"), None).unwrap();
+    let a = first.reference();
+    let b = second.reference();
+    Store {
+        accounts: BTreeMap::from([(a.clone(), first), (b.clone(), second)]),
+        recent: Some(a.clone()),
+        ..Store::default()
+    }
+    .save(dir.path())
+    .unwrap();
+    assert!(expire_rejected(dir.path(), &a, "first").await.unwrap());
+    let store = Store::load(dir.path()).unwrap();
+    assert!(store.recent.is_none());
+    assert!(!store.accounts.contains_key(&a));
+    assert!(store.accounts.contains_key(&b));
+}
+
+#[tokio::test]
+async fn delayed_device_code_cannot_replace_a_newer_login_or_undo_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Client::builder().no_proxy().build().unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let slow = server(Router::new().route(
+        "/api/accounts/deviceauth/usercode",
+        post({
+            let entered = entered.clone();
+            let release = release.clone();
+            move || async move {
+                entered.notify_one();
+                release.notified().await;
+                Json(json!({"device_auth_id":"slow","user_code":"OLD"}))
+            }
+        }),
+    ))
+    .await;
+    let fast = server(Router::new().route(
+        "/api/accounts/deviceauth/usercode",
+        post(|| async { Json(json!({"device_auth_id":"fast","user_code":"NEW"})) }),
+    ))
+    .await;
+    let slow_login = OAuth {
+        dir: dir.path(),
+        client: &client,
+        issuer: &slow,
+    };
+    let fast_login = OAuth {
+        issuer: &fast,
+        ..slow_login
+    };
+    for cancel in [false, true] {
+        let stale = fast_login.begin().await.unwrap();
+        let (late, current) = tokio::join!(slow_login.begin(), async {
+            entered.notified().await;
+            let active = fast_login.begin().await.unwrap();
+            fast_login
+                .action(&json!({"action":"cancel","login_id":stale["login_id"]}))
+                .await
+                .unwrap();
+            if cancel {
+                fast_login
+                    .action(&json!({"action":"cancel","login_id":active["login_id"]}))
+                    .await
+                    .unwrap();
+            }
+            release.notify_one();
+            active
+        });
+        assert_eq!(late.unwrap_err(), LOGIN_EXPIRED);
+        let store = Store::load(dir.path()).unwrap();
+        if cancel {
+            assert!(store.pending.is_none());
+        } else {
+            assert_eq!(
+                store
+                    .grant(current["login_id"].as_str().unwrap())
+                    .unwrap()
+                    .user_code,
+                "NEW"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn cancellation_during_exchange_does_not_reconnect() {
     let dir = tempfile::tempdir().unwrap();
     let client = Client::builder().no_proxy().build().unwrap();
-    let path = dir.path().to_owned();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
     let issuer = server(
         Router::new()
             .route(
@@ -189,16 +290,14 @@ async fn cancellation_during_exchange_does_not_reconnect() {
             )
             .route(
                 "/oauth/token",
-                post(move || async move {
-                    let id = Store::load(&path).unwrap().pending.unwrap().login_id;
-                    action(
-                        &path,
-                        &Client::new(),
-                        &json!({"action":"cancel","login_id":id}),
-                    )
-                    .await
-                    .unwrap();
-                    Json(tokens("one"))
+                post({
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    move || async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Json(tokens("one"))
+                    }
                 }),
             ),
     )
@@ -209,12 +308,17 @@ async fn cancellation_during_exchange_does_not_reconnect() {
         issuer: &issuer,
     };
     let start = flow.begin().await.unwrap();
-    assert_eq!(
-        flow.poll(start["login_id"].as_str().unwrap())
+    let id = start["login_id"].as_str().unwrap();
+    let (exchange, ()) = tokio::join!(flow.poll(id), async {
+        entered.notified().await;
+        // Another poll must not start a second exchange even if the first response was lost.
+        assert_eq!(flow.poll(id).await.unwrap_err(), LOGIN_EXPIRED);
+        flow.action(&json!({"action":"cancel","login_id":id}))
             .await
-            .unwrap_err(),
-        LOGIN_EXPIRED
-    );
+            .unwrap();
+        release.notify_one();
+    });
+    assert_eq!(exchange.unwrap_err(), LOGIN_EXPIRED);
     assert!(Store::load(dir.path()).unwrap().accounts.is_empty());
 }
 
@@ -231,7 +335,7 @@ async fn expiring_session_rejects_a_different_subject_on_refresh() {
     Store {
         accounts: BTreeMap::from([(key.clone(), account)]),
         recent: Some(key.clone()),
-        pending: None,
+        ..Store::default()
     }
     .save(dir.path())
     .unwrap();
@@ -267,7 +371,9 @@ async fn distinct_workspace_members_logout_and_expired_grants() {
     Store {
         accounts: BTreeMap::from([(a.clone(), first), (b.clone(), second)]),
         recent: Some(b.clone()),
+        starting: None,
         pending: Some(Grant {
+            exchanging: false,
             login_id: "old".into(),
             device_auth_id: "device".into(),
             user_code: "code".into(),
@@ -278,6 +384,33 @@ async fn distinct_workspace_members_logout_and_expired_grants() {
     .save(dir.path())
     .unwrap();
     assert_eq!(flow.poll("old").await.unwrap_err(), LOGIN_EXPIRED);
+    save_lite_models(dir.path(), &a, BTreeSet::from(["lite".into()]))
+        .await
+        .unwrap();
+    assert!(
+        flow.credentials(&a, None)
+            .await
+            .unwrap()
+            .lite_models
+            .contains("lite")
+    );
+    assert!(
+        flow.credentials(&b, None)
+            .await
+            .unwrap()
+            .lite_models
+            .is_empty()
+    );
+    save_lite_models(dir.path(), &a, BTreeSet::new())
+        .await
+        .unwrap();
+    assert!(
+        flow.credentials(&a, None)
+            .await
+            .unwrap()
+            .lite_models
+            .is_empty()
+    );
     assert_eq!(
         flow.action(&json!({"action":"logout","account_ref":a}))
             .await
@@ -285,6 +418,10 @@ async fn distinct_workspace_members_logout_and_expired_grants() {
         disconnected()
     );
     assert_eq!(flow.credentials(&a, None).await.err(), Some(EXPIRED));
+    assert_eq!(
+        save_lite_models(dir.path(), &a, BTreeSet::new()).await,
+        Err(EXPIRED)
+    );
     assert_eq!(
         flow.action(&json!({"action":"status","account_ref":a}))
             .await

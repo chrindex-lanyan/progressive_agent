@@ -20,7 +20,7 @@ use super::discovery::{self, DiscoverModelsParams, DiscoveryReport};
 use super::plugin::Route;
 use super::search::{PluginSearch, SearchPolicyReview, SearchProvider};
 use crate::journal::ModelSelection;
-use crate::plugin_registry::PluginProviderDeclaration;
+use crate::plugin_registry::{PRESET_CODING_PLANS_ID, PlanDiscovery, PluginProviderDeclaration};
 use crate::wire::{CONFLICT, NOT_FOUND, NOT_READY, RpcError};
 
 #[derive(Clone)]
@@ -210,8 +210,15 @@ impl ProviderRegistry {
         Self::with_lookup(catalog, Arc::new(|name| std::env::var(name).ok()))
     }
 
-    fn with_lookup(catalog: ProviderCatalog, key_lookup: KeyLookup) -> Result<Self, RpcError> {
+    fn with_lookup(mut catalog: ProviderCatalog, key_lookup: KeyLookup) -> Result<Self, RpcError> {
         catalog.validate().map_err(configuration_error)?;
+        // The plan URL identifies a fixed route, including for capability lookup and replay.
+        for provider in catalog.providers.values_mut() {
+            if provider.plugin.as_deref() == Some(PRESET_CODING_PLANS_ID) {
+                let url = &mut provider.base_url;
+                url.truncate(url.trim_end_matches('/').len());
+            }
+        }
         Ok(Self {
             catalog,
             plugins: OnceLock::new(),
@@ -334,6 +341,15 @@ impl ProviderRegistry {
             if caps.is_none() && old.is_none() {
                 return Err(unavailable());
             }
+            if plugin == PRESET_CODING_PLANS_ID
+                && old.is_none_or(|p| p.base_url != provider.base_url)
+                && !caps.is_some_and(|c| c.supports_endpoint(&provider.base_url))
+            {
+                return Err(configuration_error(fail(
+                    "configuration",
+                    "invalid_plan_endpoint",
+                )));
+            }
             for (key, model) in &provider.models {
                 if !model.enabled {
                     continue;
@@ -355,15 +371,23 @@ impl ProviderRegistry {
                 }
                 if model.thinking
                     && model.thinking_levels.iter().any(|level| {
-                        let retained = prior.is_some_and(|old| {
-                            old.thinking
-                                && old.thinking_levels.contains(level)
-                                && old.thinking_level_map.get(level)
-                                    == model.thinking_level_map.get(level)
-                                && (model.default_thinking_level.as_ref() != Some(level)
-                                    || old.default_thinking_level == model.default_thinking_level)
-                        });
-                        !retained && !caps.is_some_and(|row| row.supports_level(model, level))
+                        let same_target = plugin != PRESET_CODING_PLANS_ID
+                            || (old.is_some_and(|p| p.base_url == provider.base_url)
+                                && prior.is_some_and(|m| m.wire_model == model.wire_model));
+                        let retained = same_target
+                            && prior.is_some_and(|old| {
+                                old.thinking
+                                    && old.thinking_levels.contains(level)
+                                    && old.thinking_level_map.get(level)
+                                        == model.thinking_level_map.get(level)
+                                    && (model.default_thinking_level.as_ref() != Some(level)
+                                        || old.default_thinking_level
+                                            == model.default_thinking_level)
+                            });
+                        !retained
+                            && !caps.is_some_and(|row| {
+                                row.supports_level(&provider.base_url, model, level)
+                            })
                     })
                 {
                     return Err(configuration_error(fail(
@@ -390,12 +414,32 @@ impl ProviderRegistry {
     /// Loading a historical TOML catalog keeps the looser validation semantics,
     /// but an online save must never create a catalog whose default is disabled,
     /// unknown, or unsupported for the next turn.
-    pub fn require_runnable_default(&self) -> Result<(), RpcError> {
+    pub fn require_runnable_default(&self, previous: &ProviderCatalog) -> Result<(), RpcError> {
         if let Some(selection) = &self.catalog.default {
-            self.catalog
+            let current = self
+                .catalog
                 .resolve(selection)
-                .map(|_| ())
-                .map_err(configuration_error)?;
+                .map_err(configuration_error)?
+                .config;
+            // Check references after applying pending key edits. Staged files do not exist yet.
+            let provider = &self.catalog.providers[&selection.provider_id];
+            if provider.plugin.as_deref() == Some(PRESET_CODING_PLANS_ID)
+                && provider.api_key_env.is_empty()
+                && provider.api_key_file.is_empty()
+                // Only grandfather an unchanged, previously enabled default. The v2
+                // route includes its credential references, never the key value.
+                && (previous.default != self.catalog.default
+                    || !previous.resolve(selection).is_ok_and(|old| {
+                        old.config.provider_v2 == current.provider_v2
+                            && old.config.base_url == current.base_url
+                            && old.config.model == current.model
+                    }))
+            {
+                return Err(configuration_error(fail(
+                    "configuration",
+                    "missing_plan_key",
+                )));
+            }
         }
         Ok(())
     }
@@ -429,15 +473,22 @@ impl ProviderRegistry {
                 .iter()
                 .find(|row| &row.id == id && row.profile == config.profile)
                 .ok_or_else(|| fail("configuration", "provider_plugin_unavailable"))?;
+            if !caps.supports_endpoint(&config.base_url) {
+                return Err(fail("configuration", "invalid_plan_endpoint"));
+            }
             if config.vision_enabled && !caps.image_input {
                 return Err(fail("unsupported", "chat_vision_configuration"));
             }
-            if !caps.supports_thinking(config.thinking, config.reasoning_effort.as_deref()) {
+            if !caps.supports_thinking(config.thinking, config.reasoning_effort.as_deref())
+                || config.reasoning_effort.as_deref().is_some_and(|effort| {
+                    !caps.allows_plan_effort(&config.base_url, &config.model, effort)
+                })
+            {
                 return Err(fail("unsupported", "provider_plugin_thinking_level"));
             }
             let model = &self.catalog.providers[&resolved.selection.provider_id].models
                 [&resolved.selection.model_id];
-            caps.project(model, &mut resolved.capabilities);
+            caps.project(&config.base_url, model, &mut resolved.capabilities);
         }
         Ok(())
     }
@@ -455,7 +506,9 @@ impl ProviderRegistry {
                 .iter()
                 .find(|row| &row.id == id && row.profile == provider.profile);
             let model = &provider.models[&selection.model_id];
-            levels.retain(|level| caps.is_some_and(|caps| caps.supports_level(model, level)));
+            levels.retain(|level| {
+                caps.is_some_and(|caps| caps.supports_level(&provider.base_url, model, level))
+            });
         }
         Ok(levels)
     }
@@ -595,16 +648,17 @@ impl ProviderRegistry {
             let Some(plugin) = &provider.plugin else {
                 continue;
             };
-            let Some(caps) = plugins
-                .iter()
-                .find(|p| &p.id == plugin && p.profile == provider.profile)
-            else {
+            let Some(caps) = plugins.iter().find(|p| {
+                &p.id == plugin
+                    && p.profile == provider.profile
+                    && p.supports_endpoint(&provider.base_url)
+            }) else {
                 provider.enabled = false;
                 continue;
             };
             for model in provider.models.values_mut() {
                 let mut effective = model.capabilities();
-                caps.project(model, &mut effective);
+                caps.project(&provider.base_url, model, &mut effective);
                 // Creating a new session or a team member uses the default.
                 // An existing session can still switch to another valid level.
                 model.enabled &= effective.default_thinking_level == model.default_thinking_level
@@ -701,6 +755,7 @@ impl ProviderRegistry {
     ) -> Result<DiscoveryReport, RpcError> {
         let DiscoverModelsParams {
             provider_id,
+            plugin,
             profile,
             base_url,
             api_key,
@@ -709,12 +764,6 @@ impl ProviderRegistry {
             return Err(discovery_parameter_error("invalid_provider_id"));
         }
         let saved = self.catalog.providers.get(&provider_id);
-        if saved.is_some_and(|provider| provider.provider_version == Some(2)) {
-            return Err(configuration_error(fail(
-                "unsupported",
-                "plugin_discovery_unavailable",
-            )));
-        }
         let draft = match (profile, base_url) {
             (None, None) => None,
             (Some(profile), Some(base_url)) => {
@@ -722,6 +771,51 @@ impl ProviderRegistry {
                 Some((profile, base_url))
             }
             _ => return Err(discovery_parameter_error("target_fields_required")),
+        };
+        // Only the active manifest can select a plan's discovery protocol and path.
+        let saved_v2 = saved.filter(|p| p.provider_version == Some(2));
+        let plan = if saved_v2.is_some() || plugin.is_some() {
+            let unavailable =
+                || configuration_error(fail("unsupported", "plugin_discovery_unavailable"));
+            let url = match (&draft, plugin.as_deref()) {
+                (Some((Profile::OpenAi, url)), Some(PRESET_CODING_PLANS_ID)) => url,
+                (None, None) => {
+                    &saved_v2
+                        .filter(|p| p.plugin.as_deref() == Some(PRESET_CODING_PLANS_ID))
+                        .ok_or_else(unavailable)?
+                        .base_url
+                }
+                _ => return Err(unavailable()),
+            };
+            let mode = self
+                .plugins()
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|row| {
+                            row.id == PRESET_CODING_PLANS_ID && row.profile == Profile::OpenAi
+                        })
+                        .and_then(|row| row.plan_discovery(url))
+                        .cloned()
+                })
+                .ok_or_else(unavailable)?;
+            if let PlanDiscovery::OpenCodeGo { path } = mode {
+                if api_key.is_some() {
+                    return Err(discovery_parameter_error("unexpected_api_key"));
+                }
+                // This public list needs no account or credential lookup.
+                let config = match (saved_v2, &draft) {
+                    (Some(provider), None) => discovery::provider_config(provider),
+                    _ => discovery::draft_config(Profile::OpenAi, url.clone()),
+                };
+                return discovery::discover_go(&config, &path, provider_id, cancel)
+                    .await
+                    .map_err(|error| {
+                        provider_error(NOT_READY, "provider model discovery failed", error)
+                    });
+            }
+            Some(mode)
+        } else {
+            None
         };
         if draft.is_none() && api_key.is_some() {
             // Saved-target mode is exactly {provider_id}; a one-time key only
@@ -741,7 +835,7 @@ impl ProviderRegistry {
             }
             (None, Some(_)) => false,
         };
-        if !saved_target && explicit_key.is_none() {
+        if (!saved_target || plugin.is_some()) && explicit_key.is_none() {
             // Fail before any credential lookup, client construction or network.
             return Err(discovery_parameter_error("discovery_key_required"));
         }
@@ -759,7 +853,7 @@ impl ProviderRegistry {
             let client = self
                 .cached(&key)?
                 .ok_or_else(|| RpcError::new(NOT_READY, "legacy provider client unavailable"))?;
-            return discovery::discover(&client, provider_id, cancel)
+            return discovery::discover(&client, provider_id, None, cancel)
                 .await
                 .map_err(|error| {
                     provider_error(NOT_READY, "provider model discovery failed", error)
@@ -781,8 +875,10 @@ impl ProviderRegistry {
         // Saved transport/timeouts are reused only for the exact saved target.
         // A new or changed target gets default transport and default timeouts;
         // it can never inherit saved headers or proxy credentials.
-        let (config, transport) = match (saved, draft) {
-            (Some(provider), None) | (Some(provider), Some(_)) if saved_target => {
+        let (mut config, transport) = match (saved, draft) {
+            (Some(provider), None) | (Some(provider), Some(_))
+                if saved_target && plugin.is_none() =>
+            {
                 (discovery::provider_config(provider), provider.transport())
             }
             (_, Some((profile, base_url))) => (
@@ -791,6 +887,10 @@ impl ProviderRegistry {
             ),
             _ => return Err(discovery_unknown_provider()),
         };
+        let catalog_profile = config.profile;
+        if matches!(plan, Some(PlanDiscovery::AnthropicMessages)) {
+            config.profile = Profile::AnthropicMessages;
+        }
         let client =
             match ChatClient::new_with_transport_lookup(config, credential, transport, &|name| {
                 (self.key_lookup)(name)
@@ -799,9 +899,11 @@ impl ProviderRegistry {
                 Err(error) if draft_mode => return Err(discovery_target_error(error)),
                 Err(error) => return Err(configuration_error(error)),
             };
-        discovery::discover(&client, provider_id, cancel)
+        let mut report = discovery::discover(&client, provider_id, plan.as_ref(), cancel)
             .await
-            .map_err(|error| provider_error(NOT_READY, "provider model discovery failed", error))
+            .map_err(|error| provider_error(NOT_READY, "provider model discovery failed", error))?;
+        report.profile = catalog_profile;
+        Ok(report)
     }
 }
 

@@ -27,6 +27,7 @@ use super::chat::{
     ChatClient, Profile, ProviderConfig, ProviderError, fail, http_error, models_endpoint,
     transport_error,
 };
+use crate::plugin_registry::PlanDiscovery;
 
 /// Anthropic pages are one bounded page at a time and at most this many pages.
 pub(crate) const MAX_PAGES: usize = 8;
@@ -61,6 +62,8 @@ pub(crate) const MAX_REPORT_BYTES: usize = crate::wire::MAX_FRAME_BYTES - REPORT
 #[serde(deny_unknown_fields)]
 pub(crate) struct DiscoverModelsParams {
     pub provider_id: String,
+    /// A subscription draft must match a discovery-enabled plan in the installed manifest.
+    pub plugin: Option<String>,
     pub profile: Option<Profile>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
@@ -73,10 +76,14 @@ pub(crate) struct DiscoveredModel {
     pub wire_model: String,
     pub display_name: String,
     pub suggested_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_image_input: Option<bool>,
 }
 
 /// Non-secret discovery metadata. There is intentionally no base URL, header,
-/// credential or capability inference in this result.
+/// credential or inferred capability in this result.
 #[derive(Clone, Serialize)]
 pub(crate) struct DiscoveryReport {
     pub provider_id: String,
@@ -196,26 +203,89 @@ pub(super) fn normalize_key(key: String) -> Result<String, ProviderError> {
 pub(crate) async fn discover(
     client: &ChatClient,
     provider_id: String,
+    plan: Option<&PlanDiscovery>,
+    cancel: CancellationToken,
+) -> Result<DiscoveryReport, ProviderError> {
+    let mut endpoint = models_endpoint(&client.endpoint)?;
+    if let Some(PlanDiscovery::OpenAi { path: Some(path) }) = plan {
+        // Only change the path on the validated subscription origin.
+        endpoint.set_path(path);
+    }
+    if endpoint.origin() != client.endpoint.origin() {
+        return Err(fail("configuration", "cross_origin_models_endpoint"));
+    }
+    let request = match client.config.profile {
+        Profile::AnthropicMessages => client
+            .http
+            .get(endpoint)
+            .header(
+                super::anthropic::API_KEY_HEADER,
+                client
+                    .anthropic_key()
+                    .cloned()
+                    .ok_or_else(|| fail("configuration", "invalid_api_key_header"))?,
+            )
+            .header(super::anthropic::VERSION_HEADER, super::anthropic::VERSION),
+        _ => client
+            .http
+            .get(endpoint)
+            .header(AUTHORIZATION, client.authorization.clone()),
+    };
+    let format = if client.config.profile == Profile::AnthropicMessages {
+        ListFormat::Anthropic
+    } else if plan.is_some() {
+        ListFormat::Plan
+    } else {
+        ListFormat::OpenAi
+    };
+    discover_request(&client.config, request, provider_id, format, cancel).await
+}
+
+pub(super) async fn discover_go(
+    config: &ProviderConfig,
+    path: &str,
+    provider_id: String,
+    cancel: CancellationToken,
+) -> Result<DiscoveryReport, ProviderError> {
+    let mut url = config.endpoint()?;
+    url.set_path(path);
+    let request = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
+        .build()
+        .map_err(|_| fail("configuration", "http_client_initialization"))?
+        .get(url);
+    discover_request(
+        config,
+        request,
+        provider_id,
+        ListFormat::Go(&config.base_url),
+        cancel,
+    )
+    .await
+}
+
+async fn discover_request(
+    config: &ProviderConfig,
+    request: reqwest::RequestBuilder,
+    provider_id: String,
+    format: ListFormat<'_>,
     cancel: CancellationToken,
 ) -> Result<DiscoveryReport, ProviderError> {
     if cancel.is_cancelled() {
         return Err(fail("cancelled", "cancelled"));
     }
-    let total_timeout_ms = client
-        .config
-        .total_timeout_ms
-        .min(DISCOVERY_MAX_TOTAL_TIMEOUT_MS);
+    let total_timeout_ms = config.total_timeout_ms.min(DISCOVERY_MAX_TOTAL_TIMEOUT_MS);
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(total_timeout_ms))
         .ok_or_else(|| fail("configuration", "invalid_timeout"))?;
-    let endpoint = models_endpoint(&client.endpoint)?;
-    // Path-only projection; a credential never follows a server-controlled URL.
-    if endpoint.origin() != client.endpoint.origin() {
-        return Err(fail("configuration", "cross_origin_models_endpoint"));
-    }
+    let idle = Duration::from_millis(config.idle_timeout_ms.min(DISCOVERY_MAX_IDLE_TIMEOUT_MS));
+    let request = request.header(ACCEPT, "application/json");
     let mut state = Accumulator {
         provider_id,
-        profile: client.config.profile,
+        profile: config.profile,
         models: Vec::new(),
         seen: HashSet::new(),
         used_ids: HashSet::new(),
@@ -223,14 +293,14 @@ pub(crate) async fn discover(
         bytes: 0,
         pages: 0,
     };
-    if client.config.profile == Profile::AnthropicMessages {
-        discover_anthropic(client, endpoint, &mut state, deadline, &cancel).await?;
+    if matches!(format, ListFormat::Anthropic) {
+        discover_anthropic(request, idle, &mut state, deadline, &cancel).await?;
     } else {
-        let body = read_page(client, &endpoint, deadline, &cancel, MAX_RESPONSE_BYTES).await?;
+        let body = read_page(request, idle, deadline, &cancel, MAX_RESPONSE_BYTES).await?;
         state.bytes = state.bytes.saturating_add(body.len());
         state.pages = 1;
         // A single unpaginated response; a model cap still stops parsing early.
-        consume_page(&body, false, &mut state)?;
+        consume_page(&body, format, &mut state)?;
     }
     if cancel.is_cancelled() {
         return Err(fail("cancelled", "cancelled"));
@@ -326,8 +396,8 @@ struct PageMeta {
 }
 
 async fn discover_anthropic(
-    client: &ChatClient,
-    endpoint: reqwest::Url,
+    request: reqwest::RequestBuilder,
+    idle: Duration,
     state: &mut Accumulator,
     deadline: Instant,
     cancel: &CancellationToken,
@@ -341,18 +411,17 @@ async fn discover_anthropic(
             break;
         }
         let remaining = MAX_RESPONSE_BYTES.saturating_sub(state.bytes);
-        let mut url = endpoint.clone();
-        {
-            let mut query = url.query_pairs_mut();
-            query.append_pair("limit", &PAGE_LIMIT.to_string());
-            if let Some(cursor) = &after_id {
-                query.append_pair("after_id", cursor);
-            }
+        let mut page = request
+            .try_clone()
+            .ok_or_else(|| fail("configuration", "invalid_models_request"))?
+            .query(&[("limit", PAGE_LIMIT)]);
+        if let Some(cursor) = &after_id {
+            page = page.query(&[("after_id", cursor)]);
         }
-        let body = read_page(client, &url, deadline, cancel, remaining).await?;
+        let body = read_page(page, idle, deadline, cancel, remaining).await?;
         state.bytes = state.bytes.saturating_add(body.len());
         state.pages += 1;
-        let Some(meta) = consume_page(&body, true, state)? else {
+        let Some(meta) = consume_page(&body, ListFormat::Anthropic, state)? else {
             break;
         };
         if !meta.has_more {
@@ -373,11 +442,19 @@ async fn discover_anthropic(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ListFormat<'a> {
+    OpenAi,
+    Anthropic,
+    Plan,
+    Go(&'a str),
+}
+
 /// Parses one already size-bounded page. Returns None if another unique model
 /// would exceed the cap, which stops discovery with truncated=true.
 fn consume_page(
     bytes: &[u8],
-    anthropic: bool,
+    format: ListFormat<'_>,
     state: &mut Accumulator,
 ) -> Result<Option<PageMeta>, ProviderError> {
     let value: Value =
@@ -393,6 +470,16 @@ fn consume_page(
         let item = item
             .as_object()
             .ok_or_else(|| fail("protocol", "invalid_models_structure"))?;
+        // Go mixes multiple inference protocols. Match the advertised Messages
+        // route but never follow a URL supplied in the catalog.
+        if let ListFormat::Go(base) = format
+            && item
+                .get("api")
+                .and_then(|v| v["messages"]["base_url"].as_str())
+                != Some(base)
+        {
+            continue;
+        }
         let wire_model = item
             .get("id")
             .and_then(Value::as_str)
@@ -407,16 +494,43 @@ fn consume_page(
             state.truncated = true;
             return Ok(None);
         }
-        let display_name = display_name(item, wire_model)?;
+        let mut display_name = display_name(item, wire_model)?;
+        let mut context_window = None;
+        let mut supports_image_input = None;
+        if matches!(format, ListFormat::Go(_)) {
+            if let Some(name) = item
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| valid_display_name(s))
+            {
+                display_name = name.to_owned();
+            }
+            context_window = item.get("limit").and_then(|v| v["context"].as_u64());
+            supports_image_input = item
+                .get("modalities")
+                .and_then(|v| v["input"].as_array())
+                .map(|types| {
+                    types
+                        .iter()
+                        .any(|v| v.as_str().is_some_and(|t| t.starts_with("image/")))
+                });
+        } else if matches!(format, ListFormat::Plan) {
+            context_window = item.get("context_length").and_then(Value::as_u64);
+            supports_image_input = item.get("supports_image_in").and_then(Value::as_bool);
+        }
         let suggested_id = suggest_id(wire_model, &mut state.used_ids);
         state.seen.insert(wire_model.to_owned());
         state.models.push(DiscoveredModel {
             wire_model: wire_model.to_owned(),
             display_name,
             suggested_id,
+            context_window: context_window
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0),
+            supports_image_input,
         });
     }
-    if !anthropic {
+    if !matches!(format, ListFormat::Anthropic) {
         return Ok(Some(PageMeta {
             has_more: false,
             cursor: None,
@@ -507,8 +621,8 @@ fn sanitize_id(wire_model: &str) -> String {
 /// Streams one page under aggregate, idle, total and cancellation bounds.
 /// HTTP error bodies are never read.
 async fn read_page(
-    client: &ChatClient,
-    url: &reqwest::Url,
+    request: reqwest::RequestBuilder,
+    idle: Duration,
     deadline: Instant,
     cancel: &CancellationToken,
     remaining: usize,
@@ -516,30 +630,11 @@ async fn read_page(
     if cancel.is_cancelled() {
         return Err(fail("cancelled", "cancelled"));
     }
-    let request = match client.config.profile {
-        Profile::AnthropicMessages => {
-            let key = client
-                .anthropic_key()
-                .cloned()
-                .ok_or_else(|| fail("configuration", "invalid_api_key_header"))?;
-            client
-                .http
-                .get(url.clone())
-                .header(super::anthropic::API_KEY_HEADER, key)
-                .header(super::anthropic::VERSION_HEADER, super::anthropic::VERSION)
-                .header(ACCEPT, "application/json")
-        }
-        _ => client
-            .http
-            .get(url.clone())
-            .header(AUTHORIZATION, client.authorization.clone())
-            .header(ACCEPT, "application/json"),
-    };
     let response = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(fail("cancelled", "cancelled")),
         _ = tokio::time::sleep_until(deadline) => return Err(fail("timeout", "total_deadline")),
-        result = tokio::time::timeout(Duration::from_millis(client.config.idle_timeout_ms.min(DISCOVERY_MAX_IDLE_TIMEOUT_MS)), request.send()) => {
+        result = tokio::time::timeout(idle, request.send()) => {
             result.map_err(|_| fail("timeout", "response_headers_idle"))?.map_err(transport_error)?
         }
     };
@@ -561,7 +656,7 @@ async fn read_page(
             biased;
             _ = cancel.cancelled() => return Err(fail("cancelled", "cancelled")),
             _ = tokio::time::sleep_until(deadline) => return Err(fail("timeout", "total_deadline")),
-            result = tokio::time::timeout(Duration::from_millis(client.config.idle_timeout_ms.min(DISCOVERY_MAX_IDLE_TIMEOUT_MS)), stream.next()) => {
+            result = tokio::time::timeout(idle, stream.next()) => {
                 result.map_err(|_| fail("timeout", "stream_idle"))?
             }
         };

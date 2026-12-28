@@ -192,6 +192,213 @@ const oauthAdapter = {version:1, scope:'adapter_implementation', profiles:[], pl
   id:'openai-oauth', profile:'open_ai', default_base_url:'https://chatgpt.com/backend-api/codex',
   image_input:true, thinking:{mode:'chat_effort', efforts:['low','high'], mapping:{implicit_efforts:['low']}},
 }]};
+function codingPlanFixture(t, catalog = editable, discover) {
+  const manifest = JSON.parse(readFileSync(new URL('../../../coding-plans/plugin.json', import.meta.url)));
+  const {id, plans, thinking_levels:efforts} = manifest.provides.providers[0];
+  const adapters = {...oauthAdapter, plugins:[{id, plans, profile:'open_ai', image_input:true,
+    thinking:{mode:'chat_effort', efforts, mapping:{implicit_efforts:efforts}}}]};
+  const f = fixture(t, {catalog, adapters, discover, capabilities:[...SETTINGS_CAPABILITIES,
+    MODEL_DISCOVERY_CAPABILITY, 'provider.settings.credentials']});
+  return {f, id, plans};
+}
+
+test('MiniMax explicitly discovers with the draft key and only adds selected new models', async t => {
+  const {f, plans} = codingPlanFixture(t, editable, params =>
+    success(params.provider_id, [row('MiniMax-M4'), row('another-model')]));
+  const plan = plans.find(item => item.id === 'minimax-m-plan');
+  await f.view.load();
+  f.view.open();
+  f.view.addProviderPreset('plugin:' + plan.id);
+  const input = oauthControl(f, 'api-key');
+  input.value = oneTimeSecret;
+  input.oninput({target:input, inputType:'insertFromPaste'});
+  oauthControl(f, 'discover').onclick();
+  assert.equal(discoveryNodes(f).keyWrap.hidden, true);
+  assert.equal(discoverCalls(f).length, 0);
+  assert.equal(await f.view.startDiscovery(), true);
+  assert.deepEqual(discoverCalls(f)[0].params, {provider_id:plan.id, plugin:'coding-plans',
+    profile:'open_ai', base_url:plan.base_url, api_key:oneTimeSecret});
+  assert.equal(boxes(f)[0].disabled, true);
+  select(boxes(f)[1]);
+  assert.equal(f.view.addDiscoverySelection(), true);
+  assert.deepEqual(f.view.draft().providers.at(-1).models.map(m => m.wire_model), [plan.model, 'another-model']);
+  assert.ok(!f.calls.some(call => call.method === 'provider.settings.save'));
+});
+
+test('Kimi and Qianwen use explicit subscription discovery without changing inference URLs', async t => {
+  const {f, plans} = codingPlanFixture(t, editable, params => success(params.provider_id, [
+    {...row('k3.1-pro'), context_window:262144, supports_image_input:true},
+  ]));
+  await f.view.load();
+  f.view.open();
+  for (const id of ['kimi-code','qianwen-token-plan']) {
+    f.view.addProviderPreset('plugin:' + id);
+    oauthControl(f, 'discover').onclick();
+    const ui = discoveryNodes(f);
+    assert.equal(ui.keyWrap.hidden, false);
+    ui.keyInput.value = oneTimeSecret;
+    assert.equal(await f.view.startDiscovery(), true);
+    assert.equal(discoverCalls(f).at(-1).params.base_url, plans.find(p => p.id === id).base_url);
+    assert.equal(ui.keyInput.value, '');
+    select(boxes(f)[0]);
+    assert.equal(f.view.addDiscoverySelection(), true);
+    const added = f.view.draft().providers.at(-1).models.at(-1);
+    assert.equal(added.context_window, '262144');
+    assert.equal(added.vision, true);
+    assert.equal(added.thinking, id === 'kimi-code');
+  }
+});
+
+test('Go public discovery never includes the pending subscription key', async t => {
+  const {f} = codingPlanFixture(t, editable, params => success(params.provider_id, [
+    {...row('qwen4-max', 'Qwen4 Max'), context_window:1000000, supports_image_input:true},
+  ]));
+  await f.view.load();
+  f.view.open();
+  f.view.addProviderPreset('plugin:opencode-go');
+  const provider = f.view.draft().providers.at(-1);
+  assert.equal(provider.models[0].wire_model, 'minimax-m4');
+  assert.equal(provider.models[0].context_window, '1000000');
+  const input = oauthControl(f, 'api-key');
+  input.value = oneTimeSecret;
+  input.oninput({target:input});
+  oauthControl(f, 'discover').onclick();
+  assert.equal(discoveryNodes(f).keyWrap.hidden, true);
+  assert.equal(await f.view.startDiscovery(), true);
+  assert.deepEqual(discoverCalls(f)[0].params, {provider_id:'opencode-go', plugin:'coding-plans',
+    profile:'open_ai', base_url:provider.base_url});
+  select(boxes(f)[0]);
+  assert.equal(f.view.addDiscoverySelection(), true);
+  const added = f.view.draft().providers.at(-1).models.at(-1);
+  assert.equal(added.context_window, '1000000');
+  assert.equal(added.vision, true);
+  assert.equal(added.thinking, false);
+});
+
+test('saved MiniMax discovery uses only provider id until a replacement key is entered', async t => {
+  const provider = {...editable.providers.legacy, profile:'open_ai', plugin:'coding-plans', provider_version:2,
+    base_url:'https://api.minimax.cn/anthropic/v1', api_key_env:'PLAN_KEY', models:{}};
+  const {f} = codingPlanFixture(t, {default:null, providers:{legacy:provider}});
+  await f.view.load();
+  f.view.open();
+  oauthControl(f, 'discover').onclick();
+  assert.equal(await f.view.startDiscovery(), true);
+  assert.deepEqual(discoverCalls(f)[0].params, {provider_id:'legacy'});
+  f.view.cancelDiscovery();
+  const input = oauthControl(f, 'api-key');
+  input.value = oneTimeSecret;
+  input.oninput({target:input});
+  oauthControl(f, 'discover').onclick();
+  assert.equal(await f.view.startDiscovery(), true);
+  assert.equal(discoverCalls(f)[1].params.api_key, oneTimeSecret);
+});
+
+test('coding plan effort choices follow the wire model and only seed declared levels', async t => {
+  const {f, plans} = codingPlanFixture(t);
+  const plan = plans.find(row => row.id === 'minimax-m-plan');
+  await f.view.load();
+  f.view.open();
+  f.view.addProviderPreset('plugin:' + plan.id);
+  const provider = f.view.draft().providers.at(-1);
+  const model = provider.models[0];
+  const field = name => descendants(f.node('settings-providers')).find(
+    item => item.id === 'settings-model-' + model.key + '-reasoning-' + name);
+  const options = () => field('preset').childNodes.map(item => item.value).filter(Boolean);
+  assert.deepEqual(options(), []);
+  f.view.updateModelField(provider.key, model.key, 'id', 'local-alias');
+  assert.deepEqual(options(), []);
+  f.view.updateModelField(provider.key, model.key, 'wire_model', 'other-model');
+  assert.deepEqual(options(), ['none']);
+  field('preset').value = 'none';
+  field('add-preset').onclick();
+  f.view.updateModelField(provider.key, model.key, 'wire_model', plan.model);
+  assert.ok(!field('effort-high').childNodes.some(item => item.value === 'none'));
+  await f.view.save();
+  assert.match(f.node('settings-status').textContent, /none/);
+  assert.ok(!f.calls.some(call => call.method === 'provider.settings.save'));
+
+  f.view.addModel(provider.key);
+  const added = f.view.draft().providers.at(-1).models.at(-1);
+  const toggle = () => descendants(f.node('settings-providers')).find(
+    item => item.id === 'settings-model-' + added.key + '-reasoning-thinking');
+  const levels = () => f.view.draft().providers.at(-1).models.at(-1).thinking_levels;
+  toggle().onchange({target:{checked:true}});
+  assert.equal(levels(), '');
+  toggle().onchange({target:{checked:false}});
+  f.view.updateModelField(provider.key, added.key, 'wire_model', plan.model);
+  toggle().onchange({target:{checked:true}});
+  assert.deepEqual(levels().split(', ').sort(), [...plan.thinking_levels].sort());
+});
+
+test('Kimi Pro models share the preset efforts without restricting other wire models', async t => {
+  const {f} = codingPlanFixture(t);
+  await f.view.load();
+  f.view.open();
+  f.view.addProviderPreset('plugin:kimi-code');
+  const provider = f.view.draft().providers.at(-1);
+  const model = provider.models[0];
+  const allowsOff = () => descendants(f.node('settings-providers')).find(
+    item => item.id === 'settings-model-' + model.key + '-reasoning-effort-high'
+  ).childNodes.some(item => item.value === 'none');
+  for (const id of ['k3.1-pro', 'k3.1-pro-highspeed']) {
+    f.view.updateModelField(provider.key, model.key, 'wire_model', id);
+    assert.equal(allowsOff(), false);
+  }
+  f.view.updateModelField(provider.key, model.key, 'wire_model', 'other-model');
+  assert.equal(allowsOff(), true);
+});
+
+test('automatic default skips an unkeyed subscription and recognizes a pending key', async t => {
+  const {f} = codingPlanFixture(t, {default:null, providers:{}});
+  await f.view.load();
+  f.view.open();
+  f.view.addProviderPreset('plugin:minimax-m-plan');
+  f.view.addProviderPreset('plugin:kimi-code');
+  const input = oauthControl(f, 'api-key');
+  input.value = 'synthetic-test';
+  input.oninput({target:input});
+  await f.view.save();
+  const saved = f.calls.find(call => call.method === 'provider.settings.save')?.params.catalog;
+  assert.ok(saved?.providers['minimax-m-plan'], f.node('settings-status').textContent);
+  assert.equal(saved.default.provider_id, 'kimi-code');
+});
+
+test('coding plan presets keep subscription keys isolated and never auto-discover on paste', async t => {
+  const {f, id, plans} = codingPlanFixture(t);
+  await f.view.load();
+  f.view.open();
+  assert.equal(plans.length, 4);
+  for (const plan of plans) {
+    f.view.addProviderPreset('plugin:' + plan.id);
+    assert.equal(!!oauthControl(f, 'discover'), !!plan.model_discovery);
+    for (const field of ['base_url', 'profile', 'plugin', 'headersText', 'proxyText']) {
+      assert.equal(oauthControl(f, field), undefined, field);
+    }
+    const input = oauthControl(f, 'api-key');
+    assert.equal(input.value, '');
+    input.value = 'test-secret-' + plan.id;
+    input.oninput({target:input, inputType:'insertFromPaste'});
+    await flush();
+  }
+  assert.equal(discoverCalls(f).length, 0);
+  await f.view.save();
+  const params = f.calls.find(call => call.method === 'provider.settings.save')?.params;
+  assert.ok(params, f.node('settings-status').textContent);
+  assert.deepEqual(params.catalog.default, editable.default);
+  assert.deepEqual(params.catalog.providers.legacy, editable.providers.legacy);
+  assert.doesNotMatch(JSON.stringify(params.catalog), /test-secret/);
+  for (const plan of plans) {
+    const saved = params.catalog.providers[plan.id];
+    assert.equal(saved.provider_version, 2);
+    assert.equal(saved.plugin, id);
+    assert.equal(saved.base_url, plan.base_url);
+    assert.equal(saved.api_key_env, '');
+    assert.equal(params.credentials[plan.id], 'test-secret-' + plan.id);
+    assert.deepEqual(saved.models[plan.model].thinking_levels, plan.thinking_levels);
+    assert.equal(saved.models[plan.model].context_window, plan.context_window);
+  }
+});
+
 const pendingLogin = {state:'pending', login_id:'c'.repeat(32), user_code:'ABCD-1234',
   interval_seconds:1, verification_url:'https://auth.openai.com/codex/device'};
 const loggedIn = {state:'connected', account_ref:'oa-' + 'e'.repeat(32)};
@@ -287,6 +494,56 @@ test('OpenAI OAuth can reuse a recent account only after user selection and neve
   assert.equal(provider.account_ref, loggedIn.account_ref);
   assert.equal(f.node('settings-discovery-start').disabled, true);
   assert.doesNotMatch(allDomText(f),/internal secret/);
+});
+
+test('OpenAI OAuth retries interrupted device polls and refreshes other bindings of the same account', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  let account = loggedIn;
+  let polls = 0;
+  const f = await openOAuth(t, args => {
+    if (args.action === 'status') return account;
+    if (args.action === 'logout') return account = loggedOut;
+    if (args.action === 'begin') return pendingLogin;
+    assert.equal(args.action, 'poll');
+    assert.equal(args.login_id, pendingLogin.login_id);
+    if (polls >= 2) throw new Error('oauth_login_expired');
+    if (++polls === 1) throw Object.assign(new Error('network'), {data:{code:'oauth_network'}});
+    return account = loggedIn;
+  });
+  oauthControl(f, 'bind').onclick();
+  const sibling = f.view.draft().providers.at(-1);
+  const canDiscover = () => descendants(f.node('settings-providers')).some(
+    node => node.id === 'settings-provider-' + sibling.key + '-discover');
+  f.view.addProviderPreset('plugin:openai-oauth');
+  await flush();
+  oauthControl(f, 'bind').onclick();
+  globalThis.confirm = () => true;
+  oauthControl(f, 'logout').onclick();
+  await flush();
+  assert.equal(canDiscover(), false);
+  oauthControl(f, 'login').onclick();
+  await flush();
+  t.mock.timers.tick(1000);
+  await flush();
+  assert.equal(polls, 1);
+  assert.match(allDomText(f), /ABCD-1234/);
+  assert.ok(oauthControl(f, 'cancel-login'));
+  t.mock.timers.tick(2000);
+  await flush();
+  assert.equal(polls, 2);
+  assert.ok(oauthControl(f, 'discover'));
+  assert.ok(canDiscover());
+  // A failed new login must not restore an account signed out from another card.
+  const siblingLogin = descendants(f.node('settings-providers')).find(
+    node => node.id === 'settings-provider-' + sibling.key + '-login');
+  siblingLogin.onclick();
+  await flush();
+  oauthControl(f, 'logout').onclick();
+  await flush();
+  t.mock.timers.tick(1000);
+  await flush();
+  assert.match(allDomText(f), /设备码已过期/);
+  assert.equal(canDiscover(), false);
 });
 
 test('OpenAI OAuth cancel and close discard pending codes, including a late begin response', async t => {

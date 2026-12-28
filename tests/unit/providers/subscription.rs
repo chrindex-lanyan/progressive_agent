@@ -133,6 +133,43 @@ fn follow_up(config: &ProviderConfig, mut history: Vec<Value>, checkpoint_histor
 }
 
 #[test]
+fn empty_subscription_replies_keep_usage_and_share_the_empty_reply_limit() {
+    for block in [
+        v2::Block::Reasoning {
+            text: "private".into(),
+        },
+        v2::Block::Text { text: "  ".into() },
+    ] {
+        let mut view = Collector::new(Profile::OpenAi);
+        let mut output = semantic_v2::Output::new(&json!({})).unwrap();
+        let usage = json!({"prompt_tokens":1200,"completion_tokens":13,"total_tokens":1213});
+        for event in [
+            v2::Event::Usage {
+                usage: json!({"prompt_tokens":1200}),
+            },
+            v2::Event::Block { block },
+            v2::Event::Usage {
+                usage: usage.clone(),
+            },
+            v2::Event::Finish {
+                reason: "stop".into(),
+            },
+        ] {
+            output.event(&mut view, event, None).unwrap();
+        }
+        view.done = true;
+        let mut completion = view.complete().unwrap();
+        let error = output.bind(&mut completion).unwrap_err();
+        assert_eq!(error.code(), "continuation_missing_visible_output");
+        assert_eq!(error.retry_policy(), RetryPolicy::Empty);
+        let audit = error.partial().unwrap();
+        assert_eq!(audit["usage"], usage);
+        assert_eq!(audit["audit_only"], true);
+        assert!(!audit.to_string().contains("private"));
+    }
+}
+
+#[test]
 fn switching_accounts_keeps_subsequent_tool_continuation() {
     let mut history = vec![json!({"role":"user","content":"hello"})];
     let first = build_request(&subscription("account-a"), &history, &tools()).unwrap();
@@ -151,9 +188,42 @@ fn checkpoint_excludes_system_and_preserves_new_tool_continuation() {
     ];
     let first = build_request(&config, &history, &tools()).unwrap();
     history.push(assistant(&first, "old-cursor", false));
-    let view = crate::compaction::view_with_l2_summary(&history, 2, "summary", None, &config);
+    let view = crate::compaction::view_with_l2_summary(&history, 0..2, "summary", None, &config);
     let checkpoint_history = view.len() - 1;
     follow_up(&config, view, checkpoint_history);
+}
+
+#[test]
+fn checkpoint_preserves_active_tool_continuation_through_a_reminder() {
+    let config = subscription("demo");
+    let mut view = vec![
+        json!({"role":"system","content":"system"}),
+        crate::compaction::l2_summary_message("summary", &config),
+        json!({"role":"user","content":"read"}),
+    ];
+    let first = build_request(&config, &view, &tools()).unwrap();
+    view.push(assistant(&first, "active-cursor", true));
+    view.push(json!({"role":"tool","tool_call_id":"call1","content":"file data"}));
+    view.push(json!({"role":"user","content":"repeat reminder"}));
+    let checkpoint_history = semantic_v2::checkpoint_prefix(&view, &config);
+    assert_eq!(checkpoint_history, 2);
+    let projected = build_request_for_snapshot(
+        &config,
+        &view,
+        &tools(),
+        true,
+        crate::providers::responses::ProjectionOptions {
+            checkpoint_history,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(projected.to_string().contains("active-cursor"));
+    view.push(json!({"role":"assistant","content":"done"}));
+    assert_eq!(
+        semantic_v2::checkpoint_prefix(&view, &config),
+        view.len() - 1
+    );
 }
 
 async fn first_turn(client: &ChatClient, prompt: &str) -> Vec<Value> {
@@ -264,7 +334,7 @@ async fn summary_replaces_the_completed_turn_without_replaying_its_cursor() {
     history.push(json!({"role":"user","content":"continue"}));
     let view = crate::compaction::view_with_l2_summary(
         &history,
-        4,
+        0..4,
         "summary of read",
         None,
         &client.config,
@@ -371,6 +441,212 @@ fn oauth_preset() -> (
         },
     );
     (dir, plugins, catalog, selection)
+}
+
+#[test]
+fn bundled_coding_plans_resolve_using_only_the_selected_subscription_key() {
+    let (_dir, plugins, mut catalog, selection) = oauth_preset();
+    let rows = plugins.enabled_provider_plugins();
+    let preset = rows.iter().find(|row| row.id == "coding-plans").unwrap();
+    assert_eq!(preset.plans.len(), 4);
+    for plan in &preset.plans {
+        let provider = catalog.providers.get_mut(&selection.provider_id).unwrap();
+        provider.plugin = Some(preset.id.clone());
+        provider.account_ref = None;
+        provider.api_key_env = "TEST_SUBSCRIPTION_KEY".into();
+        provider.base_url = format!("{}/", plan.base_url);
+        let model = provider.models.get_mut(&selection.model_id).unwrap();
+        model.wire_model = plan.model.clone();
+        model.vision = plan.vision;
+        model.thinking = !plan.thinking_levels.is_empty();
+        model.thinking_levels = plan.thinking_levels.clone();
+        model.default_thinking_level = model.thinking.then(|| "high".into());
+        let registry = ProviderRegistry::with_test_lookup(
+            catalog.clone(),
+            Arc::new(|name| {
+                assert_eq!(name, "TEST_SUBSCRIPTION_KEY");
+                Some("test-key".into())
+            }),
+        )
+        .unwrap();
+        registry
+            .validate_plugin_changes(&ProviderCatalog::default(), &rows)
+            .unwrap();
+        registry.set_provider_plugins(&rows);
+        let active = registry.resolve(&selection).unwrap();
+        assert_eq!(active.config.base_url, plan.base_url);
+        assert_eq!(
+            active.config.provider_v2.as_ref().unwrap().plugin,
+            preset.id
+        );
+    }
+    catalog
+        .providers
+        .get_mut(&selection.provider_id)
+        .unwrap()
+        .provider_version = None;
+    assert!(catalog.validate().is_err());
+}
+
+#[test]
+fn only_unchanged_live_defaults_can_keep_a_missing_subscription_key() {
+    let (_dir, plugins, mut catalog, selection) = oauth_preset();
+    let rows = plugins.enabled_provider_plugins();
+    let plans = &rows
+        .iter()
+        .find(|row| row.id == "coding-plans")
+        .unwrap()
+        .plans;
+    catalog.default = Some(selection.clone());
+    let provider = catalog.providers.get_mut(&selection.provider_id).unwrap();
+    provider.plugin = Some("coding-plans".into());
+    provider.base_url = plans[0].base_url.clone();
+    provider.account_ref = None;
+    let current = ProviderRegistry::new(catalog.clone()).unwrap();
+    let mut previous = catalog.clone();
+    previous
+        .providers
+        .get_mut(&selection.provider_id)
+        .unwrap()
+        .name = "Old".into();
+    current.require_runnable_default(&previous).unwrap();
+    for change in ["disabled", "model", "url", "key"] {
+        let mut previous = catalog.clone();
+        let old = previous.providers.get_mut(&selection.provider_id).unwrap();
+        match change {
+            "disabled" => old.enabled = false,
+            "model" => old.models.get_mut(&selection.model_id).unwrap().wire_model = "other".into(),
+            "url" => old.base_url = plans[1].base_url.clone(),
+            _ => old.api_key_env = "PREVIOUS_KEY".into(),
+        }
+        assert!(
+            current.require_runnable_default(&previous).is_err(),
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn unknown_plan_endpoint_stays_editable_but_is_never_routed() {
+    let (_dir, plugins, mut catalog, selection) = oauth_preset();
+    let rows = plugins.enabled_provider_plugins();
+    let provider = catalog.providers.get_mut(&selection.provider_id).unwrap();
+    provider.plugin = Some("coding-plans".into());
+    provider.account_ref = None;
+    provider.base_url = "https://example.org/anthropic/v1".into();
+    let registry = ProviderRegistry::new(catalog.clone()).unwrap();
+    registry.set_provider_plugins(&rows);
+    assert!(
+        registry
+            .validate_plugin_changes(&ProviderCatalog::default(), &rows)
+            .is_err()
+    );
+    registry.validate_plugin_changes(&catalog, &rows).unwrap();
+    assert!(!registry.available_catalog().providers[&selection.provider_id].enabled);
+    assert_eq!(
+        registry
+            .resolve_config(&selection, None)
+            .err()
+            .unwrap()
+            .code(),
+        "invalid_plan_endpoint"
+    );
+}
+
+#[test]
+fn plan_efforts_are_scoped_to_endpoint_wire_model_and_mapped_value() {
+    let (_dir, plugins, mut catalog, selection) = oauth_preset();
+    let rows = plugins.enabled_provider_plugins();
+    let preset = rows.iter().find(|row| row.id == "coding-plans").unwrap();
+    let plan = preset
+        .plans
+        .iter()
+        .find(|p| p.id == "minimax-m-plan")
+        .unwrap();
+    let registry = |catalog: ProviderCatalog| {
+        let registry =
+            ProviderRegistry::with_test_lookup(catalog, Arc::new(|_| Some("key".into()))).unwrap();
+        registry.set_provider_plugins(&rows);
+        registry
+    };
+    let provider = catalog.providers.get_mut(&selection.provider_id).unwrap();
+    provider.plugin = Some(preset.id.clone());
+    provider.account_ref = None;
+    provider.api_key_env = "TEST_SUBSCRIPTION_KEY".into();
+    provider.base_url = plan.base_url.clone();
+    let model = provider.models.get_mut(&selection.model_id).unwrap();
+    model.wire_model = plan.model.clone();
+    model.thinking = true;
+    model.thinking_levels = vec!["none".into(), "custom".into(), "high".into()];
+    model.thinking_level_map.insert(
+        "custom".into(),
+        crate::providers::catalog::ThinkingLevelMapping {
+            reasoning_effort: Some("none".into()),
+            ..Default::default()
+        },
+    );
+
+    let m4 = registry(catalog.clone());
+    m4.validate_plugin_changes(&catalog, &rows).unwrap();
+    assert!(
+        m4.validate_plugin_changes(&ProviderCatalog::default(), &rows)
+            .is_err()
+    );
+    assert_eq!(m4.selectable_thinking_levels(&selection).unwrap(), ["high"]);
+    assert_eq!(
+        m4.resolve_config(&selection, None)
+            .unwrap()
+            .capabilities
+            .thinking_levels,
+        ["high"]
+    );
+    for level in ["none", "custom"] {
+        assert!(m4.resolve_config(&selection, Some(level)).is_err());
+    }
+    let mut other = catalog.clone();
+    other
+        .providers
+        .get_mut(&selection.provider_id)
+        .unwrap()
+        .models
+        .get_mut(&selection.model_id)
+        .unwrap()
+        .wire_model = "custom".into();
+    assert!(m4.validate_plugin_changes(&other, &rows).is_err());
+    let custom = registry(other);
+    custom.resolve_config(&selection, Some("custom")).unwrap();
+    let kimi = preset.plans.iter().find(|p| p.id == "kimi-code").unwrap();
+    for wire_model in ["k3.1-pro", "k3.1-pro-highspeed"] {
+        let mut config = catalog.clone();
+        let provider = config.providers.get_mut(&selection.provider_id).unwrap();
+        provider.base_url = kimi.base_url.clone();
+        let model = provider.models.get_mut(&selection.model_id).unwrap();
+        model.wire_model = wire_model.into();
+        let registry = registry(config);
+        assert_eq!(
+            registry.selectable_thinking_levels(&selection).unwrap(),
+            ["high"]
+        );
+        for level in ["none", "custom"] {
+            assert!(registry.resolve_config(&selection, Some(level)).is_err());
+        }
+        registry.resolve_config(&selection, Some("high")).unwrap();
+    }
+    let qianwen = preset
+        .plans
+        .iter()
+        .find(|p| p.id == "qianwen-token-plan")
+        .unwrap();
+    let provider = catalog.providers.get_mut(&selection.provider_id).unwrap();
+    provider.base_url = qianwen.base_url.clone();
+    provider
+        .models
+        .get_mut(&selection.model_id)
+        .unwrap()
+        .wire_model = qianwen.model.clone();
+    registry(catalog)
+        .resolve_config(&selection, Some("none"))
+        .unwrap();
 }
 
 #[tokio::test]

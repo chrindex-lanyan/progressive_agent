@@ -769,7 +769,7 @@ test('manual compaction explains the same skip reason in feedback and history', 
   const history = [];
   const f = fixture(t, {usage: {compaction: {history}}});
   for (const [reason, label] of [
-    ['l2_protected_tool', '完整的工具调用和结果'],
+    ['l2_protected_tool', '历史中有执行效果未知的工具'],
     ['l2_input_limit', '摘要模型的输入上限'],
     ['l2_recent_window', '近期保护窗口'],
     ['l2_no_new_history', '没有新增可摘要的历史'],
@@ -887,7 +887,7 @@ test('compaction history distinguishes L1 reuse from L2 summary reuse and shows 
   assert.equal(items.length, 3);
   assert.match(items[0].textContent, /已应用/);
   assert.match(items[0].textContent, /后续沿用 5 步/);
-  assert.match(items[0].textContent, /L2 已跳过.*工具执行结果尚未确定/);
+  assert.match(items[0].textContent, /L2 已跳过.*历史中有执行效果未知的工具.*完整的工具调用和结果/);
   assert.match(items[1].textContent, /沿用 L1/);
   assert.match(items[1].textContent, /L1 56/);
   assert.doesNotMatch(items[1].textContent, /复用摘要/);

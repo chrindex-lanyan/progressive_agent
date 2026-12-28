@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use pa_plugin_protocol::provider::MAX_RESPONSES_EVENT_BYTES as MAX_EVENT_BYTES;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc::Sender;
@@ -34,9 +35,6 @@ use super::sse::{Decoder, SseEvent};
 
 pub(crate) mod continuation;
 
-/// Responses frames may carry a whole output item, so one event is allowed to
-/// be larger than a Chat delta. The total stream remains capped below.
-const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 1024;
 

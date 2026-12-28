@@ -218,6 +218,10 @@ test('context diagnostics use the blocked request and keep unrelated run data ou
   assert.match(message,/未发送本次主请求.*模型续接信息.*801,100 tok.*800,000 tok/);
   assert.doesNotMatch(message,/开启.*压缩/);
   assert.equal(explainRunFailure({...run,...payload},new Map()),message);
+  payload.context_block_reason = 'l2_protected_tool';
+  const historical = explainRunFailure(run, events);
+  assert.match(historical, /历史中有执行效果未知的工具.*同一工作区新建会话/);
+  assert.doesNotMatch(historical, /正在执行|请核对|待确认/);
   payload.context_block_reason = 'compaction_disabled';
   assert.match(explainRunFailure(run,events),/上下文压缩已关闭.*开启.*恢复运行/);
   payload.context_block_reason = 'request_wire_limit';
@@ -234,6 +238,9 @@ test('provider protocol diagnostics distinguish incomplete streams and continuat
     ['provider_error_event','protocol',/模型服务商在响应流中返回了错误/],
     ['duplicate_input_item_id','protocol',/Responses.*历史.*重复.*未发送.*保留原会话/],
     ['duplicate_output_item','protocol',/Responses.*输出项.*重复.*历史.*响应/],
+    ['invalid_tool_arguments','protocol',/工具参数.*JSON.*未执行.*重试/],
+    ['tool_arguments_must_be_object','protocol',/工具参数.*JSON 对象.*未执行/],
+    ['conflicting_tool_arguments','protocol',/工具参数.*冲突.*未执行/],
     ['invalid_function_name','protocol',/协议校验.*未提交.*工具调用.*重试/],
     ['incomplete_or_duplicate_tool_identity','protocol',/协议校验.*重试/],
     ['missing_terminal','incomplete',/结束事件.*SSE/],

@@ -467,10 +467,10 @@ impl RuntimeService {
         if !pending_empty {
             return false;
         }
-        let Ok((_, messages, _, _)) = self.main_view(session, None).await else {
+        let Ok(history) = self.main_view(session, None).await else {
             return false;
         };
-        messages.last().is_some_and(|last| {
+        history.messages.last().is_some_and(|last| {
             last["role"] == "assistant"
                 && last
                     .get("tool_calls")

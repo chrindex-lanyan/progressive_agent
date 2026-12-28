@@ -831,7 +831,14 @@ impl RuntimeService {
             };
             let result = model
                 .client
-                .complete_with_admission(body.clone(), cancel.clone(), None, Some(&admission))
+                .complete_for(
+                    chat::CompletionMode::Conversation,
+                    Some(run),
+                    body.clone(),
+                    cancel.clone(),
+                    None,
+                    Some(&admission),
+                )
                 .await;
             drop(permit);
             self.settle_budget(

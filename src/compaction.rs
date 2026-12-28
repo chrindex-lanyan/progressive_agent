@@ -1336,10 +1336,21 @@ impl L2Coverage {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn has_provider_continuation(messages: &[Value]) -> bool {
     messages
         .iter()
         .any(|message| message.get(crate::providers::continuation::FIELD).is_some())
+}
+
+/// PA v2 replays the ordered blocks of an individual assistant message. Its
+/// request digest binds the original response, not later history projections.
+/// Other carriers keep their existing prefix and boundary requirements.
+pub(crate) fn has_prefix_bound_continuation(messages: &[Value]) -> bool {
+    messages.iter().any(|message| {
+        message.get(crate::providers::continuation::FIELD).is_some()
+            && !crate::providers::chat::semantic_v2::has_carrier(message)
+    })
 }
 
 fn has_image_input(messages: &[Value]) -> bool {
@@ -1455,7 +1466,7 @@ pub(crate) fn protected_l2_skip_reason_for_model(
 /// Structural check. Planning and replay additionally verify event kinds
 /// and whether the frozen model can rebase the retained tool groups.
 pub(crate) fn l2_interval_allowed(messages: &[Value], start: usize, end: usize) -> bool {
-    if !has_provider_continuation(messages) {
+    if !has_prefix_bound_continuation(messages) {
         return messages
             .get(1..)
             .and_then(|history| history.get(start..end))
@@ -1664,7 +1675,7 @@ pub(crate) fn plan_l2_coverage_for_model(
     prior: Option<(usize, &str)>,
     config: Option<&crate::providers::chat::ProviderConfig>,
 ) -> Result<Option<(L2Coverage, Vec<usize>)>, PlanError> {
-    let continuation = has_provider_continuation(messages);
+    let continuation = has_prefix_bound_continuation(messages);
     if continuation && has_image_input(messages) {
         return Ok(None);
     }
@@ -1901,14 +1912,14 @@ pub(crate) fn l2_summary_input_after(
 /// Builds the live view from the system message, verified summary and remaining tail.
 pub(crate) fn view_with_l2_summary(
     messages: &[Value],
-    covered: usize,
+    covered: std::ops::Range<usize>,
     text: &str,
     hint: Option<&str>,
     config: &crate::providers::chat::ProviderConfig,
 ) -> Vec<Value> {
-    let tail = &messages[1 + covered..];
-    let mut view = Vec::with_capacity(2 + tail.len());
-    view.push(messages[0].clone());
+    let tail = &messages[1 + covered.end..];
+    let mut view = Vec::with_capacity(messages.len() + 1 - covered.len());
+    view.extend_from_slice(&messages[..=covered.start]);
     view.push(l2_summary_message_with_hint(text, hint, config));
     view.extend_from_slice(tail);
     view
@@ -1961,7 +1972,7 @@ pub struct Replacement {
 
 /// In-memory L1 draft. Gate "after" metrics are supplied by the caller after
 /// it rebuilds and re-measures the transformed request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct L1Draft {
     pub transforms: Vec<PlanTransform>,
     pub replacements: Vec<Replacement>,
@@ -2094,7 +2105,7 @@ fn plan_l1_inner(
     pinned_only: bool,
     allow_empty: bool,
 ) -> Result<Option<(L1Draft, bool)>, PlanError> {
-    if has_provider_continuation(messages) || !contract.allows(KIND_TOOL_RESULT_REPLACE) {
+    if has_prefix_bound_continuation(messages) || !contract.allows(KIND_TOOL_RESULT_REPLACE) {
         return Ok(None);
     }
     if limits.preview_bytes == 0 || limits.max_transforms == 0 {
@@ -2308,6 +2319,26 @@ fn plan_l1_inner(
     )))
 }
 
+/// Planning and freezing resolve the same content-addressed replacements.
+pub(crate) fn apply_previews(
+    messages: &mut [Value],
+    context_event_ids: &[Uuid],
+    transforms: &[PlanTransform],
+    replacements: &[Replacement],
+) -> Result<(), PlanError> {
+    let assets: BTreeMap<_, _> = replacements
+        .iter()
+        .map(|replacement| (digest(&replacement.content), &replacement.content))
+        .collect();
+    apply_transforms(messages, context_event_ids, transforms, |reference| {
+        assets
+            .get(&reference.sha256)
+            .filter(|bytes| bytes.len() as u64 == reference.bytes)
+            .map(|bytes| bytes.to_vec())
+            .ok_or(PlanError::AssetMismatch)
+    })
+}
+
 impl L1Draft {
     /// Applies this draft to a freshly built main view. The frozen message
     /// digest and the protected role are re-verified, so a caller cannot apply
@@ -2317,19 +2348,12 @@ impl L1Draft {
         messages: &mut [Value],
         context_event_ids: &[Uuid],
     ) -> Result<(), PlanError> {
-        let mut replacements = BTreeMap::new();
-        for replacement in &self.replacements {
-            replacements.insert(replacement.target_event_id, replacement.content.as_slice());
-        }
-        apply_transforms(messages, context_event_ids, &self.transforms, |reference| {
-            replacements
-                .values()
-                .find(|content| {
-                    digest(content) == reference.sha256 && content.len() as u64 == reference.bytes
-                })
-                .map(|content| content.to_vec())
-                .ok_or(PlanError::AssetMismatch)
-        })
+        apply_previews(
+            messages,
+            context_event_ids,
+            &self.transforms,
+            &self.replacements,
+        )
     }
 
     pub fn into_plan(self, contract: &Contract, meta: PlanMeta) -> Result<Plan, PlanError> {
@@ -2366,7 +2390,7 @@ pub fn apply_transforms(
     transforms: &[PlanTransform],
     mut replacement: impl FnMut(&AssetRef) -> Result<Vec<u8>, PlanError>,
 ) -> Result<(), PlanError> {
-    if !transforms.is_empty() && has_provider_continuation(messages) {
+    if !transforms.is_empty() && has_prefix_bound_continuation(messages) {
         return Err(PlanError::InvalidPlan);
     }
     for transform in transforms {
@@ -2408,6 +2432,10 @@ fn valid_hash(value: &str) -> bool {
 /// Structural and cross-field validation of a frozen plan. Used by projection,
 /// export verification and by `into_plan` before publication.
 pub fn validate_plan(plan: &Plan) -> Result<(), PlanError> {
+    validate_plan_for_event(plan, "request.snapshot")
+}
+
+fn validate_plan_for_event(plan: &Plan, kind: &str) -> Result<(), PlanError> {
     let is_l1_only = plan.version == PLAN_FORMAT_VERSION;
     let is_fallback_version = plan.version == PLAN_FORMAT_VERSION_V3;
     if !matches!(
@@ -2495,7 +2523,12 @@ pub fn validate_plan(plan: &Plan) -> Result<(), PlanError> {
         || !limit_matches
         || gate.after_body_bytes == 0
         || gate.after_body_bytes >= gate.before_body_bytes
-        || measured_after > gate.input_limit_bytes
+        // A standalone checkpoint records progress between disjoint intervals.
+        // Only a request snapshot needs to fit the model's input window.
+        || (measured_after > gate.input_limit_bytes
+            && !(kind == crate::projection::CHECKPOINT_KIND
+                && plan.version == PLAN_FORMAT_VERSION_V2
+                && gate.input_limit_bytes == send_limit))
         || gate.after_estimate_tokens == 0
         || gate.after_estimate_tokens >= gate.before_estimate_tokens
     {
@@ -2658,7 +2691,11 @@ fn validate_l2(plan: &Plan, l2: &PlanL2) -> Result<(), PlanError> {
 /// The public frozen-plan encoder. Callers persist the returned bytes as an
 /// asset and record their digest in the v3/v4 snapshot.
 pub fn encode_plan(plan: &Plan) -> Result<Vec<u8>, PlanError> {
-    validate_plan(plan)?;
+    encode_plan_for_event(plan, "request.snapshot")
+}
+
+pub(crate) fn encode_plan_for_event(plan: &Plan, kind: &str) -> Result<Vec<u8>, PlanError> {
+    validate_plan_for_event(plan, kind)?;
     let bytes = serde_json::to_vec(plan).map_err(|_| PlanError::InvalidPlan)?;
     if bytes.len() > MAX_PLAN_BYTES {
         return Err(PlanError::InvalidPlan);
@@ -2667,11 +2704,15 @@ pub fn encode_plan(plan: &Plan) -> Result<Vec<u8>, PlanError> {
 }
 
 pub fn decode_plan(bytes: &[u8]) -> Result<Plan, PlanError> {
+    decode_plan_for_event(bytes, "request.snapshot")
+}
+
+pub(crate) fn decode_plan_for_event(bytes: &[u8], kind: &str) -> Result<Plan, PlanError> {
     if bytes.len() > MAX_PLAN_BYTES {
         return Err(PlanError::InvalidPlan);
     }
     let plan: Plan = serde_json::from_slice(bytes).map_err(|_| PlanError::InvalidPlan)?;
-    validate_plan(&plan)?;
+    validate_plan_for_event(&plan, kind)?;
     Ok(plan)
 }
 

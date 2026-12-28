@@ -68,7 +68,10 @@ impl Route {
                     &program.directory,
                     &program.command,
                 );
-                if program.auth_dir.is_some() && !path.is_absolute() {
+                if (program.auth_dir.is_some()
+                    || program.id == crate::plugin_registry::PRESET_CODING_PLANS_ID)
+                    && !path.is_absolute()
+                {
                     return Err(fail("configuration", "preset_plugin_missing"));
                 }
                 let mut command = Command::new(path);
@@ -92,6 +95,7 @@ impl Route {
 
 pub(super) enum Operation<'a> {
     Inference {
+        session: Option<uuid::Uuid>,
         config: &'a ProviderConfig,
         body: Value,
     },
@@ -142,7 +146,12 @@ impl Operation<'_> {
         }
         let capabilities = result["capabilities"].as_array().ok_or_else(invalid)?;
         let has = |method: &str| capabilities.iter().any(|v| v == method);
-        let Self::Inference { config, mut body } = self else {
+        let Self::Inference {
+            config,
+            mut body,
+            session,
+        } = self
+        else {
             let method = if matches!(self, Self::Auth) {
                 if result["provider_version"] != v2::VERSION {
                     return Err(invalid());
@@ -166,6 +175,17 @@ impl Operation<'_> {
             body.as_object_mut()
                 .ok_or_else(invalid)?
                 .remove("scope_sha256");
+            // Transport hint only. Keep replay digests and private session IDs local.
+            if has("provider.session_id")
+                && let Some(id) = session
+            {
+                use sha2::{Digest, Sha256};
+                let digest = Sha256::new()
+                    .chain_update(id.as_bytes())
+                    .chain_update(route.id())
+                    .finalize();
+                params["session_id"] = format!("{digest:x}").into();
+            }
             params["request"] = body;
             return Ok("provider.infer");
         }
@@ -494,6 +514,19 @@ fn plugin_error(error: &Value) -> ProviderError {
         Some("multiple_choices") => fail("unsupported", "multiple_choices"),
         Some("choice_index") => fail("unsupported", "choice_index"),
         Some("sse_event_type") => fail("unsupported", "sse_event_type"),
+        Some("invalid_subscription_request") => {
+            fail("configuration", "invalid_subscription_request")
+        }
+        Some("invalid_tool_arguments") => {
+            super::chat::tool_call_protocol_error("invalid_tool_arguments")
+        }
+        Some("tool_arguments_must_be_object") => {
+            super::chat::tool_call_protocol_error("tool_arguments_must_be_object")
+        }
+        Some("conflicting_tool_arguments") => {
+            super::chat::tool_call_protocol_error("conflicting_tool_arguments")
+        }
+        Some("invalid_messages_stream") => fail("protocol", "invalid_messages_stream"),
         Some("duplicate_output_item") => fail("protocol", "duplicate_output_item"),
         Some("invalid_json") => fail("protocol", "invalid_json"),
         Some("invalid_sse_utf8") => fail("protocol", "invalid_sse_utf8"),
@@ -515,6 +548,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_argument_errors_use_the_one_retry_tool_policy() {
+        use crate::providers::chat::RetryPolicy;
+        for code in [
+            "invalid_tool_arguments",
+            "tool_arguments_must_be_object",
+            "conflicting_tool_arguments",
+        ] {
+            let error = plugin_error(&json!({"data":{"code":code}}));
+            assert_eq!(error.code(), code);
+            assert_eq!(error.retry_policy(), RetryPolicy::Once);
+        }
+        assert_eq!(
+            plugin_error(&json!({"data":{"code":"invalid_messages_stream"}})).retry_policy(),
+            RetryPolicy::Never
+        );
+    }
+
+    #[test]
+    fn session_hint_requires_negotiation_and_is_not_replay_data() {
+        let route = Route::Installed(crate::plugin_registry::ProviderProgram {
+            auth_dir: None,
+            id: "coding-plans".into(),
+            directory: PathBuf::new(),
+            command: "fixture".into(),
+            args: vec![],
+        });
+        let config = ProviderConfig {
+            provider_v2: Some(v2::Route {
+                plugin: route.id().into(),
+                account_ref: None,
+                key_ref_sha256: None,
+            }),
+            ..Default::default()
+        };
+        let prepare = |session, enabled| {
+            let mut hello = json!({"jsonrpc":"2.0","id":1,"result":{"name":route.id(),"protocol_version":1,"provider_version":2,"capabilities":["provider.infer"]}});
+            if enabled {
+                hello["result"]["capabilities"] = json!(["provider.infer", "provider.session_id"]);
+            }
+            let mut params = json!({});
+            Operation::Inference {
+                session,
+                config: &config,
+                body: json!({"scope_sha256":"local","messages":[]}),
+            }
+            .prepare(&route, &hello, &mut params)
+            .unwrap();
+            assert_eq!(params["request"], json!({"messages":[]}));
+            params["session_id"].clone()
+        };
+        let id = uuid::Uuid::new_v4();
+        let hint = prepare(Some(id), true);
+        assert_ne!(hint, id.to_string());
+        assert_eq!(hint, prepare(Some(id), true));
+        assert_ne!(hint, prepare(Some(uuid::Uuid::new_v4()), true));
+        assert!(prepare(Some(id), false).is_null());
+        assert!(prepare(None, true).is_null());
+    }
+
+    #[test]
     fn negotiation_selects_one_request_format_before_admission() {
         let config = ProviderConfig {
             thinking: Some(false),
@@ -522,6 +615,7 @@ mod tests {
         };
         let body = json!({"messages":[{"role":"user","content":"hello"}],"stream":true});
         let infer = || Operation::Inference {
+            session: None,
             config: &config,
             body: body.clone(),
         };

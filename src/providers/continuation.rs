@@ -45,6 +45,20 @@ pub(crate) fn strip_carriers(messages: &mut [Value], config: &ProviderConfig) {
     }
 }
 
+/// Plan against the same canonical history the target adapter will send.
+/// A stale native signature must not protect unrelated history on a v2 route.
+pub(crate) fn strip_stale_history(messages: &mut [Value], config: &ProviderConfig) -> bool {
+    let end = if config.provider_v2.is_some() {
+        semantic_v2::stale_prefix(messages, config)
+    } else if !enabled(config) && messages.iter().any(|m| m.get(FIELD).is_some()) {
+        messages.len()
+    } else {
+        return false;
+    };
+    strip_carriers(&mut messages[..end], config);
+    end > 0
+}
+
 /// A member waking with persisted text may lack the reasoning carried by
 /// normal assistant turns. Keep the selected mode whenever it can replay.
 pub(crate) fn plain_history_fallback(

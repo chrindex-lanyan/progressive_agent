@@ -67,6 +67,7 @@ export function createOpenAiOAuth({doc, state, rpc, changed, discover, busy}) {
         link.target = '_blank';
         link.rel = 'noopener noreferrer';
         node.append(link, el(doc, 'span', '', '设备码'), el(doc, 'code', '', panel.code));
+        if (panel.pollFailures) node.append(el(doc, 'span', 'hint', '连接中断，正在重试…'));
       } else node.append(el(doc, 'span', 'hint', '正在申请设备码…'));
       button('取消登录', 'cancel-login', () => {
         release(panel);
@@ -92,14 +93,19 @@ export function createOpenAiOAuth({doc, state, rpc, changed, discover, busy}) {
     button(provider.account_ref ? '重新登录' : account ? '登录其他账号' : '登录 ChatGPT',
       'login', () => void run(panel, 'begin'));
   }
-  function disconnect(accountRef) {
+  function syncAccount(accountRef, signedIn) {
     for (const panel of panels.values()) {
-      if (panel.account !== accountRef) continue;
-      panel.account = null;
+      if (panel.provider.account_ref !== accountRef && (signedIn || panel.account !== accountRef)) continue;
+      panel.account = signedIn ? accountRef : null;
+      // A sibling may sign out while this panel is waiting for a new device code.
+      if (panel.action && panel.action !== 'status') continue;
+      if (panel.action === 'status') panel.action = null;
+      panel.error = '';
       draw(panel);
       changed(panel.provider);
     }
   }
+  const disconnect = accountRef => syncAccount(accountRef, false);
   async function run(panel, action) {
     const {provider} = panel;
     if (action === 'begin' && updating()) {
@@ -114,7 +120,7 @@ export function createOpenAiOAuth({doc, state, rpc, changed, discover, busy}) {
       const args = action === 'poll' ? {login_id: panel.loginId}
         : action !== 'begin' && provider.account_ref ? {account_ref: provider.account_ref} : {};
       const result = await request(action, args);
-      if (panels.get(provider) !== panel) {
+      if (panels.get(provider) !== panel || panel.action !== action) {
         if (action === 'begin') cancel(panel, result?.login_id);
         return;
       }
@@ -124,23 +130,37 @@ export function createOpenAiOAuth({doc, state, rpc, changed, discover, busy}) {
               || typeof result.user_code !== 'string' || !result.user_code) throw new Error('oauth_invalid_response');
           panel.loginId = result.login_id;
           panel.code = result.user_code;
-          draw(panel);
         }
         const delay = result.interval_seconds;
         if (!Number.isSafeInteger(delay) || delay < 1) throw new Error('oauth_invalid_response');
+        if (action === 'begin' || panel.pollFailures) {
+          panel.pollFailures = 0;
+          draw(panel);
+        }
+        panel.interval = delay;
         panel.timer = setTimeout(() => void run(panel, 'poll'), delay * 1000);
         return;
       }
       if (result?.state === 'connected' && validAccount(result.account_ref)
           && (action !== 'status' || !provider.account_ref || result.account_ref === provider.account_ref)) {
         panel.account = result.account_ref;
-        if (action !== 'status') provider.account_ref = panel.account;
+        if (action !== 'status') {
+          provider.account_ref = panel.account;
+          syncAccount(panel.account, true);
+        }
       } else if (result?.state === 'disconnected') {
         panel.account = null;
         if (action === 'logout') disconnect(provider.account_ref);
       } else throw new Error('oauth_invalid_response');
     } catch (error) {
-      if (panels.get(provider) !== panel) return;
+      if (panels.get(provider) !== panel || panel.action !== action) return;
+      if (action === 'poll' && (error?.data?.code ?? error?.message) === 'oauth_network'
+          && panel.pollFailures < 3) {
+        panel.pollFailures++;
+        draw(panel);
+        panel.timer = setTimeout(() => void run(panel, 'poll'), panel.interval * 1000 * 2 ** panel.pollFailures);
+        return;
+      }
       panel.error = oauthError(error);
     }
     panel.action = panel.loginId = panel.code = null;

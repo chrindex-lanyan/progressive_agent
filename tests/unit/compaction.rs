@@ -1891,6 +1891,48 @@ fn continued_history_extends_a_checkpoint_only_with_a_new_completed_turn() {
 }
 
 #[test]
+fn subscription_continuation_keeps_old_l1_previews_and_replays_the_same_blocks() {
+    let mut view = selectable_view(&big_content());
+    let plan = plan_for(&view);
+    let old = &plan.l1.transforms[0];
+    let pinned = BTreeMap::from([(old.target_event_id, old.replacement_asset.sha256.clone())]);
+    view.messages[4]["reasoning_content"] = json!("thought");
+    view.messages[4]["provider_continuation"] = json!({
+        "contract":"pa_provider/v2", "scope_sha256":"a".repeat(64), "request_sha256":"b".repeat(64),
+        "blocks":[
+            {"type":"reasoning","text":"thought"},
+            {"type":"continuation","data":{"cursor":"private"}},
+            {"type":"text","text":"done"}
+        ]
+    });
+    crate::providers::continuation::validate_message(&view.messages[4]).unwrap();
+    let draft = plan_l1_pinned_only(
+        &view.messages,
+        &view.sources,
+        &limits(),
+        &BTreeSet::new(),
+        &contract(),
+        &pinned,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(draft.transforms, plan.l1.transforms);
+    let ids: Vec<_> = view.sources.iter().map(|s| s.event_id).collect();
+    let mut replayed = view.messages.clone();
+    apply_transforms(&mut replayed, &ids, &draft.transforms, |_| {
+        Ok(draft.replacements[0].content.clone())
+    })
+    .unwrap();
+    assert_ne!(replayed[3]["content"], view.messages[3]["content"]);
+    assert_eq!(replayed[3]["tool_call_id"], "call-1");
+    assert_eq!(replayed[4], view.messages[4]);
+
+    // A v2 reply cannot relax protection on older non-v2 carriers.
+    view.messages[2]["provider_continuation"] = json!({"output":[]});
+    assert!(has_prefix_bound_continuation(&view.messages));
+}
+
+#[test]
 fn continuation_refuses_l1_and_mid_turn_l2_with_or_without_images() {
     for image in [false, true] {
         let mut view = selectable_view(&big_content());

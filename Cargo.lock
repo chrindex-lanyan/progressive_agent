@@ -1941,6 +1941,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pa-provider-coding-plans"
+version = "0.2.4"
+dependencies = [
+ "axum",
+ "pa-plugin-protocol",
+ "reqwest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "pa-provider-deepseek"
 version = "0.2.5"
 dependencies = [

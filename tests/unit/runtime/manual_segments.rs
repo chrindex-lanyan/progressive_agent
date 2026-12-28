@@ -46,7 +46,7 @@ async fn append_parallel_reads(f: &Fixture, content: &str) -> Vec<CallSlot> {
     slots
 }
 
-async fn append_acknowledged_gap(f: &mut Fixture) {
+pub(super) async fn append_acknowledged_gap(f: &mut Fixture) {
     let session = f.session;
     let slot = f
         .runtime
@@ -74,6 +74,243 @@ async fn manual_skips_a_protected_group_and_replays_both_intervals() {
     for pressure in [false, true] {
         check_segments(pressure).await;
     }
+}
+
+#[tokio::test]
+async fn manual_keeps_a_nonshrinking_range_and_summarizes_after_the_gap() {
+    check_nonshrinking_range(true, false).await;
+    check_nonshrinking_range(true, true).await;
+}
+
+#[tokio::test]
+async fn automatic_hard_pressure_skips_a_nonshrinking_range() {
+    check_nonshrinking_range(false, false).await;
+}
+
+async fn check_nonshrinking_range(manual: bool, format_retry: bool) {
+    let mut replies = vec![
+        l2_reply(&"retain unchanged requirements ".repeat(16)),
+        l2_reply("SECOND RANGE"),
+        text("ok"),
+    ];
+    if format_retry {
+        replies.insert(0, text("invalid json"));
+    }
+    let mut f = fixture(
+        replies,
+        RuntimeSettings {
+            model_retry_limit: 1,
+            context_budget_tokens: Some(64_000),
+            compaction: crate::compaction::CompactionSettings {
+                // Automatic planning sees the new user message as well.
+                l1_keep_recent_messages: if manual { 2 } else { 3 },
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime.activate();
+    append_text(&f, &"a".repeat(530)).await;
+    append_acknowledged_gap(&mut f).await;
+    append_text(&f, &"b".repeat(170_000)).await;
+    append_text(&f, &"c".repeat(80_000)).await;
+    append_text(&f, "recent").await;
+    if manual {
+        if format_retry {
+            // The retry takes the second slot. The next command can reuse the
+            // first candidate, but it still must move past that interval.
+            f.runtime.request_compact(f.session).await.unwrap();
+            done(&f).await;
+            assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
+            assert!(
+                !events(&f)
+                    .await
+                    .iter()
+                    .any(|e| e.kind == "context.checkpoint")
+            );
+        }
+        f.runtime.request_compact(f.session).await.unwrap();
+        done(&f).await;
+        let history = events(&f).await;
+        assert_eq!(
+            history
+                .iter()
+                .filter(|e| e.kind == "context.checkpoint")
+                .count(),
+            1
+        );
+        assert_eq!(
+            f.mock.requests.lock().unwrap().len(),
+            2 + usize::from(format_retry)
+        );
+        reopen_fixture(&mut f).await;
+        f.runtime.activate();
+    }
+    submit(&f).await;
+    if controls(&f).await.user_stopped {
+        f.runtime.resume(f.session, false).await.unwrap();
+    }
+    done(&f).await;
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3 + usize::from(format_retry));
+    let body = requests.last().unwrap().to_string();
+    assert!(body.contains(&"a".repeat(530)));
+    assert!(body.contains("outcome_unknown"));
+    assert!(body.contains("SECOND RANGE"));
+    assert!(!body.contains(&"b".repeat(500)));
+    assert!(body.contains(&"c".repeat(80_000)));
+}
+
+#[tokio::test]
+async fn lower_pressure_keeps_the_automatic_summary_over_a_manual_checkpoint() {
+    check_lower_pressure(true).await;
+    check_lower_pressure(false).await;
+}
+
+async fn check_lower_pressure(l1_enabled: bool) {
+    let f = super::manual_l1::tool_history(true, l2_reply("manual listing goal")).await;
+    let mut settings = f.runtime.live_settings();
+    settings.compaction.l1_enabled = l1_enabled;
+    let mut relaxed = settings.clone();
+    settings.context_budget_tokens = Some(96_000);
+    settings.compaction.soft_trigger_pct = Some(25);
+    f.runtime.install_runtime_settings(settings);
+    append_text(&f, &"oldhistory".repeat(9600)).await;
+    append_text(&f, "latest input").await;
+    f.mock
+        .replies
+        .lock()
+        .unwrap()
+        .push_front(l2_reply("auto listing goal"));
+    submit(&f).await;
+    done(&f).await;
+    // Relax only one limit. Neither change should regenerate the summary.
+    if !l1_enabled {
+        relaxed.context_budget_tokens = Some(96_000);
+        relaxed.compaction.soft_trigger_pct = Some(60);
+    }
+    f.runtime.install_runtime_settings(relaxed);
+    submit(&f).await;
+    done(&f).await;
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 8);
+    for request in &requests[6..] {
+        let body = request.to_string();
+        assert!(body.contains("auto listing goal"));
+        assert!(!body.contains("manual listing goal"));
+        assert!(!body.contains("oldhistory"));
+        assert!(body.contains("latest input"));
+    }
+}
+
+#[tokio::test]
+async fn manual_compaction_can_need_both_intervals_to_fit() {
+    check_both_required(false).await;
+    check_both_required(true).await;
+}
+
+async fn check_both_required(fail_second: bool) {
+    let mut replies = vec![l2_reply("FIRST RANGE")];
+    if fail_second {
+        replies.push(text("invalid summary"));
+    }
+    replies.extend([l2_reply("SECOND RANGE"), text("after restart")]);
+    let mut f = fixture(
+        replies,
+        RuntimeSettings {
+            context_budget_tokens: Some(64_000),
+            compaction: crate::compaction::CompactionSettings {
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime.activate();
+    // Each interval fits its own summary request. Either interval plus
+    // the recent tail alone exceeds the 64K main input window.
+    append_text(&f, &"a".repeat(170_000)).await;
+    append_acknowledged_gap(&mut f).await;
+    append_text(&f, &"b".repeat(170_000)).await;
+    append_text(&f, &"c".repeat(80_000)).await;
+    append_text(&f, "recent").await;
+    f.runtime.request_compact(f.session).await.unwrap();
+    done(&f).await;
+    let history = events(&f).await;
+    assert_eq!(
+        f.mock.requests.lock().unwrap().len(),
+        2,
+        "{:?}",
+        history.last().unwrap().payload["reason"]
+    );
+    assert!(
+        history
+            .iter()
+            .all(|e| e.kind != "request.snapshot" || e.payload["purpose"] == "context_summary")
+    );
+    let checkpoints: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "context.checkpoint")
+        .collect();
+    assert_eq!(checkpoints.len(), if fail_second { 1 } else { 2 });
+    let mut first = checkpoints[0].clone();
+    assert!(first.payload["context_estimate_tokens"].as_u64().unwrap() > 64_000);
+    // The intermediate checkpoint itself is replayable, but it could never
+    // have been a valid main request, even with identical body and plan.
+    first.kind = "request.snapshot".into();
+    {
+        let store = f.runtime.store.lock().unwrap();
+        let error = crate::projection::project_snapshot(&|r| store.read_asset(r), &first, &history)
+            .unwrap_err();
+        assert_eq!(error.message, "invalid frozen context plan");
+    }
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    reopen_fixture(&mut f).await;
+    f.runtime.activate();
+    if fail_second {
+        assert!(
+            history
+                .iter()
+                .any(|e| e.payload["action"] == "manual_compact_failed"
+                    && e.payload["reason"] == "l2_summary_invalid_output")
+        );
+        f.runtime.request_compact(f.session).await.unwrap();
+        done(&f).await;
+    }
+    submit(&f).await;
+    f.runtime.resume(f.session, false).await.unwrap();
+    done(&f).await;
+    let requests = f.mock.requests.lock().unwrap().clone();
+    let summaries = 2 + usize::from(fail_second);
+    assert_eq!(requests.len(), summaries + 1);
+    for request in &requests[..summaries] {
+        assert!(!request.to_string().contains("outcome_unknown"));
+    }
+    let actual = requests[summaries]["messages"].to_string();
+    assert!(actual.find("FIRST RANGE").unwrap() < actual.find("outcome_unknown").unwrap());
+    assert!(actual.find("outcome_unknown").unwrap() < actual.find("SECOND RANGE").unwrap());
+    assert!(actual.contains(&"c".repeat(80_000)));
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
 }
 
 #[tokio::test]
@@ -123,6 +360,30 @@ async fn automatic_checkpoint_keeps_only_the_existing_tail_previews_after_restar
             if step == 1 {
                 reopen_fixture(&mut f).await;
             }
+            if step == 2 && size == 10_000 {
+                // After a v3 child has taken over the previews, switching
+                // below soft pressure must not expand the old result.
+                let mut catalog = f.runtime.registry().catalog().clone();
+                let mut provider = catalog.providers["legacy"].clone();
+                provider.models.get_mut("default").unwrap().wire_model = "other".into();
+                catalog.providers.insert("other".into(), provider);
+                let registry =
+                    ProviderRegistry::with_test_lookup(catalog, Arc::new(|_| Some("fake".into())))
+                        .unwrap();
+                f.runtime
+                    .install_catalog(Arc::new(registry), CatalogSource::Config);
+                f.runtime
+                    .select_model(
+                        f.session,
+                        Uuid::new_v4(),
+                        ModelSelection {
+                            provider_id: "other".into(),
+                            model_id: "default".into(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
             submit(&f).await;
             if controls(&f).await.user_stopped {
                 f.runtime.resume(f.session, false).await.unwrap();
@@ -150,6 +411,9 @@ async fn automatic_checkpoint_keeps_only_the_existing_tail_previews_after_restar
         }
         let requests = f.mock.requests.lock().unwrap();
         assert_eq!(requests.len(), 4, "size={size}");
+        if size == 10_000 {
+            assert_eq!(requests[3]["model"], "other");
+        }
         let mut previews = Vec::new();
         for (index, main) in requests[1..].iter().enumerate() {
             let messages = main["messages"].as_array().unwrap();

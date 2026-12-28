@@ -620,7 +620,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "job.start",
-                "description": "Start one remote background job in Bubblewrap (bwrap) with private loopback by default. For browser preview, bind the dev server to 127.0.0.1 and request one-time network approval on this job with top-level escalate=\"network\" and a brief justification. SSH forwards the same URL to the remote host but cannot reach private job loopback. Returns a job_id for job.read.",
+                "description": "Start one remote job in Bubblewrap. SSH cannot reach its private loopback. For browser preview bind 127.0.0.1 and request one-time approval via top-level escalate=\"network\" with justification. Use the same URL and track job_id via job_read.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -2454,11 +2454,15 @@ mod tests {
             remote_tool_definitions(&hs, DEFAULT_JOB_TIMEOUT_MS),
             crate::runtime::tool_description::Version::OptionalV2,
         );
-        let job = tools
+        let index = crate::tools::help_index(&tools);
+        let guidance = index["tools"]
+            .as_array()
+            .unwrap()
             .iter()
-            .find(|d| d["function"]["name"] == "job_start")
+            .find(|card| card["name"] == "job_start")
+            .unwrap()["description"]
+            .as_str()
             .unwrap();
-        let guidance = job["function"]["description"].as_str().unwrap();
         for term in [
             "browser preview",
             "127.0.0.1",

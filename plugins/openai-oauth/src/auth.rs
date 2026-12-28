@@ -1,7 +1,7 @@
 //! One-shot processes share a private store. The account reference binds a PA
 //! conversation to one ChatGPT workspace member, not to a rotating access token.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::ErrorKind,
     path::Path,
@@ -30,6 +30,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 pub struct Credentials {
     pub access_token: String,
     pub account_id: String,
+    pub lite_models: BTreeSet<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -39,6 +40,9 @@ struct Account {
     expires_at: u64,
     account_id: String,
     user_id: String,
+    // Discovery and inference run in different plugin processes.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    lite_models: BTreeSet<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -48,12 +52,16 @@ struct Grant {
     user_code: String,
     interval: u64,
     expires_at: u64,
+    #[serde(default)]
+    exchanging: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
 struct Store {
     accounts: BTreeMap<String, Account>,
     recent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    starting: Option<String>,
     pending: Option<Grant>,
 }
 
@@ -189,6 +197,7 @@ impl Account {
             expires_at,
             account_id: account_id.into(),
             user_id,
+            lite_models: old.map(|a| a.lite_models.clone()).unwrap_or_default(),
         })
     }
 
@@ -206,6 +215,7 @@ impl Account {
         Credentials {
             access_token: self.access_token.clone(),
             account_id: self.account_id.clone(),
+            lite_models: self.lite_models.clone(),
         }
     }
 }
@@ -235,6 +245,15 @@ impl OAuth<'_> {
     }
 
     async fn begin(&self) -> Result<Value> {
+        // Reserve the single login slot in start order across plugin processes.
+        // The device-code request itself must not block cancellation or refresh.
+        let login_id = Uuid::new_v4().simple().to_string();
+        {
+            let (_guard, mut store) = Store::locked(self.dir).await?;
+            store.starting = Some(login_id.clone());
+            store.pending = None;
+            store.save(self.dir)?;
+        }
         let response = self
             .client
             .post(format!("{}/api/accounts/deviceauth/usercode", self.issuer))
@@ -247,7 +266,7 @@ impl OAuth<'_> {
         }
         let data: Value = response.json().await.map_err(|_| INVALID)?;
         let grant = Grant {
-            login_id: Uuid::new_v4().simple().to_string(),
+            login_id,
             device_auth_id: nonempty(&data["device_auth_id"]).ok_or(INVALID)?.into(),
             user_code: nonempty(&data["user_code"])
                 .or_else(|| nonempty(&data["usercode"]))
@@ -255,12 +274,17 @@ impl OAuth<'_> {
                 .into(),
             interval: seconds(&data["interval"]).unwrap_or(5),
             expires_at: grant_expiry(&data["expires_at"]),
+            exchanging: false,
         };
         let view = json!({
             "state":"pending", "login_id":grant.login_id, "user_code":grant.user_code,
             "interval_seconds":grant.interval, "verification_url":"https://auth.openai.com/codex/device"
         });
         let (_guard, mut store) = Store::locked(self.dir).await?;
+        if store.starting.as_deref() != Some(&grant.login_id) {
+            return Err(LOGIN_EXPIRED);
+        }
+        store.starting = None;
         store.pending = Some(grant);
         store.save(self.dir)?;
         Ok(view)
@@ -270,6 +294,9 @@ impl OAuth<'_> {
         // The UI schedules individual polls at the grant's interval. Never
         // hold a credential lock over the device confirmation round trip.
         let grant = Store::load(self.dir)?.grant(login_id)?.clone();
+        if grant.exchanging {
+            return Err(LOGIN_EXPIRED);
+        }
         let response = self
             .client
             .post(format!("{}/api/accounts/deviceauth/token", self.issuer))
@@ -282,10 +309,14 @@ impl OAuth<'_> {
         if matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
             return Ok(pending());
         }
+        if status.is_server_error() {
+            return Err(NETWORK);
+        }
         if !status.is_success() && status != StatusCode::BAD_REQUEST {
             return Err(EXCHANGE);
         }
-        let data: Value = response.json().await.map_err(|_| INVALID)?;
+        let bytes = response.bytes().await.map_err(|_| NETWORK)?;
+        let data: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
         if [&data["status"], &data["error"]["code"], &data["error"]]
             .iter()
             .any(|v| {
@@ -300,34 +331,43 @@ impl OAuth<'_> {
         if !status.is_success() {
             return Err(EXCHANGE);
         }
-        Store::load(self.dir)?.grant(login_id)?;
+        // A lost RPC response may cause another poll. Claim the one-use
+        // authorization code before sending it, without locking out cancel.
+        let code = nonempty(&data["authorization_code"]).ok_or(INVALID)?;
+        let verifier = nonempty(&data["code_verifier"]).ok_or(INVALID)?;
+        {
+            let (_guard, mut store) = Store::locked(self.dir).await?;
+            if store.grant(login_id)?.exchanging {
+                return Err(LOGIN_EXPIRED);
+            }
+            store.pending.as_mut().ok_or(LOGIN_EXPIRED)?.exchanging = true;
+            store.save(self.dir)?;
+        }
         let response = self
             .token(&[
                 ("grant_type", "authorization_code"),
                 ("client_id", CLIENT_ID),
-                (
-                    "code",
-                    nonempty(&data["authorization_code"]).ok_or(INVALID)?,
-                ),
-                (
-                    "code_verifier",
-                    nonempty(&data["code_verifier"]).ok_or(INVALID)?,
-                ),
+                ("code", code),
+                ("code_verifier", verifier),
                 (
                     "redirect_uri",
                     "https://auth.openai.com/deviceauth/callback",
                 ),
             ])
-            .await?;
+            .await
+            .map_err(|_| EXCHANGE)?;
         if !response.status().is_success() {
             return Err(EXCHANGE);
         }
-        let account = Account::from_tokens(&response.json().await.map_err(|_| INVALID)?, None)?;
+        let mut account = Account::from_tokens(&response.json().await.map_err(|_| INVALID)?, None)?;
         let account_ref = account.reference();
         let (_guard, mut store) = Store::locked(self.dir).await?;
         // A cancellation or newer login during exchange wins.
         store.grant(login_id)?;
         store.pending = None;
+        if let Some(previous) = store.accounts.get_mut(&account_ref) {
+            account.lite_models = std::mem::take(&mut previous.lite_models);
+        }
         store.accounts.insert(account_ref.clone(), account);
         store.recent = Some(account_ref.clone());
         store.save(self.dir)?;
@@ -411,6 +451,20 @@ impl OAuth<'_> {
     }
 }
 
+pub async fn save_lite_models(
+    dir: &Path,
+    account_ref: &str,
+    models: BTreeSet<String>,
+) -> Result<()> {
+    let (_guard, mut store) = Store::locked(dir).await?;
+    let account = store.accounts.get_mut(account_ref).ok_or(EXPIRED)?;
+    if account.lite_models != models {
+        account.lite_models = models;
+        store.save(dir)?;
+    }
+    Ok(())
+}
+
 pub async fn action(dir: &Path, client: &Client, params: &Value) -> Result<Value> {
     OAuth {
         dir,
@@ -444,6 +498,19 @@ pub async fn refresh_after_unauthorized(
     }
     .credentials(account_ref, Some(access_token))
     .await
+}
+
+pub async fn expire_rejected(dir: &Path, account_ref: &str, token: &str) -> Result<bool> {
+    let (_guard, mut store) = Store::locked(dir).await?;
+    // A different process may have refreshed or signed in again since the 401.
+    if let Some(account) = store.accounts.get(account_ref) {
+        if account.access_token != token {
+            return Ok(false);
+        }
+        store.remove(account_ref);
+        store.save(dir)?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

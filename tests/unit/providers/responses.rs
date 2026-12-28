@@ -1995,7 +1995,7 @@ async fn text_completions_discard_unrequested_reasoning_from_json() {
             .build_request(&[system(), user("summarize")], &[])
             .unwrap();
         let result = client
-            .complete_for(mode, body, CancellationToken::new(), None, None)
+            .complete_for(mode, None, body, CancellationToken::new(), None, None)
             .await;
         server.await.unwrap();
         let reply = result.unwrap();

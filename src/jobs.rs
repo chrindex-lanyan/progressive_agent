@@ -661,10 +661,12 @@ impl JobService {
                 artifacts: Vec::new(),
             };
         }
-        let reaped = outcome.status != "unknown"
-            && outcome.result["scripts"]
-                .as_array()
-                .is_some_and(|scripts| scripts.iter().all(|script| script["reaped"] == true));
+        // An interrupted writer can leave partial changes even after every
+        // child has been reaped. Use the process receipts for this fact.
+        let reaped = outcome.result["scripts"].as_array().is_some_and(|scripts| {
+            (!spawned || !scripts.is_empty())
+                && scripts.iter().all(|script| script["reaped"] == true)
+        });
         outcome.result["reaped"] = json!(reaped);
         match self.persist_artifacts(&mut outcome, foreground_reply).await {
             Ok(()) => {}
@@ -1802,6 +1804,46 @@ mod tests {
             exited,
             "quiet job remained alive after runtime storage failure"
         );
+    }
+
+    #[tokio::test]
+    async fn timeout_keeps_reaping_evidence_with_unknown_effects() {
+        let f = fixture();
+        let id = Uuid::new_v4();
+        let prepared = f
+            .tools
+            .prepare(
+                id,
+                "job.start",
+                json!({
+                    "timeout_ms":250,
+                    "scripts":[{"executor":"sh","args":["-c","printf partial; exec /bin/sleep 10"]}]
+                }),
+            )
+            .unwrap();
+        f.service
+            .start(f.session, prepared, Box::new(|| Ok(())))
+            .await
+            .unwrap();
+        let receipt = f
+            .service
+            .wait(f.session, id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(f.service.drain(Duration::from_secs(5)).await);
+        assert_eq!(receipt["timed_out"], false);
+        let job = f
+            .store
+            .lock()
+            .unwrap()
+            .background_job(f.session, id)
+            .unwrap();
+        assert_eq!(job.effect, "unknown");
+        let result = job.result.unwrap();
+        assert_eq!(result["code"], "timeout");
+        assert_eq!(result["scripts"][0]["timed_out"], true);
+        assert_eq!(result["scripts"][0]["reaped"], true);
+        assert_eq!(result["reaped"], true);
     }
 
     #[tokio::test]

@@ -2269,6 +2269,146 @@ async fn authentication_failure_never_retries() {
     assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
 }
 #[tokio::test]
+async fn command_receipt_survives_large_escaped_output_and_late_evidence() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let message = calls(&[printf_call("large")]).1;
+    let slots = call_slots(&message).unwrap();
+    f.runtime
+        .append(
+            f.session,
+            "model.response",
+            json!({"purpose":"main","message":message,"call_slots":slots}),
+        )
+        .await
+        .unwrap();
+    // The primary fits on disk but would exceed the request wire limit.
+    // The late receipt must fit a single journal event.
+    for bytes in [2 * 1024 * 1024, 256 * 1024] {
+        let outcome = ToolOutcome {
+            status: "completed".into(),
+            effect: "confirmed".into(),
+            result: json!({"business_success":false,"output_complete":true,"scripts":[{
+                "reaped":true,"exit_code":7,"stdout":{"preview":format!("head{}tail", "\0".repeat(bytes)), "complete":true},
+                "stderr":{"preview":"failure"}
+            }]}),
+            artifacts: vec![],
+        };
+        f.runtime
+            .settle(f.session, &slots[0], outcome, false, false)
+            .await
+            .unwrap();
+    }
+    let history = events(&f).await;
+    let primary = history.iter().find(|e| e.kind == "tool.result").unwrap();
+    let late = history
+        .iter()
+        .find(|e| e.kind == "tool.late_evidence")
+        .unwrap();
+    let receipt: Value =
+        serde_json::from_str(primary.payload["message"]["content"].as_str().unwrap()).unwrap();
+    for value in [&receipt, &late.payload["evidence"]] {
+        assert_eq!(value["effect"], "confirmed");
+        let result = &value["result"];
+        let row = &result["scripts"][0];
+        assert_eq!(row["exit_code"], 7);
+        assert_eq!(row["stdout_truncated"], true);
+        assert_eq!(row["stderr"]["preview"], "failure");
+        assert_eq!(result["output_complete"], false);
+        assert!(result["hint"].as_str().unwrap().contains("truncated"));
+        assert!(row["stdout"]["preview"].as_str().unwrap().ends_with("tail"));
+    }
+    assert!(!controls(&f).await.needs_review);
+}
+
+#[tokio::test]
+async fn command_recovery_returns_uncertainty_once_without_clearing_legacy_review() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let message = calls(&[printf_call("started"), printf_call("never")]).1;
+    let slots = call_slots(&message).unwrap();
+    let session = f.session;
+    f.runtime
+        .append(
+            session,
+            "model.response",
+            json!({"purpose":"main","message":message,"call_slots":slots}),
+        )
+        .await
+        .unwrap();
+    f.runtime
+        .append(
+            session,
+            "tool.started",
+            json!({"call_id":slots[0].call_id,"generation":Uuid::new_v4()}),
+        )
+        .await
+        .unwrap();
+    f.runtime.recover().await.unwrap();
+    f.runtime
+        .settle(
+            session,
+            &slots[0],
+            synthetic("remote_effect_unknown", "unknown"),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    f.runtime.recover().await.unwrap();
+    let history = events(&f).await;
+    let results = history
+        .iter()
+        .filter(|e| e.kind == "tool.result")
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].event_id, slots[0].primary_result_event_id);
+    assert_eq!(results[0].payload["effect"], "unknown");
+    assert_eq!(results[0].payload["requires_review"], false);
+    assert_eq!(results[1].payload["effect"], "none");
+    assert!(
+        results[1].payload["message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("not_executed")
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.kind == "tool.late_evidence")
+            .count(),
+        1
+    );
+    assert!(!controls(&f).await.needs_review);
+    assert_eq!(
+        f.runtime.verification_state(session).await.unwrap()["unresolved_total"],
+        0
+    );
+    assert!(f.mock.requests.lock().unwrap().is_empty());
+
+    // Unknown command receipts predating the new decision still require the operator.
+    let message = calls(&[printf_call("old")]).1;
+    let slots = call_slots(&message).unwrap();
+    f.runtime
+        .append(
+            session,
+            "model.response",
+            json!({"purpose":"main","message":message,"call_slots":slots}),
+        )
+        .await
+        .unwrap();
+    let old = &slots[0];
+    f.runtime.append_id(session, old.primary_result_event_id, "tool.result", json!({
+        "call_id":old.call_id, "provider_tool_id":"old", "effect":"unknown", "status":"unknown",
+        "message":{"role":"tool","tool_call_id":"old","content":"unknown"}
+    })).await.unwrap();
+    f.runtime.recover().await.unwrap();
+    assert!(controls(&f).await.needs_review);
+    let state = f.runtime.verification_state(session).await.unwrap();
+    assert_eq!(state["unresolved_total"], 1);
+    assert_eq!(state["unresolved"][0]["call_id"], old.call_id.to_string());
+    assert!(f.runtime.resume(session, true).await.is_err());
+}
+
+#[tokio::test]
 async fn recovery_settles_all_slots_without_reexecution_and_preserves_unknown() {
     let f = fixture(vec![], RuntimeSettings::default()).await;
     let message = calls(&[
@@ -5411,7 +5551,11 @@ async fn failed_slot_does_not_strand_later_slots() {
         vec![
             calls(&[
                 ("bad", "file.read", json!({})),
-                ("good", "file.read", json!({"path":"source.txt"})),
+                (
+                    "good",
+                    "file.read",
+                    json!({"path":"source.txt","description":"Read source"}),
+                ),
             ]),
             text("done"),
         ],
@@ -5490,6 +5634,43 @@ async fn timeout_settles_later_slot_without_executing_it() {
     assert_eq!(results[1].payload["status"], "interrupted");
     assert_eq!(results[1].payload["effect"], "none");
     assert!(results[0].seq < results[1].seq);
+    assert_eq!(results[0].payload["requires_review"], false);
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| event.kind == "tool.started")
+            .count(),
+        1
+    );
+    f.runtime.reconcile_calls(f.session).await.unwrap();
+    assert!(!controls(&f).await.needs_review);
+    assert_eq!(
+        f.runtime.verification_state(f.session).await.unwrap()["unresolved_total"],
+        0
+    );
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let tools: Vec<_> = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0]["tool_call_id"], "slow");
+    assert_eq!(tools[1]["tool_call_id"], "good");
+    let first: Value = serde_json::from_str(tools[0]["content"].as_str().unwrap()).unwrap();
+    let skipped: Value = serde_json::from_str(tools[1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(first["effect"], "unknown");
+    assert_eq!(first["result"]["code"], "timeout");
+    assert!(
+        first["result"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("before retrying")
+    );
+    assert_eq!(skipped["result"]["not_executed"], true);
+    assert_eq!(skipped["result"]["code"], "previous_command_uncertain");
 }
 
 #[tokio::test]

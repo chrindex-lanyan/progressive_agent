@@ -913,6 +913,111 @@ async fn manual_file_read_uses_two_requests_and_durable_evidence() {
 }
 
 #[tokio::test]
+async fn member_timeout_returns_evidence_and_skips_the_rest_of_the_batch() {
+    let f = fixture().await;
+    f.start_team().await;
+    let session = f.session().await;
+    let member = f.member(session, "alpha", "tools", "").await;
+    establish_direct_authority(&f, session).await;
+    f.mock.push(calls_message(vec![
+        call(
+            "slow",
+            "command_execute",
+            json!({"scripts":[{"executor":"python3","args":["-c",
+                "import time; open('partial.txt', 'a').write('once'); time.sleep(20)"
+            ]}], "timeout_ms":1500}),
+        ),
+        call(
+            "skip",
+            "file_write",
+            json!({"path":"second.txt","content":"should not run","create_new":true}),
+        ),
+    ]));
+    f.mock.push(calls_message(vec![call(
+        "check",
+        "file_read",
+        json!({"path":"partial.txt"}),
+    )]));
+    f.mock.push(text_message("verified partial output"));
+    let invocation = f.call(
+        "team.member.invoke",
+        json!({"session_id":session, "member_id":member, "input":"run and inspect", "tools":true}),
+    ).await.unwrap();
+    assert_eq!(invocation["content"], "verified partial output");
+    assert_eq!(invocation["run"]["tools_used"], 2);
+    let next = f.mock.request(2);
+    let slow = chat_tool_result(&next, "slow");
+    assert_eq!(slow["effect"], "unknown");
+    assert_eq!(slow["result"]["code"], "timeout");
+    assert_eq!(slow["result"]["scripts"][0]["reaped"], true);
+    assert!(slow["result"]["hint"].is_string());
+    let skipped = chat_tool_result(&next, "skip");
+    assert_eq!(skipped["result"]["code"], "previous_command_uncertain");
+    assert_eq!(skipped["result"]["not_executed"], true);
+    assert_eq!(
+        std::fs::read_to_string(f.workspace.join("partial.txt")).unwrap(),
+        "once"
+    );
+    assert!(!f.workspace.join("second.txt").exists());
+    let tools = f.tool_rows(serde_json::from_value(invocation["run"]["id"].clone()).unwrap());
+    assert_eq!(tools.len(), 3);
+    assert_eq!(tools[0]["status"], "result");
+    assert_eq!(tools[0]["effect"], "unknown");
+    assert_eq!(tools[1]["status"], "interrupted");
+    assert!(tools[1]["started_at"].is_null());
+    assert_eq!(tools[2]["status"], "result");
+    for (row, expected) in tools.iter().zip([slow, skipped]) {
+        let stored: Value = serde_json::from_str(row["result"].as_str().unwrap()).unwrap();
+        assert_eq!(stored, expected);
+    }
+}
+
+#[tokio::test]
+async fn member_large_command_keeps_exit_status_artifacts_and_confirmed_effects() {
+    let f = fixture_with_large_context().await;
+    f.start_team().await;
+    let session = f.session().await;
+    let member = f.member(session, "alpha", "tools", "").await;
+    establish_direct_authority(&f, session).await;
+    // Three NUL-filled previews exceed 1 MiB when JSON-escaped. Only the
+    // first script exceeds the default 64 KiB preview and has an attachment.
+    let scripts: Vec<_> = [70_000, 60_000, 60_000].into_iter().map(|n| {
+        json!({"executor":"python3","args":["-c",format!("import sys; sys.stdout.buffer.write(bytes({n}))")]})
+    }).collect();
+    f.mock.push(calls_message(vec![
+        call("large", "command_execute", json!({"scripts":scripts})),
+        call("after", "file_read", json!({"path":"note.txt"})),
+    ]));
+    f.mock.push(text_message("inspected output"));
+    let invocation = f.call(
+        "team.member.invoke",
+        json!({"session_id":session, "member_id":member, "input":"produce output", "tools":true}),
+    ).await.unwrap();
+    let request = f.mock.request(2);
+    let large = chat_tool_result(&request, "large");
+    assert_eq!(large["status"], "completed");
+    assert_eq!(large["effect"], "confirmed");
+    assert_eq!(large["result"]["business_success"], true);
+    assert_eq!(large["result"]["output_complete"], false);
+    assert!(large["result"]["hint"].is_string());
+    assert_eq!(large["artifacts"].as_array().unwrap().len(), 1);
+    let rows = large["result"]["scripts"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .all(|row| row["exit_code"] == 0 && row["reaped"] == true)
+    );
+    assert_eq!(rows[0]["stdout"]["artifact"]["bytes"], 70_000);
+    assert_eq!(rows[0]["stdout"]["complete"], true);
+    assert_eq!(rows[1]["stdout_truncated"], true);
+    assert_eq!(chat_tool_result(&request, "after")["status"], "completed");
+    let tools = f.tool_rows(serde_json::from_value(invocation["run"]["id"].clone()).unwrap());
+    assert_eq!(tools[0]["status"], "result");
+    assert_eq!(tools[0]["effect"], "confirmed");
+    assert!(tools[0]["result"].as_str().unwrap().len() <= 1024 * 1024);
+}
+
+#[tokio::test]
 async fn member_workspace_write_and_sandboxed_command_are_confirmed() {
     let fixture = fixture().await;
     fixture.start_team().await;

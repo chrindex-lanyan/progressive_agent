@@ -1258,7 +1258,19 @@ impl RuntimeService {
             } else {
                 empty = 0;
                 let required_descriptions = self.required_descriptions(session, snapshot.0).await?;
+                let mut replan = false;
                 for slot in slots {
+                    if replan {
+                        self.settle(
+                            session,
+                            &slot,
+                            synthetic("previous_command_uncertain", "none"),
+                            false,
+                            false,
+                        )
+                        .await?;
+                        continue;
+                    }
                     // An individual failure must not strand later manifest slots.
                     if let Err(error) = self
                         .call_from_snapshot(
@@ -1281,6 +1293,14 @@ impl RuntimeService {
                             false,
                         )
                         .await?;
+                    }
+                    if slot.name == "command.execute" {
+                        replan = self
+                            .lock()
+                            .sessions
+                            .get_mut(&session)
+                            .and_then(|s| s.replan_after_command.take())
+                            == Some(slot.call_id);
                     }
                 }
             }

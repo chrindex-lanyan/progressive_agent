@@ -677,13 +677,15 @@ impl Engine {
         &self,
         step_index: u32,
         slot: &CallSlot,
-    ) -> Result<(), RpcError> {
+        code: &str,
+    ) -> Result<Value, RpcError> {
         let normalized = json!({
             "status":"interrupted",
             "effect":"none",
-            "result":{"code":"member_tool_interrupted","not_executed":true},
+            "result":{"code":code,"not_executed":true},
             "artifacts":[],
         });
+        let evidence = normalized.clone();
         let process_epoch = self.process_epoch.clone();
         let session = self.session;
         let run_id = self.run_id;
@@ -704,14 +706,14 @@ impl Engine {
                     &provider_tool_id,
                     &tool_name,
                     &arguments_raw,
-                    &normalized,
+                    &evidence,
                     false,
                     process_epoch.as_deref(),
                 )
             })
             .await?;
         self.activity(&call);
-        Ok(())
+        Ok(normalized)
     }
 
     async fn denied(
@@ -936,7 +938,12 @@ impl Engine {
         self.record_small_outcome(step_index, slot, outcome).await
     }
 
-    async fn execute_slot(&mut self, step_index: u32, slot: CallSlot) -> Result<Value, RpcError> {
+    async fn execute_slot(
+        &mut self,
+        step_index: u32,
+        slot: CallSlot,
+        replan: &mut bool,
+    ) -> Result<Value, RpcError> {
         self.control()?;
         let tool_names = self
             .definitions
@@ -1093,7 +1100,7 @@ impl Engine {
                 },
             };
             return self
-                .settle_member_outcome(step_index, &slot, outcome, Vec::new())
+                .settle_member_outcome(step_index, &slot, outcome, Vec::new(), replan)
                 .await;
         }
         let tools = self.runtime.tools.clone();
@@ -1249,7 +1256,7 @@ impl Engine {
                 "media_type":artifact.media_type,
             }));
         }
-        self.settle_member_outcome(step_index, &slot, outcome, artifacts)
+        self.settle_member_outcome(step_index, &slot, outcome, artifacts, replan)
             .await
     }
 
@@ -1259,64 +1266,49 @@ impl Engine {
         slot: &CallSlot,
         outcome: ToolOutcome,
         artifacts: Vec<Value>,
+        replan: &mut bool,
     ) -> Result<Value, RpcError> {
         let format_error = outcome.result["format_error"] == true;
-        let outcome_status = outcome.status.clone();
-        let outcome_effect = outcome.effect.clone();
-        let outcome_result = outcome.result.clone();
-        let mut recorded_effect = outcome.effect.clone();
         let mut normalized = json!({
-            "status":outcome_status,
-            "effect":outcome_effect,
-            "result":outcome_result,
+            "status":outcome.status,
+            "effect":outcome.effect,
             "artifacts":artifacts,
         });
-        if encode(&normalized)?.len() > MAX_MEMBER_TOOL_RESULT_BYTES {
-            if recorded_effect == "confirmed" {
-                // The mutation may have succeeded, but the exact result cannot
-                // be persisted. Mark the durable call unknown; never write a
-                // failed/confirmed pair that the effect validator rejects.
-                recorded_effect = "unknown".into();
+        normalized["result"] = outcome.result;
+        let annotate = |result: &mut Value| {
+            crate::tools::annotate_command_result(
+                &slot.name,
+                &outcome.status,
+                &outcome.effect,
+                result,
+            )
+        };
+        *replan = annotate(&mut normalized["result"]);
+        if outcome.effect == "unknown" && !*replan {
+            return self.mark_write_unknown(step_index, slot).await;
+        }
+        let mut oversized = encode(&normalized)?.len() > MAX_MEMBER_TOOL_RESULT_BYTES;
+        if oversized && slot.name == "command.execute" {
+            crate::tools::trim_command_output(&mut normalized["result"]);
+            annotate(&mut normalized["result"]);
+            oversized = encode(&normalized)?.len() > MAX_MEMBER_TOOL_RESULT_BYTES;
+        }
+        if oversized {
+            if matches!(outcome.effect.as_str(), "confirmed" | "unknown") {
+                return self.mark_write_unknown(step_index, slot).await;
             }
             normalized = json!({
                 "status":"failed",
-                "effect":recorded_effect,
+                "effect":outcome.effect,
                 "result":{"code":"member_tool_result_too_large"},
                 "artifacts":[],
             });
-        }
-        if recorded_effect == "unknown" {
-            let process_epoch = self.process_epoch.clone();
-            let call_id = slot.call_id;
-            let session = self.session;
-            let run_id = self.run_id;
-            let member_id = self.member_id;
-            let call = self
-                .runtime
-                .db(move |store| {
-                    store.mark_member_tool_unknown(
-                        session,
-                        run_id,
-                        member_id,
-                        step_index,
-                        call_id,
-                        Some("member tool outcome is unknown"),
-                        process_epoch.as_deref(),
-                    )
-                })
-                .await?;
-            self.activity(&call);
-            return Err(member_error(
-                "member_tool_outcome_unknown",
-                "tool",
-                "member tool outcome is unknown",
-            ));
         }
         self.record_result(
             step_index,
             slot,
             &normalized,
-            &recorded_effect,
+            &outcome.effect,
             format_error,
             false,
         )
@@ -1363,7 +1355,8 @@ impl Engine {
                     // Terminal runs cannot acquire ordinary intent, but the
                     // provider-issued call still gets bounded, non-counted
                     // interrupted evidence instead of disappearing silently.
-                    self.record_interrupted_evidence(step_index, slot).await?;
+                    self.record_interrupted_evidence(step_index, slot, "member_tool_interrupted")
+                        .await?;
                     continue;
                 }
             }
@@ -1613,9 +1606,21 @@ impl Engine {
             self.record_step(step_index, Some(&completion), None)
                 .await?;
             self.messages.push(completion.message.clone());
+            let mut replan = false;
             for (index, slot) in slots.iter().cloned().enumerate() {
                 let provider_tool_id = slot.provider_tool_id.clone();
-                let normalized = match self.execute_slot(step_index, slot.clone()).await {
+                let result = if replan {
+                    self.record_interrupted_evidence(
+                        step_index,
+                        &slot,
+                        "previous_command_uncertain",
+                    )
+                    .await
+                } else {
+                    self.execute_slot(step_index, slot.clone(), &mut replan)
+                        .await
+                };
+                let normalized = match result {
                     Ok(normalized) => normalized,
                     Err(error) => {
                         self.settle_unfinished(step_index, &slots[index..]).await?;
@@ -1784,6 +1789,28 @@ impl RuntimeService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_shortens_inline_ssh_output_without_losing_process_evidence() {
+        let mut result = json!({
+            "output_complete":true,
+            "scripts":[{
+                "stdout":format!("head{}tail","中".repeat(400_000)),
+                "stderr":"build failed","exit_code":7,"reaped":true,
+                "stdout_truncated":false,"stderr_truncated":false
+            }]
+        });
+        crate::tools::trim_command_output(&mut result);
+        let row = &result["scripts"][0];
+        let output = row["stdout"].as_str().unwrap();
+        assert!(output.starts_with("head") && output.ends_with("tail"));
+        assert!(output.len() <= MEMBER_COMPACTED_TOOL_KEEP_BYTES);
+        assert_eq!(row["stdout_truncated"], true);
+        assert_eq!(row["stderr"], "build failed");
+        assert_eq!(row["exit_code"], 7);
+        assert_eq!(row["reaped"], true);
+        assert_eq!(result["output_complete"], false);
+    }
 
     #[test]
     fn member_trims_at_pressure_but_can_send_protected_results_above_it() {

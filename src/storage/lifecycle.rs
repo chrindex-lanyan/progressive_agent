@@ -479,14 +479,9 @@ impl Storage {
             RpcError::new(CONFLICT, "verification requires a committed primary result")
         })?;
         let expected_call = serde_json::to_value(call).map_err(storage_error)?;
-        let unknown = event.payload.get("effect").and_then(Value::as_str) == Some("unknown")
-            || matches!(
-                event.payload.get("status").and_then(Value::as_str),
-                Some("unknown" | "outcome_unknown")
-            );
         if event.kind != "tool.result"
             || event.payload.get("call_id") != Some(&expected_call)
-            || !unknown
+            || !crate::journal::tool_result_requires_review(&event.payload)
             || event
                 .payload
                 .get("primary_result_event_id")

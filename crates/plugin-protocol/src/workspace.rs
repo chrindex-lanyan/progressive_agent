@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::ProtocolVersion;
 
+mod output;
+pub use output::BoundedOutput;
+
 pub const WORKSPACE_PROTOCOL_MAJOR: u16 = 1;
 pub const WORKSPACE_PROTOCOL_MINOR: u16 = 0;
 

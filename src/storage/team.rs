@@ -328,9 +328,19 @@ fn validate_member_tool_effect(
                 "confirmed effect is not valid for read-only member tools",
             ));
         }
-        if result.get("status").and_then(Value::as_str) != Some("completed") {
+        // A later script can fail admission after earlier scripts have
+        // finished. Their confirmed effects survive the incomplete batch.
+        let partial_command = tool_name == "command.execute"
+            && matches!(result["status"].as_str(), Some("failed" | "cancelled"))
+            && result["result"]["scripts"].as_array().is_some_and(|rows| {
+                !rows.is_empty() && rows.iter().all(|row| row["business_success"] == true)
+            })
+            && result["result"]["not_started"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty());
+        if result["status"] != "completed" && !partial_command {
             return Err(RpcError::invalid_params(
-                "confirmed effect requires a completed member tool result",
+                "confirmed effect requires completed member work",
             ));
         }
     } else if mutating && effect == "read" {

@@ -301,7 +301,7 @@ enum CallRecovery {
 struct PrimaryResult {
     id: Uuid,
     duplicate: bool,
-    unknown: bool,
+    requires_review: bool,
 }
 
 #[derive(Default)]
@@ -322,11 +322,9 @@ impl CallEvidence {
                         .or_insert_with(|| PrimaryResult {
                             id: event.event_id,
                             duplicate: false,
-                            unknown: event.payload["effect"] == "unknown"
-                                || matches!(
-                                    event.payload["status"].as_str(),
-                                    Some("unknown" | "outcome_unknown")
-                                ),
+                            requires_review: crate::journal::tool_result_requires_review(
+                                &event.payload,
+                            ),
                         });
                 }
             }
@@ -392,7 +390,7 @@ impl CallEvidence {
                         actions.push(CallRecovery::Conflict("conflicting primary tool result"));
                         break;
                     }
-                    if primary.unknown && !verified.contains(&(slot.call_id, primary.id)) {
+                    if primary.requires_review && !verified.contains(&(slot.call_id, primary.id)) {
                         actions.push(CallRecovery::NeedsReview);
                     }
                 } else {

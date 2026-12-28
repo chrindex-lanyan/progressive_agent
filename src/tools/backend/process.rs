@@ -1,6 +1,8 @@
 //! Tool command execution: registered scripts, process supervision and bounded output.
 use super::*;
 use crate::tools::process_observation::{ObservationLease, ScriptObservation};
+use pa_plugin_protocol::workspace::BoundedOutput;
+use std::os::unix::process::ExitStatusExt;
 use workspace_sandbox::{Launch, Scope};
 
 pub(super) struct OwnedProcess {
@@ -102,9 +104,10 @@ impl Drop for OwnedProcess {
     }
 }
 struct ProcessResult {
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    stdout: BoundedOutput,
+    stderr: BoundedOutput,
     exit_code: Option<i32>,
+    signal: Option<i32>,
     business_success: bool,
     code: Option<&'static str>,
     reaped: bool,
@@ -150,7 +153,7 @@ pub(super) struct CommandExecutionOptions {
 struct ProcessLimits<'a> {
     cancel: &'a CancellationToken,
     deadline: Instant,
-    remaining: usize,
+    remaining: &'a mut usize,
     revoked: Option<Arc<AtomicBool>>,
     output: &'a mut Option<OutputFn>,
     observation: Option<Arc<ScriptObservation>>,
@@ -209,8 +212,8 @@ async fn run_process(
         .stderr
         .take()
         .ok_or_else(|| err("pipe_unavailable"))?;
-    let mut out = Vec::new();
-    let mut error = Vec::new();
+    let mut out = BoundedOutput::default();
+    let mut error_bytes = BoundedOutput::default();
     let (mut out_done, mut err_done) = (false, false);
     let mut out_buf = [0u8; 8192];
     let mut err_buf = [0u8; 8192];
@@ -253,28 +256,19 @@ async fn run_process(
                     }
                 }
                 Ok(n) => {
-                    let available = remaining.saturating_sub(out.len() + error.len());
-                    let keep = n.min(available);
-                    if keep > 0 {
-                        if let Some(sink) = output.as_mut() {
-                            let bytes = if is_stdout {
-                                &out_buf[..keep]
-                            } else {
-                                &err_buf[..keep]
-                            };
-                            if let Err(error) = sink(is_stdout, bytes) {
-                                code = Some(error.code);
-                                break;
-                            }
-                        }
-                        if is_stdout {
-                            out.extend_from_slice(&out_buf[..keep]);
-                        } else {
-                            error.extend_from_slice(&err_buf[..keep]);
-                        }
-                    }
-                    if keep != n {
-                        code = Some("output_limit_exceeded");
+                    let (stream, bytes) = if is_stdout {
+                        (&mut out, &out_buf[..n])
+                    } else {
+                        (&mut error_bytes, &err_buf[..n])
+                    };
+                    let keep = stream.push(bytes, remaining);
+                    // The live job log is append-only. Once its quota is full,
+                    // keep draining and roll just the bounded result's tail.
+                    if keep != 0
+                        && let Some(sink) = output.as_mut()
+                        && let Err(error) = sink(is_stdout, &bytes[..keep])
+                    {
+                        code = Some(error.code);
                         break;
                     }
                 }
@@ -287,84 +281,23 @@ async fn run_process(
     }
     let status = owned.finish(code.is_some()).await;
     let reaped = status.is_ok();
-    let (exit_code, business_success) = match status {
-        Ok(s) => (s.code(), s.success()),
+    let (exit_code, signal, business_success) = match status {
+        Ok(s) => (s.code(), s.signal(), s.success()),
         Err(e) => {
             code = Some(e.code);
-            (None, false)
+            (None, None, false)
         }
     };
     Ok(ProcessResult {
         stdout: out,
-        stderr: error,
+        stderr: error_bytes,
         exit_code,
+        signal,
         business_success,
         code,
         reaped,
         bash_started: code.is_none() && bash_receipt.is_some_and(|receipt| receipt.confirmed()),
     })
-}
-fn stream_result(
-    bytes: Vec<u8>,
-    preview_limit: usize,
-    complete: bool,
-    artifacts: &mut Vec<Artifact>,
-) -> Value {
-    let digest = hash(&bytes);
-    let len = bytes.len();
-    let valid = std::str::from_utf8(&bytes).is_ok();
-    let text = String::from_utf8_lossy(&bytes);
-    let (preview, preview_truncated) = crate::tools::preview_head_tail(&text, preview_limit);
-    let mut value = json!({"preview":preview,"bytes":len,"sha256":digest,
-            "complete":complete,"preview_truncated":preview_truncated,"encoding":if valid {"utf-8"} else {"lossy-utf-8"}});
-    if len > preview_limit || !valid || preview_truncated {
-        let asset = artifact(
-            bytes,
-            if valid {
-                "text/plain; charset=utf-8"
-            } else {
-                "application/octet-stream"
-            },
-        );
-        value["artifact"] =
-            json!({"sha256":asset.sha256,"bytes":asset.bytes.len(),"media_type":asset.media_type});
-        artifacts.push(asset);
-    }
-    value
-}
-fn not_started_rows(first: usize, total: usize, code: &str) -> Vec<Value> {
-    (first..total)
-        .map(|ordinal| json!({"ordinal":ordinal,"status":"not_started","code":code}))
-        .collect()
-}
-pub(super) fn command_not_started(
-    error: ToolError,
-    results: Vec<Value>,
-    artifacts: Vec<Artifact>,
-    ordinal: usize,
-    total: usize,
-) -> ToolOutcome {
-    let not_started = not_started_rows(ordinal, total, error.code);
-    ToolOutcome {
-        status: if error.code == "cancelled" {
-            "cancelled"
-        } else {
-            "failed"
-        }
-        .into(),
-        // All earlier scripts reached a confirmed successful completion.
-        // Refusing a later spawn cannot erase those effects.
-        effect: if results.is_empty() {
-            "none"
-        } else {
-            "confirmed"
-        }
-        .into(),
-        artifacts,
-        result: json!({"code":error.code,"format_error":error.format_error,
-                "business_success":false,"scripts":results,"not_started":not_started,
-                "output_complete":true}),
-    }
 }
 
 impl Inner {
@@ -460,7 +393,7 @@ impl Inner {
                 ProcessLimits {
                     cancel: &cancel,
                     deadline: item_deadline,
-                    remaining,
+                    remaining: &mut remaining,
                     revoked: revoked.clone(),
                     output: &mut output,
                     observation: observer
@@ -479,25 +412,25 @@ impl Inner {
                     return command_not_started(e, results, artifacts, ordinal, total);
                 }
                 Err(ProcessFailure::AfterSpawn(e)) => {
+                    results.push(json!({"ordinal":ordinal,"code":e.code,"reaped":null}));
                     return ToolOutcome {
                         status: "unknown".into(),
                         effect: "unknown".into(),
                         artifacts,
                         result: json!({"code":e.code,"format_error":false,"business_success":false,"scripts":results,
-                                "not_started":not_started_rows(ordinal+1,total,e.code)}),
+                                "not_started":not_started_rows(ordinal+1,total,e.code),"output_complete":false}),
                     };
                 }
             };
-            remaining -= p.stdout.len() + p.stderr.len();
             let code = p.outcome_code(script.sandbox_scope);
             let complete = code.is_none();
-            let stdout = stream_result(
+            let (stdout, stdout_truncated) = command_stream_result(
                 p.stdout,
                 self.settings.preview_bytes,
                 complete,
                 &mut artifacts,
             );
-            let stderr = stream_result(
+            let (stderr, stderr_truncated) = command_stream_result(
                 p.stderr,
                 self.settings.preview_bytes,
                 complete,
@@ -505,6 +438,8 @@ impl Inner {
             );
             let mut row = json!({"ordinal":ordinal,"exit_code":p.exit_code,"business_success":p.business_success && complete,
                     "execution_boundary":script.execution_boundary(),
+                    "signal":p.signal,"timed_out":code==Some("timeout"),"cancelled":code==Some("cancelled"),
+                    "stdout_truncated":stdout_truncated,"stderr_truncated":stderr_truncated,
                     "stdout":stdout,"stderr":stderr,"reaped":p.reaped,"code":code});
             if let Some(reason) = script.root_rejection {
                 row["workspace_root_rejection"] = json!(reason);
@@ -531,7 +466,7 @@ impl Inner {
                     status: "completed".into(),
                     effect: "confirmed".into(),
                     artifacts,
-                    result: json!({"business_success":false,"scripts":results,"not_started":not_started_rows(ordinal+1,total,"previous_business_failure"),"output_complete":true}),
+                    result: json!({"business_success":false,"scripts":results,"not_started":not_started_rows(ordinal+1,total,"previous_business_failure"),"output_complete":scripts_output_complete(&results)}),
                 };
             }
         }
@@ -539,7 +474,7 @@ impl Inner {
             status: "completed".into(),
             effect: "confirmed".into(),
             artifacts,
-            result: json!({"business_success":true,"scripts":results,"output_complete":true}),
+            result: json!({"business_success":true,"scripts":results,"output_complete":scripts_output_complete(&results)}),
         }
     }
 }
@@ -651,7 +586,7 @@ mod tests {
             ProcessLimits {
                 cancel: &CancellationToken::new(),
                 deadline: Instant::now() + Duration::from_secs(2),
-                remaining: 1024,
+                remaining: &mut 1024,
                 revoked: None,
                 output: &mut None,
                 observation: None,

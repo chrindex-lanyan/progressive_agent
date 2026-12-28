@@ -1185,10 +1185,22 @@ impl RuntimeService {
             }
             assets.push(json!({"asset":reference,"media_type":artifact.media_type}));
         }
-        let result = outcome.result;
-        let approval_format_rejected = result["code"] == "approval_format_rejected";
-        let instruction_scopes = result.pointer("/project_instructions/scope_dirs").cloned();
-        let normalized = json!({"status":outcome.status,"effect":outcome.effect,"result":result,"artifacts":assets});
+        let mut normalized =
+            json!({"status":outcome.status,"effect":outcome.effect,"artifacts":assets});
+        normalized["result"] = outcome.result;
+        let annotate = |result: &mut Value| {
+            crate::tools::annotate_command_result(
+                &slot.name,
+                &outcome.status,
+                &outcome.effect,
+                result,
+            )
+        };
+        let replan = annotate(&mut normalized["result"]);
+        let approval_format_rejected = normalized["result"]["code"] == "approval_format_rejected";
+        let instruction_scopes = normalized
+            .pointer("/result/project_instructions/scope_dirs")
+            .cloned();
         if let Some(existing) = existing {
             if existing.kind != "tool.result"
                 || existing.payload["call_id"] != slot.call_id.to_string()
@@ -1196,13 +1208,20 @@ impl RuntimeService {
                 self.poison();
                 return Err(problem("primary result identity conflict"));
             }
+            // Late evidence is inline and shares the journal line with the event envelope.
+            if slot.name == "command.execute"
+                && encode(&normalized)?.len() > crate::storage::MAX_LINE_BYTES - 1024
+            {
+                crate::tools::trim_command_output(&mut normalized["result"]);
+                annotate(&mut normalized["result"]);
+            }
             self.append(
                 session,
                 "tool.late_evidence",
                 json!({"call_id":slot.call_id,"primary_result_event_id":id,"evidence":normalized}),
             )
             .await?;
-            if outcome.effect == "unknown" {
+            if outcome.effect == "unknown" && !replan {
                 self.flag(session, ControlFlag::NeedsReview).await?;
             }
             return Ok(());
@@ -1214,11 +1233,26 @@ impl RuntimeService {
                 .sessions
                 .get(&session)
                 .is_some_and(|s| !s.force_manual && s.format_failures > 0);
-        let message = json!({"role":"tool","tool_call_id":slot.provider_tool_id,
-            "content":serde_json::to_string(&normalized).map_err(|_|problem("result encoding"))?});
+        // The result is escaped a second time inside the model request.
+        // A single protected receipt must fit on the wire as well as on disk.
+        let mut content =
+            serde_json::to_string(&normalized).map_err(|_| problem("result encoding"))?;
+        if slot.name == "command.execute"
+            && content.len() as u64 >= crate::compaction::MAX_MAIN_REQUEST_WIRE_BYTES / 2
+        {
+            crate::tools::trim_command_output(&mut normalized["result"]);
+            annotate(&mut normalized["result"]);
+            content = serde_json::to_string(&normalized).map_err(|_| problem("result encoding"))?;
+        }
+        let mut message = json!({"role":"tool","tool_call_id":slot.provider_tool_id});
+        message["content"] = Value::String(content);
         let mut payload = json!({"call_id":slot.call_id,"primary_result_event_id":id,"provider_tool_id":slot.provider_tool_id,
             "status":outcome.status,"effect":outcome.effect,"tool_layer_failure":layer_failure,"format_error":format_error,
             "format_streak_reset":reset_format_streak});
+        if replan {
+            payload["requires_review"] = json!(false);
+        }
+        let requires_review = crate::journal::tool_result_requires_review(&payload);
         if let Some(scopes) = instruction_scopes {
             payload["instruction_scopes"] = scopes;
         }
@@ -1233,6 +1267,9 @@ impl RuntimeService {
         {
             let mut c = self.lock();
             let s = c.sessions.entry(session).or_default();
+            if replan && s.owner.is_some() {
+                s.replan_after_command = Some(slot.call_id);
+            }
             if layer_failure {
                 s.failures = s.failures.saturating_add(1);
             } else if outcome.status == "completed" {
@@ -1256,7 +1293,7 @@ impl RuntimeService {
                 s.format_failures = 0;
             }
         }
-        if outcome.effect == "unknown" {
+        if requires_review {
             self.flag(session, ControlFlag::NeedsReview).await?;
         }
         self.record_tool_repetition(session, slot);

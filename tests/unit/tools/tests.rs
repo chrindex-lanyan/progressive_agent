@@ -8,6 +8,42 @@ use std::sync::{
 use std::time::Duration;
 use tempfile::TempDir;
 
+#[test]
+fn command_guidance_distinguishes_unknown_effects_from_incomplete_previews() {
+    let mut result = json!({"scripts":[{"stdout":{
+        "preview_truncated":true,"complete":true,"artifact":{"sha256":"digest"}
+    }}]});
+    assert!(!annotate_command_result(
+        "command.execute",
+        "completed",
+        "confirmed",
+        &mut result
+    ));
+    assert!(result["hint"].as_str().unwrap().contains("artifact"));
+    for (tool, code) in [
+        ("file.edit", "timeout"),
+        ("command.execute", "output_persistence_failed"),
+        ("command.execute", "artifact_persistence_failed"),
+    ] {
+        let mut result = json!({"code":code});
+        assert!(!annotate_command_result(
+            tool,
+            "failed",
+            "unknown",
+            &mut result
+        ));
+        assert!(result.get("hint").is_none());
+    }
+    let mut result = json!({"scripts":[{"reaped":true,"cancelled":true}]});
+    assert!(annotate_command_result(
+        "command.execute",
+        "cancelled",
+        "unknown",
+        &mut result
+    ));
+    assert!(result["hint"].as_str().unwrap().contains("was reaped"));
+}
+
 fn settings() -> ToolSettings {
     let mut s = ToolSettings::default();
     s.executors.insert(
@@ -3000,7 +3036,13 @@ async fn stdout_stderr_assets_have_exact_hashes() {
     assert_assets(&outcome);
     assert_eq!(outcome.result["scripts"][0]["stdout"]["preview"], "abcd");
     assert_eq!(outcome.result["scripts"][0]["stderr"]["preview"], "mnop");
+    assert_eq!(outcome.result["output_complete"], true);
     for stream in ["stdout", "stderr"] {
+        assert_eq!(outcome.result["scripts"][0][stream]["complete"], true);
+        assert_eq!(
+            outcome.result["scripts"][0][stream]["preview_truncated"],
+            true
+        );
         let reference = &outcome.result["scripts"][0][stream]["artifact"];
         assert!(
             outcome
@@ -3012,18 +3054,25 @@ async fn stdout_stderr_assets_have_exact_hashes() {
 }
 
 #[tokio::test]
-async fn output_budget_bounds_both_pipes_and_marks_effect_unknown() {
+async fn output_budget_bounds_both_pipes_without_killing_the_command() {
     let d = tempfile::tempdir().unwrap();
     let mut s = settings();
     s.preview_bytes = 16;
     s.max_output_bytes = 256;
     let host = ToolHost::new(d.path(), s).unwrap();
-    let outcome = execute(&host, "command.execute", shell(r#"i=0; while [ "$i" -lt 2000 ]; do printf 0123456789abcdef; printf fedcba9876543210 >&2; i=$((i+1)); done"#)).await;
-    assert_eq!(outcome.status, "unknown");
-    assert_eq!(outcome.effect, "unknown");
-    assert_eq!(outcome.result["code"], "output_limit_exceeded");
+    let outcome = execute(&host, "command.execute", shell(r#"i=0; while [ "$i" -lt 2000 ]; do printf 0123456789abcdef; printf fedcba9876543210 >&2; i=$((i+1)); done; printf finished > done"#)).await;
+    assert_eq!(outcome.status, "completed");
+    assert_eq!(outcome.effect, "confirmed");
+    assert_eq!(outcome.result["business_success"], true);
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("done")).unwrap(),
+        "finished"
+    );
     assert_eq!(outcome.result["output_complete"], false);
     let script = &outcome.result["scripts"][0];
+    assert_eq!(script["stdout_truncated"], true);
+    assert_eq!(script["stderr_truncated"], true);
+    assert_eq!(script["exit_code"], 0);
     let retained =
         script["stdout"]["bytes"].as_u64().unwrap() + script["stderr"]["bytes"].as_u64().unwrap();
     assert!(retained <= 256);
@@ -3037,6 +3086,38 @@ async fn output_budget_bounds_both_pipes_and_marks_effect_unknown() {
             <= 256
     );
     assert_assets(&outcome);
+}
+
+#[tokio::test]
+async fn a_full_log_budget_preserves_the_exit_code_and_remaining_script_evidence() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = settings();
+    s.preview_bytes = 512;
+    s.max_output_bytes = 512;
+    let host = ToolHost::new(d.path(), s).unwrap();
+    let outcome = execute(
+        &host,
+        "command.execute",
+        json!({"scripts":[
+            {"executor":"sh","args":["-c", "printf start; head -c 131072 /dev/zero | tr '\\000' x; printf finish"]},
+            {"executor":"sh","args":["-c","printf failure >&2; exit 7"]},
+            {"executor":"sh","args":["-c","touch unexpected"]}
+        ]}),
+    ).await;
+    assert_eq!(outcome.status, "completed");
+    assert_eq!(outcome.effect, "confirmed");
+    assert_eq!(outcome.result["business_success"], false);
+    assert_eq!(outcome.result["output_complete"], false);
+    let scripts = &outcome.result["scripts"];
+    let preview = scripts[0]["stdout"]["preview"].as_str().unwrap();
+    assert!(preview.len() <= 512 && preview.starts_with("start") && preview.ends_with("finish"));
+    assert_eq!(scripts[0]["stdout"]["complete"], false);
+    assert_eq!(scripts[0]["stderr"]["complete"], true);
+    assert_eq!(scripts[1]["exit_code"], 7);
+    assert_eq!(scripts[1]["stderr_truncated"], true);
+    assert_eq!(scripts[1]["stderr"]["bytes"], 0);
+    assert_eq!(outcome.result["not_started"][0]["ordinal"], 2);
+    assert!(!d.path().join("unexpected").exists());
 }
 
 #[tokio::test]

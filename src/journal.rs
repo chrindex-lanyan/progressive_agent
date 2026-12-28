@@ -21,6 +21,17 @@ pub struct JournalEvent {
     pub checksum: Option<String>,
 }
 
+/// The envelope belongs to Core. The model-visible result (possibly an asset)
+/// never decides admission. Older unknown receipts retain their review fence.
+pub(crate) fn tool_result_requires_review(payload: &Value) -> bool {
+    payload["requires_review"] != false
+        && (payload["effect"] == "unknown"
+            || matches!(
+                payload["status"].as_str(),
+                Some("unknown" | "outcome_unknown")
+            ))
+}
+
 impl std::fmt::Debug for JournalEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JournalEvent")

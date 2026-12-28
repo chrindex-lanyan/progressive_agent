@@ -668,7 +668,10 @@ impl Storage {
                             "ambiguous unknown primary manifest",
                         ));
                     }
-                    unknown.push(primary.clone());
+                    // Keep validating identity even for a command returned to the model.
+                    if crate::journal::tool_result_requires_review(&primary.payload) {
+                        unknown.push(primary.clone());
+                    }
                 }
             }
             if !unknown.is_empty() {

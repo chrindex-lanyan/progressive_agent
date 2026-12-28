@@ -5,7 +5,6 @@
 #![cfg(target_os = "linux")]
 
 use super::*;
-use crate::journal::VerificationResolution;
 use crate::providers::chat::Profile;
 use crate::tools::{ExecutorSpec, ToolSettings};
 use axum::{Json, Router, extract::State, response::IntoResponse, routing::post};
@@ -689,16 +688,11 @@ async fn scenario(f: &mut Fixture, case: Case) {
         assert_eq!(primaries[0].payload["effect"], "unknown");
         assert!(!f.workspace.join("A-finished").exists());
         assert_eq!(primaries[1].payload["effect"], "none");
-        for reset in [false, true, false] {
-            assert_eq!(
-                f.rt().resume(f.session, reset).await.unwrap_err().code,
-                CONFLICT
-            );
-            assert_eq!(
-                f.rt().state(f.session).await.unwrap()["controls"]["needs_review"],
-                true
-            );
-        }
+        assert_eq!(primaries[0].payload["requires_review"], false);
+        assert_eq!(
+            f.rt().verification_state(f.session).await.unwrap()["unresolved_total"],
+            0
+        );
     } else {
         assert_eq!(primaries[0].payload["status"], "completed");
         assert_eq!(
@@ -709,7 +703,8 @@ async fn scenario(f: &mut Fixture, case: Case) {
     }
     let state = f.rt().state(f.session).await.unwrap();
     assert_eq!(state["controls"]["budget_exhausted"], false);
-    assert_eq!(state["controls"]["needs_review"], cancelled);
+    assert_eq!(state["controls"]["needs_review"], false);
+    assert_eq!(state["controls"]["user_stopped"], true);
     f.evidence(if blocked_b { 1 } else { 2 }, 1).await;
     f.pending(pending).await;
 
@@ -736,25 +731,12 @@ async fn scenario(f: &mut Fixture, case: Case) {
             original_bytes
         );
         if matches!(case, Case::RestartUnknown) {
-            for reset in [false, true] {
-                assert!(f.rt().resume(f.session, reset).await.is_err());
-            }
             assert_eq!(
                 f.rt().state(f.session).await.unwrap()["controls"]["needs_review"],
-                true
+                false
             );
-            let slot = f.slots().await.remove(0);
-            // Authoritative operator evidence concerns the actual marker effect, not
-            // a fabricated successful exit: both owned identities are already ended.
-            f.rt().verify_effect(f.session, Uuid::new_v4(), slot.call_id,
-                VerificationResolution::ConfirmedCompleted,
-                "Inspected isolated workspace: A-started contains exactly one A; owned parent/child ended, A-finished and B-marker absent. The observed marker effect is accounted for; do not retry.".into()).await.unwrap();
-            f.pending(pending).await;
-            assert_eq!(
-                f.rt().state(f.session).await.unwrap()["controls"]["user_stopped"],
-                true
-            );
-            // Verification does not itself wake the session; only this explicit resume.
+            // The operator's stop survives a restart. One resume suffices and
+            // the interrupted command must never run again automatically.
             f.rt().resume(f.session, false).await.unwrap();
             f.idle().await;
             assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
@@ -839,6 +821,6 @@ async fn s01_restart_boundary_drops_old_step_qualification_and_keeps_pending() {
     exercise(Case::RestartBoundary).await;
 }
 #[tokio::test]
-async fn s01_restart_real_unknown_requires_verification_then_explicit_resume() {
+async fn s01_restart_real_unknown_preserves_stop_until_explicit_resume() {
     exercise(Case::RestartUnknown).await;
 }

@@ -1951,6 +1951,67 @@ fn interrupted_evidence_does_not_overwrite_result_or_denied() {
 }
 
 #[test]
+fn confirmed_partial_command_requires_completed_scripts_and_an_unstarted_tail() {
+    let (_root, mut storage, session, member) = fixture();
+    let run = start_tool(&mut storage, session, member.id);
+    record_tool_response(&mut storage, session, run.id, member.id, &json!({}));
+    for (name, status) in [
+        ("command.execute", "failed"),
+        ("command.execute", "cancelled"),
+        ("file.write", "failed"),
+    ] {
+        let id = Uuid::new_v4();
+        storage
+            .record_member_tool_intent(
+                session,
+                run.id,
+                member.id,
+                1,
+                id,
+                &id.to_string(),
+                name,
+                "{}",
+                None,
+            )
+            .unwrap();
+        storage
+            .record_member_tool_prepared(
+                session, run.id, member.id, 1, id, "p", "allow", "unknown", None,
+            )
+            .unwrap();
+        storage
+            .record_member_tool_started(session, run.id, member.id, 1, id, None)
+            .unwrap();
+        let mut record = |scripts: Value, tail: Value| {
+            storage.record_member_tool_result(
+                session,
+                run.id,
+                member.id,
+                1,
+                id,
+                &json!({"status":status,"effect":"confirmed","result":{
+                    "business_success":false,"scripts":scripts,"not_started":tail
+                }}),
+                "confirmed",
+                false,
+                None,
+            )
+        };
+        let done = json!([{"ordinal":0,"business_success":true,"reaped":true}]);
+        let tail = json!([{"ordinal":1,"status":"not_started"}]);
+        assert!(record(json!([]), tail.clone()).is_err());
+        assert!(record(done.clone(), json!([])).is_err());
+        assert!(record(json!([{"business_success":false}]), tail.clone()).is_err());
+        let result = record(done, tail);
+        if name == "command.execute" {
+            assert_eq!(result.unwrap().effect.as_deref(), Some("confirmed"));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[test]
 fn unresolved_effect_is_forced_for_unknown_and_interrupted() {
     let (_root, mut storage, session, member) = fixture();
     let run = start_tool(&mut storage, session, member.id);

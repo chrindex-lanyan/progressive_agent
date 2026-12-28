@@ -2,6 +2,40 @@
 use super::*;
 use crate::workspace_gate::WorkspaceChange;
 
+#[cfg(any(target_os = "linux", windows))]
+impl Storage {
+    /// The host's registry is a cache. Check the worker's final committed
+    /// binding after shutdown, including restores whose reply never arrived.
+    pub(crate) fn lock_archived_workspace(
+        data: &Path,
+        root: &Path,
+        id: Uuid,
+        revision: u64,
+    ) -> Result<std::fs::File> {
+        let lock_path = data.join("instance.lock");
+        check_private_file(&lock_path)?;
+        let lock = private_file(&lock_path)?;
+        fs2::FileExt::try_lock_exclusive(&lock)?;
+        let db = open::open_readonly_database(data)?;
+        let saved: Vec<u8> = db.query_row(
+            "SELECT b.canonical_path FROM workspace_bindings b
+             JOIN workspaces w ON w.id=b.workspace_id AND w.canonical_path=b.canonical_path
+             WHERE w.id=?1 AND w.lifecycle='archived' AND w.revision=?2
+               AND NOT EXISTS (SELECT 1 FROM workspaces WHERE id<>?1)",
+            params![id.to_string(), revision],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            saved == root.as_os_str().as_encoded_bytes()
+                || cfg!(windows)
+                    && std::str::from_utf8(&saved)
+                        .is_ok_and(|path| crate::platform::paths_equal(Path::new(path), root)),
+            "workspace binding changed"
+        );
+        Ok(lock)
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkspaceActionArgs {

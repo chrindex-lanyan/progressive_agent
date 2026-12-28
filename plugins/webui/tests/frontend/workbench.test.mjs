@@ -13,6 +13,39 @@ const defer=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 const memoryStorage=()=>{const data=new Map();return {data,getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,value),removeItem:key=>data.delete(key)};};
 
+test('archive paging, restore on a migrated worker and deletion on its host route',async()=>{
+  const archived={...row(A),archived:true,revision:2};
+  const client=createWorkbenchClient({
+    host:async(method,args)=>{
+      if(method==='workbench.list'){
+        assert.equal(args.archived_only,true);
+        if(!args.after)return {workspaces:[archived],next_after:A};
+        assert.equal(args.after,A);return {workspaces:[row(B)]};
+      }
+      if(method==='workbench.open')return {workspace:archived};
+      assert.equal(method,'workbench.delete');
+      assert.deepEqual(args,{workspace_id:A,expected_revision:2,confirm:true});
+      return {workspace_id:A,cleaned:true};
+    },
+    callAt:async(id,method,args)=>{
+      assert.equal(id,A);
+      if(method==='workspace.get')return {workspace:{workspace_id:S,revision:2,lifecycle:'archived'}};
+      assert.equal(method,'workspace.restore');
+      assert.equal(args.workspace_id,S);assert.equal(args.expected_revision,2);assert.equal(args.confirm,true);
+      return {operation_id:args.operation_id,workspace:{workspace_id:S,lifecycle:'active'}};
+    },
+  });
+  assert.deepEqual((await client.list({archivedOnly:true})).map(row=>row.id),[A,B]);
+  await assert.rejects(client.restore({...archived,revision:1}),/归档状态已变化/);
+  await client.restore(archived);
+  assert.equal((await client.deleteArchived(archived)).cleaned,true);
+  const drafts=tabWorkspaceDrafts(memoryStorage());
+  for(const id of [A,B])drafts.save(id,{messages:new Map([[S,id]]),images:new Map()});
+  drafts.forget(A);
+  assert.equal(drafts.get(A).messages.size,0);
+  assert.equal(drafts.get(B).messages.get(S),B);
+});
+
 test('version, cookie auth and workbench host portal are unscoped; worker requests snapshot the header',async()=>{
   const seen=[],hold=defer();let workspace=null;
   const rpc=createRpc(async(url,init)=>{

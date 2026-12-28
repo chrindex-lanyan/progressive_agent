@@ -9,6 +9,48 @@ import {createState} from '../../static/state.mjs';
 const rows=[{id:'abc-one',name:'示例 A',path:'/PROJECTS/Alpha',manageable:true},
   {id:'xyz-two',name:'示例 B',path:'/projects/beta',manageable:false}];
 
+test('archive confirms each action, keeps shared stores, and removes successful rows only',async t=>{
+  const nodes=new Map(), calls=[], prompts=[];
+  const get=id=>{
+    if(!nodes.has(id)){
+      const node=doc.createElement('div');
+      node.querySelectorAll=selector=>descendants(node).filter(child=>child.tagName===selector.toUpperCase());
+      nodes.set(id,node);
+    }
+    return nodes.get(id);
+  };
+  const previous=globalThis.confirm;
+  t.after(()=>{globalThis.confirm=previous;});
+  globalThis.document={...doc,getElementById:get};
+  let accept=false,fail=false;
+  globalThis.confirm=message=>{prompts.push(message);return accept;};
+  const archive=createWorkspaceArchive({available:()=>true,active:()=>true,scope:()=>1,
+    list:async()=>rows.map((row,i)=>({...row,direct:true,revision:2,default:i===1,usage:{bytes:2048,partial:true}})),
+    changeArchive:async(row,action)=>{if(fail)throw fail;calls.push([row.id,action]);}});
+  await archive.load();
+  const output=get('settings-archive-list'),buttons=()=>output.querySelectorAll('button');
+  assert.match(output.textContent,/≥ 2.0 KB/);
+  assert.deepEqual(buttons().map(node=>node.textContent),['恢复','删除 PA 数据','恢复']);
+  await buttons()[0].onclick();await buttons()[1].onclick();
+  assert.match(prompts[0],/恢复工作区.*\n\/PROJECTS\/Alpha/);
+  assert.match(prompts[1],/无法撤销.*项目目录/);
+  assert.deepEqual(calls,[]);
+  accept=true;fail=Error('归档状态已变化');
+  await buttons()[1].onclick();
+  assert.equal(output.children.length,2);
+  assert.match(get('settings-archive-status').textContent,/归档状态已变化/);
+  fail=Object.assign(Error('workspace cleanup pending'),{data:{code:'workspace_cleanup_pending'}});
+  await buttons()[1].onclick();
+  assert.deepEqual(buttons().map(node=>node.textContent),['重试清理','恢复']);
+  assert.match(get('settings-archive-status').textContent,/未清理完/);
+  fail=false;await buttons()[0].onclick();
+  assert.match(prompts.at(-1),/继续清理/);
+  assert.equal(output.children.length,1);
+  await buttons()[0].onclick();
+  assert.deepEqual(calls,[[rows[0].id,'delete'],[rows[1].id,'restore']]);
+  assert.equal(output.children.length,0);
+});
+
 test('archive page searches name, path and UUID; renders loading, no-match, error and empty states',async()=>{
   const nodes=new Map(), opened=[];
   globalThis.document={...doc,getElementById:id=>{

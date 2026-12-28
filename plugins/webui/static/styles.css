@@ -861,8 +861,19 @@ details[open]>summary{margin-bottom:8px}
 .check{display:flex;align-items:center;gap:6px;margin:0;font-size:12px;white-space:nowrap}
 
 /* Inspector activity, jobs, goal, progress, history, automations, grants */
-.session-activity-heading{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px}
-.session-activity-heading h3{margin:0 auto 0 0;font-size:14px}
+#queue-heading{margin:0;font-size:14px}
+#queue-heading #runs-toggle-btn{
+  display:flex;align-items:center;gap:10px;width:100%;min-height:30px;padding:0;
+  color:inherit;font:inherit;background:transparent;border:0;box-shadow:none;
+}
+#runs-toggle-btn:disabled{cursor:default;opacity:1}
+#queue-heading #runs-toggle-btn:hover:not(:disabled){color:var(--blue)}
+#runs-toggle-btn:not(:disabled)::after{
+  content:"";width:7px;height:7px;margin-right:5px;border:solid currentColor;border-width:0 1px 1px 0;
+  transform:rotate(-45deg);color:var(--muted);
+}
+#runs-toggle-btn[aria-expanded="true"]::after{transform:rotate(45deg)}
+#runs-toggle-btn #activity-state{margin-inline-start:auto;font-weight:400}
 #activity-content{min-width:0;overflow-wrap:anywhere}
 #activity-content :is(h4,.run-actions){margin-block:14px 6px}
 #activity-content :is(#queue-list,#runs-list,#jobs-list){padding-inline-start:0;list-style:none}
@@ -1254,6 +1265,8 @@ div.settings-toggle-row{cursor:default}
 .settings-team-member-head strong,.settings-team-task-head strong{min-width:0;overflow-wrap:anywhere}
 .settings-team-context,.settings-team-task-description{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted);margin:6px 0}
 .settings-panel .card p{overflow-wrap:anywhere}
+#settings-archive-list .actions{align-items:center}
+#settings-archive-list .actions .hint{margin-inline-end:auto}
 .settings-team-task .actions{margin-top:4px}
 .team-observer.settings-dialog{width:min(740px,calc(100% - 24px));color:var(--text)}
 .team-observer .settings-head .hint{margin-bottom:0}
@@ -6013,7 +6026,7 @@ button.list-fold-toggle.list-fold-toggle-inline{
 .run-meta{grid-column:2/-1;margin:0}
 .run-details > p{margin:0 5px 0 31px;padding-bottom:5px;overflow-wrap:anywhere;font-size:var(--text-xs);color:var(--muted)}
 .run-id{font-family:var(--font-mono)}
-#activity-content #runs-toggle-btn,#activity-content #jobs-toggle-btn{
+#activity-content #jobs-toggle-btn{
   margin:0;padding:5px;border:0;background:none;color:var(--blue);box-shadow:none;
 }
 #activity-content .list-fold-toggle:hover:not(:disabled){text-decoration:underline}
@@ -7054,8 +7067,8 @@ button.list-fold-toggle.list-fold-toggle-inline{
 :root[data-style="material-design"] #inspector-session-space #jobs-section .section-heading h3{
   margin:0;
 }
-:root[data-style="material-design"] #inspector-session-space .session-activity-heading h3{
-  margin:0 auto 0 0;
+:root[data-style="material-design"] #inspector-session-space #queue-heading{
+  margin:0;
 }
 :root[data-style="material-design"] #inspector-session-space .usage-meta-footer .hint{
   margin:0;

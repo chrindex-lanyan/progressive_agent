@@ -125,6 +125,8 @@ def exercise_default_entry(ui: Browser, endpoint: str, token: str,
       return document.querySelector('#activity-state').textContent==='空闲'&&menu.hidden&&toggle.getClientRects().length>0&&toggle.getAttribute('aria-expanded')==='false'&&document.querySelector('#control-chips').hidden;
     })()""")
     ui.panel('#activity-details')
-    ui.check('empty activity shows one placeholder and composer exposes run actions', "document.querySelector('#activity-details').open&&document.querySelector('#runs-empty').checkVisibility()&&document.querySelector('#run-actions-toggle').getClientRects().length>0&&document.querySelector('#run-actions-menu').hidden")
+    ui.check('empty activity keeps history collapsed and composer exposes run actions', """document.querySelector('#activity-details').open
+             &&document.querySelector('#runs-toggle-btn').disabled&&document.querySelector('#runs-history').hidden
+             &&document.querySelector('#run-actions-toggle').getClientRects().length>0&&document.querySelector('#run-actions-menu').hidden""")
     ui.check('empty input queue stays hidden', "document.querySelector('#input-queue').hidden&&document.querySelector('#queue-list').children.length===0")
     return session_id

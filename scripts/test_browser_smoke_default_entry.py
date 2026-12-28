@@ -62,7 +62,7 @@ class DefaultBrowserEntryTests(unittest.TestCase):
             call.ui.js("return document.querySelector('#session-list .is-selected').dataset.sessionId;"),
             call.ui.check('activity starts idle and composer run menu starts folded', ANY),
             call.ui.panel('#activity-details'),
-            call.ui.check('empty activity shows one placeholder and composer exposes run actions', ANY),
+            call.ui.check('empty activity keeps history collapsed and composer exposes run actions', ANY),
             call.ui.check('empty input queue stays hidden', ANY),
         ])
 

@@ -163,6 +163,7 @@ def exercise_message_wake(ui, workspace, fixture, output, count, read_fixture_te
         ui.close_inspector()
         reconcile_message_wake_session()
         open_input_queue()
+        ui.expand_run_history()
         ui.check(label + ' renders its team-only transcript and the drained input queue', """(() => {
               const wanted=""" + json.dumps({'messages': messages, 'run_ids': [r['id'] for r in runs],
                                             'final': final_text}) + """;

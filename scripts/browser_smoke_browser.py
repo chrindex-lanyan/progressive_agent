@@ -60,6 +60,11 @@ class Browser:
         self.report['checks'].append(label)
         return result
 
+    def expand_run_history(self) -> None:
+        """Request the lazy history before inspecting individual run rows."""
+        self.check('run history available', "!document.querySelector('#runs-toggle-btn').disabled")
+        self.js("document.querySelector('#runs-toggle-btn[aria-expanded=false]')?.click();")
+
     def navigate_panel(self, selector):
         # Compact sidebar disclosures are opened through their real icon first.
         disclosure = self.js("const e=document.querySelector(arguments[0]);const p=e?.closest('#create-session-form,#session-search-panel');return p&&p.hidden?p.id:null;", selector)

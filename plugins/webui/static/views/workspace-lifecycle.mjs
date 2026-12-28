@@ -3,6 +3,7 @@ import {el} from '../renderers/safe.mjs';
 import {operationId} from '../state.mjs';
 import {humanizeError} from '../rpc.mjs';
 import {matchesWorkspace} from '../search-match.mjs';
+import {formatFileBytes} from './workspace-files.mjs';
 
 export const WORKSPACE_LIFECYCLE_CAPABILITIES = Object.freeze(['workspace.get','workspace.list','workspace.archive','workspace.restore']);
 export const workspaceStateSupported = state => !!state?.authenticated && state.capabilities?.has?.('workspace.get') === true;
@@ -240,43 +241,83 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
   },isBusy:() => !!mutation,isLoaded:() => !!state.workspaceLifecycle && !stale};
 }
 
-export function createWorkspaceArchive({available, active, scope, list, openManagement}) {
+export function createWorkspaceArchive({available, active, scope, list, openManagement, changeArchive}) {
   const search = $('settings-archive-search'), reload = $('settings-archive-reload');
   const output = $('settings-archive-list');
   let identity, request = 0, rows = [], loading = false, error = '', opening = false;
   const message = (text, kind) => status('settings-archive-status',text,kind);
   const describe = error => humanizeError(error).slice(0,450);
+  function confirmChange(row, deleting) {
+    const title = row.deleting ? '继续清理此工作区的 PA 数据' : deleting ? '永久删除此工作区的 PA 数据' : '恢复工作区';
+    const details = deleting
+      ? '将清除本机的会话、附件和工作区记录，无法撤销。项目目录和远端文件都会保留。'
+      : '会话将保持停止，可稍后手动恢复运行。';
+    return globalThis.confirm?.(`${title}？\n${row.path}\n\n${details}`);
+  }
+  function setBusy(action) {
+    opening = action;
+    reload.disabled = loading || !!action;
+    for (const node of output.querySelectorAll('button')) node.disabled = !!action;
+  }
+  async function act(row, action, button) {
+    if (opening || loading || !active() || !rows.includes(row)) return;
+    const manage = action === 'manage';
+    if (!manage && !confirmChange(row, action === 'delete')) return;
+    const pass = request;
+    setBusy(action);
+    message(manage ? '正在打开工作区管理…' : action === 'delete' ? '正在删除 PA 数据…' : '正在恢复工作区…');
+    try {
+      if (manage) return await openManagement(row);
+      await changeArchive(row, action);
+      if (pass !== request) return;
+      rows = rows.filter(item => item.id !== row.id);
+      opening = false;
+      render();
+      if (active()) (output.querySelectorAll('button')[0] ?? search).focus();
+    } catch (cause) {
+      if (pass !== request) return;
+      if (cause?.data?.code === 'workspace_cleanup_pending') {
+        row.deleting = true;
+        render();
+      }
+      message(describe(cause),'is-error');
+    } finally {
+      if (pass === request && opening) {
+        setBusy(false);
+        if (active()) (button.isConnected === false ? search : button).focus();
+      }
+    }
+  }
   function render() {
     if (!output) return;
-    reload.disabled = loading || opening;
+    reload.disabled = loading || !!opening;
     output.setAttribute('aria-busy',String(loading));
     const query = search.value;
     const matches = rows.filter(row => matchesWorkspace(row, query));
     output.replaceChildren(...matches.map(row => {
       const item = el(document,'li','card');
       item.append(el(document,'strong','',row.name), el(document,'p','history-reference',row.path), el(document,'p','hint',`ID：${row.id}`));
-      if (row.manageable) {
+      if (row.direct && changeArchive && Number.isSafeInteger(row.revision)) {
+        const actions = el(document,'div','actions');
+        const usage = row.deleting ? '清理未完成' : row.default ? '默认工作区 · 共用数据目录，仅可恢复'
+          : Number.isSafeInteger(row.usage?.bytes)
+            ? `PA 数据 ${row.usage.partial ? '≥ ' : ''}${formatFileBytes(row.usage.bytes)}` : 'PA 数据大小未知';
+        actions.append(el(document,'span','hint',usage));
+        for (const action of row.deleting ? ['delete'] : row.default ? ['restore'] : ['restore','delete']) {
+          const label = row.deleting ? '重试清理' : action === 'delete' ? '删除 PA 数据' : '恢复';
+          const btn = el(document,'button',action === 'delete' ? 'danger' : '',label);
+          btn.type = 'button';
+          btn.disabled = !!opening;
+          btn.setAttribute('aria-label',`${btn.textContent} ${row.name}（${row.path}）`);
+          btn.onclick = () => act(row,action,btn);
+          actions.append(btn);
+        }
+        item.append(actions);
+      } else if (row.manageable) {
         const manage = el(document,'button','','管理与恢复');
-        manage.type = 'button'; manage.disabled = opening; manage.dataset.archiveId = row.id;
+        manage.type = 'button'; manage.disabled = !!opening; manage.dataset.archiveId = row.id;
         manage.setAttribute('aria-label',`管理与恢复 ${row.name}（${row.path}）`);
-        manage.onclick = async () => {
-          if (opening || !active()) return;
-          const pass = request;
-          opening = true; reload.disabled = true;
-          for (const button of output.querySelectorAll('button')) button.disabled = true;
-          message('正在打开工作区管理…');
-          try { await openManagement(row); }
-          catch (error) { if (pass === request) message(describe(error),'is-error'); }
-          finally {
-            if (pass === request) {
-              opening = false;
-              // Restore focus after a failed attempt, unless the filter changed.
-              reload.disabled = loading;
-              for (const button of output.querySelectorAll('button')) button.disabled = false;
-              if (active()) [...output.querySelectorAll('button')].find(button=>button.dataset.archiveId===row.id)?.focus();
-            }
-          }
-        };
+        manage.onclick = () => act(row,'manage',manage);
         item.append(manage);
       } else {
         item.append(el(document,'p','hint','仅能恢复当前工作区；请按此 ID 启动对应工作区后再恢复。'));
@@ -319,5 +360,5 @@ export function createWorkspaceArchive({available, active, scope, list, openMana
   }
   if (search) search.oninput = render;
   if (reload) reload.onclick = () => void load();
-  return {load,clear,sync};
+  return {load,clear,sync,isChanging:() => opening === 'restore' || opening === 'delete'};
 }

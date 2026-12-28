@@ -1275,7 +1275,7 @@ export function scrollTabIntoStrip(strip, button) {
   else return false;
   return true;
 }
-export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onProviderPluginsChanged = () => {}, onChange = () => {}, onError = fallbackOnError, listWorkbenchArchives, openArchiveManagement, probeProvider = null, canProbeProvider = () => false} = {}) {
+export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onProviderPluginsChanged = () => {}, onChange = () => {}, onError = fallbackOnError, listWorkbenchArchives, openArchiveManagement, changeArchive, probeProvider = null, canProbeProvider = () => false} = {}) {
   let draft = null, loaded = false, dirty = false, busy = null, source = null, sourceFile = null;
   let requestSequence = 0, pluginRefreshSequence = 0, activeTab = 'provider', providerRevision = null, hasOpened = false;
   let credentialStates = {}, providerWarnings = [];
@@ -1332,7 +1332,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     active:() => isOpen() && activeTab === 'archive',
     scope:() => JSON.stringify([state.connectionEpoch,state.workbench,state.workspaceId,state.workspaceLifecycle?.lifecycle]),
     list:() => state.workbench ? listWorkbenchArchives() : workspaceLifecycle.listArchived(),
-    openManagement:openArchiveManagement});
+    openManagement:openArchiveManagement, changeArchive});
   const globalSettings = createGlobalSettingsView(state, {rpc, onAuthError: onError,
     onChange: () => {renderDirty(); syncButtons();}});
 
@@ -3645,6 +3645,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
   }
   let returnFocus = 'app-menu-btn';
   function close(force = false) {
+    if (!force && archive.isChanging()) return false;
     if (!force && hasDirty()) return discardChanges();
     const dialog = $('settings-dialog'); if (!dialog) return true;
     oauth.retain();
@@ -3837,7 +3838,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     }
   }
   function selectTab(tab) {
-    if (tab === activeTab || !availableTabs().includes(tab)) return;
+    if (archive.isChanging() || tab === activeTab || !availableTabs().includes(tab)) return;
     oauth.retain();
     if (activeTab === 'provider') cancelAutoDiscovery();
     activeTab = tab;

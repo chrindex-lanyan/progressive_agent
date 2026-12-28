@@ -45,6 +45,7 @@ def _exercise_layout(ui, name, capture):
       });
     })()""")
     ui.panel('#activity-details')
+    ui.expand_run_history()
     ui.check(name + ' session tool cards align padding and keep list disclosures inline', """(() => {
       const panel=document.querySelector('#activity-details');
       if(!panel?.open||!panel.getClientRects().length)return false;

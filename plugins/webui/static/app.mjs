@@ -174,7 +174,30 @@ const settings=createSettingsView(state,{rpc,onChange:render,onError,
   refreshCatalog:()=>{catalogRequest++;workspace.catalog();events.schedule();},
   onProviderPluginsChanged:()=>{void loadCatalog();void browserView.refreshCapability().then(syncBrowser);events.schedule();},
   canProbeProvider:()=>state.capabilities.has('provider.test'),probeProvider:binding=>rpc.call('provider.test',binding),
-  listWorkbenchArchives:async ()=>(await workbenchClient.list()).filter(isArchivedWorkspace).map(row=>({...row,manageable:true})),
+  listWorkbenchArchives:async ()=>{
+    const direct=state.hostCapabilities.has('workbench.delete');
+    const rows=await workbenchClient.list({archivedOnly:direct});
+    return rows.filter(isArchivedWorkspace).map(row=>({...row,manageable:true,direct}));
+  },
+  changeArchive:async (row,action)=>{
+    const selected=row.id===state.workspaceId;
+    if(action==='restore'){
+      await workbenchClient.restore(row);
+      if(selected)await settings.workspaceLifecycle.refresh({quiet:true});
+    }else if(action==='delete'){
+      if(selected&&(settings.hasDirty()||editorDrafts({files:true}).names.length||imageUploads.hasDraft()))
+        throw Error('请先保存或放弃未提交的设置、编辑或附件，再删除当前工作区。');
+      await workbenchClient.deleteArchived(row);
+      tabDrafts.forget(row.id);
+      if(selected){
+        state.workspaceId=null;
+        history.replaceState(null,'',location.pathname+location.search);
+        location.reload();
+        return;
+      }
+    }else throw Error('无效的归档操作。');
+    await workbench.refresh(row.id);
+  },
   openArchiveManagement:async row=>{
     if(state.workbench){
       if(workbenchHydrating)throw Error('工作区仍在加载，请稍后再试。');

@@ -47,6 +47,7 @@ export function isTransientBannerText(text){
 // Stable Core/user-facing codes. The raw body is kept on RpcError.data for
 // diagnostics, but users only see a Chinese action (WDA-004/WEBUI-B-05).
 const CODE_MESSAGES=new Map([
+  ['workspace_cleanup_pending','PA 数据未清理完，请关闭占用文件的程序后重试清理。'],
   ...remoteConnectionErrors,
   ['network_unreachable',NETWORK_UNREACHABLE],
   ['network_error',NETWORK_UNREACHABLE],
@@ -134,6 +135,8 @@ const MESSAGE_PATTERNS=[
   [/^team is not created for this session$/i,'当前会话尚未创建团队；请先让模型创建团队，或检查团队设置。'],
   [/^session is not active$/i,'会话当前不可操作（可能已停止或未激活）；请查看活动面板后重试。'],
   [/^workspace is archived$/i,'当前工作区已归档；请在设置「已归档工作区」中恢复。'],
+  [/^workspace archive changed or protected$/i,'归档状态已变化或工作区受保护，请重新加载。'],
+  [/^workspace archive verification failed$/i,'无法核对归档数据，请确认工作区未被占用，再重新加载。'],
 ];
 const hasCjk=value=>/[\u3400-\u9fff]/.test(value);
 function codesOf(error){

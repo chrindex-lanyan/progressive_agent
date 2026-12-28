@@ -202,6 +202,7 @@ def exercise_history(ui, endpoint, token, fixture, output, report, observe):
     base.wait_for('activity short landscape viewport', lambda: ui.js('return window.innerWidth>1000&&innerHeight<650;'))
     ui.panel('#activity-details')
     ui.js("""const inspector=document.querySelector('#inspector'),runs=document.querySelector('#runs-list');
+      document.querySelector('#runs-history').hidden=false;
       for(let i=0;i<80;i++){const row=document.createElement('li');row.textContent='Synthetic historical run '+i;runs.append(row);}
       inspector.scrollTop=inspector.scrollHeight;
     """)

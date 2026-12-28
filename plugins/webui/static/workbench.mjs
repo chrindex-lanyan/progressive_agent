@@ -72,7 +72,14 @@ export function tabWorkspaceDrafts(storage){
     storage.setItem(TAB_KEY,JSON.stringify(data));
   }
   function clear(){try{storage.removeItem(TAB_KEY);}catch{/* storage disabled */}}
-  return {get,save,clear};
+  function forget(workspace){
+    try{
+      const data=read();
+      delete data.workspaces[workspaceId(workspace)];
+      storage.setItem(TAB_KEY,JSON.stringify(data));
+    }catch{/* storage disabled */}
+  }
+  return {get,save,clear,forget};
 }
 
 function browserTabStorage(){
@@ -99,7 +106,37 @@ function checkedSessionPage(result,cursor){
 }
 export function createWorkbenchClient(rpc){
   return {
-    async list(){const result=await rpc.host('workbench.list');if(!Array.isArray(result?.workspaces))throw new Error('宿主返回了无效的工作区列表。');return result.workspaces.map(row=>checkedWorkspace(row));},
+    async list({archivedOnly=false}={}){
+      const rows=[],params=archivedOnly?{archived_only:true}:{};
+      for(;;){
+        const result=await rpc.host('workbench.list',{...params});
+        if(!Array.isArray(result?.workspaces))throw new Error('宿主返回了无效的工作区列表。');
+        for(const row of result.workspaces)rows.push(checkedWorkspace(row));
+        if(result.next_after==null)return rows;
+        const after=workspaceId(result.next_after);
+        if(!after||after!==rows.at(-1)?.id||(params.after&&after<=params.after))throw Error('工作区列表游标无效。');
+        params.after=after;
+      }
+    },
+    async restore(row){
+      const opened=await this.open(row.id);
+      if(!isArchivedWorkspace(opened)||opened.revision!==row.revision)throw Error('归档状态已变化，请重新加载。');
+      // The persisted workspace UUID may differ from its workbench route.
+      const current=(await rpc.callAt(row.id,'workspace.get'))?.workspace;
+      const id=workspaceId(current?.workspace_id);
+      if(!id||current.lifecycle!=='archived'||current.revision!==row.revision)throw Error('归档状态已变化，请重新加载。');
+      const operation=operationId();
+      const result=await rpc.callAt(row.id,'workspace.restore',{
+        workspace_id:id,expected_revision:row.revision,operation_id:operation,confirm:true,
+      });
+      if(result?.operation_id!==operation||result?.workspace?.workspace_id!==id||result.workspace.lifecycle!=='active')
+        throw Error('恢复回执不匹配，请重新加载。');
+    },
+    async deleteArchived(row){
+      const result=await rpc.host('workbench.delete',{workspace_id:row.id,expected_revision:row.revision,confirm:true},65000);
+      if(result?.workspace_id!==row.id||result.cleaned!==true)throw Error('删除回执不匹配，请重新加载。');
+      return result;
+    },
     async browse(directory){
       const r=await rpc.host('workbench.browse',directory==null?{}:{directory});
       if(!r||!(r.current===null||typeof r.current==='string')||!(r.parent===null||typeof r.parent==='string')||!Array.isArray(r.directories)||r.directories.some(x=>!x||typeof x.path!=='string'||typeof x.name!=='string'))throw new Error('宿主返回了无效的目录列表。');
@@ -1674,13 +1711,13 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     if(branch)void load(branch,{force:true,opened:item});
     publishCurrentSessions();
   }
-  async function refresh(){
+  async function refresh(changedId=null){
     const generation=scopeGeneration,pass=++listPass;
     const valid=()=>generation===scopeGeneration&&pass===listPass&&live();
     try{
       const list=await client.list();if(!valid())return;
       rows=list;renderList();message('');
-      for(const branch of branches.values())load(branch,{force:true});
+      for(const branch of branches.values())if(!changedId||branch.item.id===changedId||!branch.loaded)load(branch,{force:true});
     }catch(error){if(valid()){message('无法读取工作区：'+note(error),true);onError(error);}}
   }
   async function browse(directory){

@@ -69,7 +69,7 @@ function fixture(t, handler = defaultHandler, {capabilities = [...HARNESS_CAPABI
   const node = id => {
     if (!nodes.has(id)) {
       const created = new Node('div');
-      Object.assign(created, {value: '', disabled: false, hidden: false, checked: false, open: false});
+      Object.assign(created, {value: '', disabled: false, hidden: false, checked: false, open: false, style: {}});
       nodes.set(id, created);
     }
     return nodes.get(id);
@@ -1088,9 +1088,9 @@ test('compactionThresholdPreview mirrors Core soft/hard thresholds across window
   assert.equal(auto1M.hardLimitTokens, 800_000);
   assert.equal(auto1M.softTokens, 500_000);
   assert.equal(auto1M.effectivePct, 50);
-  assert.equal(auto1M.zone.id, 'balanced');
-  assert.equal(auto1M.badgeText, '自动 · 50%（平衡区）');
-  assert.match(auto1M.summary, /当前模型（窗口 1M，预留输出 128K）：软阈值 500K tok · 强制压缩阈值 800K tok · 发送上限 871,744 tok/);
+  assert.equal(auto1M.sendLimit, 871_744);
+  assert.equal(auto1M.outputReserve, 128_000);
+  assert.match(auto1M.windowLabel, /当前模型.*1M/);
 
   const focus1M = compactionThresholdPreview({
     softPct: '38', contextBudget: '', modelWindow: 1_000_000, maxOutputTokens: 128_000, source: 'session',
@@ -1098,8 +1098,7 @@ test('compactionThresholdPreview mirrors Core soft/hard thresholds across window
   assert.equal(focus1M.isAuto, false);
   assert.equal(focus1M.softTokens, 380_000);
   assert.equal(focus1M.hardLimitTokens, 800_000);
-  assert.equal(focus1M.zone.id, 'focus');
-  assert.equal(focus1M.badgeText, '38% · 高专注区');
+  assert.equal(focus1M.sliderValue, 38);
 
   const auto200K = compactionThresholdPreview({
     softPct: '', contextBudget: '', modelWindow: 200_000, maxOutputTokens: 16_000, source: 'default',
@@ -1107,7 +1106,7 @@ test('compactionThresholdPreview mirrors Core soft/hard thresholds across window
   assert.equal(auto200K.hardLimitTokens, 160_000);
   assert.equal(auto200K.softTokens, 136_000);
   assert.equal(auto200K.effectivePct, 68);
-  assert.equal(auto200K.zone.id, 'capacity');
+  assert.equal(auto200K.sendLimit, 183_744);
 
   const clampedHighOut = compactionThresholdPreview({
     softPct: 72, contextBudget: '', modelWindow: 256_000, maxOutputTokens: 64_000, source: 'session',
@@ -1115,7 +1114,9 @@ test('compactionThresholdPreview mirrors Core soft/hard thresholds across window
   assert.equal(clampedHighOut.hardLimitTokens, 191_744);
   assert.equal(clampedHighOut.softTokens, 182_156);
   assert.equal(clampedHighOut.clampedByOutput, true);
-  assert.match(clampedHighOut.summary, /收紧至强制压缩阈值 95%/);
+  assert.equal(clampedHighOut.sliderValue, 72);
+  assert.equal(clampedHighOut.effectivePct, 182156 * 100 / 256000);
+  assert.match(clampedHighOut.summary, /95%/);
 
   const capped = compactionThresholdPreview({
     softPct: 40, contextBudget: '256000', modelWindow: 1_000_000, maxOutputTokens: 64_000, source: 'session',
@@ -1123,7 +1124,7 @@ test('compactionThresholdPreview mirrors Core soft/hard thresholds across window
   assert.equal(capped.effectiveWindow, 256_000);
   assert.equal(capped.hardLimitTokens, 191_744);
   assert.equal(capped.softTokens, 102_400);
-  assert.match(capped.summary, /受输入预算约束/);
+  assert.match(capped.windowLabel, /预算限制/);
 
   const disabled = compactionThresholdPreview({
     softPct: 38, modelWindow: 1_000_000, maxOutputTokens: 128_000, enabled: false,
@@ -1133,8 +1134,8 @@ test('compactionThresholdPreview mirrors Core soft/hard thresholds across window
   const noModel = compactionThresholdPreview({softPct: null, modelWindow: null});
   assert.equal(noModel.isAuto, true);
   assert.equal(noModel.sliderValue, 50);
-  assert.equal(noModel.badgeText, '自动（默认策略）');
-  assert.match(noModel.summary, /配置模型后显示实时换算/);
+  assert.equal(noModel.sendLimit, null);
+  assert.match(noModel.summary, /配置模型后显示/);
 
   const exhausted = compactionThresholdPreview({
     softPct: null, contextBudget: '100000', modelWindow: 1_000_000, maxOutputTokens: 128_000, source: 'session',
@@ -1142,7 +1143,8 @@ test('compactionThresholdPreview mirrors Core soft/hard thresholds across window
   assert.equal(exhausted.hardLimitTokens, 0);
   assert.equal(exhausted.softTokens, 0);
   assert.equal(exhausted.effectivePct, 0);
-  assert.equal(exhausted.badgeText, '自动 · 预算不足');
+  assert.equal(exhausted.sendLimit, 0);
+  assert.match(exhausted.summary, /没有可用/);
 });
 
 test('soft_trigger_pct stays absent on older Core and validates bounds when advertised', () => {
@@ -1180,6 +1182,51 @@ test('soft_trigger_pct stays absent on older Core and validates bounds when adve
   }
 });
 
+test('budget chart uses effective tokens independently of the editable range', async t => {
+  const response = clone(getResult);
+  response.effective.runtime.context_budget_tokens = 500_000;
+  response.schema.fields['runtime.compaction.soft_trigger_pct'] = {...integer(25, 72), nullable: true};
+  const f = fixture(t, () => response);
+  const node = suffix => f.node('settings-compaction-' + suffix);
+  const widths = () => ['soft','hard','send','margin','output'].map(key => Number(node('bar-' + key).style.flexGrow));
+  f.state.data = {configuration: {capabilities: {context_window: 1_000_000, max_output_tokens: 32_000}}};
+  await f.view.load();
+  assert.deepEqual(widths(), [397582, 70162, 0, 256, 32000]);
+  assert.equal(node('soft-percent').textContent, '79.5%');
+  assert.equal(node('hard-percent').textContent, '93.5%');
+  assert.equal(node('hard-tokens').title, node('send-tokens').title);
+  assert.equal(node('slider').hidden, true);
+  assert.equal(f.view.isDirty(), false);
+  assert.equal(toHarnessSettings(f.view.draft()).runtime.compaction.soft_trigger_pct, null);
+
+  f.view.toggleRuntimeEditing();
+  node('soft-custom').onclick();
+  assert.equal(node('soft-pct').value, '72');
+  assert.equal(node('slider').hidden, false);
+  assert.equal(node('soft-percent').textContent, '72%');
+  const budget = f.node('settings-runtime-context-budget');
+  budget.value = ''; budget.oninput();
+  f.state.data.configuration.capabilities = {context_window: 200_000, max_output_tokens: 65_536};
+  f.view.renderCompactionThreshold();
+  assert.deepEqual(widths(), [127497, 6711, 0, 256, 65536]);
+  assert.equal(node('soft-percent').textContent, '63.7%');
+  assert.equal(node('target').textContent, '72%');
+  assert.equal(node('soft-summary').hidden, false);
+  assert.equal(toHarnessSettings(f.view.draft()).runtime.compaction.soft_trigger_pct, 72);
+  node('soft-auto').onclick();
+  assert.deepEqual(widths(), [114076, 20132, 0, 256, 65536]);
+  assert.equal(node('hard-percent').textContent, '67.1%');
+  assert.equal(node('soft-summary').hidden, true);
+
+  budget.value = '65536'; budget.oninput();
+  assert.equal(node('meter').hidden, true);
+  assert.match(node('soft-summary').textContent, /没有可用/);
+  f.state.data = null;
+  f.view.renderCompactionThreshold();
+  assert.equal(node('meter').hidden, true);
+  assert.match(node('soft-summary').textContent, /配置模型/);
+});
+
 test('soft compaction slider respects runtime lock, compaction toggle, live model readout and auto reset', async t => {
   const response = clone(getResult);
   response.effective.runtime.context_budget_tokens = null;
@@ -1203,7 +1250,10 @@ test('soft compaction slider respects runtime lock, compaction toggle, live mode
   const field = f.node('settings-compaction-threshold-field');
   const range = f.node('settings-compaction-soft-pct');
   const autoBtn = f.node('settings-compaction-soft-auto');
-  const badge = f.node('settings-compaction-soft-badge');
+  const customBtn = f.node('settings-compaction-soft-custom');
+  const slider = f.node('settings-compaction-slider');
+  const soft = f.node('settings-compaction-soft-tokens');
+  const meter = f.node('settings-compaction-meter');
   const summary = f.node('settings-compaction-soft-summary');
 
   // Visible when supported, locked until runtime editing is unlocked.
@@ -1211,31 +1261,40 @@ test('soft compaction slider respects runtime lock, compaction toggle, live mode
   assert.equal(range.disabled, true);
   assert.equal(autoBtn.disabled, true);
   assert.equal(range.value, '50');
-  assert.equal(badge.textContent, '自动 · 50%（平衡区）');
-  assert.match(summary.textContent, /软阈值 500K tok · 强制压缩阈值 800K tok/);
+  assert.equal(customBtn.disabled, true);
+  assert.equal(slider.hidden, true);
+  assert.equal(autoBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(soft.textContent, '500K');
+  assert.equal(f.node('settings-compaction-hard-tokens').textContent, '800K');
+  assert.equal(f.node('settings-compaction-send-tokens').title, '871,744 tok');
+  assert.equal(f.node('settings-compaction-output-tokens').textContent, '128K');
   range.value = '38';
   range.oninput();
   assert.equal(f.view.draft().runtime.compaction.soft_trigger_pct, '');
 
   // Unlock runtime editing, drag slider to 38%, verify live readout & save.
   f.view.toggleRuntimeEditing();
+  assert.equal(range.disabled, true);
+  assert.equal(customBtn.disabled, false);
+  customBtn.onclick();
   assert.equal(range.disabled, false);
-  assert.equal(autoBtn.disabled, true, 'already in auto mode');
+  assert.equal(slider.hidden, false);
+  assert.equal(customBtn.getAttribute('aria-pressed'), 'true');
   range.value = '38';
   range.oninput();
   assert.equal(f.view.draft().runtime.compaction.soft_trigger_pct, '38');
-  assert.equal(badge.textContent, '38% · 高专注区');
-  assert.match(summary.textContent, /软阈值 380K tok · 强制压缩阈值 800K tok/);
+  assert.equal(f.node('settings-compaction-target').textContent, '38%');
+  assert.equal(soft.textContent, '380K');
   assert.equal(autoBtn.disabled, false);
 
   // Typing an explicit context budget immediately updates token conversion.
   const budget = f.node('settings-runtime-context-budget');
   budget.value = '400000';
   budget.oninput();
-  assert.match(summary.textContent, /软阈值 152K tok/);
+  assert.equal(soft.textContent, '152K');
   budget.value = '';
   budget.oninput();
-  assert.match(summary.textContent, /软阈值 380K tok/);
+  assert.equal(soft.textContent, '380K');
 
   await f.view.save();
   assert.deepEqual(savedPayloads, [38]);
@@ -1247,6 +1306,7 @@ test('soft compaction slider respects runtime lock, compaction toggle, live mode
   assert.equal(range.disabled, true);
   assert.equal(autoBtn.disabled, true);
   assert.match(summary.textContent, /已关闭/);
+  assert.equal(meter.hidden, true);
   assert.equal(f.view.draft().runtime.compaction.soft_trigger_pct, '38');
 
   enabledCheck.checked = true;
@@ -1257,8 +1317,9 @@ test('soft compaction slider respects runtime lock, compaction toggle, live mode
   // One-click auto reset restores null and saves cleanly.
   autoBtn.onclick();
   assert.equal(f.view.draft().runtime.compaction.soft_trigger_pct, '');
-  assert.equal(autoBtn.disabled, true);
-  assert.equal(badge.textContent, '自动 · 50%（平衡区）');
+  assert.equal(slider.hidden, true);
+  assert.equal(autoBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(soft.textContent, '500K');
   await f.view.save();
   assert.deepEqual(savedPayloads, [38, null]);
 });
@@ -1313,9 +1374,12 @@ test('soft compaction slider reads sanitized catalog capabilities and Core-equiv
   const summary = f.node('settings-compaction-soft-summary');
   assert.equal(range.min, '25');
   assert.equal(range.max, '72');
-  assert.match(range.title, /恢复自动/);
+  assert.match(range.title, /自动/);
   assert.doesNotMatch(range.title, /可留空/);
-  assert.match(summary.textContent, /默认模型（窗口 128K，预留输出 32K）：软阈值 81\.4K tok · 强制压缩阈值 95\.7K tok/);
+  assert.match(f.node('settings-compaction-window').textContent, /默认模型.*128K/);
+  assert.equal(f.node('settings-compaction-output-tokens').textContent, '32K');
+  assert.equal(f.node('settings-compaction-soft-tokens').textContent, '81.4K');
+  assert.equal(f.node('settings-compaction-hard-tokens').textContent, '95.7K');
 
   // 2) Active session with explicit output_tokens (16K < 64K ceiling):
   //    uses 16.4K output reserve and reflects renderCompactionThreshold() live refresh.
@@ -1324,5 +1388,9 @@ test('soft compaction slider reads sanitized catalog capabilities and Core-equiv
     configuration: {capabilities: {context_window: 200_000, max_output_tokens: 64_000, max_output_source: 'declared'}},
   };
   f.view.renderCompactionThreshold();
-  assert.match(summary.textContent, /当前模型（窗口 200K，预留输出 16\.4K）：软阈值 136K tok · 强制压缩阈值 160K tok/);
+  assert.match(f.node('settings-compaction-window').textContent, /当前模型.*200K/);
+  assert.equal(f.node('settings-compaction-output-tokens').textContent, '16.4K');
+  assert.equal(f.node('settings-compaction-soft-tokens').textContent, '136K');
+  assert.equal(f.node('settings-compaction-hard-tokens').textContent, '160K');
+  assert.equal(summary.hidden, true);
 });

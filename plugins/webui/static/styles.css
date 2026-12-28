@@ -8270,80 +8270,60 @@ html[data-desktop-shell="true"] .workspace:has(> #inspector[hidden]) .chat-heade
 .wf-pptx-frame{position:relative;flex:none;margin:0 auto;overflow:hidden;background:white;border:1px solid var(--line);border-radius:4px;box-shadow:var(--shadow-sm)}
 .wf-pptx-host{position:absolute;left:0;top:0;transform-origin:top left;color:rgb(17 24 39)}
 
-/* Soft-compaction threshold zone bar and slider */
-.settings-compaction-threshold{margin:8px 0 12px;padding:10px 12px;border:1px solid var(--line-soft);border-radius:var(--radius-sm);background:var(--soft);display:flex;flex-direction:column;gap:8px}
-.settings-compaction-threshold-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.settings-compaction-threshold-head>label,
-:root[data-style="material-design"] .settings-dialog .settings-compaction-threshold-head>label{margin:0;font-size:12.5px;font-weight:600;color:var(--text-strong)}
-.settings-compaction-threshold-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.settings-compaction-zone-badge{font-size:11.5px;font-weight:600;padding:2px 8px;border-radius:999px;border:1px solid transparent;line-height:1.35}
-.settings-compaction-zone-badge.is-focus{background:var(--ok-bg);color:var(--ok);border-color:var(--ok-line)}
-.settings-compaction-zone-badge.is-balanced{background:var(--tint);color:var(--blue);border-color:var(--blue-line)}
-.settings-compaction-zone-badge.is-capacity{background:var(--warn-bg);color:var(--warn);border-color:var(--warn-line)}
-.settings-compaction-auto-btn,:root[data-style="material-design"] .settings-dialog button.settings-compaction-auto-btn{display:inline-flex;align-items:center;justify-content:center;min-height:24px;height:auto;padding:2px 8px;font-size:11.5px;line-height:1.35;white-space:nowrap;border-radius:6px;border:1px solid var(--line);background:var(--control-bg);color:var(--text);box-shadow:none}
-.settings-compaction-auto-btn:hover:not(:disabled),:root[data-style="material-design"] .settings-dialog button.settings-compaction-auto-btn:hover:not(:disabled){background:var(--tint);border-color:var(--blue);box-shadow:none}
-.settings-compaction-auto-btn:disabled,:root[data-style="material-design"] .settings-dialog button.settings-compaction-auto-btn:disabled{opacity:.48;cursor:not-allowed}
-.settings-compaction-meter{position:relative;height:24px;display:flex;align-items:center;--thumb-accent:var(--compaction-balanced)}
-.settings-compaction-meter[data-zone="focus"]{--thumb-accent:var(--compaction-focus)}
-.settings-compaction-meter[data-zone="balanced"]{--thumb-accent:var(--compaction-balanced)}
-.settings-compaction-meter[data-zone="capacity"]{--thumb-accent:var(--compaction-capacity)}
-.settings-compaction-meter.is-disabled{opacity:.45}
-.settings-compaction-track{width:100%;height:8px;border-radius:999px;overflow:hidden;display:flex;box-shadow:inset 0 0 0 1px var(--line-soft)}
-.settings-compaction-seg{display:block;height:100%}
-.settings-compaction-seg.is-low{flex:25 0 0%;background:var(--compaction-low)}
-.settings-compaction-seg.is-focus{flex:15 0 0%;background:var(--compaction-focus)}
-.settings-compaction-seg.is-balanced{flex:15 0 0%;background:var(--compaction-balanced)}
-.settings-compaction-seg.is-capacity{flex:17 0 0%;background:var(--compaction-capacity)}
-.settings-compaction-seg.is-buffer{flex:8 0 0%;background:var(--compaction-buffer)}
-.settings-compaction-seg.is-hard{flex:20 0 0%;background:var(--compaction-hard)}
-.settings-compaction-hard-mark{position:absolute;left:80%;top:4px;bottom:4px;width:2px;margin-left:-1px;border-radius:1px;background:var(--danger);pointer-events:none;z-index:1}
-.settings-compaction-range,
-:root[data-style="material-design"] .settings-dialog input.settings-compaction-range[type=range]{
-  position:absolute;top:0;left:calc(25% - 8px);display:block;width:calc(47% + 16px);height:24px;min-height:0;line-height:1;margin:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;-webkit-appearance:none;appearance:none;cursor:pointer;z-index:2;
+/* Context budget. The independent range edits only the manual soft limit. */
+.settings-compaction-title{display:flex;align-items:center;gap:6px}
+#settings-panel-runtime .settings-compaction-title label{font:inherit;color:inherit;margin:0}
+#settings-compaction-enabled{margin-inline-start:auto}
+.settings-compaction-threshold{
+  margin:8px 0 12px;padding:12px 14px;border:1px solid var(--line-soft);border-radius:var(--radius-sm);
+  display:grid;gap:12px;color:var(--text);background:var(--card-bg);font-size:13px;font-variant-numeric:tabular-nums;
 }
-:root[data-style="material-design"] .settings-dialog input.settings-compaction-range[type=range]:focus,
-:root[data-style="material-design"] .settings-dialog input.settings-compaction-range[type=range]:focus-visible{
-  outline:0;border:0;box-shadow:none;
+.settings-compaction-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.settings-compaction-mode{display:flex;gap:2px;padding:3px;border:1px solid var(--line-soft);background:var(--soft);border-radius:9px}
+#settings-compaction-threshold-field .settings-compaction-mode button{
+  padding:3px 12px;min-height:27px;height:auto;font-size:12px;line-height:1.4;white-space:nowrap;
+  color:var(--muted-strong);border:0;border-radius:6px;background:transparent;box-shadow:none;
 }
-.settings-compaction-range:disabled,
-:root[data-style="material-design"] .settings-dialog input.settings-compaction-range[type=range]:disabled{cursor:not-allowed}
-.settings-compaction-range::-webkit-slider-runnable-track{height:24px;background:transparent;border:0}
-.settings-compaction-range::-moz-range-track{height:8px;background:transparent;border:0}
+#settings-compaction-threshold-field .settings-compaction-mode button[aria-pressed=true]{
+  color:var(--blue);background:var(--card-bg);font-weight:600;box-shadow:var(--shadow-sm);opacity:1;
+}
+#settings-compaction-threshold-field .settings-compaction-mode button:hover:not(:disabled){color:var(--blue);background:var(--tint)}
+#settings-compaction-meter .is-soft{--segment:var(--compaction-soft)}
+#settings-compaction-meter .is-hard{--segment:var(--compaction-hard)}
+#settings-compaction-meter .is-send{--segment:var(--compaction-send)}
+#settings-compaction-meter .is-output{--segment:repeating-linear-gradient(120deg,var(--line) 0 3px,var(--soft) 3px 6px)}
+.settings-compaction-track{display:flex;overflow:hidden;height:12px;border-radius:6px;background:var(--line)}
+.settings-compaction-track>span{position:relative;flex-basis:0;background:var(--segment)}
+.settings-compaction-track>.is-send::after{content:"";position:absolute;inset:0 0 0 auto;width:2px;background:var(--segment)}
+#settings-compaction-meter{container-type:inline-size}
+.settings-compaction-values{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 8px;margin:12px 0 0}
+@container(min-width:520px){.settings-compaction-values{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.settings-compaction-values dt{display:flex;align-items:center;gap:6px;color:var(--muted-strong);font-size:12px}
+.settings-compaction-values dt::before{content:"";width:9px;height:9px;border-radius:3px;background:var(--segment)}
+.settings-compaction-values dd{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 7px;margin:3px 0 0;color:var(--muted-strong);font-size:12px}
+.settings-compaction-values strong{font-size:16px;color:var(--text-strong);font-weight:600}
+#settings-compaction-slider{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border-top:1px solid var(--line-soft);padding-top:10px;font-size:12px;color:var(--muted-strong)}
+#settings-compaction-slider label{margin:0;font-size:13px;color:var(--text)}
+#settings-compaction-target{display:inline-block;min-width:4ch;color:var(--blue);text-align:right}
+#settings-compaction-soft-pct[type=range]{
+  flex:1;min-width:64px;width:auto;height:26px;min-height:0;padding:0;margin:0;border:0;box-shadow:none;
+  background:transparent;appearance:none;-webkit-appearance:none;accent-color:var(--blue);cursor:pointer;
+}
+.settings-compaction-range::-webkit-slider-runnable-track{height:24px;background:linear-gradient(var(--line),var(--line)) center/100% 4px no-repeat}
 .settings-compaction-range::-webkit-slider-thumb{
-  -webkit-appearance:none;appearance:none;width:16px;height:16px;margin-top:4px;border-radius:50%;box-sizing:border-box;
-  background:var(--thumb-accent);border:2px solid var(--card-bg);box-shadow:var(--shadow-sm);
+  -webkit-appearance:none;appearance:none;width:16px;height:16px;margin-top:4px;border-radius:50%;
+  background:var(--blue);border:2px solid var(--card-bg);box-shadow:var(--shadow-sm);
 }
-.settings-compaction-range::-moz-range-thumb{
-  width:16px;height:16px;border-radius:50%;box-sizing:border-box;
-  background:var(--thumb-accent);border:2px solid var(--card-bg);box-shadow:var(--shadow-sm);
-}
-.settings-compaction-meter.is-auto .settings-compaction-range::-webkit-slider-thumb{
-  background:var(--card-bg);border:3px solid var(--thumb-accent);
-}
-.settings-compaction-meter.is-auto .settings-compaction-range::-moz-range-thumb{
-  background:var(--card-bg);border:3px solid var(--thumb-accent);
-}
-.settings-compaction-range:focus-visible::-webkit-slider-thumb{outline:2px solid var(--focus);outline-offset:2px}
-.settings-compaction-range:focus-visible::-moz-range-thumb{outline:2px solid var(--focus);outline-offset:2px}
-.settings-compaction-scale{position:relative;height:16px;font-size:11px;line-height:16px;color:var(--muted);-webkit-user-select:none;user-select:none}
-.settings-compaction-tick{position:absolute;top:0;transform:translateX(-50%);white-space:nowrap}
-.settings-compaction-tick.is-p0{left:0;transform:none}
-.settings-compaction-tick.is-p25{left:25%}
-.settings-compaction-tick.is-p40{left:40%}
-.settings-compaction-tick.is-p55{left:55%}
-.settings-compaction-tick.is-p80{left:80%;color:var(--danger);font-weight:600}
-.settings-compaction-tick.is-p100{left:100%;transform:translateX(-100%)}
-.settings-compaction-legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:11px;line-height:1.4;color:var(--muted)}
-.settings-compaction-legend-item{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
-.settings-compaction-dot{display:inline-block;width:7px;height:7px;border-radius:50%;flex:none}
-.settings-compaction-dot.is-focus{background:var(--compaction-focus)}
-.settings-compaction-dot.is-balanced{background:var(--compaction-balanced)}
-.settings-compaction-dot.is-capacity{background:var(--compaction-capacity)}
-.settings-compaction-dot.is-hard{background:var(--compaction-hard)}
-.settings-compaction-summary,
-:root[data-style="material-design"] .settings-dialog .settings-field>.settings-compaction-summary{margin:0;font-size:11.5px;line-height:1.5;color:var(--muted-strong)}
+.settings-compaction-range::-moz-range-track{height:4px;background:var(--line)}
+.settings-compaction-range::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:var(--blue);border:2px solid var(--card-bg)}
 @media(forced-colors:active){
-  .settings-compaction-range,:root[data-style="material-design"] .settings-dialog input.settings-compaction-range[type=range]{appearance:auto;-webkit-appearance:auto}
+  #settings-compaction-soft-pct[type=range],.settings-compaction-range::-webkit-slider-thumb{appearance:auto;-webkit-appearance:auto}
+}
+#settings-compaction-soft-pct:disabled{cursor:not-allowed}
+#settings-compaction-soft-pct:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+#settings-compaction-soft-summary{margin:0;color:var(--muted-strong);font-size:12px;line-height:1.5}
+@media(max-width:640px){
+  #settings-compaction-slider label{flex-basis:100%}
 }
 
 .browser-dependency-toast{position:fixed;right:16px;bottom:16px;z-index:7;max-width:calc(100vw - 32px)}

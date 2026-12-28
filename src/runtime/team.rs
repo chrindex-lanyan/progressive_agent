@@ -775,28 +775,26 @@ impl RuntimeService {
         messages: &[Value],
         cancel: CancellationToken,
     ) -> Result<(ModelSelection, Completion), RpcError> {
-        self.member_turn_with_model(session, run, messages, cancel, || {
-            self.registry().resolve(selection)
-        })
-        .await
+        let model = self.resolve_member_model(selection, None, false)?;
+        let settings = self.live_settings();
+        let request = self.prepare_member_turn(model, messages, &settings)?;
+        self.send_member_turn(session, run, run, request, &settings, cancel)
+            .await
     }
 
-    pub(super) async fn member_turn_with_model(
+    pub(crate) fn prepare_member_turn(
         &self,
-        session: Uuid,
-        run: Uuid,
+        model: ActiveModel,
         messages: &[Value],
-        cancel: CancellationToken,
-        resolve_model: impl FnOnce() -> Result<ActiveModel, RpcError>,
-    ) -> Result<(ModelSelection, Completion), RpcError> {
+        settings: &RuntimeSettings,
+    ) -> Result<(ActiveModel, Value), RpcError> {
         if self.closing.load(Ordering::SeqCst) || self.is_poisoned() {
             return Err(RpcError::new(
                 NOT_READY,
                 "runtime is closing or requires recovery",
             ));
         }
-        let model =
-            super::team_tools::member_history_compatible_model(resolve_model()?, messages, false)?;
+        let model = super::team_tools::member_history_compatible_model(model, messages, false)?;
         let body = chat::build_request_with_fallback(&model.config, messages, &[], true).map_err(
             |error| {
                 RpcError::new(CONFLICT, "member request configuration is unsupported").with_data(
@@ -807,10 +805,32 @@ impl RuntimeService {
                 )
             },
         )?;
+        let budget = crate::compaction::ContextBudget::new(
+            model.capabilities.context_window,
+            model.config.max_output_tokens,
+            settings.context_budget_tokens,
+        );
+        let encoded = encode(&body)?;
+        super::team_tools::check_member_request_size(
+            encoded.len(),
+            crate::compaction::estimate_tokens(&encoded),
+            budget,
+        )?;
+        Ok((model, body))
+    }
+
+    pub(crate) async fn send_member_turn(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        member_id: Uuid,
+        (model, body): (ActiveModel, Value),
+        settings: &RuntimeSettings,
+        cancel: CancellationToken,
+    ) -> Result<(ModelSelection, Completion), RpcError> {
         // Non-tool members use the same bounded retry policy as the main
         // conversation path. Every replay keeps the frozen body, is freshly
         // admitted, and can be interrupted while waiting for backoff.
-        let settings = self.live_settings();
         let attempts = settings.model_retry_limit.saturating_add(1);
         let mut empty_replies = 0u32;
         let mut protocol_retry_used = false;
@@ -833,7 +853,7 @@ impl RuntimeService {
                 .client
                 .complete_for(
                     chat::CompletionMode::Conversation,
-                    Some(run),
+                    Some(member_id),
                     body.clone(),
                     cancel.clone(),
                     None,

@@ -1,7 +1,7 @@
 //! Explicitly enabled, bounded tool loops for team members.
 //!
-//! The legacy single-request member path lives in team.rs and is deliberately
-//! untouched. Manual and automatic tool runs share this driver, its durable
+//! The single-request path in team.rs shares model selection and send limits.
+//! Manual and automatic tool runs share this driver, its durable
 //! evidence boundaries, frozen budgets, cancellation and final progress.
 use super::approval::ApprovalRoute;
 use super::*;
@@ -39,31 +39,19 @@ pub struct MemberToolRunFailure {
     pub progress: MemberRunProgress,
 }
 
-/// Resolve one frozen model for the whole tool run. An explicit tools=true
-/// request never silently degrades to the legacy no-tool request.
-pub(super) fn member_tool_model(
-    runtime: &RuntimeService,
-    selection: &ModelSelection,
-) -> Result<ActiveModel, RpcError> {
-    member_tool_model_with_thinking(runtime, selection, None)
-}
-
-pub(super) fn member_tool_model_with_thinking(
-    runtime: &RuntimeService,
-    selection: &ModelSelection,
-    thinking_level: Option<&str>,
-) -> Result<ActiveModel, RpcError> {
-    let model = runtime
-        .registry()
-        .resolve_with_thinking(selection, thinking_level)?;
-    if !model.capabilities.tools {
+pub(super) fn check_member_request_size(
+    bytes: usize,
+    input_tokens: u64,
+    budget: crate::compaction::ContextBudget,
+) -> Result<(), RpcError> {
+    if bytes > MAX_MEMBER_REQUEST_BYTES || input_tokens > budget.send_limit() {
         return Err(member_error(
-            "member_tools_unsupported",
-            "protocol",
-            "the selected member model does not support tools",
+            "member_context_budget",
+            "budget",
+            "member context budget exhausted",
         ));
     }
-    Ok(model)
+    Ok(())
 }
 
 /// Adapt a team member's generation config when persisted plain-text member
@@ -353,13 +341,7 @@ impl Engine {
                     continue;
                 }
             }
-            if oversized || input_tokens > budget.send_limit() {
-                return Err(member_error(
-                    "member_context_budget",
-                    "budget",
-                    "member context budget exhausted",
-                ));
-            }
+            check_member_request_size(encoded.len(), input_tokens, budget)?;
             return Ok(request);
         }
     }
@@ -1653,7 +1635,7 @@ impl Engine {
 
 impl RuntimeService {
     pub fn member_tool_model(&self, selection: &ModelSelection) -> Result<ActiveModel, RpcError> {
-        member_tool_model(self, selection)
+        self.member_tool_model_with_thinking(selection, None)
     }
 
     pub fn member_tool_model_with_thinking(
@@ -1661,7 +1643,26 @@ impl RuntimeService {
         selection: &ModelSelection,
         thinking_level: Option<&str>,
     ) -> Result<ActiveModel, RpcError> {
-        member_tool_model_with_thinking(self, selection, thinking_level)
+        self.resolve_member_model(selection, thinking_level, true)
+    }
+
+    pub(crate) fn resolve_member_model(
+        &self,
+        selection: &ModelSelection,
+        thinking_level: Option<&str>,
+        tools: bool,
+    ) -> Result<ActiveModel, RpcError> {
+        let model = self
+            .registry()
+            .resolve_with_thinking(selection, thinking_level)?;
+        if tools && !model.capabilities.tools {
+            return Err(member_error(
+                "member_tools_unsupported",
+                "protocol",
+                "the selected member model does not support tools",
+            ));
+        }
+        Ok(model)
     }
 
     pub fn supports_member_tools(&self, selection: &ModelSelection) -> Result<bool, RpcError> {

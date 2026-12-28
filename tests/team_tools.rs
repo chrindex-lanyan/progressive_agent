@@ -1970,6 +1970,59 @@ async fn anthropic_thinking_member_invalid_signature_never_dispatches_tool() {
 }
 
 #[tokio::test]
+async fn single_turn_member_uses_the_selected_thinking_level() {
+    let f = multi_model_team_fixture(2).await;
+    f.start_team().await;
+    let session = f.session().await;
+    let member = f
+        .call(
+            "team.member.create",
+            json!({
+                "session_id":session,"name":"analyst","context":"review",
+                "model_selection":{"provider_id":"mock","model_id":"deep"},
+                "thinking_level":"high"
+            }),
+        )
+        .await
+        .unwrap();
+    f.mock.push(text_message("reviewed"));
+    f.call(
+        "team.member.invoke",
+        json!({"session_id":session,"member_id":member["id"],"input":"check","tools":false}),
+    )
+    .await
+    .unwrap();
+    let request = f.mock.request(0);
+    assert_eq!(request["model"], "deep-wire");
+    assert_eq!(request["reasoning_effort"], "high");
+    assert!(request.get("tools").is_none());
+}
+
+#[tokio::test]
+async fn single_turn_member_rejects_oversized_input_before_sending() {
+    let f = fixture_with(RuntimeSettings {
+        context_budget_tokens: Some(8192),
+        ..RuntimeSettings::default()
+    })
+    .await;
+    f.start_team().await;
+    let session = f.session().await;
+    let member = f.member(session, "analyst", "plain", "review").await;
+    f.mock.push(text_message("reviewed"));
+    let invoke = |input: &str| {
+        f.call(
+            "team.member.invoke",
+            json!({"session_id":session,"member_id":member,"input":input,"tools":false}),
+        )
+    };
+    let error = invoke(&"member notes ".repeat(4200)).await.unwrap_err();
+    assert_eq!(error.data.unwrap()["code"], "member_context_budget");
+    assert_eq!(f.mock.count(), 0);
+    assert_eq!(invoke("short").await.unwrap()["content"], "reviewed");
+    assert_eq!(f.mock.count(), 1);
+}
+
+#[tokio::test]
 async fn single_turn_member_retries_empty_stop_within_both_limits() {
     let fixture = fixture_with(RuntimeSettings {
         model_retry_limit: 1,

@@ -4057,24 +4057,15 @@ impl Core {
                     .ok_or_else(|| {
                         RpcError::new(wire::NOT_READY, "member has no available model selection")
                     })?;
-                runtime.validate_selection_with_thinking(
+                let model = runtime.resolve_member_model(
                     &selection,
                     member.thinking_level.as_deref(),
+                    tools,
                 )?;
-                let (tool_model, tool_settings) = if tools {
-                    let model = runtime.member_tool_model_with_thinking(
-                        &selection,
-                        member.thinking_level.as_deref(),
-                    )?;
-                    let settings = runtime.live_settings();
-                    settings.validate()?;
-                    (Some(model), Some(settings))
-                } else {
-                    (None, None)
-                };
-                let limits = tool_settings
-                    .as_ref()
-                    .map(serde_json::to_value)
+                let settings = runtime.live_settings();
+                settings.validate()?;
+                let limits = tools
+                    .then(|| serde_json::to_value(&settings))
                     .transpose()
                     .map_err(|_| internal())?;
                 let (system, member_instructions) = runtime
@@ -4086,6 +4077,14 @@ impl Core {
                     messages.push(json!({"role":message.role,"content":message.content}));
                 }
                 messages.push(json!({"role":"user","content":input}));
+                // Starting a run persists its input in the member's history.
+                // Reject an oversized single turn before it can block later turns.
+                let (model, single_request) = if tools {
+                    (model, None)
+                } else {
+                    let (model, body) = runtime.prepare_member_turn(model, &messages, &settings)?;
+                    (model, Some(body))
+                };
                 let run_id = Uuid::new_v4();
                 let token = CancellationToken::new();
                 if !self
@@ -4141,7 +4140,20 @@ impl Core {
                     Some(member_id),
                     "running",
                 );
-                let result = if let (Some(model), Some(settings)) = (tool_model, tool_settings) {
+                let result = if let Some(body) = single_request {
+                    runtime
+                        .send_member_turn(
+                            session,
+                            run_id,
+                            member_id,
+                            (model, body),
+                            &settings,
+                            token.clone(),
+                        )
+                        .await
+                        .map(|(resolved, completion)| (resolved, completion, None))
+                        .map_err(|error| (error, None))
+                } else {
                     Box::pin(runtime.member_tool_loop_with_cancel(
                         self.team_runs.clone(),
                         session,
@@ -4157,18 +4169,6 @@ impl Core {
                     .await
                     .map(|success| (success.resolved, success.completion, Some(success.progress)))
                     .map_err(|failure| (failure.error, Some(failure.progress)))
-                } else {
-                    runtime
-                        .member_turn_with_cancel(
-                            session,
-                            run_id,
-                            &selection,
-                            &messages,
-                            token.clone(),
-                        )
-                        .await
-                        .map(|(resolved, completion)| (resolved, completion, None))
-                        .map_err(|error| (error, None))
                 };
                 if token.is_cancelled() || !self.team_runs.is_accepting() {
                     let store = self.storage.clone();

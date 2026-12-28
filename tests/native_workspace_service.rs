@@ -2433,13 +2433,13 @@ async fn provider_plugin_changes_refresh_running_workers_without_editing_the_cat
             .await;
         assert_eq!(view["revision"], original["revision"]);
         assert_eq!(view["catalog"], original["catalog"]);
-        assert_eq!(
-            view["adapter_capabilities"]["plugins"]
-                .as_array()
-                .unwrap()
-                .len(),
-            usize::from(enabled)
-        );
+        let mut expected = original["adapter_capabilities"]["plugins"].clone();
+        let plugins = expected.as_array_mut().unwrap();
+        assert!(plugins.iter().any(|row| row["id"] == "deepseek"));
+        if !enabled {
+            plugins.retain(|row| row["id"] != "deepseek");
+        }
+        assert_eq!(view["adapter_capabilities"]["plugins"], expected);
         for workspace in &scopes {
             let catalog = client
                 .success(Some(workspace), "provider.catalog", json!({}))

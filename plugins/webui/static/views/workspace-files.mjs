@@ -61,6 +61,24 @@ function parentDirOf(path) {
   return idx > 0 ? path.slice(0, idx) : '';
 }
 
+// Resolve only workspace-relative references. The core still authorizes each read.
+function markdownPath(documentPath, destination) {
+  let relative;
+  try {
+    relative = decodeURIComponent(destination.split(/[?#]/, 1)[0]).replaceAll('\\', '/');
+  } catch { return null; }
+  if (!relative || relative.startsWith('/') || /[:\x00-\x1f\x7f]/.test(relative)) return null;
+  const parts = documentPath.split('/').slice(0, -1);
+  for (const segment of relative.split('/')) {
+    if (!segment || segment === '.') continue;
+    if (segment === '..') {
+      if (!parts.length) return null;
+      parts.pop();
+    } else parts.push(segment);
+  }
+  return parts.join('/') || null;
+}
+
 function base64Bytes(value) {
   const raw = globalThis.atob(String(value || ''));
   const bytes = new Uint8Array(raw.length);
@@ -529,23 +547,84 @@ export function createWorkspaceFilesView(state, {
     }
   }
 
-  async function loadBinaryChunks(path, totalBytes, maxBytes, myEpoch, myToken) {
+  async function loadBinaryChunks(path, totalBytes, maxBytes, myEpoch, myToken, active = () => true) {
     if (totalBytes > maxBytes) return null;
     let offset = 0;
     const chunks = [];
-    while (offset < totalBytes || (totalBytes === 0 && chunks.length === 0)) {
+    while (active()) {
       const part = await rpc.call('workspace.files.read', {
         path,
         encoding: 'base64',
         offset,
         max_bytes: IMAGE_CHUNK_BYTES,
       });
-      if (myEpoch !== epoch || myToken !== openToken) return null;
+      if (myEpoch !== epoch || myToken !== openToken || !active()) return null;
+      if (Number(part?.bytes) > maxBytes || part?.next_offset > maxBytes) return null;
       chunks.push(part?.content || '');
-      if (!part?.has_more || Number(part?.next_offset ?? 0) <= offset) break;
+      if (!part?.has_more) return chunks;
+      if (!(Number(part.next_offset) > offset)) return null;
       offset = Number(part.next_offset);
     }
-    return chunks;
+    return null;
+  }
+
+  function renderMarkdownFile(path, content) {
+    const images = new Map(), urls = [];
+    const myEpoch = epoch, myToken = openToken;
+    let disposed = false;
+    const active = () => !disposed && epoch === myEpoch && openToken === myToken;
+    const observer = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
+      for (const {target, isIntersecting} of entries) {
+        if (!isIntersecting) continue;
+        observer.unobserve(target);
+        show(target);
+      }
+    }, {root: refs.viewerBody, rootMargin: '240px'}) : null;
+    activeDocHandle = {dispose() {
+      disposed = true;
+      observer?.disconnect();
+      for (const url of urls) urlApi.revokeObjectURL(url);
+    }};
+    async function load(file) {
+      const chunks = await loadBinaryChunks(file, null, IMAGE_MAX_BYTES, myEpoch, myToken, active);
+      if (!chunks || !active()) return null;
+      const built = base64ChunksToBlobUrl(chunks, IMAGE_MIME_BY_EXT.get(normalizedDocExt(file)), urlApi);
+      if (built.revoke) urls.push(built.url);
+      return built.url;
+    }
+    async function show(button) {
+      if (!active()) return;
+      const file = button.dataset.path;
+      if (!images.has(file)) images.set(file, load(file).catch(error => {
+        if (active() && error?.status === 401) onUnauthorized(error);
+        return null;
+      }));
+      const url = await images.get(file);
+      if (!active()) return;
+      const label = button.textContent;
+      const failed = () => { button.textContent = '图片无法预览 · ' + label; };
+      if (!url) return failed();
+      const img = el(doc, 'img');
+      img.alt = label;
+      img.decoding = 'async';
+      img.onerror = failed;
+      img.src = url;
+      button.replaceChildren(img);
+    }
+    return markdown(doc, content, {localLink({url, text, image, title}) {
+      const file = markdownPath(path, url);
+      if (!file || (image && !IMAGE_MIME_BY_EXT.has(normalizedDocExt(file)))) return null;
+      const button = el(doc, 'button', image ? 'wf-markdown-image' : 'wf-markdown-link', text || file);
+      button.type = 'button';
+      button.title = title || file;
+      button.onclick = () => void openEntry(file);
+      if (image) {
+        button.dataset.path = file;
+        if (observer) observer.observe(button);
+        else show(button);
+      }
+      return button;
+    }});
   }
 
   function base64ChunksToUint8Array(chunks) {
@@ -1249,6 +1328,7 @@ export function createWorkspaceFilesView(state, {
     }
 
     if (editing) {
+      disposeDocPreview();
       if (refs.viewerBody) refs.viewerBody.hidden = true;
       if (refs.editorWrap) refs.editorWrap.hidden = false;
       if (refs.editor && refs.editor.value !== draftText) {
@@ -1374,7 +1454,7 @@ export function createWorkspaceFilesView(state, {
     } else if (currentFile.encoding === 'utf8') {
       const content = String(currentFile.content ?? '');
       if (isMarkdown && !markdownRaw) {
-        nodes.push(markdown(doc, content));
+        nodes.push(renderMarkdownFile(currentFile.path, content));
       } else {
         const built = buildCodeViewer(doc, content, currentFile.path, {wrap: wordWrap});
         nodes.push(built.node);

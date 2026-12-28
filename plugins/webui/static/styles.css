@@ -329,6 +329,9 @@ body[data-resizing="true"]{cursor:col-resize;-webkit-user-select:none;user-selec
 .markdown{line-height:inherit;color:var(--text)}
 .markdown p{margin:0 0 .85em;white-space:pre-wrap}
 .markdown>:last-child{margin-bottom:0}
+.wf-viewer-body .markdown button:is(.wf-markdown-image,.wf-markdown-link),:root[data-style="material-design"] .wf-viewer-body .markdown button:is(.wf-markdown-image,.wf-markdown-link){max-width:100%;min-height:0;padding:0;border:0;background:none;box-shadow:none;color:var(--blue);font:inherit;white-space:normal;overflow-wrap:anywhere;vertical-align:middle;cursor:pointer}
+.wf-viewer-body .markdown .wf-markdown-link:hover{text-decoration:underline}
+.wf-viewer-body .markdown .wf-markdown-image img{display:block;max-width:100%;height:auto;cursor:zoom-in}
 .markdown .math-inline{display:inline-block;max-width:100%;vertical-align:baseline}
 .markdown .math-inline .katex{display:inline-block}
 .markdown .math-block{display:block;max-width:100%;margin:.9em 0;padding:2px 0;overflow-x:auto;overflow-y:hidden;text-align:center}

@@ -20,16 +20,16 @@ use pa_plugin_protocol::{
     CONFLICT, MAX_FRAME_BYTES, NOT_READY, RESPONSE_TOO_LARGE, RpcError, failure, success,
     validate_request,
     workspace::{
-        FsGlobParams, FsListParams, FsMkdirParams, FsReadParams, FsRemoveParams, FsRenameParams,
-        FsSearchParams, FsStatParams, FsWriteParams, HELPER_METHOD_HANDSHAKE, HELPER_METHOD_PING,
-        HELPER_PROTOCOL_MAJOR, HelperHandshakeParams, HelperHandshakeResult, JobCancelParams,
-        JobReadParams, JobStartParams, METHOD_FS_GLOB, METHOD_FS_LIST, METHOD_FS_MKDIR,
-        METHOD_FS_READ, METHOD_FS_REMOVE, METHOD_FS_RENAME, METHOD_FS_SEARCH, METHOD_FS_STAT,
-        METHOD_FS_WRITE, METHOD_JOB_CANCEL, METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL,
-        METHOD_PROC_EXEC, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN,
-        METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, ProcCancelParams, ProcExecParams,
-        ShellCloseParams, ShellInputParams, ShellOpenParams, ShellOutputParams, ShellResizeParams,
-        helper_protocol_version, normalize_linux_arch,
+        BoundedOutput, FsGlobParams, FsListParams, FsMkdirParams, FsReadParams, FsRemoveParams,
+        FsRenameParams, FsSearchParams, FsStatParams, FsWriteParams, HELPER_METHOD_HANDSHAKE,
+        HELPER_METHOD_PING, HELPER_PROTOCOL_MAJOR, HelperHandshakeParams, HelperHandshakeResult,
+        JobCancelParams, JobReadParams, JobStartParams, METHOD_FS_GLOB, METHOD_FS_LIST,
+        METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_REMOVE, METHOD_FS_RENAME, METHOD_FS_SEARCH,
+        METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_CANCEL, METHOD_JOB_READ, METHOD_JOB_START,
+        METHOD_PROC_CANCEL, METHOD_PROC_EXEC, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT,
+        METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, ProcCancelParams,
+        ProcExecParams, ShellCloseParams, ShellInputParams, ShellOpenParams, ShellOutputParams,
+        ShellResizeParams, helper_protocol_version, normalize_linux_arch,
     },
 };
 use serde_json::{Value, json};
@@ -221,7 +221,8 @@ impl HelperState {
             .map(fit_search_page),
             METHOD_PROC_EXEC => dispatch_typed(id, params, |p: ProcExecParams| {
                 self.procs.exec(&self.canonical_root, p)
-            }),
+            })
+            .map(fit_command_reply),
             METHOD_PROC_CANCEL => {
                 dispatch_typed(id, params, |p: ProcCancelParams| self.procs.cancel_exec(p))
             }
@@ -272,6 +273,28 @@ where
         Ok(res) => Some(success(id, json!(res))),
         Err(err) => Some(failure(id, err)),
     }
+}
+
+// JSON can expand a control byte to six bytes. Keep the actual exit receipt
+// when the encoded output alone would exceed the transport limit.
+fn fit_command_reply(mut frame: Value) -> Value {
+    let id_padding = 20usize.saturating_sub(frame["id"].to_string().len());
+    if frame.to_string().len() + 1 + id_padding <= MAX_FRAME_BYTES {
+        return frame;
+    }
+    let result = &mut frame["result"];
+    for stream in ["stdout", "stderr"] {
+        // Reserve 1 KiB for the bounded exec ID, status fields and envelope.
+        let mut budget = (MAX_FRAME_BYTES - 1024) / 2 / 6;
+        let Some(text) = result[stream].as_str().filter(|s| s.len() > budget) else {
+            continue;
+        };
+        let mut output = BoundedOutput::default();
+        output.push(text.as_bytes(), &mut budget);
+        result[stream] = json!(String::from_utf8_lossy(&output.finish().0));
+        result[format!("{stream}_truncated")] = json!(true);
+    }
+    frame
 }
 
 // Only paged searches can resume from a shortened response. Count encoded
@@ -555,6 +578,27 @@ pub(crate) fn run() {
 mod tests {
     use super::*;
     use pa_plugin_protocol::ProtocolVersion;
+
+    #[test]
+    fn escaped_command_output_keeps_exit_receipt_in_one_frame() {
+        let text = format!("begin{}end", "\0".repeat(128 * 1024));
+        let reply = fit_command_reply(success(
+            json!(1),
+            json!({
+                "exec_id":"test", "exit_code":7, "effect":"applied",
+                "stdout":text, "stderr":text, "stdout_truncated":false, "stderr_truncated":false
+            }),
+        ));
+        let result = &reply["result"];
+        assert!(success(json!(u64::MAX), result.clone()).to_string().len() < MAX_FRAME_BYTES);
+        assert_eq!(result["exit_code"], 7);
+        assert_eq!(result["effect"], "applied");
+        for stream in ["stdout", "stderr"] {
+            assert_eq!(result[format!("{stream}_truncated")], true);
+            let value = result[stream].as_str().unwrap();
+            assert!(value.starts_with("begin") && value.ends_with("end"));
+        }
+    }
 
     #[test]
     fn large_utf8_search_pages_fit_the_frame_and_resume_without_skipping_lines() {

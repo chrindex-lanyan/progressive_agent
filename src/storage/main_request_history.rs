@@ -25,9 +25,9 @@ impl Deferred {
     }
 }
 
-// The live reminder projector only looks for previously staged clock/progress notices
-// in other requests' context lists. L2 donors will get their exact list back below.
-fn trim_observation(event: &mut JournalEvent, notices: &HashSet<Uuid>) -> bool {
+// Retain the IDs needed to prove notice delivery and observation of unknown
+// tool results. L2 donors will get their exact list back below.
+fn trim_observation(event: &mut JournalEvent, retained: &HashSet<Uuid>) -> bool {
     if event.kind == "context.summary" {
         // The exported audit has the full list. Live L2 consumes the candidate and plan.
         return event
@@ -49,14 +49,14 @@ fn trim_observation(event: &mut JournalEvent, notices: &HashSet<Uuid>) -> bool {
     if count == 0 {
         return false;
     }
-    if notices.is_empty() {
+    if retained.is_empty() {
         *ids = Vec::new();
     } else {
         ids.retain(|value| {
             value
                 .as_str()
                 .and_then(|s| Uuid::parse_str(s).ok())
-                .is_some_and(|id| notices.contains(&id))
+                .is_some_and(|id| retained.contains(&id))
         });
         ids.shrink_to_fit();
     }
@@ -71,7 +71,7 @@ impl Storage {
     ) -> std::result::Result<(Vec<JournalEvent>, bool), RpcError> {
         let mut history = Vec::new();
         let mut deferred = Vec::new();
-        let mut notices = HashSet::new();
+        let mut retained = HashSet::new();
         let mut exact = false;
         let accessed_source = false;
         let mut recall_runs = HashSet::new();
@@ -96,10 +96,11 @@ impl Storage {
                 if matches!(
                     event.kind.as_str(),
                     crate::context::CLOCK_NOTICE_EVENT | "progress.reminder"
-                ) {
-                    notices.insert(event.event_id);
+                ) || crate::projection::is_unknown_result(&event)
+                {
+                    retained.insert(event.event_id);
                 }
-                if !exact && trim_observation(&mut event, &notices) {
+                if !exact && trim_observation(&mut event, &retained) {
                     deferred.push(Deferred {
                         index: history.len(),
                         offset,

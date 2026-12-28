@@ -885,7 +885,7 @@ impl RuntimeService {
                 },
             )
             .await?;
-            let retry_after = match result {
+            let delay = match result {
                 // No assistant message has been committed. Share the attempt
                 // budget with transport retries and preserve the existing
                 // member_no_text finalization when either limit is reached.
@@ -899,19 +899,18 @@ impl RuntimeService {
                     if empty_replies >= settings.empty_reply_limit || attempt + 1 >= attempts {
                         return Ok((model.selection.clone(), completion));
                     }
-                    None
+                    super::retry::empty_reply_delay(empty_replies, None)
                 }
                 Ok(completion) => return Ok((model.selection.clone(), completion)),
                 Err(error) => {
-                    let retryable = super::retry::should_retry_provider(
+                    let Some(delay) = super::retry::provider_retry_delay(
                         &error,
                         attempt,
                         attempts,
                         &mut protocol_retry_used,
                         &mut empty_replies,
                         settings.empty_reply_limit,
-                    );
-                    if !retryable {
+                    ) else {
                         return Err(
                             RpcError::new(NOT_READY, "member provider invocation failed")
                                 .with_data(json!({
@@ -920,11 +919,11 @@ impl RuntimeService {
                                     "http_status": error.http_status(),
                                 })),
                         );
-                    }
-                    error.retry_after()
+                    };
+                    delay
                 }
             };
-            if super::retry::wait_retry_backoff(&cancel, attempt, retry_after)
+            if super::retry::wait_retry_backoff(&cancel, delay)
                 .await
                 .is_err()
             {

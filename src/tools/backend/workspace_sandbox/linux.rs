@@ -2105,17 +2105,22 @@ mod tests {
             eprintln!("Bubblewrap runtime or --ro-bind-fd unavailable: skipping receipt test");
             return;
         }
-        // Force the real pipe above Bash's commonly used single-digit fds.
-        let _padding: Vec<_> = (0..16)
-            .map(|_| std::fs::File::open("/dev/null").unwrap())
-            .collect();
+        // Parallel tests can free low descriptors between spawns. Hold each
+        // low-numbered pipe until we actually own a double-digit writer.
+        let mut reserved = Vec::new();
         for (program, flag) in [
             ("/usr/bin/true", ""),
             ("/usr/bin/false", ""),
             ("/usr/bin/bash", "-c"),
             ("/usr/bin/bash", "-lc"),
         ] {
-            let (reader, writer) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK).unwrap();
+            let (reader, writer) = loop {
+                let pipe = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK).unwrap();
+                if pipe.1.as_raw_fd() > 9 {
+                    break pipe;
+                }
+                reserved.push(pipe);
+            };
             let fd = writer.as_raw_fd();
             assert!(fd > 9);
             let mut runner = base().unwrap();

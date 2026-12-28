@@ -70,6 +70,101 @@ pub(super) async fn append_acknowledged_gap(f: &mut Fixture) {
 }
 
 #[tokio::test]
+async fn observed_unknown_can_be_summarized_and_replayed_without_verifying_the_effect() {
+    let mut f = fixture(
+        vec![
+            text(""),
+            text("I will check before repeating"),
+            l2_reply("CHECK FIRST"),
+            text("after restart"),
+        ],
+        RuntimeSettings {
+            context_budget_tokens: Some(128_000),
+            compaction: crate::compaction::CompactionSettings {
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    let session = f.session;
+    f.runtime.hydrate(session).await.unwrap();
+    f.runtime.bind_session_model(session).await.unwrap();
+    f.runtime.activate();
+    append_acknowledged_gap(&mut f).await;
+    let before = events(&f).await;
+    let result = before.iter().find(|e| e.kind == "tool.result").unwrap();
+    assert!(crate::projection::observed_unknown_results(&before).is_empty());
+    submit(&f).await;
+    if controls(&f).await.user_stopped {
+        f.runtime.resume(session, false).await.unwrap();
+    }
+    done(&f).await;
+    let mut seen = events(&f).await;
+    let blank = seen
+        .iter()
+        .enumerate()
+        .skip(before.len())
+        .find(|(_, e)| e.kind == "model.response")
+        .unwrap()
+        .0;
+    assert!(crate::projection::observed_unknown_results(&seen[..=blank]).is_empty());
+    assert!(crate::projection::observed_unknown_results(&seen).contains(&result.event_id));
+    let mut omitted = seen.clone();
+    let snapshot = omitted
+        .iter_mut()
+        .rev()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .unwrap();
+    snapshot.payload["context_event_ids"] = json!([]);
+    assert!(crate::projection::observed_unknown_results(&omitted).is_empty());
+    let response = seen
+        .iter_mut()
+        .rev()
+        .find(|e| e.kind == "model.response")
+        .unwrap();
+    response.kind = "model.failed".into();
+    assert!(crate::projection::observed_unknown_results(&seen).is_empty());
+    append_text(&f, &"older notes ".repeat(950)).await;
+    append_text(&f, "recent one").await;
+    append_text(&f, "recent two").await;
+    f.runtime.request_compact(session).await.unwrap();
+    done(&f).await;
+    assert!(
+        events(&f)
+            .await
+            .iter()
+            .any(|e| e.kind == "context.checkpoint")
+    );
+    reopen_fixture(&mut f).await;
+    submit(&f).await;
+    done(&f).await;
+    let requests = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[0].to_string().contains("outcome_unknown"));
+    assert!(requests[1].to_string().contains("outcome_unknown"));
+    let summary = requests[2]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(summary.contains(r#""outcome":"unknown""#));
+    let last = requests[3].to_string();
+    assert!(last.contains("CHECK FIRST"));
+    assert!(!last.contains("historical-call-"));
+    assert!(!exists(f.workspace.join("must-not-run-0.txt")).await);
+    let after = events(&f).await;
+    assert_eq!(
+        after
+            .iter()
+            .find(|e| e.event_id == result.event_id)
+            .unwrap()
+            .payload,
+        result.payload
+    );
+    assert_eq!(f.runtime.replay(session).await.unwrap()["replayable"], true);
+}
+
+#[tokio::test]
 async fn manual_skips_a_protected_group_and_replays_both_intervals() {
     for pressure in [false, true] {
         check_segments(pressure).await;
@@ -588,17 +683,34 @@ async fn automatic_compaction_passes_an_acknowledged_parallel_group_and_replays(
         done(&f).await;
         let requests = f.mock.requests.lock().unwrap().clone();
         assert_eq!(requests.len(), if prefix { 5 } else { 3 });
-        for request in requests.iter().step_by(2).take(1 + usize::from(prefix)) {
-            assert!(!request.to_string().contains("historical-call-"));
+        // Acknowledging the gap alone is insufficient. The first main request
+        // still gets both complete results, even under pressure.
+        assert!(!requests[0].to_string().contains("historical-call-"));
+        let first = requests[1]["messages"].to_string();
+        assert_eq!(first.matches("outcome_unknown").count(), 2);
+        assert_eq!(first.matches("partial output ").count(), 1600);
+        if prefix {
+            let next = requests[2]["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap();
+            assert!(next.contains("FIRST RANGE"));
+            assert!(next.contains("historical-call-"));
+            assert_eq!(next.matches(r#""outcome":"unknown""#).count(), 2);
         }
         for request in requests.iter().rev().take(2) {
             let messages = request["messages"].to_string();
-            assert_eq!(messages.matches("outcome_unknown").count(), 2);
-            assert_eq!(messages.matches("partial output ").count(), 1600);
-            assert!(
-                messages.find("outcome_unknown").unwrap() < messages.find("SECOND RANGE").unwrap()
-            );
-            assert_eq!(messages.contains("FIRST RANGE"), prefix);
+            assert!(messages.contains("SECOND RANGE"));
+            if prefix {
+                assert!(!messages.contains("historical-call-"));
+                assert!(!messages.contains("partial output "));
+            } else {
+                assert_eq!(messages.matches("outcome_unknown").count(), 2);
+                assert_eq!(messages.matches("partial output ").count(), 1600);
+                assert!(
+                    messages.find("outcome_unknown").unwrap()
+                        < messages.find("SECOND RANGE").unwrap()
+                );
+            }
             assert!(!messages.contains("old message"));
         }
         for index in 0..2 {

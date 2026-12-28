@@ -219,11 +219,21 @@ fn text_mode_distinguishes_previews_from_completed_reasoning_before_tool_dispatc
     ])
     .unwrap_failure();
     assert_eq!(preview.code(), "continuation_missing_visible_output");
-    assert!(!preview.is_retryable());
+    assert_eq!(preview.retry_policy(), RetryPolicy::Once);
     let empty = collect(vec![completed(json!([reasoning]), usage())]).unwrap_failure();
     assert_eq!(empty.code(), "responses_empty_output");
     assert!(empty.is_retryable());
+    assert_eq!(
+        empty.partial().unwrap()["metadata"]["responses_output"]["completed_reasoning"],
+        true
+    );
     assert!(!empty.partial().unwrap().to_string().contains("PRIVATE"));
+    let blank = collect(vec![completed(json!([]), usage())]).unwrap_failure();
+    assert_eq!(blank.code(), "responses_empty_output");
+    assert_eq!(
+        blank.partial().unwrap()["metadata"]["responses_output"]["completed_reasoning"],
+        false
+    );
 }
 
 #[test]
@@ -959,14 +969,23 @@ fn stream_function_arguments_done_is_used_when_no_deltas_arrive() {
 
 #[test]
 fn stream_usage_missing_null_unknown_and_invalid() {
-    let missing = collect(vec![event(
-        None,
-        json!({ "type": "response.completed", "response": { "status": "completed" } }),
-    )])
+    let text = || {
+        event(
+            None,
+            json!({"type":"response.output_text.delta","delta":"ok"}),
+        )
+    };
+    let missing = collect(vec![
+        text(),
+        event(
+            None,
+            json!({ "type": "response.completed", "response": { "status": "completed" } }),
+        ),
+    ])
     .unwrap();
     assert_eq!(missing.usage, None);
 
-    let null = collect(vec![event(
+    let null = collect(vec![text(), event(
         None,
         json!({ "type": "response.completed", "response": { "status": "completed", "usage": null } }),
     )])
@@ -976,6 +995,7 @@ fn stream_usage_missing_null_unknown_and_invalid() {
 
     // A non-terminal envelope's null usage is not a terminal report.
     let non_terminal_null = collect(vec![
+        text(),
         event(
             None,
             json!({ "type": "response.created", "response": { "usage": null } }),
@@ -988,7 +1008,11 @@ fn stream_usage_missing_null_unknown_and_invalid() {
     .unwrap();
     assert_eq!(non_terminal_null.usage, None);
 
-    let unknown = collect(vec![completed(json!([]), json!({ "unexpected": 3 }))]).unwrap();
+    let unknown = collect(vec![
+        text(),
+        completed(json!([]), json!({ "unexpected": 3 })),
+    ])
+    .unwrap();
     assert_eq!(unknown.usage, Some(json!({})));
 
     let invalid = collect(vec![completed(json!([]), json!("not-an-object"))]).unwrap_failure();
@@ -1781,6 +1805,10 @@ fn event_names_types_unknown_events_and_trailing_tail_are_tolerated() {
         ),
         event(None, json!({ "type": "vendor.custom.event", "payload": 2 })),
         event(None, json!({})),
+        event(
+            None,
+            json!({"type":"response.output_text.delta","delta":"accepted"}),
+        ),
         SseEvent {
             event: None,
             data: "[DONE]".into(),
@@ -1795,7 +1823,7 @@ fn event_names_types_unknown_events_and_trailing_tail_are_tolerated() {
         ),
     ])
     .unwrap();
-    assert_eq!(tolerated.message["content"], Value::Null);
+    assert_eq!(tolerated.message["content"], "accepted");
 }
 
 #[test]

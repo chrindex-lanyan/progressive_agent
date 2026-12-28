@@ -28,7 +28,7 @@ gdk = "0.19"
 javascriptcore-rs = "2.1"
 gtk = { version = "0.19", features = ["v3_24"] }
 soup3 = "0.9"
-webkit2gtk = { version = "3.1", features = ["v2_6"] }
+webkit2gtk = { version = "3.1", features = ["v2_16"] }
 
 [target.'cfg(windows)'.dependencies]
 tempfile = "3"

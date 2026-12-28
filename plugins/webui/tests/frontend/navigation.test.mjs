@@ -101,7 +101,9 @@ test('rapid same-target links ignore old failures and replies across reconnect',
     assert.equal(method,'session.get');
     return new Promise((resolve,reject)=>requests.push({id:params.session_id,resolve,reject}));
   }};
+  let loading=0;
   const open=runInNewContext(handler+'\nopenLinkedSession',{
+    workspace:{beginSessionOpen(){loading++;return ()=>{loading--;};}},
     state,location,rpc,context,current,linkedSessionId:()=>sessionIdFromHash(location.hash),sessionHash,sessionFromHash,
     choose(session){state.session=session;state.epoch++;location.hash=sessionHash(session.id);return true;},
     rememberSession(session){location.hash=sessionHash(session.id);},onError(error){errors.push(error);},
@@ -111,9 +113,17 @@ test('rapid same-target links ignore old failures and replies across reconnect',
   requests[0].reject(Error('old B'));await first;
   assert.equal(location.hash,sessionHash(B));assert.equal(errors.length,0);
   requests[1].resolve({id:C});await second;assert.equal(state.session.id,A);
+  assert.equal(loading,1);
   requests[2].resolve({id:B});await latest;assert.equal(state.session.id,B);
   const oldConnection=navigate(C);state.connectionEpoch++;
   requests[3].resolve({id:C});await oldConnection;assert.equal(state.session.id,B);
+  assert.equal(loading,0);
+  const abandoned=navigate(C);
+  assert.equal(loading,1);
+  await navigate(B);
+  assert.equal(loading,0,'going back to the visible session dismisses the abandoned load immediately');
+  requests[4].resolve({id:C});await abandoned;
+  assert.equal(loading,0);assert.equal(state.session.id,B);
 });
 
 test('closing an unchanged search or create panel restores the long sidebar position', t=>{
@@ -244,9 +254,12 @@ test('provider protocol diagnostics distinguish incomplete streams and continuat
     ['invalid_function_name','protocol',/协议校验.*未提交.*工具调用.*重试/],
     ['incomplete_or_duplicate_tool_identity','protocol',/协议校验.*重试/],
     ['missing_terminal','incomplete',/结束事件.*SSE/],
-    ['responses_empty_output','incomplete',/未收到正文或工具调用.*思考挡位/],
+    ['responses_empty_output','incomplete',/未收到正文或工具调用.*恢复运行/],
+    ['output_length','incomplete',/单次输出上限/],
     ['plugin_session_expired','unsupported',/远程会话已过期.*本地历史已保留.*服务商与模型.*重新登录.*新建会话或切换模型/],
     ['continuation_missing_visible_output','protocol',/模型续接.*完整.*网关/],
+    ['continuation_missing_visible_output','incomplete',/模型请求已结束.*未收到正文或工具调用.*恢复运行/],
+    ['continuation_output_missing','incomplete',/模型续接.*完整.*网关/],
     ['response_continuation_not_supported','unsupported',/思考挡位.*新会话/],
     ['continuation_encrypted_content_missing','protocol',/未返回.*加密推理状态.*reasoning\.encrypted_content.*允许 Responses 回放未加密推理.*新开会话.*不等同于加密续接.*不要重复执行已完成的工具/],
     ['continuation_thinking_signature','protocol',/Anthropic Messages.*签名不完整或格式不符.*不要重复执行已完成的工具/],
@@ -270,6 +283,23 @@ test('provider protocol diagnostics distinguish incomplete streams and continuat
     });
     assert.equal(explainRunFailure(run,events),note,code);
   }
+});
+
+test('empty replies use output evidence and identify the exhausted budget', () => {
+  const failure={run_id:'r',attempt_id:'a',code:'responses_empty_output',kind:'incomplete',
+    empty_replies:3,empty_reply_limit:3,attempt:2,max_attempts:6};
+  const events=new Map([
+    ['err',{seq:'1',type:'model.failed',payload:failure}],
+    ['end',{seq:'2',type:'run.finished',payload:{run_id:'r',model_failure_attempt_id:'a'}}],
+  ]);
+  const note=()=>explainRunFailure({id:'r'},events);
+  for(const counts of [{terminal:{reasoning:1}},{done:{reasoning:1}},{completed_reasoning:true}]){
+    failure.responses_output=counts;
+    assert.match(note(),/仅返回了推理.*空回复上限（3 次，含首次）/);
+  }
+  Object.assign(failure,{responses_output:{terminal:{reasoning:0}},empty_replies:1,max_attempts:3});
+  assert.match(note(),/模型重试上限/);
+  assert.doesNotMatch(note(),/推理|思考挡位|空回复上限/);
 });
 
 test('run.finished provider_code adds a safe diagnostic tag to request-build failures', () => {

@@ -25,7 +25,7 @@ function fixture(t,call,{readState=args=>active(args.session_id),...auxiliary}={
     return call(method,args);
   }},onChange:()=>view.render(),onError:error=>errors.push(error),...auxiliary});
   const view=createWorkspaceView(state,()=>{},null,null,{retryHistory:controller.retryHistory});
-  return {state,node,calls,errors,controller,select(id){selectSession(state,{id});view.render();},status:()=>box.children[0].textContent,retry:()=>box.children[1]};
+  return {state,node,calls,errors,controller,view,select(id){selectSession(state,{id});view.render();},status:()=>box.children[0].textContent,retry:()=>box.children[1]};
 }
 const message=(id,text)=>({session_id:id,messages:[{seq:'1',event_id:text,type:'model.response',message:{role:'assistant',content:text}}],next_seq:'1',has_older:false});
 const empty=id=>({session_id:id,messages:[],next_seq:'0',has_older:false});
@@ -38,10 +38,15 @@ test('first history paints while workspace, raw ring and session state are still
     return method==='session.transcript'?transcript.promise:events.promise;
   },{readState:()=>status.promise,reconcileWorkspace:()=>{order.push('workspace');return workspace.promise;}});
   f.select('a');const run=f.controller.reconcile();
-  assert.equal(f.status(),'加载中…');
+  const loading=f.node('session-loading');
+  assert.equal(loading.hidden,false);
+  assert.equal(loading.textContent,'正在加载会话…');
+  assert.equal(loading.children[0].className,'run-activity-logo');
+  assert.equal(loading.children[0].children[0].className,'run-activity-sweep');
   assert.equal(f.node('transcript-list').getAttribute('aria-busy'),'true');
   assert.deepEqual(order,['session.transcript','workspace']);
   transcript.resolve(message('a','already visible'));await setImmediate();
+  assert.equal(loading.hidden,true);
   assert.match(f.node('transcript-list').textContent,/already visible/);
   assert.equal(f.node('transcript-list').getAttribute('aria-busy'),'false');
   assert.equal(f.status(),'');
@@ -54,6 +59,102 @@ test('first history paints while workspace, raw ring and session state are still
   status.resolve(active());await setImmediate();
   assert.equal(f.state.data.session.id,'a');assert.equal(f.state.timeline.eventReady,false);
   events.resolve(eventPage);await run;assert.deepEqual(f.errors,[]);
+});
+
+test('the latest selection keeps one animation from workspace verification until history arrives',async t=>{
+  const f=fixture(t,method=>method==='session.transcript'?message('b','new chat'):eventPage);
+  const loading=f.node('session-loading');
+  f.view.render();
+  assert.equal(loading.hidden,true);
+  const old=f.view.beginSessionOpen(),logo=loading.children[0];
+  assert.equal(loading.hidden,false);
+  const next=f.view.beginSessionOpen();
+  old();f.view.render();
+  assert.equal(loading.hidden,false);
+  f.select('b');next();
+  assert.equal(loading.hidden,false);
+  assert.equal(loading.children[0],logo);
+  await f.controller.reconcile();
+  assert.equal(loading.hidden,true);
+  const failed=f.view.beginSessionOpen();
+  assert.equal(loading.hidden,false);
+  failed();
+  assert.equal(loading.hidden,true);
+  assert.match(f.node('transcript-list').textContent,/new chat/);
+});
+
+test('a warm switch paints durable history and catches up before auxiliary reads without restoring authority',async t=>{
+  const workspace=Promise.withResolvers(),delta=Promise.withResolvers(),status=Promise.withResolvers();
+  let returning=false;
+  const f=fixture(t,(method,args)=>{
+    if(method==='session.events')return eventPage;
+    if(returning)return delta.promise;
+    return message(args.session_id,'history '+args.session_id);
+  },{readState:args=>returning?status.promise:active(args.session_id),reconcileWorkspace:()=>returning?workspace.promise:undefined});
+  f.select('a');await f.controller.reconcile();
+  f.state.approvals=[{id:'pending'}];f.state.events.set('old',{seq:'1'});
+  f.select('b');await f.controller.reconcile();
+  const finish=f.view.beginSessionOpen('a');
+  assert.equal(f.node('session-loading').dataset.warm,'true');
+  assert.match(f.node('transcript-list').textContent,/history b/);
+  returning=true;f.select('a');finish();
+  assert.equal(f.node('session-loading').hidden,true);
+  assert.match(f.node('transcript-list').textContent,/history a/);
+  assert.doesNotMatch(f.node('transcript-list').textContent,/history b/);
+  assert.equal(f.state.data,null);
+  assert.equal(f.node('send-btn').disabled,true);
+  assert.deepEqual(f.state.approvals,[]);
+  assert.equal(f.state.events.size,0);
+  const resumed=f.controller.reconcile();
+  assert.deepEqual(f.calls.filter(([m])=>m==='session.transcript').at(-1)[1],{session_id:'a',after_seq:'1',limit:128});
+  delta.resolve({messages:[{...message('a','fresh response').messages[0],seq:'2'}],next_seq:'2'});
+  await setImmediate();
+  assert.match(f.node('transcript-list').textContent,/history a.*fresh response/s);
+  status.resolve(active());workspace.resolve();await resumed;
+  assert.equal(f.calls.filter(([m])=>m==='session.transcript').length,3);
+  assert.deepEqual(f.errors,[]);
+});
+
+test('a late incremental page cannot change a reopened transcript or its archive',async t=>{
+  const stale=Promise.withResolvers();
+  const f=fixture(t,(method,args)=>{
+    if(method==='session.events')return eventPage;
+    if(args.tail)return {messages:[{...message('a','cached').messages[0],seq:'7'}],next_seq:'7',has_older:true,prev_seq:'7'};
+    return stale.promise;
+  });
+  f.select('a');await f.controller.reconcile();
+  const row={...message('a','earlier').messages[0],seq:'1'};
+  f.state.timeline.archive={messages:new Map([[row.event_id,row]]),before:null,after:null};
+  f.state.timeline.request={};f.state.timeline.requestDirection='older';
+  f.select('b');f.select('a');
+  const read=f.controller.reconcile();
+  f.select('b');f.select('a');
+  assert.equal(f.state.timeline.request,null);
+  assert.equal(f.state.timeline.requestDirection,null);
+  assert.equal(f.state.timeline.liveBefore,'7');
+  assert.equal(f.state.timeline.archive.messages.get('earlier'),row);
+  stale.resolve({messages:[{...message('a','obsolete').messages[0],seq:'8'}],next_seq:'8'});
+  await read;
+  assert.equal(f.state.transcriptCursor,'7');
+  assert.equal(f.state.messages.has('obsolete'),false);
+});
+
+test('three sessions including the current one share an LRU scoped to the authenticated workspace',async t=>{
+  const f=fixture(t,(method,args)=>method==='session.transcript'?message(args.session_id,args.session_id):eventPage);
+  for(const id of ['a','b','c']){f.select(id);await f.controller.reconcile();}
+  f.select('a');assert.equal(f.state.messages.has('a'),true);
+  f.select('d');await f.controller.reconcile();
+  assert.deepEqual([...f.state.recentTranscripts.keys()],['c','a']);
+  f.select('b');assert.equal(f.node('session-loading').hidden,false);
+  assert.equal(f.state.messages.size,0);
+  f.state.workspaceId='other';f.select('a');
+  assert.equal(f.state.messages.size,0);
+  assert.equal(f.state.recentTranscripts.size,0);
+  await f.controller.reconcile();f.select('b');
+  assert.equal(f.state.recentTranscripts.size,1);
+  selectSession(f.state,null);f.select('a');
+  assert.equal(f.state.messages.size,0);
+  assert.equal(f.state.recentTranscripts.size,0);
 });
 
 test('a committed response replaces the live thinking while other reconciliation is blocked',async t=>{
@@ -120,6 +221,7 @@ test('first request failure persists through automatic rounds; manual retry is d
   f.select('a');const run=f.controller.reconcile();
   first.reject(new Error('private RPC error'));await run;
   assert.equal(f.status(),'无法加载会话历史，请重试。');
+  assert.equal(f.node('session-loading').hidden,true);
   assert.equal(f.retry().hidden,false);assert.equal(f.retry().getAttribute('aria-disabled'),'false');
   // A transient transcript error must not suppress current run state or
   // pending approvals for the entire session until a manual history read.
@@ -127,15 +229,34 @@ test('first request failure persists through automatic rounds; manual retry is d
   assert.deepEqual(f.state.approvals,[approval]);assert.deepEqual(f.errors,[]);
   const poll=f.controller.reconcile();assert.equal(reads,1);
   globalThis.document.activeElement=f.retry();f.retry().onclick();f.retry().onclick();
-  assert.equal(reads,2);assert.equal(f.status(),'加载中…');
+  assert.equal(reads,2);assert.equal(f.node('session-loading').hidden,false);
   assert.equal(f.retry().getAttribute('aria-disabled'),'true');
   retry.resolve(empty('a'));await setImmediate();
   assert.equal(f.status(),'[空]');assert.equal(f.retry().hidden,true);
+  assert.equal(f.node('session-loading').hidden,true);
   assert.equal(f.node('conversation-scroll').focused,true);
   assert.equal(f.node('transcript-list').getAttribute('aria-busy'),'false');
   assert.equal(f.state.data.session.id,'a');
   workspace.resolve();await poll;
   assert.equal(f.state.data.session.id,'a');assert.equal(reads,2);
+});
+
+test('a run notice cannot replace a failed history read or hide the retry button',async t=>{
+  let fail=true;
+  const f=fixture(t,method=>{
+    if(method==='session.transcript'){
+      if(fail)throw Error('history unavailable');
+      return message('a','restored');
+    }
+    return {events:[{seq:'2',event_id:'failed',type:'run.finished',payload:{run_id:'r',status:'failed',reason:'provider_error'}}],next_seq:'2'};
+  });
+  f.select('a');await f.controller.reconcile();
+  assert.match(f.node('transcript-list').textContent,/本轮运行失败/);
+  assert.equal(f.status(),'无法加载会话历史，请重试。');
+  assert.equal(f.retry().hidden,false);
+  fail=false;await f.controller.retryHistory();
+  assert.match(f.node('transcript-list').textContent,/restored/);
+  assert.equal(f.retry().hidden,true);
 });
 
 test('raw ring failure and later transcript failure are independent of state and approvals',async t=>{

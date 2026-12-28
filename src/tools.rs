@@ -403,11 +403,196 @@ pub struct ToolOutcome {
     pub effect: String,
     pub artifacts: Vec<Artifact>,
 }
+
+// Command receipts may exceed storage limits after JSON escaping, even
+// within the capture quota. Preserve process evidence and attachment handles.
+pub(crate) fn trim_command_output(result: &mut Value) {
+    const KEEP_BYTES: usize = 2048;
+    let Some(scripts) = result["scripts"].as_array_mut() else {
+        return;
+    };
+    let mut lost_output = false;
+    for script in scripts {
+        for (stream, flag) in [
+            ("stdout", "stdout_truncated"),
+            ("stderr", "stderr_truncated"),
+        ] {
+            let output = &mut script[stream];
+            let Some(text) = output.as_str().or_else(|| output["preview"].as_str()) else {
+                continue;
+            };
+            if text.len() <= KEEP_BYTES {
+                continue;
+            }
+            let (short, _) = preview_head_tail(text, KEEP_BYTES);
+            if output.is_string() {
+                // SSH returns inline text with no backing output attachment.
+                *output = Value::String(short);
+            } else {
+                output["preview"] = Value::String(short);
+                output["preview_truncated"] = json!(true);
+                if output["artifact"].is_object() {
+                    continue;
+                }
+                output["complete"] = json!(false);
+            }
+            script[flag] = json!(true);
+            lost_output = true;
+        }
+    }
+    if lost_output {
+        result["output_complete"] = json!(false);
+    }
+}
+
+/// Annotate the original model-facing receipt. An uncertain command interrupts
+/// its batch so the model can inspect the workspace before choosing more work.
+pub(crate) fn annotate_command_result(
+    name: &str,
+    status: &str,
+    effect: &str,
+    result: &mut Value,
+) -> bool {
+    if name != "command.execute" || !result.is_object() {
+        return false;
+    }
+    let code = result["code"].as_str();
+    if matches!(
+        code,
+        Some("output_persistence_failed" | "artifact_persistence_failed")
+    ) {
+        return false;
+    }
+    let uncertain = effect == "unknown" || matches!(status, "unknown" | "outcome_unknown");
+    let scripts = result["scripts"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let hint = if uncertain {
+        if result["reaped"] == true
+            || scripts.last().is_some_and(|last| {
+                last["reaped"] == true
+                    && (last["timed_out"] == true
+                        || last["cancelled"] == true
+                        || last["code"].is_string())
+            })
+        {
+            "The command process was reaped. Check for partial changes and verify outputs before retrying. Clean up only artifacts known to belong to this attempt."
+        } else {
+            "The command may still be running or have made partial changes. Check processes, logs and target state before retrying. Clean up only confirmed leftovers from this attempt. Ask the user if an irreversible action is uncertain."
+        }
+    } else if scripts
+        .iter()
+        .any(|row| row["stdout_truncated"] == true || row["stderr_truncated"] == true)
+    {
+        "Output was truncated. Check exit status and relevant logs. Avoid rerunning a side-effecting command just to recover output."
+    } else if scripts.iter().any(|row| {
+        ["stdout", "stderr"].iter().any(|stream| {
+            let value = &row[*stream];
+            value["preview_truncated"] == true
+                && value["complete"] == true
+                && value["artifact"].is_object()
+        })
+    }) {
+        "Only a preview is shown. The complete stream is available in the referenced artifact."
+    } else {
+        return false;
+    };
+    result["hint"] = json!(hint);
+    uncertain
+}
+
 pub type StartFn = Box<dyn FnOnce() -> Result<(), ToolError> + Send + 'static>;
 
 /// Noninteractive background stdout/stderr chunks. `true` selects stdout.
 /// Returning an error requests normal supervised termination and reaping.
 pub type OutputFn = Box<dyn FnMut(bool, &[u8]) -> Result<(), ToolError> + Send + 'static>;
+
+pub(crate) fn not_started_rows(first: usize, total: usize, code: &str) -> Vec<Value> {
+    (first..total)
+        .map(|ordinal| json!({"ordinal":ordinal,"status":"not_started","code":code}))
+        .collect()
+}
+
+pub(crate) fn scripts_output_complete(scripts: &[Value]) -> bool {
+    scripts
+        .iter()
+        .all(|s| s["stdout_truncated"] != true && s["stderr_truncated"] != true)
+}
+
+#[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
+fn command_not_started(
+    error: ToolError,
+    results: Vec<Value>,
+    artifacts: Vec<Artifact>,
+    ordinal: usize,
+    total: usize,
+) -> ToolOutcome {
+    ToolOutcome {
+        status: if error.code == "cancelled" {
+            "cancelled"
+        } else {
+            "failed"
+        }
+        .into(),
+        // Refusing a later spawn cannot erase earlier confirmed effects.
+        effect: if results.is_empty() {
+            "none"
+        } else {
+            "confirmed"
+        }
+        .into(),
+        artifacts,
+        result: json!({
+            "code": error.code, "format_error": error.format_error, "business_success": false,
+            "scripts": results, "not_started": not_started_rows(ordinal, total, error.code),
+            "output_complete": scripts_output_complete(&results),
+        }),
+    }
+}
+
+#[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
+fn command_stream_result(
+    stream: pa_plugin_protocol::workspace::BoundedOutput,
+    preview_limit: usize,
+    finished: bool,
+    artifacts: &mut Vec<Artifact>,
+) -> (Value, bool) {
+    let (bytes, truncated) = stream.finish();
+    let digest = hash(&bytes);
+    let len = bytes.len();
+    #[cfg(windows)]
+    let (text, encoding) = crate::platform::decode_command_output(&bytes);
+    #[cfg(not(windows))]
+    let (text, encoding) = {
+        let text = String::from_utf8_lossy(&bytes);
+        let encoding = if matches!(text, std::borrow::Cow::Borrowed(_)) {
+            "utf-8"
+        } else {
+            "lossy-utf-8"
+        };
+        (text, encoding)
+    };
+    let (preview, preview_truncated) = preview_head_tail(&text, preview_limit);
+    let mut value = json!({
+        "preview": preview, "bytes": len, "sha256": digest, "complete": finished && !truncated,
+        "preview_truncated": preview_truncated, "encoding": encoding,
+    });
+    if len > preview_limit || encoding != "utf-8" || preview_truncated {
+        let media_type = if encoding == "utf-8" {
+            "text/plain; charset=utf-8"
+        } else {
+            "application/octet-stream"
+        };
+        value["artifact"] = json!({"sha256": digest, "bytes": len, "media_type": media_type});
+        artifacts.push(Artifact {
+            sha256: digest,
+            bytes,
+            media_type: media_type.into(),
+        });
+    }
+    (value, truncated)
+}
 
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -1210,7 +1395,7 @@ pub(crate) fn preview_head_tail(text: &str, limit: usize) -> (String, bool) {
         return (text[..end].to_owned(), true);
     }
     let omitted = tail_start.saturating_sub(head_end);
-    let marker = format!("\n... [{omitted} bytes omitted; full output saved in artifact] ...\n");
+    let marker = format!("\n... [{omitted} bytes omitted] ...\n");
     let mut out =
         String::with_capacity((head_end + marker.len() + (text.len() - tail_start)).min(limit));
     out.push_str(&text[..head_end]);
@@ -1237,7 +1422,7 @@ mod preview_head_tail_tests {
         assert!(truncated);
         assert!(preview.len() <= 512, "preview len {} > 512", preview.len());
         assert!(preview.starts_with(head));
-        assert!(preview.contains("bytes omitted; full output saved in artifact"));
+        assert!(preview.contains("bytes omitted]"));
         assert!(preview.ends_with(tail));
     }
 

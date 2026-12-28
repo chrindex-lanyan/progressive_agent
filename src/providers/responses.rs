@@ -1548,7 +1548,10 @@ impl Collector {
                     .any(|text| !text.trim().is_empty());
                 counts["streamed_text"] = saw_text.into();
                 self.metadata["responses_output"] = counts;
-                if error.code() == "continuation_missing_visible_output" {
+                if matches!(
+                    error.code(),
+                    "continuation_missing_visible_output" | "continuation_output_missing"
+                ) {
                     if self.refused {
                         return Err(fail("incomplete", "restricted_output"));
                     }
@@ -1557,9 +1560,9 @@ impl Collector {
                         // Retry the frozen request within the empty reply budget.
                         return Err(fail("incomplete", "responses_empty_output"));
                     }
-                    // A finished text part cannot reconstruct the assistant item
-                    // (including its phase). Retry the same request at most once.
-                    if self.calls.is_empty() && !self.text_done.trim().is_empty() {
+                    // A text fragment cannot reconstruct the assistant item.
+                    // Discard the preview and retry once, never dispatch fragments.
+                    if self.calls.is_empty() {
                         return Err(error.retry_once());
                     }
                 }
@@ -1698,7 +1701,7 @@ impl Collector {
         Ok(())
     }
 
-    fn complete(self) -> Result<Completion, ProviderError> {
+    fn complete(mut self) -> Result<Completion, ProviderError> {
         if !self.terminal {
             return Err(self.attach(fail("incomplete", "missing_terminal")));
         }
@@ -1722,6 +1725,23 @@ impl Collector {
         } else {
             self.final_text()
         };
+        // A completed but empty conversation response must not become an
+        // assistant message. Standalone summaries own their own validation.
+        if self.mode == CompletionMode::Conversation
+            && self.calls.is_empty()
+            && text.trim().is_empty()
+        {
+            if [&self.text_delta, &self.text_done, &self.text_item]
+                .iter()
+                .any(|part| !part.trim().is_empty())
+            {
+                return Err(self
+                    .attach(fail("protocol", "continuation_missing_visible_output").retry_once()));
+            }
+            self.metadata["responses_output"] =
+                json!({"completed_reasoning":self.completed_reasoning});
+            return Err(self.attach(fail("incomplete", "responses_empty_output")));
+        }
         // Some routes emit reasoning even with effort=none. Text turns need
         // only the visible answer. A tool result, however, might require the
         // completed reasoning item on replay. Previews alone have no such state.
@@ -1732,15 +1752,13 @@ impl Collector {
             if !self.calls.is_empty() {
                 return Err(self.attach(fail("unsupported", "response_continuation_not_supported")));
             }
-            if text.trim().is_empty() {
-                return Err(self.attach(fail("incomplete", "responses_empty_output")));
-            }
             // A reasoning-only completion doesn't confirm a partial text delta.
             if self.text_completed.is_empty()
                 && self.text_item.is_empty()
                 && self.text_done.is_empty()
             {
-                return Err(self.attach(fail("protocol", "continuation_missing_visible_output")));
+                return Err(self
+                    .attach(fail("protocol", "continuation_missing_visible_output").retry_once()));
             }
         }
         let mut ids = HashSet::new();

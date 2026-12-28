@@ -86,6 +86,7 @@ fn checkpoint_cut_requires_compatible_responses_output_and_known_parallel_result
                 status: "completed".into(),
                 effect: "read".into(),
                 verified: false,
+                observed: false,
             }),
         });
     };
@@ -830,6 +831,23 @@ fn reasoning_only_terminal_recovers_complete_message_items_and_replays() {
 #[test]
 fn reasoning_only_terminal_distinguishes_empty_replies_from_incomplete_streams() {
     let body = build_request(&config(), &history(), &tools()).unwrap();
+    let blank = failed(collect(&body, vec![terminal(vec![])]));
+    assert_eq!(blank.code(), "responses_empty_output");
+    assert!(blank.is_retryable());
+    let whitespace = failed(collect(&body, vec![terminal(vec![text("m", "   ")])]));
+    assert_eq!(whitespace.code(), "responses_empty_output");
+    let partial = failed(collect(
+        &body,
+        vec![
+            json!({"type":"response.output_text.delta","delta":"unfinished"}),
+            terminal(vec![]),
+        ],
+    ));
+    assert_eq!(partial.code(), "continuation_output_missing");
+    assert_eq!(
+        partial.retry_policy(),
+        crate::providers::chat::RetryPolicy::Once
+    );
     let end = terminal(vec![reasoning("rs")]);
     for event in [end.clone(), terminal(vec![reasoning("rs"), text("m", "")])] {
         let error = failed(collect(&body, vec![event]));
@@ -855,8 +873,8 @@ fn reasoning_only_terminal_distinguishes_empty_replies_from_incomplete_streams()
     ] {
         let error = failed(collect(&body, vec![preview, end.clone()]));
         assert_eq!(error.code(), "continuation_missing_visible_output");
-        assert!(!error.is_retryable());
         let counts = &error.partial().unwrap()["metadata"]["responses_output"];
+        assert_eq!(error.is_retryable(), counts["streamed_calls"] == 0);
         assert!(counts["streamed_text"] == true || counts["streamed_calls"] == 1);
         assert!(!counts.to_string().contains("preview"));
     }

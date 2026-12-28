@@ -681,6 +681,25 @@ test('mixed submit pins ordered sources and explicit retry keeps the entire ambi
   assert.equal(f.state.pendingSubmissions.size,0);
 });
 
+test('image sends require a caption and active vision, then submit the original upload exactly once',async()=>{
+  const accepted=[];
+  const f=fixture(async(method,params)=>uploadAck(params),
+    {readySources:()=>[{upload_id:'a1'}],accept:sources=>accepted.push(sources)});
+  await f.actions.send();
+  assert.match(f.errors[0].message,/图片说明/);
+  f.node('composer-input').value='describe';
+  f.state.data.configuration={...f.state.info.model_runtime,capabilities:{vision:true},vision_enabled:false};
+  await f.actions.send();
+  assert.match(f.errors[1].message,/激活视觉/);
+  assert.equal(f.state.pendingSubmissions.size,0);
+  assert.equal(f.calls.length,0);
+  f.state.data.configuration.vision_enabled=true;
+  await f.actions.send();
+  assert.equal(f.calls.length,1);
+  assert.deepEqual(accepted,[[{upload_id:'a1'}]]);
+  assert.equal(f.node('composer-input').value,'');
+});
+
 test('mixed over-limit and upload control commands fail without an RPC',async()=>{
   const f=fixture(undefined,{readySources:()=>[{upload_id:'a1'}],accept(){}});
   f.node('composer-input').value='/stop';
@@ -705,6 +724,90 @@ test('only stable first-attempt pre-admission errors release the frozen submit r
     assert.equal(f.node('composer-input').value,'keep');
     assert.equal(f.calls.length,1);
   }
+});
+
+function pendingImageFixture(uploads){
+  const replies=[];
+  const f=fixture(()=>new Promise((resolve,reject)=>replies.push({resolve,reject})),{
+    readySources:()=>[{upload_id:'a1'}],...uploads,
+  });
+  return {...f,replies};
+}
+
+test('late attachment receipts settle the original draft without mutating the other session',async()=>{
+  for(const outcome of ['unavailable','accepted','unknown','edited']){
+    const cancellations=[];
+    const f=pendingImageFixture({
+      accept(){assert.fail('must not touch another composer');},
+      reject:(id,metadata)=>cancellations.push([id,metadata[0].upload_id])});
+    f.node('composer-input').value='draft';
+    const send=f.actions.send(),params=f.calls[0].params;
+    f.state.drafts.set('a',outcome==='edited'?'newer':'draft');
+    selectSession(f.state,{id:'b'});
+    f.node('composer-input').value='draft';
+    f.node('chat-status').textContent='other status';
+    if(outcome==='unavailable')f.replies[0].reject(Object.assign(Error('unavailable'),{data:{code:'image_upload_unavailable'}}));
+    else if(outcome==='unknown')f.replies[0].reject(Error('timeout'));
+    else f.replies[0].resolve(uploadAck(params));
+    await send;
+    assert.equal(f.state.pendingSubmissions.has('a'),outcome==='unknown');
+    assert.equal(f.state.drafts.get('a'),outcome==='accepted'?undefined:outcome==='edited'?'newer':'draft');
+    assert.deepEqual(cancellations,outcome==='unavailable'?[['a','a1']]:[]);
+    assert.equal(f.node('composer-input').value,'draft');
+    assert.equal(f.node('chat-status').textContent,'other status');
+  }
+});
+
+test('late upload success after returning to the same session clears only the unchanged draft',async()=>{
+  for(const text of ['draft','new draft']){
+    const f=pendingImageFixture({accept(){}});
+    f.node('composer-input').value='draft';
+    const send=f.actions.send(),data=f.state.data;
+    selectSession(f.state,{id:'b'});selectSession(f.state,{id:'a'});f.state.data=data;
+    f.node('composer-input').value=text;f.state.drafts.set('a',text);
+    f.replies[0].resolve(uploadAck(f.calls[0].params));
+    await send;
+    assert.equal(f.state.pendingSubmissions.has('a'),false);
+    assert.equal(f.node('composer-input').value,text==='draft'?'':text);
+    assert.equal(f.state.drafts.get('a'),f.node('composer-input').value);
+  }
+});
+
+test('a verified upload receipt stays authoritative when a concurrent retry times out or succeeds',async()=>{
+  for(const duplicate of [true,false]){
+    let accepted=0;
+    const f=pendingImageFixture({accept(){accepted++;}});
+    f.node('composer-input').value='draft';
+    const send=f.actions.send(),data=f.state.data;
+    selectSession(f.state,{id:'b'});selectSession(f.state,{id:'a'});f.state.data=data;
+    const retry=f.actions.retrySubmission();
+    f.replies[0].resolve(uploadAck(f.calls[0].params));await send;
+    assert.equal(f.state.pendingSubmissions.has('a'),false);
+    assert.equal(f.node('composer-input').value,'');
+    f.node('composer-input').value='draft';
+    if(duplicate)f.replies[1].resolve(uploadAck(f.calls[1].params));
+    else f.replies[1].reject(Object.assign(Error('timeout'),{code:'timeout'}));
+    await retry;
+    assert.equal(accepted,1);
+    assert.equal(f.node('composer-input').value,'draft');
+    assert.equal(f.errors.length,0);
+  }
+});
+
+test('an earlier rejection cannot clear an in-flight check after returning to the original session',async()=>{
+  const f=pendingImageFixture({
+    reject(){assert.fail('the latest attempt still owns the upload');},accept(){}});
+  f.node('composer-input').value='draft';
+  const send=f.actions.send(),data=f.state.data;
+  selectSession(f.state,{id:'b'});selectSession(f.state,{id:'a'});f.state.data=data;
+  const retry=f.actions.retrySubmission(),pending=f.state.pendingSubmissions.get('a');
+  assert.deepEqual(f.calls[0],f.calls[1]);
+  f.replies[0].reject(Object.assign(Error('rejected'),{data:{code:'image_upload_submit_rejected'}}));
+  await send;
+  assert.equal(f.state.pendingSubmissions.get('a'),pending);
+  f.replies[1].resolve(uploadAck(f.calls[1].params));
+  await retry;
+  assert.equal(f.state.pendingSubmissions.has('a'),false);
 });
 
 test('generic numeric or submitting errors keep the original upload submission pinned',async()=>{

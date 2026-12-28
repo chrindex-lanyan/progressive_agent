@@ -454,14 +454,17 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       catch(error){if(valid())readError(ctx,error);return false;}
     }
     try {
+      // Resume the cached cursor without waiting for the workspace list or raw events.
+      const timeline=state.timeline;
+      const catchUp=timeline.resumed?loadIncrementalTranscript(ctx):null;
+      timeline.resumed=false;
       // These reads must not delay the run and approval projection above.
       await read(reconcileWorkspace);await read(reconcileHistory);
       if(!ctx.session_id||!valid())return;
-      const timeline=state.timeline;
       if(initial&&timeline.initialRequest)await timeline.initialRequest;
       const moreEvents=await read(()=>readPages({rpc,state,ctx,method:'session.events',field:'events',map:'events',cursor:'eventCursor',legacyBounded:true,now,isCurrent:valid}));
       if(!valid())return;
-      const moreMessages=!initial&&await loadIncrementalTranscript(ctx);
+      const moreMessages=!initial&&await (catchUp??loadIncrementalTranscript(ctx));
       if(!valid())return;
       const preview=state.preview, data=state.data;
       // Do not blank the preview just because the independent state read won
@@ -469,7 +472,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       if(preview&&moreMessages!==null&&timeline.messageReady&&data&&(data.active_run_id!==preview.run_id||[...state.events.values()].some(e=>
         committedModelResponse(e,preview)||(e.type==='model.failed'&&(!e.session_id||e.session_id===preview.session_id)&&
         e.payload?.run_id===preview.run_id&&e.payload?.step_id===preview.step_id&&e.payload?.attempt_id===preview.attempt_id))))clearPreview(state);
-      if(initial||preview!==state.preview)onChange();
+      if(initial||catchUp||preview!==state.preview)onChange();
       const moreJobs=await read(reconcileJobs);
       ticket.again=ticket.again||moreEvents||moreMessages||moreJobs;
     } finally {

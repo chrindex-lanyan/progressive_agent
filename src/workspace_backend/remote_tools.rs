@@ -31,7 +31,10 @@ use uuid::Uuid;
 
 use crate::{
     permission::PermissionMode,
-    tools::{GlobKind, Risk, SYSTEM_TIME_TOOL, SearchOutput, StartFn, ToolError, ToolOutcome},
+    tools::{
+        GlobKind, Risk, SYSTEM_TIME_TOOL, SearchOutput, StartFn, ToolError, ToolOutcome,
+        not_started_rows, scripts_output_complete,
+    },
     workspace_backend::{PluginWorkspaceBackend, WorkspaceLocation},
 };
 
@@ -1321,6 +1324,8 @@ fn rpc_error_code(err: &RpcError) -> String {
                 "not_found".to_string()
             } else if err.code == crate::wire::CONFLICT {
                 "conflict".to_string()
+            } else if err.code == crate::wire::RESPONSE_TOO_LARGE {
+                "response_too_large".to_string()
             } else {
                 "remote_rpc_failed".to_string()
             }
@@ -2035,12 +2040,18 @@ pub async fn execute_remote_tool(
         } => {
             let batch_deadline =
                 not_after.min(Instant::now() + Duration::from_millis(batch_timeout_ms));
-            let mut results = Vec::with_capacity(scripts.len());
+            let total = scripts.len();
+            let mut results = Vec::with_capacity(total);
             let mut completed_effect = "none";
 
-            for script in scripts {
+            for (ordinal, script) in scripts.into_iter().enumerate() {
                 let now = Instant::now();
                 if cancel.is_cancelled() || now >= batch_deadline {
+                    let code = if cancel.is_cancelled() {
+                        "cancelled"
+                    } else {
+                        "timeout"
+                    };
                     return ToolOutcome {
                         // All dispatched scripts have final receipts. As with a nonzero
                         // exit, a completed command can have an unsuccessful batch.
@@ -2052,9 +2063,11 @@ pub async fn execute_remote_tool(
                         .into(),
                         effect: completed_effect.into(),
                         result: json!({
-                            "code": if cancel.is_cancelled() { "cancelled" } else { "timeout" },
+                            "code": code,
                             "business_success": false,
                             "scripts": results,
+                            "not_started": not_started_rows(ordinal, total, code),
+                            "output_complete": scripts_output_complete(&results),
                             "format_error": false,
                         }),
                         artifacts: Vec::new(),
@@ -2100,6 +2113,9 @@ pub async fn execute_remote_tool(
                             result: json!({
                                 "code": "cancelled",
                                 "scripts": results,
+                                "business_success": false,
+                                "not_started": not_started_rows(ordinal + 1, total, "cancelled"),
+                                "output_complete": false,
                                 "format_error": false,
                             }),
                             artifacts: Vec::new(),
@@ -2121,6 +2137,9 @@ pub async fn execute_remote_tool(
                             result: json!({
                                 "code": "timeout",
                                 "scripts": results,
+                                "business_success": false,
+                                "not_started": not_started_rows(ordinal + 1, total, "timeout"),
+                                "output_complete": false,
                                 "format_error": false,
                             }),
                             artifacts: Vec::new(),
@@ -2139,6 +2158,9 @@ pub async fn execute_remote_tool(
                                     result: json!({
                                         "code": "malformed_remote_response",
                                         "scripts": results,
+                                        "business_success": false,
+                                        "not_started": not_started_rows(ordinal + 1, total, "malformed_remote_response"),
+                                        "output_complete": false,
                                         "format_error": false,
                                     }),
                                     artifacts: Vec::new(),
@@ -2146,12 +2168,15 @@ pub async fn execute_remote_tool(
                             }
                         };
                         let interrupted = parsed.timed_out || parsed.cancelled;
+                        let reaped = parsed.exit_code.is_some() || parsed.signal.is_some();
                         let business_failed = !interrupted && parsed.exit_code != Some(0);
                         let eff = map_remote_effect(parsed.effect);
                         results.push(json!({
+                            "ordinal": ordinal,
                             "executor": script.program,
                             "exit_code": parsed.exit_code,
                             "signal": parsed.signal,
+                            "reaped": reaped.then_some(true),
                             "timed_out": parsed.timed_out,
                             "cancelled": parsed.cancelled,
                             "stdout": parsed.stdout,
@@ -2169,7 +2194,12 @@ pub async fn execute_remote_tool(
                                 && read_only
                                 && !allow_network
                                 && parsed.effect == RemoteEffect::None
-                                && (parsed.exit_code.is_some() || parsed.signal.is_some());
+                                && reaped;
+                            let code = if parsed.timed_out {
+                                "timeout"
+                            } else {
+                                "cancelled"
+                            };
                             return ToolOutcome {
                                 status: if parsed.cancelled {
                                     "interrupted"
@@ -2179,24 +2209,25 @@ pub async fn execute_remote_tool(
                                 .into(),
                                 effect: if isolated_timeout { "none" } else { "unknown" }.into(),
                                 result: json!({
-                                    "code": if parsed.timed_out {
-                                        "timeout"
-                                    } else {
-                                        "cancelled"
-                                    },
+                                    "code": code,
                                     "business_success": false,
                                     "scripts": results,
+                                    "not_started": not_started_rows(ordinal + 1, total, code),
                                     "output_complete": false,
                                     "format_error": false,
                                 }),
                                 artifacts: Vec::new(),
                             };
                         }
-                        if parsed.effect == RemoteEffect::Unknown {
+                        if !reaped || parsed.effect == RemoteEffect::Unknown {
                             return ToolOutcome {
                                 status: "failed".into(),
                                 effect: "unknown".into(),
-                                result: json!({"code": "outcome_unknown", "scripts": results, "business_success": false}),
+                                result: json!({
+                                    "code": "outcome_unknown", "scripts": results, "business_success": false,
+                                    "not_started": not_started_rows(ordinal + 1, total, "outcome_unknown"),
+                                    "output_complete": reaped && scripts_output_complete(&results),
+                                }),
                                 artifacts: Vec::new(),
                             };
                         }
@@ -2209,7 +2240,8 @@ pub async fn execute_remote_tool(
                                     "exit_code": parsed.exit_code,
                                     "signal": parsed.signal,
                                     "scripts": results,
-                                    "output_complete": true,
+                                    "not_started": not_started_rows(ordinal + 1, total, "previous_business_failure"),
+                                    "output_complete": scripts_output_complete(&results),
                                 }),
                                 artifacts: Vec::new(),
                             };
@@ -2218,20 +2250,26 @@ pub async fn execute_remote_tool(
                     }
                     Err(err) => {
                         let fallback = match rpc_error_code(&err).as_str() {
-                            "timeout" | "plugin_disconnected" => "unknown",
+                            "timeout" | "plugin_disconnected" | "response_too_large" => "unknown",
                             _ => completed_effect,
                         };
                         let mut outcome = outcome_from_rpc_error(err, fallback);
+                        let uncertain = outcome.effect == "unknown";
                         if outcome.effect == "none" {
                             outcome.effect = completed_effect.into();
                         }
                         if outcome.effect == "confirmed" {
                             outcome.status = "completed".into();
-                            outcome.result["business_success"] = json!(false);
                         }
-                        if let Some(obj) = outcome.result.as_object_mut() {
-                            obj.insert("scripts".into(), json!(results));
-                        }
+                        let code = outcome.result["code"]
+                            .as_str()
+                            .unwrap_or("remote_rpc_failed");
+                        let first = if uncertain { ordinal + 1 } else { ordinal };
+                        outcome.result["not_started"] = json!(not_started_rows(first, total, code));
+                        outcome.result["business_success"] = json!(false);
+                        outcome.result["output_complete"] =
+                            json!(!uncertain && scripts_output_complete(&results));
+                        outcome.result["scripts"] = results.into();
                         return outcome;
                     }
                 }
@@ -2243,7 +2281,7 @@ pub async fn execute_remote_tool(
                 result: json!({
                     "business_success": true,
                     "scripts": results,
-                    "output_complete": true,
+                    "output_complete": scripts_output_complete(&results),
                 }),
                 artifacts: Vec::new(),
             }
@@ -2850,17 +2888,17 @@ for raw in sys.stdin:
                 "stderr_truncated": False, "duration_ms": p["timeout_ms"] if expired else 10,
                 "sandbox": "bwrap", "effect": "none" if p["read_only"] else "applied"})
             continue
-        if prog == "exit-nonzero":
+        if prog in ("exit-nonzero", "clipped-success", "clipped-failure"):
             reply(rid, {
                 "exec_id": p.get("exec_id") or "e-nz",
-                "exit_code": 7,
+                "exit_code": 0 if prog == "clipped-success" else 7,
                 "signal": None,
                 "timed_out": False,
                 "cancelled": False,
                 "stdout": "failing test\n",
                 "stderr": "",
-                "stdout_truncated": False,
-                "stderr_truncated": False,
+                "stdout_truncated": prog == "clipped-success",
+                "stderr_truncated": prog == "clipped-failure",
                 "duration_ms": 3,
                 "sandbox": "bwrap",
                 "effect": "applied",
@@ -2875,6 +2913,9 @@ for raw in sys.stdin:
             continue
         if prog == "lost-reply":
             reply(rid, error={"code": -32010, "message": "RPC timeout", "data": {"code": "timeout"}})
+            continue
+        if prog == "oversized-reply":
+            reply(rid, error={"code": -32041, "message": "helper response exceeds frame limit"})
             continue
         if prog == "drop-mid":
             reply(rid, error={"code": -32010, "message": "dropped", "data": {"code": "remote_effect_unknown", "effect": "unknown"}})
@@ -3218,6 +3259,28 @@ for raw in sys.stdin:
         assert_eq!(nz.status, "completed");
         assert_eq!(nz.result["business_success"], false);
         assert_eq!(nz.result["exit_code"], 7);
+        assert_eq!(nz.result["output_complete"], true);
+        for (executor, success) in [("clipped-success", true), ("clipped-failure", false)] {
+            let out = run_tool(
+                "command.execute",
+                json!({"description": "bounded log", "scripts": [
+                    {"executor": executor, "args": []}, {"executor":"echo","args":[]}
+                ]}),
+                PermissionMode::WorkspaceWrite,
+            )
+            .await;
+            assert_eq!(out.status, "completed");
+            assert_eq!(out.effect, "confirmed");
+            assert_eq!(out.result["business_success"], success);
+            assert_eq!(out.result["output_complete"], false);
+            assert_eq!(out.result["scripts"][0]["reaped"], true);
+            if success {
+                assert_eq!(out.result["scripts"][1]["exit_code"], 0);
+            } else {
+                assert_eq!(out.result["exit_code"], 7);
+                assert_eq!(out.result["not_started"][0]["ordinal"], 1);
+            }
+        }
 
         let delayed = run_tool(
             "command.execute",
@@ -3240,6 +3303,7 @@ for raw in sys.stdin:
             assert_eq!(expired.status, "failed");
             assert_eq!(expired.effect, effect);
             assert_eq!(expired.result["scripts"][0]["timed_out"], true);
+            assert_eq!(expired.result["scripts"][0]["reaped"], true);
             assert_eq!(expired.result["scripts"][0]["stdout"], "last output");
         }
 
@@ -3263,6 +3327,7 @@ for raw in sys.stdin:
         assert_eq!(between.result["business_success"], false);
         assert_eq!(between.effect, "confirmed");
         assert_eq!(between.result["scripts"].as_array().unwrap().len(), 1);
+        assert_eq!(between.result["not_started"][0]["ordinal"], 1);
 
         // 5. command.execute rw/ro, bwrap_required, and mid-exec unknown effect
         let cmd_ro = run_tool(
@@ -3305,15 +3370,29 @@ for raw in sys.stdin:
         .await;
         assert_eq!(lost.effect, "unknown");
 
+        let oversized = run_tool(
+            "command.execute",
+            json!({"description":"old helper", "scripts":[
+                {"executor":"oversized-reply","args":[]}, {"executor":"echo","args":[]}]}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(oversized.effect, "unknown");
+        assert_eq!(oversized.result["code"], "response_too_large");
+        assert_eq!(oversized.result["not_started"][0]["ordinal"], 1);
+
         let mid_drop = run_tool(
             "command.execute",
-            json!({"description": "drop", "scripts": [{"executor": "drop-mid", "args": []}]}),
+            json!({"description": "drop", "scripts": [{"executor": "drop-mid", "args": []},{"executor":"echo","args":[]}]}),
             PermissionMode::WorkspaceWrite,
         )
         .await;
         assert_eq!(mid_drop.status, "failed");
         assert_eq!(mid_drop.effect, "unknown");
         assert_eq!(mid_drop.result["code"], "remote_effect_unknown");
+        assert_eq!(mid_drop.result["not_started"][0]["ordinal"], 1);
+        assert_eq!(mid_drop.result["output_complete"], false);
+        assert!(mid_drop.result["scripts"].as_array().unwrap().is_empty());
 
         // 6. job.start + job.read
         let started = run_tool(

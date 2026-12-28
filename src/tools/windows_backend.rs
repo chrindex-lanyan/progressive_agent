@@ -21,6 +21,7 @@ use crate::platform::{
 };
 use crate::provider_settings::resolve_credential_reference;
 use crate::tools::process_observation::{ObservationLease, ScriptObservation};
+use pa_plugin_protocol::workspace::BoundedOutput;
 use regex::{Regex, RegexBuilder};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -3102,7 +3103,7 @@ impl Inner {
                 &script,
                 &cancel,
                 item_deadline,
-                remaining,
+                &mut remaining,
                 revoked.as_deref(),
                 start.take(),
                 &mut output,
@@ -3117,6 +3118,7 @@ impl Inner {
                     return command_not_started(error, results, artifacts, ordinal, total);
                 }
                 Err(ProcessFailure::AfterSpawn(error)) => {
+                    results.push(json!({"ordinal": ordinal, "code": error.code, "reaped": null}));
                     return ToolOutcome {
                         status: "unknown".into(),
                         effect: "unknown".into(),
@@ -3127,19 +3129,19 @@ impl Inner {
                             "business_success": false,
                             "scripts": results,
                             "not_started": not_started_rows(ordinal + 1, total, error.code),
+                            "output_complete": false,
                         }),
                     };
                 }
             };
-            remaining = remaining.saturating_sub(process.stdout.len() + process.stderr.len());
             let complete = process.code.is_none();
-            let stdout = stream_result(
+            let (stdout, stdout_truncated) = command_stream_result(
                 process.stdout,
                 self.settings.preview_bytes,
                 complete,
                 &mut artifacts,
             );
-            let stderr = stream_result(
+            let (stderr, stderr_truncated) = command_stream_result(
                 process.stderr,
                 self.settings.preview_bytes,
                 complete,
@@ -3150,6 +3152,10 @@ impl Inner {
                 "exit_code": process.exit_code,
                 "business_success": process.business_success && complete,
                 "execution_boundary": script.execution_boundary(),
+                "timed_out": process.code == Some("timeout"),
+                "cancelled": process.code == Some("cancelled"),
+                "stdout_truncated": stdout_truncated,
+                "stderr_truncated": stderr_truncated,
                 "stdout": stdout,
                 "stderr": stderr,
                 "reaped": process.reaped,
@@ -3184,7 +3190,7 @@ impl Inner {
                         "business_success": false,
                         "scripts": results,
                         "not_started": not_started_rows(ordinal + 1, total, "previous_business_failure"),
-                        "output_complete": true,
+                        "output_complete": scripts_output_complete(&results),
                     }),
                 };
             }
@@ -3196,7 +3202,7 @@ impl Inner {
             result: json!({
                 "business_success": true,
                 "scripts": results,
-                "output_complete": true,
+                "output_complete": scripts_output_complete(&results),
             }),
         }
     }
@@ -3297,8 +3303,8 @@ impl Drop for OwnedWindowsProcess {
 }
 
 struct ProcessResult {
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    stdout: BoundedOutput,
+    stderr: BoundedOutput,
     exit_code: Option<i32>,
     business_success: bool,
     code: Option<&'static str>,
@@ -3322,7 +3328,7 @@ async fn run_windows_process(
     script: &Script,
     cancel: &CancellationToken,
     deadline: Instant,
-    remaining: usize,
+    remaining: &mut usize,
     revoked: Option<&AtomicBool>,
     start: Option<StartFn>,
     output: &mut Option<OutputFn>,
@@ -3367,8 +3373,8 @@ async fn run_windows_process(
         .stderr
         .take()
         .ok_or_else(|| err("pipe_unavailable"))?;
-    let mut out = Vec::new();
-    let mut error_bytes = Vec::new();
+    let mut out = BoundedOutput::default();
+    let mut error_bytes = BoundedOutput::default();
     let (mut out_done, mut err_done) = (false, false);
     let mut out_buf = [0u8; 8192];
     let mut err_buf = [0u8; 8192];
@@ -3421,28 +3427,19 @@ async fn run_windows_process(
                     }
                 }
                 Ok(n) => {
-                    let available = remaining.saturating_sub(out.len() + error_bytes.len());
-                    let keep = n.min(available);
-                    if keep > 0 {
-                        let bytes = if is_stdout {
-                            &out_buf[..keep]
-                        } else {
-                            &err_buf[..keep]
-                        };
-                        if let Some(sink) = output.as_mut()
-                            && let Err(sink_err) = sink(is_stdout, bytes)
-                        {
-                            code = Some(sink_err.code);
-                            break;
-                        }
-                        if is_stdout {
-                            out.extend_from_slice(bytes);
-                        } else {
-                            error_bytes.extend_from_slice(bytes);
-                        }
-                    }
-                    if keep != n {
-                        code = Some("output_limit_exceeded");
+                    let (stream, bytes) = if is_stdout {
+                        (&mut out, &out_buf[..n])
+                    } else {
+                        (&mut error_bytes, &err_buf[..n])
+                    };
+                    let keep = stream.push(bytes, remaining);
+                    // The live job log is append-only. Once its quota is full,
+                    // keep draining and roll just the bounded result's tail.
+                    if keep != 0
+                        && let Some(sink) = output.as_mut()
+                        && let Err(error) = sink(is_stdout, &bytes[..keep])
+                    {
+                        code = Some(error.code);
                         break;
                     }
                 }
@@ -3470,83 +3467,6 @@ async fn run_windows_process(
         code,
         reaped,
     })
-}
-
-fn stream_result(
-    bytes: Vec<u8>,
-    preview_limit: usize,
-    complete: bool,
-    artifacts: &mut Vec<Artifact>,
-) -> Value {
-    let digest = hash(&bytes);
-    let len = bytes.len();
-    let (text, encoding) = crate::platform::decode_command_output(&bytes);
-    let utf8_exact = encoding == "utf-8";
-    let (preview, preview_truncated) = crate::tools::preview_head_tail(&text, preview_limit);
-    let mut value = json!({
-        "preview": preview,
-        "bytes": len,
-        "sha256": digest,
-        "complete": complete,
-        "preview_truncated": preview_truncated,
-        "encoding": encoding,
-    });
-    if len > preview_limit || !utf8_exact || preview_truncated {
-        let asset = artifact(
-            bytes,
-            if utf8_exact {
-                "text/plain; charset=utf-8"
-            } else {
-                "application/octet-stream"
-            },
-        );
-        value["artifact"] = json!({
-            "sha256": asset.sha256,
-            "bytes": asset.bytes.len(),
-            "media_type": asset.media_type,
-        });
-        artifacts.push(asset);
-    }
-    value
-}
-
-fn not_started_rows(first: usize, total: usize, code: &str) -> Vec<Value> {
-    (first..total)
-        .map(|ordinal| json!({"ordinal": ordinal, "status": "not_started", "code": code}))
-        .collect()
-}
-
-fn command_not_started(
-    error: ToolError,
-    results: Vec<Value>,
-    artifacts: Vec<Artifact>,
-    ordinal: usize,
-    total: usize,
-) -> ToolOutcome {
-    let not_started = not_started_rows(ordinal, total, error.code);
-    ToolOutcome {
-        status: if error.code == "cancelled" {
-            "cancelled"
-        } else {
-            "failed"
-        }
-        .into(),
-        effect: if results.is_empty() {
-            "none"
-        } else {
-            "confirmed"
-        }
-        .into(),
-        artifacts,
-        result: json!({
-            "code": error.code,
-            "format_error": error.format_error,
-            "business_success": false,
-            "scripts": results,
-            "not_started": not_started,
-            "output_complete": true,
-        }),
-    }
 }
 
 impl ToolHost {
@@ -4787,6 +4707,59 @@ mod tests {
             .code,
             "harness_path_protected"
         );
+    }
+
+    #[tokio::test]
+    async fn windows_output_limit_keeps_the_tail_and_actual_exit_status() {
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = ToolSettings {
+            preview_bytes: 512,
+            max_output_bytes: 512,
+            ..Default::default()
+        };
+        settings.executors.insert(
+            "cmd".into(),
+            ExecutorSpec {
+                program: std::env::var_os("COMSPEC")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe")),
+                env_allowlist: vec![],
+            },
+        );
+        let host = ToolHost::new(root.path(), settings).unwrap();
+        for exit in [0, 7] {
+            let command = format!(
+                "echo start & (for %i in (1,2,3) do @echo {}) & echo finish & exit /b {exit}",
+                "a".repeat(450)
+            );
+            let plan = host
+                .prepare(
+                    Uuid::new_v4(),
+                    "command.execute",
+                    json!({"scripts":[{"executor":"cmd","args":["/D","/C",command]}]}),
+                )
+                .unwrap();
+            let out = host
+                .execute(plan, CancellationToken::new(), allow_start())
+                .await;
+            assert_eq!(out.status, "completed", "{}", out.result);
+            assert_eq!(out.effect, "confirmed");
+            assert_eq!(out.result["business_success"], exit == 0);
+            assert_eq!(out.result["output_complete"], false);
+            let row = &out.result["scripts"][0];
+            assert_eq!(row["exit_code"], exit, "{row}");
+            assert_eq!(row["reaped"], true);
+            assert_eq!(row["stdout_truncated"], true);
+            assert_eq!(row["stdout"]["complete"], false);
+            assert_eq!(row["stderr"]["complete"], true);
+            let preview = row["stdout"]["preview"].as_str().unwrap();
+            assert!(
+                preview.len() <= 512
+                    && preview.starts_with("start")
+                    && preview.trim_end().ends_with("finish"),
+                "{preview}"
+            );
+        }
     }
 
     #[tokio::test]

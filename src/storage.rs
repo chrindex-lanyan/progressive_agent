@@ -65,7 +65,7 @@ pub struct VersionedControls {
 }
 const MAX_ASSET_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INPUT_BYTES: usize = 128 * 1024;
-const MAX_LINE_BYTES: usize = 1_048_576;
+pub(crate) const MAX_LINE_BYTES: usize = 1_048_576;
 const MAX_EVENTS: usize = 1000;
 const DATABASE_NAME: &str = "storage.sqlite3";
 mod assets;

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {createState,selectSession} from '../../static/state.mjs';
+import {createState,selectSession,TRANSCRIPT_WINDOW} from '../../static/state.mjs';
 import {createWorkspaceView,selectLiveTailRange,TURN_FOLD_BATCH,TURN_FOLD_WINDOW,TURN_LIVE_TAIL,TURN_RULER_LIMIT} from '../../static/views/workspace.mjs';
 import {Node,doc,descendants} from './fake-dom.mjs';
 
@@ -63,6 +63,20 @@ test('one visible retry row follows a frozen request without changing transcript
   assert.equal(f.node('run-activity-label').textContent,'正在处理请求…');
   assert.ok(f.render().textContent.indexOf('重试成功')<f.render().textContent.indexOf('检查完成'));
   assert.equal(f.state.messages.size,2);
+});
+
+test('empty retries show the tighter remaining budget, including mixed errors',t=>{
+  const f=noticeFixture(t);
+  const failed={purpose:'main',snapshot_event_id:'s',retryable:true,max_attempts:6,empty_reply_limit:3};
+  f.emit(2,'model.failed',{...failed,attempt:0,empty_replies:1});
+  f.render();
+  assert.match(f.node('run-activity-label').textContent,/正在重试（1\/2）/);
+  f.emit(3,'model.failed',{...failed,attempt:1,empty_replies:2});
+  f.render();
+  assert.match(f.node('run-activity-label').textContent,/正在重试（2\/2）/);
+  f.emit(4,'model.failed',{...failed,attempt:2,empty_replies:2,max_attempts:4});
+  f.render();
+  assert.match(f.node('run-activity-label').textContent,/正在重试（3\/3）/);
 });
 
 test('run failure stays at its original turn with only the linked error tags',t=>{
@@ -207,6 +221,24 @@ function addWorkTurn(f,{final='最终答案',runStatus='completed'}={}){
   f.set('m2','model.response',7,{run_id:'run-1',request_duration_ms:1000,message:{role:'assistant',reasoning_content:'最终思考',content:final}});
   f.state.data={session:{id:'turn-session'},active_run_id:null,controls:{},runs:[{id:'run-1',status:runStatus}]};
 }
+
+test('switching back restores the reading offset and expanded turn without retaining its DOM',t=>{
+  const f=fixture(t);addWorkTurn(f);
+  f.state.capabilities.add(TRANSCRIPT_WINDOW);
+  f.state.timeline.messageReady=true;
+  const scroll=f.node('conversation-scroll');
+  scroll.scrollHeight=1800;scroll.clientHeight=500;
+  const original=f.work(f.render()).details[0];
+  original.open=true;original.dispatch('toggle');
+  scroll.scrollTop=305;
+  selectSession(f.state,{id:'other'});f.render();
+  assert.equal(scroll.scrollTop,1300);
+  selectSession(f.state,{id:'turn-session'});
+  const restored=f.work(f.render()).details[0];
+  assert.notEqual(restored,original);
+  assert.equal(restored.open,true);
+  assert.equal(scroll.scrollTop,305);
+});
 
 test('completed turns collapse non-answer work above the final answer and preserve expansion',t=>{
   const f=fixture(t);addWorkTurn(f);

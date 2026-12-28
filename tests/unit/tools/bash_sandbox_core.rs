@@ -115,7 +115,7 @@ async fn bash_writable_preflight_names_the_rejected_script_without_approving_or_
 }
 
 #[tokio::test]
-async fn bash_03_core_reviews_failed_exec_and_timeout_but_not_confirmed_exits() {
+async fn bash_03_core_returns_ambiguous_exits_and_timeouts_for_model_inspection() {
     const UNCONFIRMED: &str = "workspace_sandbox_execution_unconfirmed";
     const AMBIGUOUS: &str = "workspace_sandbox_exit_status_ambiguous";
     for (flag, command, expected, expected_stdout, diagnostic) in [
@@ -248,10 +248,8 @@ async fn bash_03_core_reviews_failed_exec_and_timeout_but_not_confirmed_exits() 
                 );
             }
         }
-        assert_eq!(
-            f.runtime.lock().sessions[&f.session].controls.needs_review,
-            expected.is_err()
-        );
+        assert!(!f.runtime.lock().sessions[&f.session].controls.needs_review);
+        assert_eq!(data["hint"].is_string(), expected.is_err());
         assert!(
             !history
                 .iter()

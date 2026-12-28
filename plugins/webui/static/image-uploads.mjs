@@ -13,9 +13,20 @@ export function imageUploadSupported(state){
     &&limits.max_total_bytes===MAX_TOTAL&&limits.chunk_bytes===CHUNK_BYTES&&limits.ttl_seconds===UPLOAD_TTL;
 }
 
+export function imageInputProblem(state){
+  const config=state.data?.configuration;
+  if(config?.capabilities?.vision===false)return '当前模型不支持图片输入，请切换到视觉模型。';
+  // Older cores expose activation only in the catalog.
+  const selection=state.data?.metadata?.selection??config?.selection;
+  const model=state.catalog?.providers?.[selection?.provider_id]?.models?.[selection?.model_id];
+  if((config?.vision_enabled??model?.vision_enabled)===false)
+    return '请在「设置 → 服务商与模型」中勾选当前模型的「激活视觉能力」并保存。';
+  return '';
+}
+
 export function canUploadImages(state){
   return state.authenticated&&activeSession(state)&&imageUploadSupported(state)&&state.capabilities.has('session.submit')
-    &&state.data?.configuration?.capabilities?.vision===true;
+    &&state.data?.configuration?.capabilities?.vision===true&&!imageInputProblem(state);
 }
 
 function detectMime(bytes){

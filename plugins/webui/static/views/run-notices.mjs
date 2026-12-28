@@ -92,8 +92,12 @@ export function runNotices(state) {
   for(const {payload:p} of retries.values()){
     if(finished||p.run_id!==active||state.data.controls?.user_stopped)continue;
     // Core counts attempts from zero. The first failed attempt schedules retry 1.
-    const count=Number.isSafeInteger(p.attempt)&&Number.isSafeInteger(p.max_attempts)&&p.attempt>=0&&p.attempt+1<p.max_attempts
-      ?'（'+(p.attempt+1)+'/'+(p.max_attempts-1)+'）':'';
+    let limit=p.max_attempts-1;
+    if(Number.isSafeInteger(p.empty_reply_limit)&&Number.isSafeInteger(p.empty_replies)){
+      limit=Math.min(limit,p.attempt+p.empty_reply_limit-p.empty_replies);
+    }
+    const count=Number.isSafeInteger(p.attempt)&&Number.isSafeInteger(p.max_attempts)&&p.attempt>=0&&p.attempt<limit
+      ?'（'+(p.attempt+1)+'/'+limit+'）':'';
     const detail=modelFailureTags(p);
     retry={runId:active,detail:count+'…'+(detail?' · '+detail:'')};
   }

@@ -213,6 +213,22 @@ test('absolute host path jumps only browse; rejected paths cannot add the last d
   assert.deepEqual(calls.slice(-2),[['browse',target],['add',target]]);
 });
 
+test('opening a session signals loading before host RPC and releases it on failed verification',async()=>{
+  const steps=[],pending=defer();
+  const f=picker({
+    open(id){steps.push('open');return row(id);},
+    verifySession(){steps.push('verify');return pending.promise;}
+  },{},{beginSessionOpen(sid,wid){assert.equal(sid,S);assert.equal(wid,A);steps.push('loading');return ()=>steps.push('done');}});
+  f.view.initialize([row(A)],null);
+  const result=f.view.switchTo(A,S);
+  await settle();
+  assert.deepEqual(steps,['loading','open','verify']);
+  pending.reject(Error('missing'));
+  assert.equal(await result,false);
+  assert.equal(steps.at(-1),'done');
+  assert.deepEqual(f.selected,[]);
+});
+
 test('invalid cross-workspace session, late previous navigation and unsaved edits cannot switch the visible view',async()=>{
   const first=defer();let dirty=false,failed=0,opens=0,delay=false;
   const f=picker({open(id){opens++;if(delay){delay=false;return first.promise;}return Promise.resolve(row(id));},

@@ -141,12 +141,6 @@ function resolveCompactionModel(state) {
   return {source: null, modelWindow: null, maxOutputTokens: 0};
 }
 
-export function compactionThresholdZone(pct) {
-  if (pct <= 40) return {id: 'focus', label: '高专注区'};
-  if (pct <= 55) return {id: 'balanced', label: '平衡区'};
-  return {id: 'capacity', label: '大容量区'};
-}
-
 export function compactionThresholdPreview({
   softPct = null,
   contextBudget = null,
@@ -155,74 +149,43 @@ export function compactionThresholdPreview({
   enabled = true,
   source = null,
 } = {}) {
-  const rawPct = softPct === '' || softPct === null || softPct === undefined ? null : Number(softPct);
-  const customPct = Number.isSafeInteger(rawPct) ? rawPct : null;
-  const isAuto = customPct === null;
-  const clampedCustom = customPct === null
-    ? null
-    : Math.min(SOFT_TRIGGER_PCT_MAX, Math.max(SOFT_TRIGGER_PCT_MIN, customPct));
-  const windowTokens = positiveInt(modelWindow);
-  const operatorCap = parseBudgetInput(contextBudget);
+  const pct = softPct === '' || softPct === null ? null : Number(softPct);
+  const isAuto = !Number.isSafeInteger(pct);
+  const model = positiveInt(modelWindow);
+  const cap = parseBudgetInput(contextBudget);
   const outputReserve = positiveInt(maxOutputTokens) ?? 0;
-
-  let effectiveWindow = null;
-  let hardLimitTokens = null;
-  let sendLimit = null;
-  let softTokens = null;
-  let effectivePct = clampedCustom ?? 50;
+  const effectiveWindow = model === null ? null : Math.min(model, cap ?? model);
+  const sendLimit = model === null ? null : Math.max(0, effectiveWindow - outputReserve - COMPACTION_FIXED_WIRE_MARGIN);
+  const hardLimitTokens = model === null ? null : Math.min(sendLimit,
+    Math.floor(model * COMPACTION_HARD_RATIO_NUM / COMPACTION_HARD_RATIO_DEN));
+  const clampPct = value => Math.min(SOFT_TRIGGER_PCT_MAX, Math.max(SOFT_TRIGGER_PCT_MIN, value));
+  let softTokens = hardLimitTokens;
   let clampedByOutput = false;
-
-  if (windowTokens !== null) {
-    effectiveWindow = operatorCap !== null ? Math.min(windowTokens, operatorCap) : windowTokens;
-    sendLimit = Math.max(0, effectiveWindow - outputReserve - COMPACTION_FIXED_WIRE_MARGIN);
-    const ratioCap = Math.floor((windowTokens * COMPACTION_HARD_RATIO_NUM) / COMPACTION_HARD_RATIO_DEN);
-    hardLimitTokens = Math.min(sendLimit, ratioCap);
-    if (hardLimitTokens === 0) {
-      softTokens = 0;
-      if (isAuto) effectivePct = 0;
-    } else if (!isAuto) {
-      const target = Math.floor((effectiveWindow * clampedCustom) / 100);
-      const maxSoft = Math.floor((hardLimitTokens * 19) / 20);
-      clampedByOutput = target > maxSoft;
-      softTokens = Math.max(1, Math.min(target, maxSoft));
-      effectivePct = clampedCustom;
+  if (hardLimitTokens > 0) {
+    if (isAuto) {
+      softTokens = Math.floor(hardLimitTokens * COMPACTION_SOFT_AUTO_RATIO_NUM / COMPACTION_SOFT_AUTO_RATIO_DEN);
+      if (cap === null) softTokens = Math.min(softTokens, COMPACTION_SOFT_AUTO_CAP_TOKENS);
     } else {
-      const ratioLimit = Math.floor((hardLimitTokens * COMPACTION_SOFT_AUTO_RATIO_NUM) / COMPACTION_SOFT_AUTO_RATIO_DEN);
-      softTokens = operatorCap === null ? Math.min(ratioLimit, COMPACTION_SOFT_AUTO_CAP_TOKENS) : ratioLimit;
-      effectivePct = effectiveWindow > 0 ? Math.round((softTokens * 100) / effectiveWindow) : 50;
+      const target = Math.floor(effectiveWindow * clampPct(pct) / 100);
+      softTokens = Math.max(1, Math.min(target, Math.floor(hardLimitTokens * 19 / 20)));
+      clampedByOutput = target > softTokens;
     }
   }
 
-  const sliderValue = Math.min(SOFT_TRIGGER_PCT_MAX, Math.max(SOFT_TRIGGER_PCT_MIN, effectivePct));
-  const zone = compactionThresholdZone(sliderValue);
-  const badgeText = isAuto
-    ? (windowTokens === null
-      ? '自动（默认策略）'
-      : hardLimitTokens === 0
-        ? '自动 · 预算不足'
-        : `自动 · ${effectivePct}%（${zone.label}）`)
-    : `${clampedCustom}% · ${zone.label}`;
+  // The slider sets a preference. Only the chart represents the effective limits.
+  const effectivePct = model === null ? null : softTokens * 100 / effectiveWindow;
+  const sliderValue = clampPct(isAuto ? Math.round(effectivePct ?? 50) : pct);
+  const scope = source === 'session' ? '当前模型' : '默认模型';
+  const windowLabel = model === null ? '上下文预算'
+    : `${scope} · 有效窗口 ${compactTokens(effectiveWindow)} tok${effectiveWindow < model ? '（预算限制）' : ''}`;
+  let summary = '';
+  if (!enabled) summary = '上下文压缩已关闭。';
+  else if (model === null) summary = '配置模型后显示预算图。';
+  else if (!sendLimit) summary = '没有可用的输入空间，请提高上下文预算或调低输出预留。';
+  else if (clampedByOutput) summary = '实际软阈值已限制在强制压缩阈值的 95%。';
 
-  let summary;
-  if (!enabled) {
-    summary = '上下文压缩已关闭；重新启用后按当前阈值生效。';
-  } else if (windowTokens === null) {
-    summary = isAuto
-      ? '自动策略：大窗口软阈值默认封顶 500K，常规窗口取强制压缩阈值 85%；强制压缩阈值固定不超过模型窗口 80%（配置模型后显示实时换算）。'
-      : `自定义软阈值：有效窗口的 ${clampedCustom}%；强制压缩阈值固定不超过模型窗口 80%（配置模型后显示实时换算）。`;
-  } else {
-    const scopeLabel = source === 'session' ? '当前模型' : '默认模型';
-    const windowParts = [`窗口 ${compactTokens(effectiveWindow)}`];
-    if (operatorCap !== null && operatorCap < windowTokens) windowParts.push('受输入预算约束');
-    if (outputReserve > 0) windowParts.push(`预留输出 ${compactTokens(outputReserve)}`);
-    const clampNote = clampedByOutput ? '（已按预留输出收紧至强制压缩阈值 95%）' : '';
-    summary = `${scopeLabel}（${windowParts.join('，')}）：软阈值 ${compactTokens(softTokens)} tok${clampNote} · 强制压缩阈值 ${compactTokens(hardLimitTokens)} tok · 发送上限 ${sendLimit.toLocaleString('en-US')} tok`;
-  }
-
-  return {
-    isAuto, sliderValue, effectivePct, zone, badgeText, summary,
-    effectiveWindow, hardLimitTokens, softTokens, clampedByOutput,
-  };
+  return {isAuto, sliderValue, effectivePct, windowLabel, summary, effectiveWindow,
+    softTokens, hardLimitTokens, sendLimit, outputReserve, clampedByOutput};
 }
 
 export function fromHarnessResponse(response) {
@@ -429,8 +392,8 @@ export function toHarnessSettings(draft) {
 const FIELD_LABELS = {
   ...Object.fromEntries(Object.entries(REMINDER_FIELDS).map(([field, {label}]) => ['runtime.' + field, label])),
   'runtime.context_budget_tokens': '上下文词元预算',
-  'runtime.empty_reply_limit': '连续空回复上限',
-  'runtime.model_retry_limit': '模型重试上限',
+  'runtime.empty_reply_limit': '空回复上限（含首次）',
+  'runtime.model_retry_limit': '模型重试上限（不含首次）',
   'runtime.approval_timeout_seconds': '审批时限',
   'runtime.tool_failure_help_threshold': '连续失败提醒阈值',
   'runtime.max_team_members': '团队子智能体上限',
@@ -691,7 +654,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       softNode.min = String(SOFT_TRIGGER_PCT_MIN);
       softNode.max = String(SOFT_TRIGGER_PCT_MAX);
       softNode.title = plain(fields['runtime.compaction.soft_trigger_pct'])
-        ? `允许范围：${SOFT_TRIGGER_PCT_MIN}–${SOFT_TRIGGER_PCT_MAX}%（点击「恢复自动」恢复默认策略）`
+        ? `可选 ${SOFT_TRIGGER_PCT_MIN}–${SOFT_TRIGGER_PCT_MAX}%，点击「自动」恢复默认策略`
         : 'Core 未声明该设置项';
     }
     for (const level of ['global', 'workspace']) {
@@ -756,49 +719,50 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   function setHidden(id, hidden) { const node = $(id); if (node) node.hidden = !!hidden; }
 
   function renderCompactionThreshold() {
-    const field = $('settings-compaction-threshold-field');
-    const supported = !!draft && draft.runtime.compaction.soft_trigger_pct_supported === true;
-    if (field) field.hidden = !supported;
-    if (!supported) {
-      const range = $('settings-compaction-soft-pct');
-      if (range) range.disabled = true;
-      const autoButton = $('settings-compaction-soft-auto');
-      if (autoButton) autoButton.disabled = true;
-      return;
-    }
-    const enabled = !!draft.runtime.compaction.enabled;
-    const editable = runtimeEditable();
-    const model = resolveCompactionModel(state);
-    const preview = compactionThresholdPreview({
-      softPct: draft.runtime.compaction.soft_trigger_pct,
-      contextBudget: draft.runtime.context_budget_tokens,
-      modelWindow: model.modelWindow,
-      maxOutputTokens: model.maxOutputTokens,
-      enabled,
-      source: model.source,
-    });
+    const compaction = draft?.runtime.compaction;
+    const supported = !!compaction?.soft_trigger_pct_supported;
+    const editable = supported && compaction.enabled && runtimeEditable();
+    setHidden('settings-compaction-threshold-field', !supported);
     const range = $('settings-compaction-soft-pct');
-    if (range) {
-      range.value = String(preview.sliderValue);
-      range.disabled = !editable || !enabled;
-      range.setAttribute?.('aria-valuetext', preview.badgeText);
-    }
-    const autoButton = $('settings-compaction-soft-auto');
-    if (autoButton) autoButton.disabled = !editable || !enabled || preview.isAuto;
-    const meter = $('settings-compaction-meter');
-    if (meter) {
-      meter.dataset.zone = preview.zone.id;
-      meter.className = 'settings-compaction-meter'
-        + (preview.isAuto ? ' is-auto' : '')
-        + (!enabled ? ' is-disabled' : '');
-    }
-    const badge = $('settings-compaction-soft-badge');
-    if (badge) {
-      badge.textContent = preview.badgeText;
-      badge.className = 'badge settings-compaction-zone-badge is-' + preview.zone.id
-        + (preview.isAuto ? ' is-auto' : '');
-    }
+    const auto = $('settings-compaction-soft-auto'), custom = $('settings-compaction-soft-custom');
+    range.disabled = auto.disabled = custom.disabled = !editable;
+    if (!supported) return;
+
+    const preview = compactionThresholdPreview({
+      ...resolveCompactionModel(state),
+      softPct: compaction.soft_trigger_pct,
+      contextBudget: draft.runtime.context_budget_tokens,
+      enabled: compaction.enabled,
+    });
+    const {isAuto, sliderValue, effectiveWindow, softTokens, hardLimitTokens, sendLimit, outputReserve} = preview;
+    auto.setAttribute('aria-pressed', String(isAuto));
+    custom.setAttribute('aria-pressed', String(!isAuto));
+    setHidden('settings-compaction-slider', isAuto || !compaction.enabled);
+    range.disabled = !editable || isAuto;
+    range.value = String(sliderValue);
+    range.setAttribute('aria-valuetext', sliderValue + '%');
+    setText('settings-compaction-target', sliderValue + '%');
+    setText('settings-compaction-window', preview.windowLabel);
     setText('settings-compaction-soft-summary', preview.summary);
+    setHidden('settings-compaction-soft-summary', !preview.summary);
+    const showBudget = compaction.enabled && sendLimit > 0;
+    setHidden('settings-compaction-meter', !showBudget);
+    if (!showBudget) return;
+
+    // Use token counts as flex weights. Coincident limits consume no extra width.
+    for (const [key, tokens, width] of [
+      ['soft', softTokens, softTokens],
+      ['hard', hardLimitTokens, hardLimitTokens - softTokens],
+      ['send', sendLimit, sendLimit - hardLimitTokens],
+      ['output', outputReserve, outputReserve],
+    ]) {
+      $('settings-compaction-bar-' + key).style.flexGrow = String(width);
+      const value = $('settings-compaction-' + key + '-tokens');
+      value.textContent = compactTokens(tokens);
+      value.title = tokens.toLocaleString('en-US') + ' tok';
+      setText('settings-compaction-' + key + '-percent', Number((tokens * 100 / effectiveWindow).toFixed(1)) + '%');
+    }
+    $('settings-compaction-bar-margin').style.flexGrow = String(COMPACTION_FIXED_WIRE_MARGIN);
   }
 
   bindRuntime('settings-runtime-context-budget', value => {
@@ -826,24 +790,17 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     renderCompactionThreshold();
   });
   const softRange = $('settings-compaction-soft-pct');
-  if (softRange) {
-    softRange.oninput = () => {
-      if (!draft || !runtimeEditable() || !draft.runtime.compaction.soft_trigger_pct_supported || !draft.runtime.compaction.enabled) return;
-      draft.runtime.compaction.soft_trigger_pct = String(softRange.value);
-      markDirty(true);
-      renderCompactionThreshold();
-    };
+  function setSoftTrigger(value) {
+    const compaction = draft?.runtime.compaction;
+    if (!runtimeEditable() || !compaction?.soft_trigger_pct_supported || !compaction.enabled
+        || compaction.soft_trigger_pct === value) return;
+    compaction.soft_trigger_pct = value;
+    markDirty(true);
+    renderCompactionThreshold();
   }
-  const softAuto = $('settings-compaction-soft-auto');
-  if (softAuto) {
-    softAuto.onclick = () => {
-      if (!draft || !runtimeEditable() || !draft.runtime.compaction.soft_trigger_pct_supported || !draft.runtime.compaction.enabled) return;
-      if (draft.runtime.compaction.soft_trigger_pct === '') return;
-      draft.runtime.compaction.soft_trigger_pct = '';
-      markDirty(true);
-      renderCompactionThreshold();
-    };
-  }
+  softRange.oninput = () => { if (!softRange.disabled) setSoftTrigger(softRange.value); };
+  $('settings-compaction-soft-auto').onclick = () => setSoftTrigger('');
+  $('settings-compaction-soft-custom').onclick = () => setSoftTrigger(softRange.value);
   bindRuntime('settings-cumulative-requests', value => { draft.runtime.cumulative.max_requests = value; });
   bindRuntime('settings-cumulative-tokens', value => { draft.runtime.cumulative.max_tokens = value; });
   bindRuntime('settings-cumulative-prices', value => { draft.runtime.cumulative.pricesText = value; });

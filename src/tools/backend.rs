@@ -8,7 +8,6 @@ use self::files::SearchMatcher;
 mod process;
 mod protection;
 mod workspace_sandbox;
-use self::process::command_not_started;
 pub(crate) use self::protection::CredentialProtection;
 use self::protection::{ProtectedPath, Protection, ProtectionSnapshot, overlaps};
 use cap_std::fs::{

@@ -2480,6 +2480,108 @@ async fn provider_plugin_changes_refresh_running_workers_without_editing_the_cat
 }
 
 #[tokio::test]
+async fn image_upload_in_a_workspace_requires_activation_and_submits_original_bytes_once() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use sha2::{Digest as _, Sha256};
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let model = Arc::new(HotReloadModel::default());
+    let router = Router::new()
+        .route("/chat/completions", post(hot_reload_chat))
+        .with_state(model.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 1, 1);
+    encoder.set_color(png::ColorType::Rgb);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&[5, 7, 9]).unwrap();
+    writer.finish().unwrap();
+    let data = STANDARD.encode(&png);
+    for enabled in [false, true] {
+        let f = Fixture::new(&url);
+        let config = fs::read_to_string(&f.config).unwrap();
+        fs::write(
+            &f.config,
+            format!("{config}\nvision = true\nvision_enabled = {enabled}\n"),
+        )
+        .unwrap();
+        let native = f.start().await;
+        let mut client = Client::connect(&native).await;
+        let scope = client
+            .success(None, "workbench.add", json!({"directory":f.a}))
+            .await["workspace"]["id"]
+            .clone();
+        let scope = Some(&scope);
+        let session = client
+            .success(
+                scope,
+                "session.create",
+                json!({"title":"image test","operation_id":Uuid::new_v4()}),
+            )
+            .await["id"]
+            .clone();
+        let state = client
+            .success(scope, "session.state", json!({"session_id":session}))
+            .await;
+        assert_eq!(state["configuration"]["capabilities"]["vision"], true);
+        assert_eq!(state["configuration"]["vision_enabled"], enabled);
+        let upload = Uuid::new_v4();
+        client.success(scope, "session.image_upload.begin", json!({
+            "session_id":session,"upload_id":upload,"bytes":png.len(),"sha256":format!("{:x}", Sha256::digest(&png))
+        })).await;
+        client
+            .success(
+                scope,
+                "session.image_upload.chunk",
+                json!({
+                    "session_id":session,"upload_id":upload,"offset":0,"data_base64":data
+                }),
+            )
+            .await;
+        let binding = json!({"session_id":session,"upload_id":upload});
+        let ready = client
+            .success(scope, "session.image_upload.finish", binding.clone())
+            .await;
+        assert_eq!(ready["state"], "ready");
+        let input = json!({"session_id":session,"operation_id":Uuid::new_v4(),"text":"Describe the picture","images":[{"upload_id":upload}]});
+        if enabled {
+            let first = client.success(scope, "session.submit", input.clone()).await;
+            let retry = client.success(scope, "session.submit", input).await;
+            assert_eq!(first["input"]["id"], retry["input"]["id"]);
+            timeout(DEADLINE, async {
+                while model.requests.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let requests = model.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(
+                requests[0]["messages"]
+                    .to_string()
+                    .contains(&format!("data:image/png;base64,{data}"))
+            );
+        } else {
+            let rejected = client.call(scope, "session.submit", input).await;
+            assert_eq!(
+                rejected["error"]["data"]["code"],
+                "image_upload_submit_rejected"
+            );
+            assert!(model.requests.lock().unwrap().is_empty());
+            client
+                .success(scope, "session.image_upload.cancel", binding)
+                .await;
+        }
+        native.close().await;
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn global_proxy_routes_host_discovery_and_running_workspace_requests() {
     let fixture = Fixture::new("http://provider.invalid");
     let native = fixture.start().await;

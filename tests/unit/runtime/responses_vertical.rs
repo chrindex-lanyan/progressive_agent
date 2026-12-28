@@ -2631,6 +2631,52 @@ async fn responses_finished_text_without_replay_item_gets_one_protocol_retry() {
 }
 
 #[tokio::test]
+async fn responses_empty_default_retries_then_resumes_without_committing_empty_messages() {
+    let blank = sse(&[json!({"type":"response.completed","response":{
+        "status":"completed","usage":usage(),"output":[]
+    }})]);
+    let thinking = sse(&[json!({"type":"response.completed","response":{
+        "status":"completed","usage":usage(),"output":[reasoning_output("empty","NOT_FOR_REPLAY")]
+    }})]);
+    let f = fixture_with_effort(
+        vec![
+            blank.clone(),
+            thinking,
+            blank,
+            continuation_reply("ok", false, "FINAL"),
+        ],
+        RuntimeSettings::default(),
+        Some("high"),
+    )
+    .await;
+    let wire = f.mock.retry_bodies.get_or_init(Default::default);
+    let start = tokio::time::Instant::now();
+    submit(&f, "begin").await;
+    done(&f).await;
+    assert!(start.elapsed() >= Duration::from_secs(6));
+    let events = history(&f);
+    let failures: Vec<_> = events.iter().filter(|e| e.kind == "model.failed").collect();
+    assert_eq!(failures.len(), 3);
+    for (index, failure) in failures.iter().enumerate() {
+        assert_eq!(failure.payload["code"], "responses_empty_output");
+        assert_eq!(failure.payload["empty_replies"], index + 1);
+        assert_eq!(failure.payload["empty_reply_limit"], 3);
+        assert_eq!(failure.payload["retryable"], index < 2);
+    }
+    assert!(model_responses(&events).is_empty());
+    assert!(!events.iter().any(|e| e.kind == "tool.started"));
+    {
+        let bodies = wire.lock().unwrap();
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+    f.runtime.resume(f.session, false).await.unwrap();
+    done(&f).await;
+    assert_eq!(wire.lock().unwrap().len(), 4);
+    assert_eq!(model_responses(&history(&f)).len(), 1);
+}
+
+#[tokio::test]
 async fn responses_empty_reasoning_stops_at_either_configured_limit() {
     let empty = sse(&[json!({"type":"response.completed","response":{
         "status":"completed","output":[reasoning_output("empty","OPAQUE")]

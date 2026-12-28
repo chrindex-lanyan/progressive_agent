@@ -173,6 +173,9 @@ pub(super) struct Session {
     pub(super) owner: Option<Owner>,
     pub(super) stop: Option<StopMode>,
     pub(super) stop_after: Option<Uuid>,
+    /// A live command whose receipt requires a new model decision before any
+    /// further calls. Scoped to its unique call ID, never a session stop.
+    pub(super) replan_after_command: Option<Uuid>,
     pub(super) revision: u64,
     pub(super) control_pending: bool,
     pub(super) stop_drains: usize,

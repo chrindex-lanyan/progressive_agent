@@ -502,8 +502,19 @@ export function explainRunFailure(run, events) {
     else if (status===413) message='模型服务商拒绝了主请求的大小。请缩短输入后重试。';
     else if (status===400||status===422) message='模型服务商不接受本次请求。请核对模型协议、输入和模型能力。';
     else if (failure.code==='plugin_session_expired') message='服务商的远程会话已过期，本地历史已保留。请先在「服务商与模型」中重新登录该账号。若仍无法继续，可新建会话或切换模型。';
-    else if (failure.code==='responses_empty_output') message='Responses 请求已结束，未收到正文或工具调用。请核对输出用量和思考挡位，或切换模型后恢复。';
-    else if (failure.code==='continuation_missing_visible_output') message='模型续接缺少完整的正文或工具调用。已保留原会话，请检查网关转发的输出项是否完整。';
+    else if (failure.code==='output_length') message='模型已达到单次输出上限。请提高最大输出长度或降低思考挡位后恢复运行。';
+    else if (failure.code==='responses_empty_output'||(failure.kind==='incomplete'&&failure.code==='continuation_missing_visible_output')) {
+      const output=failure.responses_output;
+      const reasoning=output?.completed_reasoning===true||output?.terminal?.reasoning>0||output?.done?.reasoning>0;
+      message=reasoning?'Responses 仅返回了推理，未收到正文或工具调用。':'模型请求已结束，未收到正文或工具调用。';
+      if(Number.isSafeInteger(failure.empty_reply_limit)&&failure.empty_replies>=failure.empty_reply_limit){
+        message+='已达到空回复上限（'+failure.empty_reply_limit+' 次，含首次）。';
+      }else if(Number.isSafeInteger(failure.max_attempts)&&failure.attempt===failure.max_attempts-1){
+        message+='已达到模型重试上限。';
+      }
+      message+='可稍后恢复运行。';
+    }
+    else if (failure.code==='continuation_missing_visible_output'||failure.code==='continuation_output_missing') message='模型续接缺少完整的正文或工具调用。已保留原会话，请检查网关转发的输出项是否完整。';
     else if (failure.code==='duplicate_input_item_id') message='Responses 会话历史中仍有重复的输出项 ID，本次请求未发送。请保留原会话，可先在新会话中继续。不要重复执行已完成的工具。';
     else if (failure.code==='duplicate_output_item') message='Responses 输出项 ID 重复。冲突可能来自会话历史或本次响应。请保留原会话，确认 Core 已更新后再继续。';
     else if (failure.code==='response_continuation_not_supported') message='Responses 返回了当前模式无法续接的思考或压缩状态。若该模型支持思考，请在模型设置中声明思考能力、选定端点支持的默认思考挡位后开启新会话。接口必须返回可用于续接的加密思考状态。';
@@ -1227,7 +1238,27 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       previewRaf=0;
     }
   }
-  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();clearHistoryPullTimers();resetHistoryPull();restorePreviewHome();olderChainActive=false;olderChainToken++;lastWheelUpAt=0;olderWheelCooldownUntil=0;liveReasoningPref=null;activePreviewRunKey='';expectedThoughtOpen=false;runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){displayedMessages=null;cancelPendingPreviewFrame();cancelPendingScrollSync();clearHistoryPullTimers();resetHistoryPull();restorePreviewHome();olderChainActive=false;olderChainToken++;lastWheelUpAt=0;olderWheelCooldownUntil=0;liveReasoningPref=null;activePreviewRunKey='';expectedThoughtOpen=false;runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  // The message map owns the reading position. Eviction releases both;
+  // never keep detached nodes, image handles or callbacks from an old epoch.
+  const positions=new WeakMap();
+  let displayedMessages=null;
+  function switchTranscriptView(){
+    if(displayedMessages&&rowsByKey.size){
+      observeOuterScroll();
+      positions.set(displayedMessages,{
+        folds:new Map(turnFoldOpen),
+        position:following?null:{keys:windowUnitKeys,top:scroller.scrollTop},
+      });
+    }
+    clearTranscript();
+    displayedMessages=state.messages;
+    const saved=positions.get(displayedMessages);
+    if(!saved)return;
+    positions.delete(displayedMessages);
+    turnFoldOpen=saved.folds;
+    if(saved.position){hold();pendingJump=saved.position;}
+  }
   function turnPromptSnippet(item){
     const raw=typeof item?.display_content==='string'?item.display_content:typeof item?.message?.content==='string'?item.message.content:'';
     const compact=raw.replace(/\s+/g,' ').trim();
@@ -1363,7 +1394,36 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       paintTurnRulerActive();
     }
   }
+  // The host verifies the selection before selectSession starts the first
+  // transcript read. Keep one animation across both phases and normal renders.
+  let opening=null;
+  function syncSessionLoading(){
+    const node=$('session-loading');
+    if(!node)return;
+    const {messageReady,initialError}=state.timeline;
+    const loading=opening?.epoch===state.epoch||!!state.session&&!messageReady&&!initialError;
+    if(loading&&!node.children.length){
+      const icon=el(document,'span'),label=el(document,'span');
+      icon.setAttribute('aria-hidden','true');
+      renderActivitySignal(icon,label,'正在加载会话…',true);
+      node.append(icon,label);
+    }
+    node.dataset.warm=String(opening?.epoch===state.epoch&&opening.warm);
+    node.hidden=!loading;
+  }
+  function beginSessionOpen(id,workspaceId=state.workspaceId){
+    const warm=workspaceId===state.workspaceId&&state.recentTranscripts.has(id);
+    const ticket={epoch:state.epoch,warm};
+    opening=ticket;
+    syncSessionLoading();
+    return ()=>{
+      if(opening!==ticket)return;
+      opening=null;
+      syncSessionLoading();
+    };
+  }
   function initialHistory(scroller,transcript,session){
+    syncSessionLoading();
     const welcome=$('transcript-empty');
     welcome.hidden=!!session||rowsByKey.size>0;
     if(!initialNotice&&retryHistory){
@@ -1378,15 +1438,16 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     transcript.setAttribute('aria-busy',String(!!session&&!messageReady&&!initialError));
     if(!initialNotice)return;
     const {box,notice,retry}=initialNotice;
-    const text=!session||rowsByKey.size>0?'':initialError?'无法加载会话历史，请重试。':messageReady?'[空]':'加载中…';
+    // Run notices can arrive independently, even if the transcript request failed.
+    const text=!session?'':initialError?'无法加载会话历史，请重试。':messageReady&&!rowsByKey.size?'[空]':'';
     if(notice.textContent!==text)notice.textContent=text;
     // Keep keyboard focus on the retry control while it is busy; move it
     // to the conversation once a successful request removes that control.
-    const retryVisible=!!text&&(initialError||!!state.timeline.initialRequest&&document.activeElement===retry);
+    const retryVisible=!!session&&(initialError||!!state.timeline.initialRequest&&document.activeElement===retry);
     if(!retryVisible&&document.activeElement===retry){scroller.setAttribute('tabindex','-1');scroller.focus?.({preventScroll:true});}
     retry.hidden=!retryVisible;
     retry.setAttribute('aria-disabled',String(!initialError));
-    box.hidden=!text;
+    box.hidden=!text&&!retryVisible;
   }
   function navIcon(kind){
     const ns='http://www.w3.org/2000/svg';
@@ -1874,7 +1935,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         }
       }
       const tailRange=()=>{let end=units.length,weight=0,start=end;while(start>0){const w=units[start-1].weight;if(weight+w>rowLimit&&start<end)break;weight+=w;start--;}return [start,end];};
-      const headRange=()=>{let start=0,weight=0,end=0;while(end<units.length){const w=units[end].weight;if(weight+w>rowLimit&&end>start)break;weight+=w;end++;}return [start,end];};
+      const headRange=(start=0)=>{let weight=0,end=start;while(end<units.length){const w=units[end].weight;if(weight+w>rowLimit&&end>start)break;weight+=w;end++;}return [start,end];};
       const aroundRange=index=>{
         if(index<0||index>=units.length)return tailRange();
         let start=index,end=index+1,weight=units[index].weight,beforeWeight=0;
@@ -1893,6 +1954,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       let range;
       if(!state.session)range=[0,0];
       else if(pendingJump==='latest')range=tailRange();
+      else if(pendingJump?.keys){
+        const first=pendingJump.keys.find(key=>indexByKey.has(key));
+        range=first===undefined?tailRange():headRange(indexByKey.get(first));
+      }
       else if(pendingJump&&typeof pendingJump==='object'&&pendingJump.turnKey){
         const unitKey=entryUnitKey.get(pendingJump.turnKey);
         range=unitKey!==undefined?aroundRange(indexByKey.get(unitKey)):tailRange();
@@ -2160,6 +2225,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           cached={node,details,summary,label,body,tail,groupKey:spec.key,source:null,programmaticOpen:false,render:null,renderTail:null,syncHeader:null,shift:null};
           summary.onclick=event=>{if(details.dataset.collapsible!=='true')event.preventDefault?.();};
           details.addEventListener('toggle',()=>{
+            if(turnGroupsByKey.get(cached.groupKey)!==cached)return;
             if(details.open===cached.programmaticOpen)return;
             if(details.dataset.collapsible!=='true'){
               if(details.open!==true){cached.programmaticOpen=true;details.open=true;}
@@ -2333,6 +2399,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       const appliedJump=pendingJump;
       if(appliedJump==='latest'){
         pendingJump=null;following=true;pinnedRuler=null;scroller.scrollTop=bottom();
+      }else if(appliedJump?.keys){
+        pendingJump=null;scroller.scrollTop=appliedJump.top;
       }else if(appliedJump&&typeof appliedJump==='object'&&appliedJump.turnKey){
         pendingJump=null;following=false;
         scrollToTurnKey(appliedJump.turnKey);
@@ -2494,7 +2562,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     capabilityControls(state);
     settleModelOptimistic(state);
     const d=state.data,c=d?.configuration??state.info?.model_runtime,e=eligibility(state),session=state.session;
-    if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;runsExpanded=false;lastRunsState=null;clearTranscript();const resetNode=$('reset-budget');if(resetNode)resetNode.checked=false;activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('prompt-override').value='';$('model-probe-result').hidden=true;$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
+    if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;runsExpanded=false;lastRunsState=null;switchTranscriptView();const resetNode=$('reset-budget');if(resetNode)resetNode.checked=false;activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('prompt-override').value='';$('model-probe-result').hidden=true;$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
     const title=d?.session?.title??session?.title??'选择或新建会话',titleNode=$('chat-title');
     if(titleNode.textContent!==title){titleNode.textContent=title;titleNode.title=title;}
     $('manage-lifecycle').textContent=session?lifecycleText(e.life):'—';
@@ -2726,5 +2794,5 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       ||bindingProvider?.provider_version===2||state.busy.has('probe');
     sessions(header);
   }
-  return {render,renderPreviewFrame,syncRunActions,sessions,search,catalog,models,clearTranscript,focusTitle:()=>titles?.focus()};
+  return {render,renderPreviewFrame,syncRunActions,sessions,search,catalog,models,clearTranscript,beginSessionOpen,focusTitle:()=>titles?.focus()};
 }

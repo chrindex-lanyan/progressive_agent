@@ -260,7 +260,7 @@ function createNameTooltip(doc,clock){
   return {bind,close,position};
 }
 
-export function createWorkbenchView({document:doc=globalThis.document,client,onSelect,beforeSelect=()=>{},beforeCreate=()=>undefined,onError=()=>{},live,newOperation=operationId,defaultTitle=()=>'',onSessionsChange=()=>{},onSessionArchive=null,onSessionStop=null,onSessionFixTitle=null,isSessionRunning=null,isSessionPendingApproval=null,clock=globalThis,now=()=>Date.now(),storage=browserTabStorage()}){
+export function createWorkbenchView({document:doc=globalThis.document,client,onSelect,beginSessionOpen=null,beforeSelect=()=>{},beforeCreate=()=>undefined,onError=()=>{},live,newOperation=operationId,defaultTitle=()=>'',onSessionsChange=()=>{},onSessionArchive=null,onSessionStop=null,onSessionFixTitle=null,isSessionRunning=null,isSessionPendingApproval=null,clock=globalThis,now=()=>Date.now(),storage=browserTabStorage()}){
   const $=id=>doc.getElementById(id);
   const dialog=$('workbench-directory-dialog'),pathInput=$('workbench-directory-path');
   const currentLabel=$('workbench-current'),tooltip=createNameTooltip(doc,clock);
@@ -1696,15 +1696,17 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     }}finally{if(pass===browseGeneration&&generation===scopeGeneration){browsing=false;busy();}}
   }
   function close(){if(pickerSelecting)return;dialog.close();}
-  async function run(launch,session,{picker=false,create=false,manage=false,failed=()=>{},wanted=()=>true,replace=false}={}){
+  async function run(launch,session,{picker=false,create=false,manage=false,failed=()=>{},wanted=()=>true,replace=false,workspaceId}={}){
     if(selecting&&(!replace||pickerSelecting)){failed();return false;}
     const generation=scopeGeneration,pass=++selectionPass;
     const active=()=>generation===scopeGeneration&&pass===selectionPass&&live();
     selecting=true;pickerSelecting=picker;busy();
     const report=(text,isError)=>picker?pickerMessage(text,isError):message(text,isError);
     report('正在打开工作区…');
+    let finishOpen;
     try{
       if(!picker)beforeSelect();
+      if(session)finishOpen=beginSessionOpen?.(session,workspaceId);
       const row=await launch();if(!active()||!wanted())return false;
       // Core registers the same directory idempotently; remember whether this
       // was already present so the picker can say so (WDA-011).
@@ -1749,9 +1751,9 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       finally{manageTrigger=null;if(created&&active()&&wanted()&&branch)void load(branch,{force:true});}
       return true;
     }catch(error){if(active()&&wanted()){failed(error);report((create?'无法新建或打开会话：':picker?'无法添加工作区：':WORKSPACE_OPEN_FAILED)+note(error),true);onError(error);}return false;}
-    finally{if(active()){selecting=false;pickerSelecting=false;busy();}}
+    finally{finishOpen?.();if(active()){selecting=false;pickerSelecting=false;busy();}}
   }
-  function switchTo(id,session,failed,wanted){return run(()=>open(id),session,{failed,wanted,replace:true});}
+  function switchTo(id,session,failed,wanted){return run(()=>open(id),session,{failed,wanted,replace:true,workspaceId:id});}
   function manageWorkspace(id,failed){return run(()=>open(id),null,{manage:true,failed,replace:true});}
   function bindSearch(){
     const search=$('workbench-search');

@@ -11,8 +11,10 @@ export function createOperationFeedback(state,document,root){
     const key=scope();if(!key)return null;
     const entries=selected()??new Map();scopes.delete(key);scopes.set(key,entries);
     if(scopes.size>12)scopes.delete(scopes.keys().next().value);
-    const handle={kind,id,text:clipped(text,6000),attachments,verb,stage:'sending'};
     const entry=kind+':'+id;
+    // An upload retry checks the same operation; its original receipt may still arrive.
+    const handle=(kind==='input'&&attachments&&entries.get(entry))||{kind,id,text:clipped(text,6000),attachments,verb};
+    handle.stage='sending';
     // Only the most recent locally submitted decision stays in the chat.
     if(kind==='approval')for(const [old,item] of entries)if(item.kind===kind&&item.stage!=='unknown')entries.delete(old);
     entries.delete(entry);entries.set(entry,handle);
@@ -28,7 +30,9 @@ export function createOperationFeedback(state,document,root){
     const checks=approvalChecks(state);
     const nodes=[];
     for(const [key,item] of list??[]){
-      if(item.kind==='input'&&(operations.has(item.id)||(item.inputId&&inputs.has(item.inputId)))){list.delete(key);continue;}
+      // A definite refusal leaves the draft editable and shows the actual error
+      // by the composer. It will never produce a transcript row to clear this card.
+      if(item.kind==='input'&&(item.stage==='failed'||operations.has(item.id)||(item.inputId&&inputs.has(item.inputId)))){list.delete(key);continue;}
       if(item.kind==='approval'&&item.stage==='effective'){list.delete(key);continue;}
       if(item.kind==='approval'&&item.stage==='unknown'){
         const status=checks?.get(item.id)?.result;
@@ -37,7 +41,7 @@ export function createOperationFeedback(state,document,root){
         else if(status)update(item,'closed');
       }
       const {kind,stage,verb,text,attachments}=item;
-      const label=kind==='input'?({sending:'发送中',queued:'已收到 · 排队中',accepted:'已收到 · 等待聊天记录',unknown:'发送结果待核对',failed:'发送未完成 · 草稿仍在'}[stage]):({sending:verb+'提交中',effective:verb+'已生效',recorded:verb+'已记录 · 是否生效未确认',closed:'审批已结束 · 请查看审批历史',unknown:'审批结果待核对',failed:'审批仍待处理'}[stage]);
+      const label=kind==='input'?({sending:'发送中',queued:'已收到 · 排队中',accepted:'已收到 · 等待聊天记录',unknown:'发送结果待核对'}[stage]):({sending:verb+'提交中',effective:verb+'已生效',recorded:verb+'已记录 · 是否生效未确认',closed:'审批已结束 · 请查看审批历史',unknown:'审批结果待核对',failed:'审批仍待处理'}[stage]);
       nodes.push({key,kind,stage,label,text,attachments});
     }
     const signature=JSON.stringify([scope(),nodes]);if(signature===shown)return;

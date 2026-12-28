@@ -406,14 +406,19 @@ async fn job_notifications_unknown_wakes_once_without_review_or_duplicate_inject
     assert_eq!(notices[0].event_id, job);
     assert_eq!(notices[0].payload["origin"], "job_completion");
     let content: Value = serde_json::from_str(&input.content).unwrap();
+    assert_eq!(content["job_id"], json!(job));
     assert_eq!(content["effect"], "unknown");
+    assert_eq!(content["output_truncated"], false);
     let requests = f.mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert!(requests[0]["messages"].as_array().unwrap().iter().any(|m| {
         m["role"] == "user"
-            && m["content"]
-                .as_str()
-                .is_some_and(|s| s.contains("source=job_completion") && s.contains(&input.content))
+            && m["content"].as_str().is_some_and(|s| {
+                s.contains("source=job_completion")
+                    && s.contains("job_read")
+                    && s.contains("inspect_process:true")
+                    && s.contains(&input.content)
+            })
     }));
 }
 

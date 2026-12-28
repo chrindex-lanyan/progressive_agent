@@ -312,6 +312,26 @@ async fn session_thinking_rejects_stale_revision_when_model_changes() {
 }
 
 #[tokio::test]
+async fn session_distinguishes_declared_vision_from_activated_image_input() {
+    let (_temp, runtime, session) = fixture(PromptSettings::default()).await;
+    runtime.bind_session_model(session).await.unwrap();
+    for enabled in [false, true] {
+        let mut catalog = runtime.registry().catalog().clone();
+        let provider = catalog.providers.get_mut("legacy").unwrap();
+        let model = provider.models.get_mut("default").unwrap();
+        model.vision = true;
+        model.vision_enabled = enabled;
+        runtime.install_catalog(
+            Arc::new(ProviderRegistry::new(catalog).unwrap()),
+            CatalogSource::Config,
+        );
+        let config = runtime.session_configuration(session).await.unwrap();
+        assert_eq!(config["capabilities"]["vision"], true);
+        assert_eq!(config["vision_enabled"], enabled);
+    }
+}
+
+#[tokio::test]
 async fn first_request_budget_uses_the_resolved_output_override() {
     let (_temp, runtime, session) = fixture(PromptSettings::default()).await;
     runtime.bind_session_model(session).await.unwrap();

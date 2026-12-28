@@ -27,9 +27,9 @@ use std::{
 use pa_plugin_protocol::{
     CONFLICT, NOT_FOUND, NOT_READY, RpcError,
     workspace::{
-        DEFAULT_JOB_TIMEOUT_MS, JobCancelParams, JobCancelResult, JobReadParams, JobReadResult,
-        JobStartParams, JobStartResult, MAX_JOB_TIMEOUT_MS, ProcCancelParams, ProcCancelResult,
-        ProcExecParams, ProcExecResult, RemoteEffect,
+        BoundedOutput, DEFAULT_JOB_TIMEOUT_MS, JobCancelParams, JobCancelResult, JobReadParams,
+        JobReadResult, JobStartParams, JobStartResult, MAX_JOB_TIMEOUT_MS, ProcCancelParams,
+        ProcCancelResult, ProcExecParams, ProcExecResult, RemoteEffect,
     },
 };
 use uuid::Uuid;
@@ -1025,12 +1025,14 @@ impl ProcManager {
             }
         };
 
-        let (stdout_bytes, stdout_truncated) = out_handle.join().unwrap_or_default();
-        let (stderr_bytes, stderr_truncated) = err_handle.join().unwrap_or_default();
+        let (stdout_bytes, stdout_truncated) = out_handle.join().unwrap_or((Vec::new(), true));
+        let (stderr_bytes, stderr_truncated) = err_handle.join().unwrap_or((Vec::new(), true));
         let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         let exit_code = status.and_then(|s| s.code());
         let signal = status.and_then(|s| s.signal());
-        let effect = if params.read_only {
+        let effect = if status.is_none() {
+            RemoteEffect::Unknown
+        } else if params.read_only {
             RemoteEffect::None
         } else {
             RemoteEffect::Applied
@@ -1288,102 +1290,22 @@ impl ProcManager {
     }
 }
 
-fn read_bounded_stream<R: Read>(pipe: Option<R>, cap: usize) -> (Vec<u8>, bool) {
+fn read_bounded_stream<R: Read>(pipe: Option<R>, mut remaining: usize) -> (Vec<u8>, bool) {
     let Some(mut reader) = pipe else {
-        return (Vec::new(), false);
+        return (Vec::new(), true);
     };
-    const MARKER_RESERVE: usize = 64;
-    let use_head_tail = cap >= 256;
-    let body_budget = cap.saturating_sub(MARKER_RESERVE);
-    let head_cap = body_budget * 2 / 5;
-    let tail_cap = body_budget.saturating_sub(head_cap);
-
-    let mut raw = Vec::new();
-    let mut head = Vec::new();
-    let mut tail: VecDeque<u8> = VecDeque::new();
-    let mut truncated = false;
-    let mut total_bytes: u64 = 0;
+    let mut output = BoundedOutput::default();
     let mut chunk = [0u8; 4096];
-    let push_tail = |tail: &mut VecDeque<u8>, slice: &[u8], limit: usize| {
-        if limit == 0 || slice.is_empty() {
-            return;
-        }
-        if slice.len() >= limit {
-            tail.clear();
-            tail.extend(slice[slice.len() - limit..].iter().copied());
-        } else {
-            let overflow = tail.len().saturating_add(slice.len()).saturating_sub(limit);
-            if overflow > 0 {
-                tail.drain(..overflow);
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return output.finish(),
+            Ok(n) => {
+                output.push(&chunk[..n], &mut remaining);
             }
-            tail.extend(slice.iter().copied());
-        }
-    };
-    while let Ok(n) = reader.read(&mut chunk) {
-        if n == 0 {
-            break;
-        }
-        total_bytes = total_bytes.saturating_add(n as u64);
-        let data = &chunk[..n];
-        if !truncated {
-            let room = cap.saturating_sub(raw.len());
-            if data.len() <= room {
-                raw.extend_from_slice(data);
-                continue;
-            }
-            truncated = true;
-            if !use_head_tail {
-                raw.extend_from_slice(&data[..room]);
-                continue;
-            }
-            // Transition once on overflow: keep 40% head + 60% rolling tail.
-            let initial_head_len = raw.len().min(head_cap);
-            head.extend_from_slice(&raw[..initial_head_len]);
-            let rest_of_raw = &raw[initial_head_len..];
-            push_tail(&mut tail, rest_of_raw, tail_cap);
-            raw.clear();
-            raw.shrink_to_fit();
-            let head_need = head_cap.saturating_sub(head.len());
-            let from_data = data.len().min(head_need);
-            head.extend_from_slice(&data[..from_data]);
-            push_tail(&mut tail, &data[from_data..], tail_cap);
-        } else if use_head_tail {
-            push_tail(&mut tail, data, tail_cap);
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return (output.finish().0, true),
         }
     }
-    if !truncated || !use_head_tail {
-        return (raw, truncated);
-    }
-    // Trim only a trailing incomplete multi-byte UTF-8 sequence split at the
-    // end of `head`, preserving valid output even after earlier non-UTF-8 bytes.
-    let trailing_cont = head
-        .iter()
-        .rev()
-        .take(3)
-        .take_while(|&&b| (b & 0b1100_0000) == 0b1000_0000)
-        .count();
-    let check_start = head.len().saturating_sub(trailing_cont + 1);
-    if let Err(err) = std::str::from_utf8(&head[check_start..])
-        && err.error_len().is_none()
-    {
-        head.truncate(check_start + err.valid_up_to());
-    }
-    let mut tail_vec: Vec<u8> = tail.into_iter().collect();
-    let skip_cont = tail_vec
-        .iter()
-        .take(3)
-        .take_while(|&&b| (b & 0b1100_0000) == 0b1000_0000)
-        .count();
-    if skip_cont > 0 {
-        tail_vec.drain(..skip_cont);
-    }
-    let omitted = total_bytes.saturating_sub((head.len() + tail_vec.len()) as u64);
-    let marker = format!("\n... [{omitted} bytes omitted] ...\n");
-    let mut out = Vec::with_capacity(head.len() + marker.len() + tail_vec.len());
-    out.extend_from_slice(&head);
-    out.extend_from_slice(marker.as_bytes());
-    out.extend_from_slice(&tail_vec);
-    (out, true)
 }
 
 fn pump_pipe_to_ring<R: Read>(pipe: Option<R>, inner: Arc<Mutex<JobEntry>>) {

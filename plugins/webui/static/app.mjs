@@ -9,8 +9,8 @@ import {createEvents} from './events.mjs';
 import {createActions,confirmLogout} from './actions.mjs';
 import {createExports} from './exports.mjs';
 import {createImageViews,imageSources} from './images.mjs';
-import {createImageUploads,canUploadImages,imageUploadSupported} from './image-uploads.mjs';
-import {bindComposerAttachments} from './composer-attachments.mjs';
+import {createImageUploads,canUploadImages,imageUploadSupported,imageInputProblem} from './image-uploads.mjs';
+import {bindComposerAttachments,bindComposerFiles} from './composer-attachments.mjs';
 import {createComposerPickers} from './composer-pickers.mjs';
 import {createComposerSlash} from './composer-slash.mjs';
 import {fitComposerTextarea} from './composer-sizing.mjs';
@@ -71,6 +71,7 @@ function defaultSessionTitle(){
 }
 const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authenticated&&state.workbench,
   beforeSelect:checkWorkspaceSwitch,onSelect:switchWorkspace,onError:error=>{if(error.status===401)onError(error);},
+  beginSessionOpen:(session,id)=>workspace.beginSessionOpen(session,id),
   beforeCreate:row=>confirmEditorDiscard('新建会话',{files:row.id!==state.workspaceId}),
   defaultTitle:defaultSessionTitle,onSessionsChange:(workspaceId,sessions)=>{
     if(state.authenticated&&state.workspaceId===workspaceId){state.sessions=sessions;}
@@ -82,7 +83,7 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   isSessionPendingApproval:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!pendingApprovalId(state)}).bind();
 let rendering=false,lastWorkbenchRunId,lastWorkbenchPendingApprovalId;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();if(typeof ResizeObserver!=='function')fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();workspaceFiles.syncCapabilities({visible:filesPaneVisible()});terminalView.sync({visible:terminalPaneVisible()});syncBrowser();reviews();navigation.sync();
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id),state.busy.has('composer-import'));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();if(typeof ResizeObserver!=='function')fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();workspaceFiles.syncCapabilities({visible:filesPaneVisible()});terminalView.sync({visible:terminalPaneVisible()});syncBrowser();reviews();navigation.sync();
     const workbenchRunId=state.data?.active_run_id??null;
     const workbenchPendingApprovalId=pendingApprovalId(state)??null;
     if(workbenchRunId!==lastWorkbenchRunId||workbenchPendingApprovalId!==lastWorkbenchPendingApprovalId){
@@ -127,15 +128,14 @@ function onError(error,target='chat-status',{login=false,observation=false}={}){
   status(target,error?.status===503?detail:detail+'；没有自动重试。','is-error');
 }
 const imageViews=createImageViews(state,{rpc});
-const imageUploads=createImageUploads(state,{rpc,onChange:render,onError:message=>status('image-upload-status',message,'is-error')});
+function notifyFile(message){status('image-upload-status',message,message?'is-error':'',{autoClearMs:6000});}
+const imageUploads=createImageUploads(state,{rpc,onChange:render,onError:notifyFile});
 function renderImageUploads(){
   const supported=imageUploadSupported(state),pending=state.pendingSubmissions.get(state.session?.id)?.hasUploads;
   const input=$('composer-image-files');
   $('composer-image-upload').hidden=!supported;
   input.disabled=!canUploadImages(state)||state.busy.has('action')||!!pending;
-  $('composer-image-upload-note').textContent=state.data?.configuration?.capabilities?.vision===true
-    ?'选择 PNG 或 JPEG 原图。路径和上传图片合计最多 4 张，每张最多 1 MiB。'
-    :'当前模型未启用视觉，无法上传图片。';
+  $('composer-image-upload-note').textContent=imageInputProblem(state)||'选择 PNG 或 JPEG 原图。路径和上传图片合计最多 4 张，每张最多 1 MiB。';
   $('composer-image-upload-list').replaceChildren(...imageUploads.rows(document));
   const recovery=imageUploads.recoveryInfo();
   $('composer-upload-recovery').hidden=!recovery;
@@ -152,7 +152,7 @@ function renderUploadSubmission(){
   $('composer-upload-pending').hidden=!pending;
   $('composer-upload-retry').disabled=!state.capabilities.has('session.submit')||state.busy.has('action')
     ||!eligibility(state).retrySubmission;
-  if(pending||imageUploads.hasIncomplete())$('send-btn').disabled=true;
+  if(pending||imageUploads.hasIncomplete()||state.busy.has('composer-import'))$('send-btn').disabled=true;
 }
 const artifactViews=createArtifactViews(state,{rpc});
 const workspace=createWorkspaceView(state,choose,imageViews,artifactViews,{loadOlder:()=>events.loadOlder(),loadNewer:()=>events.loadNewer(),loadEarliest:()=>events.loadEarliest(),showLatest:()=>events.showLatest(),retryHistory:()=>events.retryHistory(),
@@ -338,8 +338,9 @@ async function refreshConnectionLists(){
   await loadSessions();
   if(state.authenticated&&connection===state.connectionEpoch){await openLinkedSession();await loadCatalog();}
 }
-let linkedRequest=0;
+let linkedRequest=0,finishLinkedOpen=null;
 async function openLinkedSession(isCurrent=()=>true) {
+  finishLinkedOpen?.();finishLinkedOpen=null;
   const request=++linkedRequest,id=linkedSessionId(),connection=state.connectionEpoch;
   if(!state.authenticated||!id||state.session?.id===id)return;
   const ctx=context(state);
@@ -348,6 +349,7 @@ async function openLinkedSession(isCurrent=()=>true) {
   const listed=state.workbench?null:sessionFromHash(sessionHash(id),state.sessions);
   if(listed){open(listed);return;}
   if(!state.capabilities.has('session.get'))return;
+  finishLinkedOpen=workspace.beginSessionOpen(id);
   try {
     const session=await rpc.call('session.get',{session_id:id});
     if(state.capabilities.has('session.get')&&session?.id===id)open(session);
@@ -356,6 +358,8 @@ async function openLinkedSession(isCurrent=()=>true) {
       if(state.session||state.workspaceId)rememberSession(state.session);
       onError({status:error?.status,message:'无法打开会话链接：'+humanizeError(error)},'chat-status');
     }
+  }finally{
+    if(request===linkedRequest){finishLinkedOpen?.();finishLinkedOpen=null;}
   }
 }
 async function restoreRememberedSession({more,query}) {
@@ -460,6 +464,7 @@ async function bootstrap(){
       workbench.message(WORKSPACE_OPEN_FAILED+'本地工作区目录不存在或不可访问。',true);
       return;
     }
+    const finishOpen=link.session?workspace.beginSessionOpen():null;
     try{
       const row=await workbench.open(link.workspace);
       if(!wanted())return;
@@ -488,7 +493,7 @@ async function bootstrap(){
       if(openManagement&&state.authenticated&&state.workspaceId===row.id)showWorkspaceManagement();
     }catch(error){
       if(wanted()){workbench.message(WORKSPACE_OPEN_FAILED+humanizeError(error),true);if(error.status===401)onError(error);}
-    }
+    }finally{finishOpen?.();}
   }finally{workbenchHydrating=false;}
   }finally{window.__paAuthBoot?.done();}
 }
@@ -733,13 +738,7 @@ $('composer-input').oninput=()=>{if(state.session)state.drafts.set(state.session
 window.addEventListener('resize',()=>{const input=$('composer-input');fitComposerTextarea(input,window,{force:true});composerPickers.refit();});
 if(typeof ResizeObserver==='function'){const input=$('composer-input');let fitRaf=0;new ResizeObserver(()=>{if(fitRaf)return;fitRaf=requestAnimationFrame(()=>{fitRaf=0;fitComposerTextarea(input);});}).observe(input);}
 $('composer-images').oninput=()=>{const paths=$('composer-images').value;if(state.session)state.imageDrafts.set(state.session.id,paths);composerAttachments.summarize(paths);};
-$('composer-image-files').onchange=event=>{
-  const input=event.currentTarget,files=Array.from(input.files??[]);input.value='';
-  try{
-    status('image-upload-status','');
-    void imageUploads.select(files,imageSources($('composer-images').value).length);
-  }catch(error){status('image-upload-status',humanizeError(error),'is-error');}
-};
+bindComposerFiles($,{state,imageUploads,render,notify:notifyFile});
 $('composer-upload-retry').onclick=actions.retrySubmission;
 $('composer-upload-list-btn').onclick=imageUploads.refreshRecovery;
 $('composer-upload-recovery-close').onclick=imageUploads.closeRecovery;

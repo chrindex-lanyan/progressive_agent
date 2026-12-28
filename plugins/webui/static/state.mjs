@@ -2,14 +2,15 @@ export const TRANSCRIPT_WINDOW='session.transcript.window';
 export const LIVE_MESSAGES=Object.freeze({count:1200,bytes:12*1024*1024});
 export const HISTORY_MESSAGES=Object.freeze({count:1200,bytes:12*1024*1024});
 export const LIVE_EVENTS=Object.freeze({count:1000,bytes:4*1024*1024});
-const timeline=()=>({eventReady:false,messageReady:false,legacyLimited:false,legacyNextRead:{},lateLimited:false,liveBefore:null,
+const RECENT_TRANSCRIPTS=3; // Includes the selected session.
+const timeline=(workspaceId=null)=>({workspaceId,resumed:false,eventReady:false,messageReady:false,legacyLimited:false,legacyNextRead:{},lateLimited:false,liveBefore:null,
   initialRequest:null,initialError:false,archive:null,request:null,requestDirection:null,error:'',errorDirection:null});
 
 // The sole owner of the selected session and its generation.
 export function createState() {
   return {session:null, epoch:0, connectionEpoch:0, sessionStateStale:false, sessionLifecycleRevocation:null, authenticated:false, workbench:false, workspaceId:null, workbenchArchived:false, coreVersion:null, protocolVersion:null, capabilities:new Set(), hostCapabilities:new Set(), info:null, workspaceLifecycle:null, workspaceLifecycleLoading:false,
     catalog:null, sessions:[], sessionQuery:'', filter:'active', listRequest:0, data:null,
-    events:new Map(), eventCursor:'0', messages:new Map(), transcriptCursor:'0', timeline:timeline(),
+    events:new Map(), eventCursor:'0', messages:new Map(), transcriptCursor:'0', timeline:timeline(), recentTranscripts:new Map(),
     preview:null, retiredPreviewKeys:new Set(), interruptedPreviews:[], drafts:new Map(), imageDrafts:new Map(), pendingSubmissions:new Map(), permissionUpdates:new Map(), promptDirty:false,
     modelDirty:false, modelOptimistic:null, approvals:[], approvalMutation:0, approvalChecks:new Map(), questions:[], questionMutation:0, exportContext:null, busy:new Set()};
 }
@@ -158,10 +159,32 @@ function bumpMapRev(map) {
 function mapRev(map) {
   return mapRevs.get(map) ?? 0;
 }
+// Only the bounded, durable transcript windows survive a switch. Requests,
+// previews, raw events and anything that authorizes an action start fresh.
+function switchTranscript(s,session){
+  const recent=s.recentTranscripts,previous=s.timeline;
+  if(!s.authenticated||!session||!s.capabilities.has(TRANSCRIPT_WINDOW)||previous.workspaceId!==s.workspaceId){
+    recent.clear();
+    return;
+  }
+  const cached=recent.get(session.id);
+  recent.delete(session.id);
+  if(s.session&&s.session.id!==session.id&&previous.messageReady){
+    const {archive,liveBefore,lateLimited}=previous;
+    recent.set(s.session.id,{messages:s.messages,cursor:s.transcriptCursor,archive,liveBefore,lateLimited});
+    if(recent.size>=RECENT_TRANSCRIPTS)recent.delete(recent.keys().next().value);
+  }
+  return cached;
+}
 export function selectSession(s,session) {
   previewGuard.delete(s);
-  s.epoch++; s.session=session; s.data=null; s.sessionStateStale=false; s.events=new Map(); s.messages=new Map();
-  s.eventCursor='0'; s.transcriptCursor='0'; s.timeline=timeline(); s.preview=null; s.retiredPreviewKeys=new Set();
+  const cached=switchTranscript(s,session);
+  s.epoch++; s.session=session; s.data=null; s.sessionStateStale=false; s.events=new Map(); s.messages=cached?.messages??new Map();
+  s.eventCursor='0'; s.transcriptCursor=cached?.cursor??'0'; s.timeline=timeline(s.workspaceId); s.preview=null; s.retiredPreviewKeys=new Set();
+  if(cached){
+    const {archive,liveBefore,lateLimited}=cached;
+    Object.assign(s.timeline,{archive,liveBefore,lateLimited,messageReady:true,resumed:true});
+  }
   s.promptDirty=false; s.modelDirty=false; s.modelOptimistic=null; s.approvals=[]; s.approvalMutation=0; s.questions=[];
   s.exportContext=null; s.busy=new Set();
   return context(s);

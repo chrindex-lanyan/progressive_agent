@@ -25,6 +25,66 @@ function fixture(call) {
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+test('file tabs share keyboard navigation, keep one focus stop and skip unavailable Git',async()=>{
+  let loads=0;
+  const {view,state,get,document}=fixture(async()=>{loads++;return {files:[]};});
+  const press=(id,key)=>get(id).dispatch('keydown',{key,preventDefault(){}});
+  assert.equal(get('tree').tabIndex,0);
+  press('tree','ArrowRight');
+  assert.equal(get('turn').getAttribute('aria-selected'),'true');
+  assert.equal(get('turn').focused,true);
+  assert.equal(get('tree-pane').hidden,true);
+  press('turn','End');
+  get('git').click();
+  await tick();
+  assert.equal(loads,1);
+  assert.deepEqual(['tree','turn','git'].map(id=>get(id).tabIndex),[-1,-1,0]);
+  assert.equal(get('pane').getAttribute('aria-labelledby'),'changes-git');
+  document.activeElement=get('git');
+  state.capabilities.clear();
+  view.sync();
+  assert.equal(get('git').hidden,true);
+  assert.equal(get('tree').focused,true);
+  assert.equal(get('tree-pane').hidden,false);
+  press('tree','ArrowLeft');
+  assert.equal(get('turn').tabIndex,0);
+  press('turn','Home');
+  assert.equal(get('tree').tabIndex,0);
+  assert.equal(loads,1);
+});
+
+test('returning to a file tab restores its own selection only within the same scope',async()=>{
+  const {view,state,get}=fixture(async method=>{
+    if(method==='workspace.git.status')return {files:[{path:'a.rs',group:'staged',status:'M'}]};
+    if(method==='workspace.files.read')return {encoding:'utf8',content:'current disk'};
+    return {patch:'@@ -1 +1 @@\n-old\n+git diff\n'};
+  });
+  const turn={key:'t',label:'第一轮',files:[{key:'a.rs',path:'a.rs',parts:[{old:'a',next:'turn diff'}]}]};
+  view.updateTurns([turn]);
+  get('turn').click();
+  get('list').children[0].click();
+  get('source').click();
+  get('git').click();
+  await tick();
+  get('list').querySelectorAll('button')[0].click();
+  await tick();
+  get('turn').click();
+  await tick();
+  assert.match(get('body').textContent,/current disk/);
+  get('tree').click();
+  get('git').click();
+  await tick();
+  assert.match(get('body').textContent,/git diff/);
+  state.session={id:'another'};
+  view.updateTurns([turn]);
+  get('turn').click();
+  assert.equal(get('preview').hidden,true);
+  view.reset();
+  get('git').click();
+  await tick();
+  assert.equal(get('preview').hidden,true);
+});
+
 test('unified diff reads hunk line numbers, including literal +++ and --- content, without parsing HTML', () => {
   const parts = parsePatch('diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -12,2 +8,2 @@ fn\n keep\n---old\n+++<img>\n\\ No newline at end of file\n@@ -41 +37 @@\n-a\n+b\n');
   assert.equal(parts.length,2);

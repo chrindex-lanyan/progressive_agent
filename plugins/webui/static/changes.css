@@ -1,27 +1,20 @@
 /* File tree, session edits and Git use the same right-hand content area. */
-#wf-shell.is-reviewing > :not(#changes-switch,#changes-pane){display:none!important}
+#wf-shell > .inspector-nav-shell{flex:none}
+#changes-tree-pane{flex:1 1 0;min-width:0}
 #wf-shell :is(#changes-pane,#changes-preview,#changes-head,#changes-tools,#changes-switch) [hidden],
-#wf-shell :is(#changes-pane,#changes-preview)[hidden]{display:none!important}
-#wf-shell #changes-switch,#changes-head,#changes-tools,#changes-stat{
+#wf-shell :is(#changes-pane,#changes-preview,#changes-tree-pane)[hidden]{display:none!important}
+#changes-head,#changes-tools,#changes-stat{
   display:flex;align-items:center;gap:5px;min-width:0;flex:none;
 }
-#wf-shell #changes-switch{border-bottom:1px solid var(--line);gap:3px}
-#wf-shell #changes-switch button,#wf-shell #changes-tools button,#wf-shell #changes-refresh,
+#wf-shell #changes-tools button,#wf-shell #changes-refresh,
 #wf-shell button.change-file,#wf-shell button.change-more{
   display:flex;align-items:center;justify-content:center;gap:6px;
   margin:0;padding:4px 8px;min-height:28px;
   font-size:var(--text-xs);font-weight:500;line-height:1.5;
   background:transparent;color:var(--muted);box-shadow:none;border:none;border-radius:6px;
 }
-#wf-shell #changes-switch button{
-  position:relative;flex:1 1 auto;padding:6px 3px 9px;white-space:nowrap;font-size:13px;
-}
-#wf-shell #changes-switch button[aria-pressed=true]{color:var(--blue);font-weight:600}
-#wf-shell #changes-switch button[aria-pressed=true]::after{
-  content:"";position:absolute;bottom:-1px;inset-inline:12%;height:2px;background:var(--blue);border-radius:2px;
-}
-#changes-count{padding:0 5px;border-radius:10px;background:var(--soft);font:500 11px/16px var(--font-mono)}
-#wf-shell :is(#changes-switch,#changes-pane) button:hover:not(:disabled){background:var(--soft);color:var(--text)}
+#changes-count{margin-inline-start:4px;padding:0 5px;border-radius:10px;background:var(--soft);font:500 11px/16px var(--font-mono)}
+#wf-shell #changes-pane button:hover:not(:disabled){background:var(--soft);color:var(--text)}
 #wf-shell :is(#changes-pane,#changes-preview){
   display:flex;flex-direction:column;flex:1 1 0;min-height:0;min-width:0;gap:7px;
 }

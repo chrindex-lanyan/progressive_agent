@@ -1,4 +1,5 @@
 import {humanizeError} from '../rpc.mjs';
+import {bindTabStrip} from './tabs.mjs';
 import {buildCodeViewer} from '../renderers/code-highlight.mjs';
 import {editSections, parsePatch, renderDiff} from '../renderers/change-diff.mjs';
 
@@ -7,10 +8,14 @@ const statuses = {A:'新增', M:'修改', D:'删除', R:'重命名', T:'类型�
 
 export function createChangesView(state, {rpc, onUnauthorized, document: doc = globalThis.document}) {
   const get = id => doc.getElementById('changes-'+id);
-  const shell = doc.getElementById('wf-shell');
   const body = get('body'), list = get('list'), round = get('round');
   const modes = ['tree','turn','git'];
+  const syncTabs = bindTabStrip(get('switch'), modes.map(get), {
+    document: doc, scrollPrev: get('scroll-prev'), scrollNext: get('scroll-next'),
+  });
   let mode = 'tree', turns = [], selected = null, roundKey = '', sessionId;
+  // Keep only the selection. Always render from the current list on return.
+  let lastGit, lastTurn;
   let listing, reading, signature = '';
   const make = (tag, cls, text) => {
     const el = doc.createElement(tag);
@@ -20,7 +25,6 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
   };
   const note = text => make('p','change-note',text);
   const currentRound = () => turns.find(turn => turn.key === roundKey) ?? turns[0];
-  const showingSource = () => get('source').getAttribute('aria-pressed') === 'true';
   const gitAvailable = () => state.capabilities.has('workspace.git.status') && state.capabilities.has('workspace.git.diff');
 
   function clearPreview() {
@@ -36,8 +40,14 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
     reading = new AbortController();
     const {signal} = reading;
     selected = file;
-    for (const row of list.querySelectorAll('button')) row.setAttribute('aria-pressed', String(row.dataset.key === file.key));
+    if (mode === 'git') lastGit = {key:file.key,source};
+    else lastTurn = {key:file.key,source,round:roundKey};
     get('preview').hidden = false;
+    for (const row of list.querySelectorAll('button')) {
+      const active = row.dataset.key === file.key;
+      row.setAttribute('aria-pressed', String(active));
+      if (active) row.scrollIntoView?.({block:'nearest'});
+    }
     get('diff').setAttribute('aria-pressed', String(!source));
     get('source').setAttribute('aria-pressed', String(source));
     get('source').hidden = file.canOpen === false || file.status === 'D';
@@ -117,8 +127,6 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
     listing?.abort();
     listing = new AbortController();
     const {signal} = listing;
-    const key = selected?.key;
-    const source = showingSource();
     clearPreview();
     get('branch').textContent = 'Git';
     list.replaceChildren(note('正在读取变更…'));
@@ -134,14 +142,15 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
         rows.push(make('div','change-group',label+' · '+files.length));
         for (const item of files) {
           const file = {...item,key:group+':'+item.path};
-          if (file.key === key) match = file;
+          if (file.key === lastGit?.key) match = file;
           rows.push(fileRow(file));
         }
       }
       if (data.truncated) rows.push(note('仅显示部分变更。'));
       if (!rows.length) rows.push(note('工作区没有改动'));
       list.replaceChildren(...rows);
-      if (match) await preview(match,source && match.status !== 'D');
+      if (match) await preview(match,lastGit.source && match.status !== 'D');
+      else lastGit = null;
     } catch (error) {
       if (signal.aborted) return;
       list.replaceChildren(note(humanizeError(error)));
@@ -163,10 +172,10 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
       return;
     }
     roundKey = round.value = turn.key;
-    const file = turn.files.find(item => item.key === selected?.key);
+    const file = lastTurn?.round === turn.key && turn.files.find(item => item.key === lastTurn.key);
     if (!file) clearPreview();
     list.replaceChildren(...turn.files.map(fileRow));
-    if (file && file.revision !== selected.revision) void preview(file,showingSource());
+    if (file && (!selected || file.revision !== selected.revision)) void preview(file,lastTurn.source);
   }
 
   function updateTurns(items) {
@@ -174,6 +183,7 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
     if (sessionId !== turn) {
       sessionId = turn;
       roundKey = '';
+      lastTurn = null;
       signature = '';
       if (mode === 'turn') clearPreview();
     }
@@ -186,13 +196,18 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
       const expanded = items.find(t => t.files.some(f => f.includesResult(selected.resultId)));
       if (expanded) {
         roundKey = expanded.key;
+        lastTurn.round = roundKey;
         pinned = null;
       }
     }
     turns = pinned && !items.some(t => t.key === roundKey) ? [...items,pinned] : items;
     const latest = items[0];
-    get('count').hidden = !latest;
-    get('count').textContent = latest ? String(latest.files.length) : '';
+    const count = latest ? String(latest.files.length) : '';
+    if (get('count').textContent !== count) {
+      get('count').hidden = !latest;
+      get('count').textContent = count;
+      syncTabs(get(mode), true);
+    }
     get('count').title = latest ? latest.label+'改动文件数' : '';
     if (mode !== 'turn') return;
     const key = JSON.stringify(turns.map(t => [t.key,t.label,t.partial,t.files.map(f => [f.key,f.revision])]));
@@ -202,14 +217,15 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
   }
 
   function select(next) {
-    if (mode === next) return;
+    if (mode === next || (next === 'git' && !gitAvailable())) return;
     listing?.abort();
     clearPreview();
     mode = next;
     signature = '';
-    shell.classList.toggle('is-reviewing',mode !== 'tree');
-    for (const name of modes) get(name).setAttribute('aria-pressed',String(mode === name));
+    get('tree-pane').hidden = mode !== 'tree';
     get('pane').hidden = mode === 'tree';
+    if (mode !== 'tree') get('pane').setAttribute('aria-labelledby','changes-'+mode);
+    syncTabs(get(mode), true);
     get('branch').hidden = get('refresh').hidden = mode !== 'git';
     round.hidden = mode !== 'turn';
     if (mode === 'git') void refreshGit();
@@ -217,38 +233,46 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
   }
 
   for (const name of modes) get(name).onclick = () => select(name);
+  syncTabs(get(mode));
   get('refresh').onclick = () => void refreshGit();
   get('diff').onclick = () => { if (selected) void preview(selected); };
   get('source').onclick = () => { if (selected) void preview(selected,true); };
   round.onchange = () => {
     roundKey = round.value;
+    lastTurn = null;
     clearPreview();
     renderTurns();
   };
   return {
     select, updateTurns,
     sync() {
-      get('git').hidden = !gitAvailable();
-      if (get('git').hidden && mode === 'git') select('tree');
+      const git = get('git'), hidden = !gitAvailable();
+      if (git.hidden !== hidden) {
+        const lostFocus = hidden && (doc.activeElement === git || (mode === 'git' && get('pane').contains(doc.activeElement)));
+        git.hidden = hidden;
+        if (hidden && mode === 'git') select('tree');
+        else syncTabs(get(mode));
+        if (lostFocus) get(mode).focus({preventScroll:true});
+      }
       if (sessionId !== state.session?.id) updateTurns([]);
     },
     open(turn,file) {
       if (!turns.some(t => t.key === turn.key)) turns = [turn,...turns];
       roundKey = turn.key;
+      lastTurn = null;
       clearPreview();
       if (mode === 'turn') renderTurns();
       else select('turn');
       void preview(file);
-      for (const row of list.querySelectorAll('button')) {
-        if (row.dataset.key === file.key) row.scrollIntoView({block:'nearest'});
-      }
     },
     reset() {
       select('tree');
+      lastTurn = lastGit = null;
       turns = [];
       roundKey = '';
       sessionId = undefined;
       get('count').hidden = true;
+      get('count').textContent = '';
       list.replaceChildren();
       round.replaceChildren();
       get('branch').textContent = '';

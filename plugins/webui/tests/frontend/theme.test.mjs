@@ -74,6 +74,14 @@ test('favicon, login and topbar share the same SVG brand mark with zero hardcode
   assert.doesNotMatch(theme + styles, /inspector-extra-tabs|data-unified/, 'removed tab overflow grouping must not remain in selectors');
 });
 
+test('workspace files and session tools use the same inspector navigation styles', () => {
+  const html = asset('index.html');
+  for (const id of ['inspector-nav','changes-switch']) {
+    assert.ok(html.includes('<nav id="'+id+'" class="inspector-nav"'));
+  }
+  assert.doesNotMatch(asset('changes.css'), /#changes-switch\s+button/);
+});
+
 test('reads dark before DOM ready, synchronizes the settings control, and persists changes', () => {
   const {dataset, select, listeners, saved} = page('dark');
   assert.equal(dataset.theme, 'dark');

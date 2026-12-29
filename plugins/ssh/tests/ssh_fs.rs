@@ -27,9 +27,9 @@ use pa_plugin_protocol::workspace::{
     FsRenameParams, FsSearchParams, FsStatParams, FsWriteEncoding, FsWriteParams, METHOD_FS_GLOB,
     METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_REMOVE, METHOD_FS_RENAME,
     METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_REVIEW,
-    METHOD_GIT_STATUS, METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN, RemoteEffect,
-    RemoteWorkspaceState, SshAuthRef, SshCloseParams, SshInstallHelperParams, SshOpenParams,
-    SshTarget, WorkspaceCallEnvelope,
+    METHOD_GIT_STATUS, METHOD_GIT_WRITE, METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER,
+    METHOD_SSH_OPEN, RemoteEffect, RemoteWorkspaceState, SshAuthRef, SshCloseParams,
+    SshInstallHelperParams, SshOpenParams, SshTarget, WorkspaceCallEnvelope,
 };
 use pa_workspace_ssh::PluginRuntime;
 use russh::{
@@ -703,18 +703,10 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
         assert_eq!(denied["error"]["data"]["code"], "git_invalid_path");
         assert!(!workspace.join(".git/index").exists());
         for args in [
-            vec!["add", "src/app.rs"],
-            vec![
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.invalid",
-                "-c",
-                "commit.gpgSign=false",
-                "commit",
-                "-qm",
-                "remote change",
-            ],
+            ["config", "user.name", "Test"],
+            ["config", "user.email", "test@example.invalid"],
+            ["config", "commit.gpgSign", "false"],
+            ["config", "core.hooksPath", ".git/hooks"],
         ] {
             assert!(
                 Command::new("git")
@@ -726,6 +718,42 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
                     .success()
             );
         }
+        let mut token = status["result"]["index_token"].clone();
+        assert!(token.is_string());
+        for (id, action) in [(40, "stage"), (42, "unstage"), (44, "stage")] {
+            let res = rpc(
+                &rt,
+                id,
+                METHOD_GIT_WRITE,
+                env_params(
+                    "fs-box",
+                    &workspace,
+                    json!({"action":action,"index_token":token,"path":"src/app.rs"}),
+                ),
+            )
+            .await;
+            assert!(res.get("error").is_none(), "{res}");
+            let updated = rpc(
+                &rt,
+                id + 1,
+                METHOD_GIT_STATUS,
+                env_params("fs-box", &workspace, json!({})),
+            )
+            .await;
+            assert_ne!(token, updated["result"]["index_token"]);
+            token = updated["result"]["index_token"].clone();
+        }
+        let write = |message: &str| {
+            env_params(
+                "fs-box",
+                &workspace,
+                json!({"action":"commit","message":message,"index_token":token}),
+            )
+        };
+        let saved = rpc(&rt, 46, METHOD_GIT_WRITE, write("remote change")).await;
+        assert!(saved["result"]["commit"].is_string(), "{saved}");
+        let stale = rpc(&rt, 47, METHOD_GIT_WRITE, write("replay")).await;
+        assert_eq!(stale["error"]["data"]["code"], "git_index_changed");
         let history = rpc(
             &rt,
             35,
@@ -746,6 +774,7 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
         .await;
         assert_eq!(filtered["result"]["commits"], json!([]));
         let commit = &history["result"]["commits"][0];
+        assert_eq!(commit["id"], saved["result"]["commit"]);
         assert_eq!(commit["subject"], "remote change");
         let target = json!({"commit":commit["id"]});
         let changes = rpc(

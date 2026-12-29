@@ -2,9 +2,11 @@
 //! Callers apply their workspace's protected-path checks before returning data.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 mod review;
 pub use review::{Review, ReviewParams, review};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -24,6 +26,10 @@ pub struct Status {
     pub branch: String,
     pub files: Vec<Entry>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_token: Option<String>,
+    #[serde(skip)]
+    pub(crate) head: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -58,12 +64,12 @@ pub struct Diff {
     pub truncated: bool,
 }
 
-struct Output {
-    data: Vec<u8>,
-    truncated: bool,
+pub(crate) struct Output {
+    pub(crate) data: Vec<u8>,
+    pub(crate) truncated: bool,
 }
 
-fn run(cmd: &mut Command, allow_one: bool) -> Result<Output, &'static str> {
+pub(crate) fn run(cmd: &mut Command, allow_one: bool) -> Result<Output, &'static str> {
     let mut child = cmd.spawn().map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => "git_unavailable",
         _ => FAILED,
@@ -126,8 +132,6 @@ fn command(executable: &Path, root: &Path) -> Command {
             "-c",
             "core.fsmonitor=false",
             "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
             "core.quotepath=false",
             "-c",
             "core.bigFileThreshold=4m",
@@ -135,14 +139,14 @@ fn command(executable: &Path, root: &Path) -> Command {
     cmd
 }
 
-struct Repository<'a> {
-    root: &'a Path,
+pub(crate) struct Repository<'a> {
+    pub(crate) root: &'a Path,
     executable: PathBuf,
     overrides: Vec<String>,
 }
 
 impl<'a> Repository<'a> {
-    fn open(root: &'a Path) -> Result<Self, &'static str> {
+    pub(crate) fn open(root: &'a Path) -> Result<Self, &'static str> {
         // Do not discover a parent repository or follow a linked worktree.
         let git = root.join(".git");
         if !fs::symlink_metadata(&git).is_ok_and(|m| m.is_dir() && !is_link(&m))
@@ -200,15 +204,34 @@ impl<'a> Repository<'a> {
         })
     }
 
-    fn git(&self) -> Command {
+    pub(crate) fn git(&self) -> Command {
         let mut cmd = command(&self.executable, self.root);
+        cmd.args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+        ]);
         for option in &self.overrides {
             cmd.arg("-c").arg(option);
         }
         cmd
     }
 
-    fn status(&self, path: &str) -> Result<Status, &'static str> {
+    pub(crate) fn hooks_path(&self) -> Result<PathBuf, &'static str> {
+        let out = run(
+            command(&self.executable, self.root).args(["rev-parse", "--git-path", "hooks"]),
+            false,
+        )?;
+        let path = std::str::from_utf8(&out.data)
+            .map_err(|_| FAILED)?
+            .trim_end_matches(['\r', '\n']);
+        Ok(self.root.join(path))
+    }
+
+    pub(crate) fn status(&self, path: &str) -> Result<Status, &'static str> {
         let output = run(
             self.git().args([
                 "status",
@@ -228,7 +251,7 @@ impl<'a> Repository<'a> {
     }
 }
 
-fn is_link(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -238,7 +261,7 @@ fn is_link(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
-fn valid_path(path: &str) -> bool {
+pub(crate) fn valid_path(path: &str) -> bool {
     path.len() <= 1024
         && path.trim() == path
         && !path.contains(['\0', '\\'])
@@ -250,16 +273,52 @@ fn valid_path(path: &str) -> bool {
             .all(|p| matches!(p, std::path::Component::Normal(_)))
 }
 
+// Normalize renames to delete + add. Porcelain and diff-tree may detect
+// different renames, but must agree on every staged path, mode and blob.
+#[derive(Default)]
+pub(crate) struct IndexChanges(BTreeMap<String, String>);
+
+impl IndexChanges {
+    pub(crate) fn deleted(&mut self, path: &str) {
+        self.0.insert(path.into(), String::new());
+    }
+
+    pub(crate) fn record(&mut self, path: &str, mode: &str, oid: &str) {
+        if mode == "000000" {
+            self.deleted(path);
+        } else {
+            self.0.insert(path.into(), format!("{mode} {oid}"));
+        }
+    }
+
+    pub(crate) fn token(self, branch: &str, head: &str) -> String {
+        let mut hash = Sha256::new();
+        hash.update(branch);
+        hash.update([0]);
+        hash.update(head);
+        hash.update([0]);
+        for (path, entry) in self.0 {
+            hash.update(path);
+            hash.update([0]);
+            hash.update(entry);
+            hash.update([0]);
+        }
+        format!("{:x}", hash.finalize())
+    }
+}
+
 fn parse_status(output: Output) -> Result<Status, &'static str> {
     let mut status = Status {
         branch: String::new(),
         files: Vec::new(),
         truncated: output.truncated,
+        head: String::new(),
+        index_token: None,
     };
+    let mut index = IndexChanges::default();
     let mut records = output.data.split(|b| *b == 0);
     // Drop the final empty field, or a partial record at the byte limit.
     records.next_back();
-    let mut oid = "";
     while let Some(record) = records.next() {
         // A v2 rename is followed by a separate NUL-delimited source path.
         let old = if record.starts_with(b"2 ") {
@@ -276,12 +335,12 @@ fn parse_status(output: Output) -> Result<Status, &'static str> {
             continue;
         };
         if let Some(value) = line.strip_prefix("# branch.oid ") {
-            oid = value;
+            status.head = value.into();
             continue;
         }
         if let Some(value) = line.strip_prefix("# branch.head ") {
             status.branch = if value == "(detached)" {
-                oid.chars().take(8).collect()
+                status.head.chars().take(8).collect()
             } else {
                 value.into()
             };
@@ -311,6 +370,17 @@ fn parse_status(output: Output) -> Result<Status, &'static str> {
             status.truncated = true;
             continue;
         }
+        // Porcelain v2 columns mI and hI describe the index, independently
+        // of further edits in the working tree.
+        if !matches!(x, b'.' | b'?') {
+            let mut columns = line.split(' ');
+            let mode = columns.nth(4).ok_or(FAILED)?;
+            let object = columns.nth(2).ok_or(FAILED)?;
+            index.record(path, mode, object);
+            if x == b'R' {
+                index.deleted(old_path.ok_or(FAILED)?);
+            }
+        }
         let first_group = if x == b'?' { "untracked" } else { "staged" };
         for (group, code) in [(first_group, x), ("unstaged", y)] {
             if code == b'.' {
@@ -330,6 +400,10 @@ fn parse_status(output: Output) -> Result<Status, &'static str> {
                     .map(str::to_owned),
             });
         }
+    }
+    if !status.truncated && !status.head.is_empty() && !status.files.iter().any(|f| f.status == "U")
+    {
+        status.index_token = Some(index.token(&status.branch, &status.head));
     }
     Ok(status)
 }
@@ -428,6 +502,8 @@ mod tests {
         // launched by a Git hook that exported its own GIT_DIR and index.
         let output = command(Path::new("git"), root)
             .args([
+                "-c",
+                "core.hooksPath=/dev/null",
                 "-c",
                 "user.name=PA Test",
                 "-c",

@@ -30,7 +30,7 @@ use pa_plugin_protocol::workspace::{
     BrowserBridge, FsListResult, FsMkdirResult, FsReadEncoding, FsReadParams, FsReadResult,
     FsWriteResult, HandshakeResult, JobCancelParams, METHOD_FS_LIST, METHOD_FS_MKDIR,
     METHOD_FS_READ, METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_REVIEW, METHOD_GIT_STATUS,
-    METHOD_JOB_CANCEL, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN,
+    METHOD_GIT_WRITE, METHOD_JOB_CANCEL, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN,
     METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, METHOD_SSH_BROWSER_BRIDGE, METHOD_SSH_CLOSE,
     METHOD_SSH_OPEN, METHOD_SSH_STATUS, RemoteWorkspaceState, SshAuthRef, SshOpenParams,
     SshOpenResult, SshTarget, WorkspaceCallEnvelope,
@@ -367,6 +367,7 @@ pub enum WorkspaceFileOp {
     GitStatus,
     GitDiff,
     GitReview,
+    GitWrite,
     Write,
     Mkdir,
     OpenExternal,
@@ -381,6 +382,7 @@ impl WorkspaceFileOp {
             "workspace.git.status" => Some(Self::GitStatus),
             "workspace.git.diff" => Some(Self::GitDiff),
             "workspace.git.review" => Some(Self::GitReview),
+            "workspace.git.write" => Some(Self::GitWrite),
             "workspace.files.write" => Some(Self::Write),
             "workspace.files.mkdir" => Some(Self::Mkdir),
             "workspace.files.open_external" => Some(Self::OpenExternal),
@@ -392,8 +394,16 @@ impl WorkspaceFileOp {
     /// Opening a file in a native application can execute handlers (macros/scripts),
     /// so it takes the same workspace-write lease as an actual file mutation.
     pub fn requires_write_lease(self) -> bool {
-        matches!(self, Self::Write | Self::Mkdir | Self::OpenExternal)
+        matches!(
+            self,
+            Self::Write | Self::Mkdir | Self::OpenExternal | Self::GitWrite
+        )
     }
+}
+
+fn git_read_only() -> RpcError {
+    RpcError::new(crate::wire::NOT_READY, "Git requires a writable workspace")
+        .with_data(json!({"code": "git_read_only"}))
 }
 
 /// Operator-side lightweight emergency terminal operations exposed over Core RPC
@@ -649,8 +659,10 @@ impl WorkspaceBackend for LocalBackend {
             match op {
                 WorkspaceFileOp::List => crate::workspace_files::list(root, params, check),
                 WorkspaceFileOp::GitStatus => {
-                    crate::workspace_files::git_status(root, params, check)
+                    crate::workspace_files::git_status(root, writable, params, check)
                 }
+                WorkspaceFileOp::GitWrite if !writable => Err(git_read_only()),
+                WorkspaceFileOp::GitWrite => crate::workspace_files::git_write(root, params, check),
                 WorkspaceFileOp::GitDiff => crate::workspace_files::git_diff(root, params, check),
                 WorkspaceFileOp::GitReview => {
                     crate::workspace_files::git_review(root, params, check)
@@ -994,13 +1006,19 @@ impl PluginWorkspaceBackend {
             ));
         }
         match op {
-            WorkspaceFileOp::GitStatus | WorkspaceFileOp::GitDiff | WorkspaceFileOp::GitReview => {
-                // Git reads are optional on older helpers. Do not make their
+            WorkspaceFileOp::GitWrite if !workspace_writable => Err(git_read_only()),
+            WorkspaceFileOp::GitStatus
+            | WorkspaceFileOp::GitDiff
+            | WorkspaceFileOp::GitReview
+            | WorkspaceFileOp::GitWrite => {
+                // Git operations are optional on older helpers. Do not make their
                 // absence a handshake failure or fall back to the local host.
                 let method = if op == WorkspaceFileOp::GitStatus {
                     METHOD_GIT_STATUS
                 } else if op == WorkspaceFileOp::GitReview {
                     METHOD_GIT_REVIEW
+                } else if op == WorkspaceFileOp::GitWrite {
+                    METHOD_GIT_WRITE
                 } else {
                     METHOD_GIT_DIFF
                 };
@@ -1010,9 +1028,15 @@ impl PluginWorkspaceBackend {
                 {
                     Err(err) if err.code == -32601 => Err(RpcError::new(
                         crate::wire::NOT_READY,
-                        "remote Git reads require an updated SSH plugin and helper",
+                        "remote Git operations require an updated SSH plugin and helper",
                     )
                     .with_data(json!({"code": "remote_git_unsupported"}))),
+                    Ok(mut status) if op == WorkspaceFileOp::GitStatus && !workspace_writable => {
+                        if let Some(map) = status.as_object_mut() {
+                            map.remove("index_token");
+                        }
+                        Ok(status)
+                    }
                     result => result,
                 }
             }
@@ -1928,6 +1952,7 @@ mod tests {
         assert!(!WorkspaceFileOp::GitStatus.requires_write_lease());
         assert!(!WorkspaceFileOp::GitDiff.requires_write_lease());
         assert!(!WorkspaceFileOp::GitReview.requires_write_lease());
+        assert!(WorkspaceFileOp::GitWrite.requires_write_lease());
         assert!(WorkspaceFileOp::Write.requires_write_lease());
         assert!(WorkspaceFileOp::Mkdir.requires_write_lease());
         assert!(WorkspaceFileOp::OpenExternal.requires_write_lease());
@@ -1936,7 +1961,7 @@ mod tests {
 
     #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
     #[test]
-    fn git_reads_filter_live_protected_paths_and_leave_index_untouched() {
+    fn git_operations_respect_live_protection_and_workspace_write_access() {
         let temp = tempfile::tempdir().unwrap();
         let workspace = temp.path();
         let init = std::process::Command::new("git")
@@ -1964,6 +1989,7 @@ mod tests {
         let files = status["files"].as_array().unwrap();
         assert!(files.iter().any(|file| file["path"] == "visible.txt"));
         assert!(!files.iter().any(|file| file["path"] == "secret.txt"));
+        assert!(status.get("index_token").is_none());
         let diff = |path: &str| {
             backend.workspace_file_op(
                 WorkspaceFileOp::GitDiff,
@@ -1982,6 +2008,30 @@ mod tests {
                 .contains("+hello")
         );
         assert!(!workspace.join(".git/index").exists());
+        let writable_status = || {
+            backend
+                .workspace_file_op(WorkspaceFileOp::GitStatus, true, json!({}))
+                .unwrap()
+        };
+        let token = writable_status()["index_token"].clone();
+        assert!(token.is_string());
+        let stage = |path: &str, writable| {
+            backend.workspace_file_op(
+                WorkspaceFileOp::GitWrite,
+                writable,
+                json!({"action":"stage","path":path,"index_token":token}),
+            )
+        };
+        assert_eq!(
+            stage("visible.txt", false).unwrap_err().data.unwrap()["code"],
+            "git_read_only"
+        );
+        assert_eq!(
+            stage("secret.txt", true).unwrap_err().data.unwrap()["code"],
+            "git_invalid_path"
+        );
+        assert!(!workspace.join(".git/index").exists());
+        stage("visible.txt", true).unwrap();
         for args in [
             &["add", "visible.txt", "secret.txt"][..],
             &[
@@ -2017,6 +2067,28 @@ mod tests {
             "file":{"path":"secret.txt","range":changes["range"]}}))
         .unwrap_err();
         assert_eq!(denied.data.unwrap()["code"], "harness_path_protected");
+        std::fs::write(&secret, "changed").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(workspace)
+                .args(["add", "secret.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(writable_status().get("index_token").is_none());
+        let token = pa_plugin_protocol::git_read::status(workspace)
+            .unwrap()
+            .index_token
+            .unwrap();
+        let err = backend
+            .workspace_file_op(
+                WorkspaceFileOp::GitWrite,
+                true,
+                json!({"action":"commit","message":"hidden","index_token":token}),
+            )
+            .unwrap_err();
+        assert_eq!(err.data.unwrap()["code"], "git_invalid_path");
     }
 
     #[test]
@@ -2146,7 +2218,7 @@ for raw in sys.stdin:
         res = {"protocol": {"major": 1, "minor": 0}, "backend_id": "ssh", "plugin_version": "0.1.0", "capabilities": ["fs", "search"]}
     elif m == "git.status":
         assert p["connection_id"] == "dev-box" and p["remote_root"] == "/srv/app"
-        res = {"branch": "remote-branch", "files": [], "truncated": False}
+        res = {"branch": "remote-branch", "files": [], "truncated": False, "index_token": "remote"}
     elif m == "git.diff" and p["params"].get("path") == "main.rs":
         assert p["params"]["group"] == "unstaged"
         res = {**p["params"], "binary": False, "patch": "+remote", "truncated": False}
@@ -2244,6 +2316,26 @@ for raw in sys.stdin:
                 .workspace_file_op(WorkspaceFileOp::GitStatus, false, json!({}))
                 .unwrap();
             assert_eq!(status["branch"], "remote-branch");
+            assert!(status.get("index_token").is_none());
+            let writable = git
+                .workspace_file_op(WorkspaceFileOp::GitStatus, true, json!({}))
+                .unwrap();
+            assert_eq!(writable["index_token"], "remote");
+            let err = git
+                .workspace_file_op(
+                    WorkspaceFileOp::GitWrite,
+                    true,
+                    json!({"action":"stage","path":"main.rs","index_token":"remote"}),
+                )
+                .unwrap_err();
+            assert_eq!(err.data.unwrap()["code"], "remote_git_unsupported");
+            assert_eq!(
+                git.workspace_file_op(WorkspaceFileOp::GitWrite, false, json!({}))
+                    .unwrap_err()
+                    .data
+                    .unwrap()["code"],
+                "git_read_only"
+            );
             let diff = |path: &str| {
                 git.workspace_file_op(
                     WorkspaceFileOp::GitDiff,

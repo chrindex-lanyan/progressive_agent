@@ -29,6 +29,7 @@ pub const CAPABILITIES: &[&str] = &[
     "workspace.git.status",
     "workspace.git.diff",
     "workspace.git.review",
+    "workspace.git.write",
     "workspace.files.list",
     "workspace.files.read",
     "workspace.files.write",
@@ -278,7 +279,12 @@ where
     }
 }
 
-pub(crate) fn git_status<F>(root: &Path, params: Value, is_protected: F) -> Result<Value, RpcError>
+pub(crate) fn git_status<F>(
+    root: &Path,
+    writable: bool,
+    params: Value,
+    is_protected: F,
+) -> Result<Value, RpcError>
 where
     F: Fn(&Path) -> Result<bool, String>,
 {
@@ -287,12 +293,36 @@ where
     parse_params::<workspace::GitStatusParams>(params)?;
     let root = canonical_root(root)?;
     ensure_not_protected(&root.join(".git"), &is_protected)?;
-    let mut status = git_read::status(&root).map_err(workspace::git_read_error)?;
+    let mut status = git_read::status(&root).map_err(workspace::git_error)?;
     let visible = |path: &str| check_git_path(&root, path, &is_protected).is_ok();
-    status
-        .files
-        .retain(|entry| visible(&entry.path) && entry.old_path.as_deref().is_none_or(visible));
+    let mut complete = writable;
+    status.files.retain(|entry| {
+        let show = visible(&entry.path) && entry.old_path.as_deref().is_none_or(visible);
+        if !show && entry.group == "staged" {
+            complete = false;
+        }
+        show
+    });
+    if !complete {
+        status.index_token = None;
+    }
     Ok(json!(status))
+}
+
+pub(crate) fn git_write<F>(root: &Path, params: Value, is_protected: F) -> Result<Value, RpcError>
+where
+    F: Fn(&Path) -> Result<bool, String>,
+{
+    use pa_plugin_protocol::{git_write, workspace};
+
+    let request = parse_params(params)?;
+    let root = canonical_root(root)?;
+    ensure_not_protected(&root.join(".git"), &is_protected)?;
+    let result = git_write::apply(&root, request, |path| {
+        check_git_path(&root, path, &is_protected).is_ok()
+    })
+    .map_err(workspace::git_error)?;
+    Ok(json!(result))
 }
 
 pub(crate) fn git_review<F>(root: &Path, params: Value, is_protected: F) -> Result<Value, RpcError>
@@ -318,7 +348,7 @@ where
             check_git_path(&root, old, &is_protected)?;
         }
     }
-    let mut result = git_read::review(&root, request).map_err(workspace::git_read_error)?;
+    let mut result = git_read::review(&root, request).map_err(workspace::git_error)?;
     if let git_read::Review::Changes { files, .. } = &mut result {
         let visible = |path: &str| check_git_path(&root, path, &is_protected).is_ok();
         files.retain(|entry| visible(&entry.path) && entry.old_path.as_deref().is_none_or(visible));
@@ -337,7 +367,7 @@ where
     ensure_not_protected(&root.join(".git"), &is_protected)?;
     check_git_path(&root, &request.path, &is_protected)?;
     let diff =
-        git_read::diff(&root, &request.path, &request.group).map_err(workspace::git_read_error)?;
+        git_read::diff(&root, &request.path, &request.group).map_err(workspace::git_error)?;
     Ok(json!(diff))
 }
 

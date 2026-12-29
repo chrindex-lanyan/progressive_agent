@@ -40,6 +40,8 @@
     "fs.search",
     "git.status",
     "git.diff",
+    "git.review",
+    "git.write",
     "proc.exec",
     "proc.cancel",
     "job.start",

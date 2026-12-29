@@ -491,7 +491,7 @@ async fn workspace_lifecycle_live_model_busy_then_replay_restore_and_explicit_re
 }
 
 #[tokio::test]
-async fn git_reads_are_operator_only_and_use_the_bound_workspace() {
+async fn git_operations_are_operator_only_and_use_the_bound_workspace() {
     let f = Fixture::new(None).await;
     let info = f.core.business("system.info", json!({})).await.unwrap();
     let guest = f
@@ -503,6 +503,7 @@ async fn git_reads_are_operator_only_and_use_the_bound_workspace() {
         "workspace.git.status",
         "workspace.git.diff",
         "workspace.git.review",
+        "workspace.git.write",
     ] {
         assert!(
             info["capabilities"]
@@ -548,6 +549,61 @@ async fn git_reads_are_operator_only_and_use_the_bound_workspace() {
             .code,
         -32602
     );
+}
+
+#[tokio::test]
+async fn git_operator_writes_only_the_reviewed_index_in_the_active_workspace() {
+    let f = Fixture::new(None).await;
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&f.workspace)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["config", "core.hooksPath", ".git/hooks"]);
+    let path = f.workspace.join("code.rs");
+    std::fs::write(&path, "staged").unwrap();
+    let status = f
+        .core
+        .business("workspace.git.status", json!({}))
+        .await
+        .unwrap();
+    let stage = json!({"action":"stage","path":"code.rs","index_token":status["index_token"]});
+    let mut invalid = stage.clone();
+    invalid["root"] = json!(f.data);
+    assert_eq!(
+        f.core
+            .business("workspace.git.write", invalid)
+            .await
+            .unwrap_err()
+            .code,
+        -32602
+    );
+    assert!(!f.workspace.join(".git/index").exists());
+    f.core.business("workspace.git.write", stage).await.unwrap();
+    let status = f
+        .core
+        .business("workspace.git.status", json!({}))
+        .await
+        .unwrap();
+    std::fs::write(&path, "later").unwrap();
+    let request =
+        json!({"action":"commit","message":"reviewed","index_token":status["index_token"]});
+    let result = f
+        .core
+        .business("workspace.git.write", request)
+        .await
+        .unwrap();
+    assert_eq!(git(&["rev-parse", "HEAD"]).trim(), result["commit"]);
+    assert_eq!(git(&["show", "HEAD:code.rs"]), "staged");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "later");
 }
 
 #[tokio::test]

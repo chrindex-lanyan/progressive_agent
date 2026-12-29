@@ -42,6 +42,22 @@ test('workspace totals count distinct paths and mark uncounted files without loa
   assert.equal(get('summary').hidden,true);
 });
 
+test('preview counts reflect the fetched patch, not a stale working tree or a partial patch',async()=>{
+  let truncated=false;
+  const {view,get}=fixture(async method=>method==='workspace.git.status'
+    ? {files:[{path:'a',group:'unstaged',status:'M',lines:{added:4,removed:3}}]}
+    : {patch:'@@ -1 +1 @@\n-before\n+after\n',truncated});
+  view.select('git');
+  await tick();
+  get('list').querySelectorAll('button')[0].click();
+  await tick();
+  assert.equal(get('stat').textContent,'+1−1');
+  truncated=true;
+  get('diff').click();
+  await tick();
+  assert.equal(get('stat').textContent,'');
+});
+
 test('review pages select a commit or a cached base and request the matching historical patch',async()=>{
   const calls=[];
   const {state,view,get}=fixture(async(method,p)=>{

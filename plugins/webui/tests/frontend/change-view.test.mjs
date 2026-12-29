@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {doc, Node, descendants} from './fake-dom.mjs';
 import {createChangesView} from '../../static/views/changes.mjs';
+import {collectTurnChanges} from '../../static/views/turn-changes.mjs';
 import {editSections,parsePatch,renderDiff} from '../../static/renderers/change-diff.mjs';
 
 function fixture(call) {
@@ -116,6 +117,40 @@ test('conflicts and changes to newline endings are explicit', async () => {
   assert.match(get('body').textContent,/合并冲突/);
   const [change] = editSections({parts:[{old:'line',next:'line\n'}]});
   assert.match(change.title,/无换行 → LF/);
+});
+
+test('only mixed line endings need labels inside a diff block',()=>{
+  const [git]=parsePatch('@@ -1,2 +1,2 @@\n-a\r\n+a\n b\r\n');
+  const [edit]=editSections({parts:[{old:'a\r\nb\n',next:'a\nb\n'}]});
+  for(const section of [git,edit]){
+    assert.deepEqual(section.rows.map(r=>r.ending),['CRLF','LF',undefined]);
+    assert.deepEqual(section.rows.map(r=>r.text),['a','a','b']);
+  }
+  const [normal]=parsePatch('@@ -1 +1 @@\n-a\r\n+b\r\n');
+  assert.ok(normal.rows.every(r=>!r.ending));
+  const {document,get}=fixture();
+  renderDiff(document,'a.txt',[git],get('body'));
+  assert.match(get('body').textContent,/CRLF.*LF/);
+});
+
+test('backfilling a partial turn preserves selection without pinning a duplicate',()=>{
+  const {view,get}=fixture();
+  const user={key:'u',segmentIndex:0,row:{item:{event_id:'u'}},turnMeta:{userTurn:true,turnIndex:3}};
+  const write=(id,path)=>({key:id,segmentIndex:0,turnMeta:{},row:{
+    source:{event_id:'c'+id,seq:id,message:{role:'assistant'}},
+    call:{function:{name:'file.write',arguments:JSON.stringify({path,content:'version '+id})}},
+    result:{event_id:'r'+id,seq:id,message:{content:JSON.stringify({status:'completed',effect:'confirmed'})}},
+  }});
+  const op=write(2,'two.rs');
+  view.updateTurns(collectTurnChanges([op]));
+  view.select('turn');
+  get('list').children[0].click();
+  view.updateTurns(collectTurnChanges([user,write(1,'one.rs'),op,write(3,'two.rs')]));
+  assert.equal(get('round').children.length,1);
+  assert.equal(get('round').value,'u');
+  assert.equal(get('list').children.length,2);
+  assert.equal(get('list').children[1].getAttribute('aria-pressed'),'true');
+  assert.match(get('body').textContent,/version 3/);
 });
 
 test('no Git invocation during startup or session review, and stale tool previews cannot cross sessions', async () => {

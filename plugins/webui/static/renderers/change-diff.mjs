@@ -16,12 +16,32 @@ export function parsePatch(patch) {
       hunk = null;
     } else if (hunk && /^[ +-]/.test(line)) {
       const op = line[0];
-      hunk.rows.push({op, left: op === '+' ? null : left++, right: op === '-' ? null : right++, text: line.slice(1).replace(/\r$/, '')});
+      hunk.rows.push({op, left: op === '+' ? null : left++, right: op === '-' ? null : right++, text: line.slice(1)+'\n'});
     } else if (hunk && line.startsWith('\\ ')) {
+      const last = hunk.rows.at(-1);
+      if (last) last.text = last.text.replace(/\n$/, '');
       hunk.rows.push({op: '!', text: '文件末尾无换行'});
     }
   }
+  for (const section of sections) markLineEndings(section.rows);
   return sections;
+}
+
+// Only label mixed endings in a replacement. A normal CRLF file needs no badges.
+function markLineEndings(rows) {
+  for (let start = 0; start < rows.length;) {
+    let end = start, crlf = false, lf = false;
+    while (end < rows.length && (rows[end].op === '+' || rows[end].op === '-')) {
+      const text = rows[end++].text;
+      if (text.endsWith('\r\n')) crlf = true;
+      else if (text.endsWith('\n')) lf = true;
+    }
+    do {
+      const row = rows[start++];
+      if (crlf && lf && row.text.endsWith('\n')) row.ending = row.text.endsWith('\r\n') ? 'CRLF' : 'LF';
+      row.text = row.text.replace(/\r?\n$/, '');
+    } while (start < end);
+  }
 }
 
 function splitLines(text) {
@@ -53,7 +73,7 @@ function editRows(part) {
       op,
       left: op === '+' ? null : (part.oldStart ?? 1)+i++,
       right: op === '-' ? null : (part.newStart ?? 1)+j++,
-      text: raw.replace(/\r?\n$/, ''),
+      text: raw,
     });
   };
   while (i < lo) append(' ');
@@ -79,6 +99,7 @@ export function editSections(file) {
     const rows = editRows(part);
     // Unknown prior content is a preview, not a count of added lines.
     if (part.old === null) for (const row of rows) row.op = ' ';
+    markLineEndings(rows);
     return {title, rows};
   });
 }
@@ -121,6 +142,7 @@ export function renderDiff(doc, path, sections, box) {
         code.append(...tokens[idx]);
         line.append(make('span','diff-lno',row.left ?? ''), make('span','diff-lno',row.right ?? ''),
           make('span','diff-op',row.op), code);
+        if (row.ending) line.append(make('span','diff-ending',row.ending));
         chunk.append(line);
       });
       offset += batch.length;

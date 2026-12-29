@@ -69,6 +69,7 @@
 #changes-body .diff-line code{color:var(--text);padding:0 8px 0 0;background:none;border:none;font:inherit;white-space:pre}
 #changes-body :is(.diff-lno,.diff-op){font-size:11px;user-select:none;color:var(--muted);text-align:right;width:5ch}
 #changes-body .diff-op{width:3ch;text-align:center;font-weight:bold}
+#changes-body .diff-ending{user-select:none;color:var(--muted);font-size:10px;padding-inline:4px}
 #changes-body [data-op="+"] .diff-op{color:var(--ok)}
 #changes-body [data-op="-"] .diff-op{color:var(--danger)}
 #wf-shell button.change-more{margin:6px auto;color:var(--blue)}

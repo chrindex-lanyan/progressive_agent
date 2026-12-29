@@ -48,6 +48,41 @@ test('collapse consecutive matched versions only, without swallowing external ed
   assert.deepEqual(writes[0].files[0].parts.map(p=>[p.old,p.next]),[['','b']]);
 });
 
+test('Windows reads and writes share a relative path without rewriting Linux filenames',()=>{
+  const read=tool(1,'file.read',{path:'./src/a.rs'},{offset:0,end:3,size:3,preview:'old',preview_truncated:false,sha256:'a'},'none');
+  const write=tool(2,'file.write',{path:'src\\a.rs',content:'new',expected_sha256:'a'},{sha256:'b'});
+  const edit=tool(3,'file.edit',{path:'src//./a.rs',edits:[{old:'new',new:'done'}]});
+  const linux=collectTurnChanges([start,read,write,edit])[0].files;
+  assert.deepEqual(linux.map(f=>f.path),['src\\a.rs','src/a.rs']);
+  assert.equal(linux[0].canOpen,false);
+  write.row.source.windows_paths=true;
+  const files=collectTurnChanges([start,read,write,edit])[0].files;
+  assert.deepEqual(files.map(f=>f.path),['src/a.rs']);
+  assert.equal(files[0].canOpen,true);
+  assert.equal(files[0].parts[0].old,'old');
+});
+
+test('a clipped receipt keeps a confirmed edit and uses the original path to fetch arguments',async()=>{
+  const op=tool(1,'file.edit',{path:'.\\src\\a.rs',edits:[{old:'a',new:'b'}],expected_sha256:'before'});
+  const {source,call,result}=op.row;
+  const text=call.function.arguments;
+  source.windows_paths=true;
+  call.arguments_truncated=true;
+  call.display_path='.\\src\\a.rs';
+  call.function.arguments='{"edits":[';
+  result.message.content='{"result":{"preview":"';
+  result.tool_effect='confirmed';
+  result.file_receipt={status:'completed',effect:'confirmed',result:{sha256:'after'}};
+  const [turn]=collectTurnChanges([start,op],async()=>({text,size:text.length}));
+  assert.equal(turn.files[0].path,'src/a.rs');
+  assert.equal((await turn.files[0].load()).parts[0].next,'b');
+  result.tool_effect='unknown';
+  assert.deepEqual(collectTurnChanges([start,op]),[]);
+  delete result.file_receipt;
+  result.tool_effect='confirmed';
+  assert.deepEqual(collectTurnChanges([start,op]),[]);
+});
+
 test('a matching full local or SSH read proves overwrite content, partial or stale reads do not',()=>{
   const write=tool(2,'file.write',{expected_sha256:'a',content:'next'},{sha256:'b'});
   const from=read=>collectTurnChanges([start,tool(1,'file.read',{},read,'none'),write])[0].files[0].parts[0].old;

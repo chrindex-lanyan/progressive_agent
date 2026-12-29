@@ -357,7 +357,8 @@ pub fn diff(root: &Path, path: &str, group: &str) -> Result<Diff, &'static str> 
         return Err(INVALID_PATH);
     }
     let mut cmd = repo.git();
-    cmd.arg("diff");
+    // The patch reader counts context lines by their leading space.
+    cmd.args(["-c", "diff.suppressBlankEmpty=false", "diff"]);
     if group == "staged" {
         cmd.arg("--cached");
     } else if group == "untracked" {
@@ -376,14 +377,27 @@ pub fn diff(root: &Path, path: &str, group: &str) -> Result<Diff, &'static str> 
         cmd.arg("/dev/null");
     }
     let output = run(cmd.arg(path), group == "untracked")?;
-    let text = String::from_utf8_lossy(&output.data);
-    let binary = text.lines().any(|line| line.starts_with("Binary files "));
+    let patch = patch_text(output.data, output.truncated)?;
+    let binary = patch.lines().any(|line| line.starts_with("Binary files "));
     Ok(Diff {
         group: group.into(),
         path: path.into(),
-        patch: text.into_owned(),
+        patch,
         binary,
         truncated: output.truncated,
+    })
+}
+
+fn patch_text(data: Vec<u8>, truncated: bool) -> Result<String, &'static str> {
+    String::from_utf8(data).or_else(|error| {
+        // The byte cap may split the very last UTF-8 character.
+        let utf8 = error.utf8_error();
+        if !truncated || utf8.error_len().is_some() {
+            return Err("git_unsupported_encoding");
+        }
+        let mut prefix = error.into_bytes();
+        prefix.truncate(utf8.valid_up_to());
+        String::from_utf8(prefix).map_err(|_| "git_unsupported_encoding")
     })
 }
 
@@ -417,6 +431,27 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         git(tmp.path(), &["init", "--initial-branch=main"]);
         tmp
+    }
+
+    #[test]
+    fn preserves_blank_context_and_rejects_lossy_patches() {
+        let tmp = fixture();
+        let root = tmp.path();
+        git(root, &["config", "diff.suppressBlankEmpty", "true"]);
+        fs::write(root.join("a"), "one\n\nbefore\n").unwrap();
+        git(root, &["add", "a"]);
+        fs::write(root.join("a"), "one\n\nafter\n").unwrap();
+        let patch = diff(root, "a", "unstaged").unwrap().patch;
+        assert!(patch.contains(" one\n \n-before\n+after"));
+        fs::write(root.join("gbk"), [0xd6, 0xd0, 0xce, 0xc4]).unwrap();
+        assert_eq!(
+            diff(root, "gbk", "untracked").unwrap_err(),
+            "git_unsupported_encoding"
+        );
+        let partial = vec![b'+', 0xe4, 0xb8];
+        assert!(patch_text(partial.clone(), false).is_err());
+        assert_eq!(patch_text(partial, true).unwrap(), "+");
+        assert!(patch_text(vec![0xff, b'x'], true).is_err());
     }
 
     #[test]

@@ -67,6 +67,7 @@ const CODE_MESSAGES=new Map([
   ['git_unavailable','工作区所在机器未找到可用的 Git。'],
   ['git_not_repository','请打开以 Git 仓库根目录为工作区的项目。'],
   ['git_failed','Git 读取失败，请检查仓库状态和访问权限。'],
+  ['git_unsupported_encoding','差异包含非 UTF-8 文本，暂不支持此编码。'],
   ['git_invalid_path','此文件已变更或路径不可用，请刷新。'],
   ['git_invalid_group','变更分组无效，请刷新。'],
   ['git_timeout','Git 读取超时，请稍后刷新。'],

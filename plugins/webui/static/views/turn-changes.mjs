@@ -16,6 +16,15 @@ function toolName(call){
   return typeof name==='string'?name.replace('_','.'):null;
 }
 
+// Use the workspace host's path semantics, independent of the UI platform.
+// Keep absolute and parent-relative history display-only.
+function reviewPath(raw,windows){
+  if(typeof raw!=='string'||!raw||/^(?:[\\/]|[A-Za-z]:)/.test(raw))return raw;
+  const parts=(windows?raw.replaceAll('\\','/'):raw).split('/');
+  if(parts.includes('..'))return raw;
+  return parts.filter(part=>part&&part!=='.').join('/');
+}
+
 // Transcript arguments are immutable. Keep parsed text only while the original
 // call survives in the loaded message window or session cache.
 const parsedCalls=new WeakMap();
@@ -68,7 +77,9 @@ function changeParts(operations){
 function fileSummary(path,operations,read){
   const file={
     key:path,path,status:operations[0].created?'A':'M',
-    canOpen:!/^(?:[\\/]|[A-Za-z]:)|(?:^|[\\/])\.\.(?:[\\/]|$)/.test(path),
+    canOpen:path.trim()===path&&!/^(?:\/|[A-Za-z]:)|\\|(?:^|\/)\.\.(?:\/|$)/.test(path),
+    resultId:operations.at(-1).id,
+    includesResult:id=>operations.some(op=>op.id===id),
     revision:operations.length+':'+operations.at(-1).id+':'+(operations[0].read?.result?.event_id??''),
     get parts(){return changeParts(operations);},
   };
@@ -81,7 +92,7 @@ function fileSummary(path,operations,read){
         const page=budget>0?await read(op.preview,signal,budget):null;
         budget=page?budget-page.size:0;
         const args=object(page?.text);
-        loaded.push({...op,args:args?.path===path?args:null,preview:null,
+        loaded.push({...op,args:args?.path===op.rawPath?args:null,preview:null,
           note:page?'历史参数不可用。':'参数较大，请展开工具详情查看。'});
       }
       return fileSummary(path,loaded);
@@ -119,18 +130,20 @@ export function collectTurnChanges(entries,read){
     const name=toolName(call);
     if(name!=='file.edit'&&name!=='file.write'&&name!=='file.read')continue;
     const args=argumentsOf(call);
+    const rawPath=args?.path??call.display_path;
+    const windows=source.windows_paths===true;
     if(name==='file.read'){
-      if(args?.path)reads.set(args.path,entry.row);
+      if(args?.path)reads.set(reviewPath(args.path,windows),entry.row);
       continue;
     }
-    const receipt=object(result.message?.content);
+    const receipt=result.file_receipt??object(result.message?.content);
     if(receipt?.status!=='completed'||(result.tool_effect??receipt.effect)!=='confirmed')continue;
     if(args?.expected_sha256&&args.expected_sha256===receipt.result?.sha256)continue;
-    const path=args?.path??call.display_path??receipt.result?.path;
+    const path=reviewPath(rawPath??receipt.result?.path,windows);
     if(typeof path!=='string'||!path||path.trim()==='@blackboard.md')continue;
     if(!files.has(path))files.set(path,[]);
     files.get(path).push({
-      name,args,id:result.event_id,seq:result.seq,sha:receipt.result?.sha256,
+      name,args,rawPath,id:result.event_id,seq:result.seq,sha:receipt.result?.sha256,
       created:name==='file.write'&&(receipt.result?.created??args?.create_new)===true,
       read:name==='file.write'?reads.get(path):null,
       preview:call.arguments_truncated?{event_id:source.event_id,tool_call_index:index}:null,

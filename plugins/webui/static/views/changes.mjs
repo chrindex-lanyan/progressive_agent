@@ -179,7 +179,16 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
     }
     // Paging the transcript can evict the turn being reviewed. Keep that
     // one list until the operator moves on, never across sessions.
-    const pinned = mode === 'turn' && selected && turns.find(t => t.key === roundKey);
+    let pinned = mode === 'turn' && selected && turns.find(t => t.key === roundKey);
+    // Loading the beginning of a partial turn replaces its provisional key.
+    // A shared tool result identifies that turn even if later edits arrived.
+    if (pinned?.partial && selected.resultId && !items.some(t => t.key === roundKey)) {
+      const expanded = items.find(t => t.files.some(f => f.includesResult(selected.resultId)));
+      if (expanded) {
+        roundKey = expanded.key;
+        pinned = null;
+      }
+    }
     turns = pinned && !items.some(t => t.key === roundKey) ? [...items,pinned] : items;
     const latest = items[0];
     get('count').hidden = !latest;

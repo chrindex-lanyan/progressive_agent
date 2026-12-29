@@ -38,6 +38,8 @@
     "fs.rename",
     "fs.glob",
     "fs.search",
+    "git.status",
+    "git.diff",
     "proc.exec",
     "proc.cancel",
     "job.start",

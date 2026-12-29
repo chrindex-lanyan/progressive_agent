@@ -25,11 +25,12 @@ use pa_plugin_protocol::{
         HELPER_METHOD_PING, HELPER_PROTOCOL_MAJOR, HelperHandshakeParams, HelperHandshakeResult,
         JobCancelParams, JobReadParams, JobStartParams, METHOD_FS_GLOB, METHOD_FS_LIST,
         METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_REMOVE, METHOD_FS_RENAME, METHOD_FS_SEARCH,
-        METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_JOB_CANCEL, METHOD_JOB_READ, METHOD_JOB_START,
-        METHOD_PROC_CANCEL, METHOD_PROC_EXEC, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT,
-        METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, ProcCancelParams,
-        ProcExecParams, ShellCloseParams, ShellInputParams, ShellOpenParams, ShellOutputParams,
-        ShellResizeParams, helper_protocol_version, normalize_linux_arch,
+        METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_STATUS, METHOD_JOB_CANCEL,
+        METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL, METHOD_PROC_EXEC,
+        METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT,
+        METHOD_SHELL_RESIZE, ProcCancelParams, ProcExecParams, ShellCloseParams, ShellInputParams,
+        ShellOpenParams, ShellOutputParams, ShellResizeParams, helper_protocol_version,
+        normalize_linux_arch,
     },
 };
 use serde_json::{Value, json};
@@ -199,6 +200,20 @@ impl HelperState {
             METHOD_FS_READ => dispatch_typed(id, params, |p: FsReadParams| {
                 fs_ops::read(&self.canonical_root, p)
             }),
+            METHOD_GIT_STATUS => dispatch_typed(
+                id,
+                params,
+                |_: pa_plugin_protocol::workspace::GitStatusParams| {
+                    pa_plugin_protocol::git_read::status(&self.canonical_root)
+                        .map_err(pa_plugin_protocol::workspace::git_read_error)
+                },
+            ),
+            METHOD_GIT_DIFF => {
+                dispatch_typed(id, params, |p: pa_plugin_protocol::git_read::DiffParams| {
+                    pa_plugin_protocol::git_read::diff(&self.canonical_root, &p.path, &p.group)
+                        .map_err(pa_plugin_protocol::workspace::git_read_error)
+                })
+            }
             METHOD_FS_WRITE => dispatch_typed(id, params, |p: FsWriteParams| {
                 fs_ops::write(&self.canonical_root, p)
             }),
@@ -370,9 +385,16 @@ fn is_blocking_worker_request(line: &str) -> bool {
     serde_json::from_str::<Value>(line.trim())
         .ok()
         .and_then(|v| {
-            v.get("method")
-                .and_then(Value::as_str)
-                .map(|m| matches!(m, METHOD_PROC_EXEC | METHOD_FS_SEARCH | METHOD_FS_GLOB))
+            v.get("method").and_then(Value::as_str).map(|m| {
+                matches!(
+                    m,
+                    METHOD_PROC_EXEC
+                        | METHOD_FS_SEARCH
+                        | METHOD_FS_GLOB
+                        | METHOD_GIT_STATUS
+                        | METHOD_GIT_DIFF
+                )
+            })
         })
         .unwrap_or(false)
 }
@@ -578,6 +600,38 @@ pub(crate) fn run() {
 mod tests {
     use super::*;
     use pa_plugin_protocol::ProtocolVersion;
+
+    #[test]
+    fn git_rpc_binds_the_helper_root_and_rejects_path_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = HelperState {
+            canonical_root: dir.path().canonicalize().unwrap(),
+            bwrap_available: false,
+            procs: ProcManager::new(None),
+            shells: ShellManager::new(SHELL_IDLE_TIMEOUT),
+            inflight_execs: AtomicUsize::new(0),
+        };
+        let call = |method, args| {
+            let line = pa_plugin_protocol::request(7, method, args).to_string();
+            assert!(is_blocking_worker_request(&line));
+            state.handle_frame(&line).unwrap()
+        };
+        assert_eq!(
+            call(METHOD_GIT_STATUS, json!({"root":"/"}))["error"]["code"],
+            -32602
+        );
+        assert_eq!(
+            call(METHOD_GIT_STATUS, json!({}))["error"]["data"]["code"],
+            "git_not_repository"
+        );
+        assert_eq!(
+            call(
+                METHOD_GIT_DIFF,
+                json!({"path":"../file", "group":"unstaged"})
+            )["error"]["code"],
+            -32602
+        );
+    }
 
     #[test]
     fn escaped_command_output_keeps_exit_receipt_in_one_frame() {

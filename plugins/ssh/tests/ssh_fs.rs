@@ -9,6 +9,7 @@
 //!   (UTF-8, base64, binary auto-omit, symlink escape rejection)
 //! - `fs.rename`, `fs.remove`
 //! - `fs.glob` and `fs.search`
+//! - Read-only Git status and diff against the same helper-bound directory
 //! - Disconnect mid-mutation surfacing structured `effect: "unknown"` (never retried)
 
 use std::{
@@ -25,9 +26,10 @@ use pa_plugin_protocol::workspace::{
     FsGlobParams, FsListParams, FsMkdirParams, FsReadEncoding, FsReadParams, FsRemoveParams,
     FsRenameParams, FsSearchParams, FsStatParams, FsWriteEncoding, FsWriteParams, METHOD_FS_GLOB,
     METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_REMOVE, METHOD_FS_RENAME,
-    METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER,
-    METHOD_SSH_OPEN, RemoteEffect, RemoteWorkspaceState, SshAuthRef, SshCloseParams,
-    SshInstallHelperParams, SshOpenParams, SshTarget, WorkspaceCallEnvelope,
+    METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_STATUS,
+    METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN, RemoteEffect,
+    RemoteWorkspaceState, SshAuthRef, SshCloseParams, SshInstallHelperParams, SshOpenParams,
+    SshTarget, WorkspaceCallEnvelope,
 };
 use pa_workspace_ssh::PluginRuntime;
 use russh::{
@@ -651,6 +653,56 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
     )
     .await;
     assert_eq!(removed["result"]["removed"], true);
+
+    // A remote read must use the helper's workspace and never read through
+    // an escaping symlink, even with a valid Git repository on the client.
+    let status = rpc(
+        &rt,
+        31,
+        METHOD_GIT_STATUS,
+        env_params("fs-box", &workspace, json!({})),
+    )
+    .await;
+    assert_eq!(status["error"]["data"]["code"], "git_not_repository");
+    if Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&workspace)
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+    {
+        let status = rpc(
+            &rt,
+            32,
+            METHOD_GIT_STATUS,
+            env_params("fs-box", &workspace, json!({})),
+        )
+        .await;
+        assert!(
+            status["result"]["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["path"] == "src/app.rs" && f["group"] == "untracked")
+        );
+        let diff = |path: &str| {
+            env_params(
+                "fs-box",
+                &workspace,
+                json!({"path": path, "group":"untracked"}),
+            )
+        };
+        let patch = rpc(&rt, 33, METHOD_GIT_DIFF, diff("src/app.rs")).await;
+        assert!(
+            patch["result"]["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+pub fn remote_hello")
+        );
+        let denied = rpc(&rt, 34, METHOD_GIT_DIFF, diff("escape.txt")).await;
+        assert_eq!(denied["error"]["data"]["code"], "git_invalid_path");
+        assert!(!workspace.join(".git/index").exists());
+    }
 
     // 8. Kill the live remote helper / server mid-session -> mutating fs.write must
     //    surface effect: "unknown" and evict the dead session (never auto-retry!).

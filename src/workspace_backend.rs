@@ -29,10 +29,11 @@ use serde_json::{Value, json};
 use pa_plugin_protocol::workspace::{
     BrowserBridge, FsListResult, FsMkdirResult, FsReadEncoding, FsReadParams, FsReadResult,
     FsWriteResult, HandshakeResult, JobCancelParams, METHOD_FS_LIST, METHOD_FS_MKDIR,
-    METHOD_FS_READ, METHOD_FS_WRITE, METHOD_JOB_CANCEL, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT,
-    METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, METHOD_SSH_BROWSER_BRIDGE,
-    METHOD_SSH_CLOSE, METHOD_SSH_OPEN, METHOD_SSH_STATUS, RemoteWorkspaceState, SshAuthRef,
-    SshOpenParams, SshOpenResult, SshTarget, WorkspaceCallEnvelope,
+    METHOD_FS_READ, METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_STATUS, METHOD_JOB_CANCEL,
+    METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT,
+    METHOD_SHELL_RESIZE, METHOD_SSH_BROWSER_BRIDGE, METHOD_SSH_CLOSE, METHOD_SSH_OPEN,
+    METHOD_SSH_STATUS, RemoteWorkspaceState, SshAuthRef, SshOpenParams, SshOpenResult, SshTarget,
+    WorkspaceCallEnvelope,
 };
 
 use crate::{
@@ -363,6 +364,8 @@ impl WorkspaceCapabilities {
 pub enum WorkspaceFileOp {
     List,
     Read,
+    GitStatus,
+    GitDiff,
     Write,
     Mkdir,
     OpenExternal,
@@ -374,6 +377,8 @@ impl WorkspaceFileOp {
         match method {
             "workspace.files.list" => Some(Self::List),
             "workspace.files.read" => Some(Self::Read),
+            "workspace.git.status" => Some(Self::GitStatus),
+            "workspace.git.diff" => Some(Self::GitDiff),
             "workspace.files.write" => Some(Self::Write),
             "workspace.files.mkdir" => Some(Self::Mkdir),
             "workspace.files.open_external" => Some(Self::OpenExternal),
@@ -641,6 +646,10 @@ impl WorkspaceBackend for LocalBackend {
             };
             match op {
                 WorkspaceFileOp::List => crate::workspace_files::list(root, params, check),
+                WorkspaceFileOp::GitStatus => {
+                    crate::workspace_files::git_status(root, params, check)
+                }
+                WorkspaceFileOp::GitDiff => crate::workspace_files::git_diff(root, params, check),
                 WorkspaceFileOp::Read => {
                     crate::workspace_files::read(root, writable, params, check)
                 }
@@ -907,7 +916,7 @@ impl PluginWorkspaceBackend {
         }
     }
 
-    /// Calls a session-bound method (`fs.*`, `proc.*`, `job.*`, `shell.*`) on the
+    /// Calls a session-bound method (`fs.*`, `git.*`, `proc.*`, `job.*`, `shell.*`) on the
     /// workspace plugin for this backend's `(connection_id, remote_root)`.
     pub async fn call_remote_method(
         &self,
@@ -980,6 +989,26 @@ impl PluginWorkspaceBackend {
             ));
         }
         match op {
+            WorkspaceFileOp::GitStatus | WorkspaceFileOp::GitDiff => {
+                // Git reads are optional on older helpers. Do not make their
+                // absence a handshake failure or fall back to the local host.
+                let method = if op == WorkspaceFileOp::GitStatus {
+                    METHOD_GIT_STATUS
+                } else {
+                    METHOD_GIT_DIFF
+                };
+                match self
+                    .call_remote_method(method, params, REMOTE_FS_RPC_TIMEOUT)
+                    .await
+                {
+                    Err(err) if err.code == -32601 => Err(RpcError::new(
+                        crate::wire::NOT_READY,
+                        "remote Git reads require an updated SSH plugin and helper",
+                    )
+                    .with_data(json!({"code": "remote_git_unsupported"}))),
+                    result => result,
+                }
+            }
             WorkspaceFileOp::OpenExternal => Err(RpcError::new(
                 crate::wire::NOT_READY,
                 "opening files in a local desktop application is unavailable for remote workspaces",
@@ -1889,10 +1918,62 @@ mod tests {
         );
         assert!(!WorkspaceFileOp::List.requires_write_lease());
         assert!(!WorkspaceFileOp::Read.requires_write_lease());
+        assert!(!WorkspaceFileOp::GitStatus.requires_write_lease());
+        assert!(!WorkspaceFileOp::GitDiff.requires_write_lease());
         assert!(WorkspaceFileOp::Write.requires_write_lease());
         assert!(WorkspaceFileOp::Mkdir.requires_write_lease());
         assert!(WorkspaceFileOp::OpenExternal.requires_write_lease());
         assert_eq!(WorkspaceFileOp::from_rpc_method("workspace.get"), None);
+    }
+
+    #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
+    #[test]
+    fn git_reads_filter_live_protected_paths_and_leave_index_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        let init = std::process::Command::new("git")
+            .current_dir(workspace)
+            .args(["init", "-q"])
+            .output();
+        if init
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return;
+        }
+        assert!(init.unwrap().status.success());
+        let secret = workspace.join("secret.txt");
+        std::fs::write(&secret, "top-secret").unwrap();
+        std::fs::write(workspace.join("visible.txt"), "hello\n").unwrap();
+        let mut host = ToolHost::new(workspace, ToolSettings::default()).unwrap();
+        host.protect(&secret).unwrap();
+        let backend =
+            BackendResolver::from_local_host(&WorkspaceLocation::local(workspace), Arc::new(host))
+                .unwrap();
+        let status = backend
+            .workspace_file_op(WorkspaceFileOp::GitStatus, false, json!({}))
+            .unwrap();
+        let files = status["files"].as_array().unwrap();
+        assert!(files.iter().any(|file| file["path"] == "visible.txt"));
+        assert!(!files.iter().any(|file| file["path"] == "secret.txt"));
+        let diff = |path: &str| {
+            backend.workspace_file_op(
+                WorkspaceFileOp::GitDiff,
+                false,
+                json!({"path":path,"group":"untracked"}),
+            )
+        };
+        assert_eq!(
+            diff("secret.txt").unwrap_err().data.unwrap()["code"],
+            "harness_path_protected"
+        );
+        assert!(
+            diff("visible.txt").unwrap()["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+hello")
+        );
+        assert!(!workspace.join(".git/index").exists());
     }
 
     #[test]
@@ -2020,6 +2101,12 @@ for raw in sys.stdin:
     p = msg.get("params", {})
     if m == "workspace.handshake":
         res = {"protocol": {"major": 1, "minor": 0}, "backend_id": "ssh", "plugin_version": "0.1.0", "capabilities": ["fs", "search"]}
+    elif m == "git.status":
+        assert p["connection_id"] == "dev-box" and p["remote_root"] == "/srv/app"
+        res = {"branch": "remote-branch", "files": [], "truncated": False}
+    elif m == "git.diff" and p["params"].get("path") == "main.rs":
+        assert p["params"]["group"] == "unstaged"
+        res = {**p["params"], "binary": False, "patch": "+remote", "truncated": False}
     elif m == "fs.list":
         res = {
             "path": "",
@@ -2108,6 +2195,28 @@ for raw in sys.stdin:
         assert_eq!(backend.context_info()["supported"], true);
 
         // Execute through spawn_blocking exactly like Core RPC and runtime image submission.
+        let git = Arc::clone(&backend);
+        tokio::task::spawn_blocking(move || {
+            let status = git
+                .workspace_file_op(WorkspaceFileOp::GitStatus, false, json!({}))
+                .unwrap();
+            assert_eq!(status["branch"], "remote-branch");
+            let diff = |path: &str| {
+                git.workspace_file_op(
+                    WorkspaceFileOp::GitDiff,
+                    false,
+                    json!({"path":path,"group":"unstaged"}),
+                )
+            };
+            assert_eq!(diff("main.rs").unwrap()["patch"], "+remote");
+            // Older helpers return method not found. File RPCs must remain available.
+            assert_eq!(
+                diff("legacy.rs").unwrap_err().data.unwrap()["code"],
+                "remote_git_unsupported"
+            );
+        })
+        .await
+        .unwrap();
         let b1 = Arc::clone(&backend);
         let listed = tokio::task::spawn_blocking(move || {
             b1.workspace_file_op(WorkspaceFileOp::List, true, json!({}))

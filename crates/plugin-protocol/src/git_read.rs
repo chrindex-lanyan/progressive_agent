@@ -1,0 +1,544 @@
+//! Read-only Git views shared by the desktop host and Linux SSH helper.
+//! Callers apply their workspace's protected-path checks before returning data.
+
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::mpsc,
+    time::Duration,
+};
+
+// Leave room for JSON escaping and the RPC envelope on the helper channel.
+const OUTPUT_LIMIT: usize = 128 * 1024;
+const FILE_LIMIT: usize = 1000;
+const FAILED: &str = "git_failed";
+const INVALID_PATH: &str = "git_invalid_path";
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Status {
+    pub branch: String,
+    pub files: Vec<Entry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Entry {
+    pub group: String,
+    pub path: String,
+    pub status: String,
+    pub old_path: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiffParams {
+    pub path: String,
+    pub group: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Diff {
+    pub group: String,
+    pub path: String,
+    pub patch: String,
+    pub binary: bool,
+    pub truncated: bool,
+}
+
+struct Output {
+    data: Vec<u8>,
+    truncated: bool,
+}
+
+fn run(cmd: &mut Command, allow_one: bool) -> Result<Output, &'static str> {
+    let mut child = cmd.spawn().map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => "git_unavailable",
+        _ => FAILED,
+    })?;
+    let stdout = child.stdout.take().ok_or(FAILED)?;
+    let (send, recv) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut data = Vec::new();
+        let result = stdout
+            .take((OUTPUT_LIMIT + 1) as u64)
+            .read_to_end(&mut data);
+        let _ = send.send(result.map(|_| data));
+    });
+    let result = recv.recv_timeout(Duration::from_secs(5));
+    if !matches!(&result, Ok(Ok(data)) if data.len() <= OUTPUT_LIMIT) {
+        let _ = child.kill();
+    }
+    let exit = child.wait().map_err(|_| FAILED)?;
+    let mut data = result.map_err(|_| "git_timeout")?.map_err(|_| FAILED)?;
+    let truncated = data.len() > OUTPUT_LIMIT;
+    if !(truncated || exit.success() || allow_one && exit.code() == Some(1)) {
+        return Err(FAILED);
+    }
+    data.truncate(OUTPUT_LIMIT);
+    Ok(Output { data, truncated })
+}
+
+fn command(executable: &Path, root: &Path) -> Command {
+    let mut cmd = Command::new(executable);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    // Never inherit the launching shell's repository, index, or pathspec mode.
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env("LC_ALL", "C")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "--git-dir=.git",
+            "--work-tree=.",
+            "--no-pager",
+            "--no-optional-locks",
+            "--literal-pathspecs",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "core.bigFileThreshold=4m",
+        ]);
+    cmd
+}
+
+struct Repository<'a> {
+    root: &'a Path,
+    executable: PathBuf,
+    overrides: Vec<String>,
+}
+
+impl<'a> Repository<'a> {
+    fn open(root: &'a Path) -> Result<Self, &'static str> {
+        // Do not discover a parent repository or follow a linked worktree.
+        let git = root.join(".git");
+        if !fs::symlink_metadata(&git).is_ok_and(|m| m.is_dir() && !is_link(&m))
+            || !git.join("HEAD").is_file()
+            || git.join("commondir").exists()
+        {
+            return Err("git_not_repository");
+        }
+        // Never resolve Git from the workspace, even with "." on PATH.
+        let canonical = root.canonicalize().map_err(|_| FAILED)?;
+        let executable = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|dir| dir.is_absolute())
+            .filter_map(|dir| {
+                dir.join(if cfg!(windows) { "git.exe" } else { "git" })
+                    .canonicalize()
+                    .ok()
+            })
+            .find(|file| file.is_file() && !file.starts_with(&canonical))
+            .ok_or("git_unavailable")?;
+        // Even status may invoke a clean/process filter. Override configured
+        // drivers without suppressing regular Git settings such as autocrlf.
+        let keys = run(
+            command(&executable, root).args([
+                "config",
+                "--includes",
+                "--null",
+                "--name-only",
+                "--get-regexp",
+                r"^filter\..*\.(clean|smudge|process|required)$",
+            ]),
+            true,
+        )?;
+        if keys.truncated {
+            return Err(FAILED);
+        }
+        let overrides = std::str::from_utf8(&keys.data)
+            .map_err(|_| FAILED)?
+            .split_terminator('\0')
+            .map(|key| {
+                if key.contains('=') {
+                    return Err(FAILED);
+                }
+                let value = if key.ends_with(".required") {
+                    "false"
+                } else {
+                    ""
+                };
+                Ok(format!("{key}={value}"))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            root,
+            executable,
+            overrides,
+        })
+    }
+
+    fn git(&self) -> Command {
+        let mut cmd = command(&self.executable, self.root);
+        for option in &self.overrides {
+            cmd.arg("-c").arg(option);
+        }
+        cmd
+    }
+
+    fn status(&self, path: &str) -> Result<Status, &'static str> {
+        let output = run(
+            self.git().args([
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "-z",
+                "--no-ahead-behind",
+                "--untracked-files=all",
+                "--find-renames",
+                "--ignore-submodules=all",
+                "--",
+                path,
+            ]),
+            false,
+        )?;
+        parse_status(output)
+    }
+}
+
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
+}
+
+fn valid_path(path: &str) -> bool {
+    path.len() <= 1024
+        && path.trim() == path
+        && !path.contains(['\0', '\\'])
+        && !path
+            .split('/')
+            .any(|p| matches!(p, "" | "." | "..") || p.eq_ignore_ascii_case(".git"))
+        && Path::new(path)
+            .components()
+            .all(|p| matches!(p, std::path::Component::Normal(_)))
+}
+
+fn parse_status(output: Output) -> Result<Status, &'static str> {
+    let mut status = Status {
+        branch: String::new(),
+        files: Vec::new(),
+        truncated: output.truncated,
+    };
+    let mut records = output.data.split(|b| *b == 0);
+    // Drop the final empty field, or a partial record at the byte limit.
+    records.next_back();
+    let mut oid = "";
+    while let Some(record) = records.next() {
+        // A v2 rename is followed by a separate NUL-delimited source path.
+        let old = if record.starts_with(b"2 ") {
+            let Some(old) = records.next() else { break };
+            Some(old)
+        } else {
+            None
+        };
+        let (Ok(line), Ok(old_path)) = (
+            std::str::from_utf8(record),
+            old.map(std::str::from_utf8).transpose(),
+        ) else {
+            status.truncated = true;
+            continue;
+        };
+        if let Some(value) = line.strip_prefix("# branch.oid ") {
+            oid = value;
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("# branch.head ") {
+            status.branch = if value == "(detached)" {
+                oid.chars().take(8).collect()
+            } else {
+                value.into()
+            };
+            continue;
+        }
+        let (x, y, path) = if let Some(path) = line.strip_prefix("? ") {
+            (b'?', b'.', path)
+        } else {
+            let fields = match line.as_bytes().first() {
+                Some(b'1') => 9,
+                Some(b'2') => 10,
+                Some(b'u') => 11,
+                _ => continue,
+            };
+            let path = line.splitn(fields, ' ').nth(fields - 1).ok_or(FAILED)?;
+            if fields == 11 {
+                (b'.', b'U', path)
+            } else {
+                (
+                    *record.get(2).ok_or(FAILED)?,
+                    *record.get(3).ok_or(FAILED)?,
+                    path,
+                )
+            }
+        };
+        if !valid_path(path) || old_path.is_some_and(|old| !valid_path(old)) {
+            status.truncated = true;
+            continue;
+        }
+        let first_group = if x == b'?' { "untracked" } else { "staged" };
+        for (group, code) in [(first_group, x), ("unstaged", y)] {
+            if code == b'.' {
+                continue;
+            }
+            if status.files.len() >= FILE_LIMIT {
+                status.truncated = true;
+                return Ok(status);
+            }
+            status.files.push(Entry {
+                group: group.into(),
+                path: path.into(),
+                status: char::from(code).into(),
+                old_path: old_path
+                    .filter(|_| matches!(code, b'R' | b'C'))
+                    .map(str::to_owned),
+            });
+        }
+    }
+    Ok(status)
+}
+
+pub fn status(root: &Path) -> Result<Status, &'static str> {
+    Repository::open(root)?.status(".")
+}
+
+pub fn diff(root: &Path, path: &str, group: &str) -> Result<Diff, &'static str> {
+    if !matches!(group, "staged" | "unstaged" | "untracked") {
+        return Err("git_invalid_group");
+    }
+    if !valid_path(path) {
+        return Err(INVALID_PATH);
+    }
+    let repo = Repository::open(root)?;
+    let mut target = root.to_path_buf();
+    for part in path.split('/') {
+        target.push(part);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if is_link(&meta) => return Err(INVALID_PATH),
+            Ok(meta) if group != "staged" && meta.is_file() && meta.len() > 4 * 1024 * 1024 => {
+                return Err("git_file_too_large");
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(_) => return Err(INVALID_PATH),
+        }
+    }
+    // A literal path may still match a directory. Require the exact entry,
+    // including for deleted files and newly ignored untracked paths.
+    let list = repo.status(path)?;
+    let mut selected = list.files.iter().filter(|f| f.group == group);
+    if list.truncated || selected.next().is_none_or(|f| f.path != path) || selected.next().is_some()
+    {
+        return Err(INVALID_PATH);
+    }
+    let mut cmd = repo.git();
+    cmd.arg("diff");
+    if group == "staged" {
+        cmd.arg("--cached");
+    } else if group == "untracked" {
+        cmd.arg("--no-index");
+    }
+    cmd.args([
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--ignore-submodules=all",
+        "-U3",
+        "--",
+    ]);
+    if group == "untracked" {
+        cmd.arg("/dev/null");
+    }
+    let output = run(cmd.arg(path), group == "untracked")?;
+    let text = String::from_utf8_lossy(&output.data);
+    let binary = text.lines().any(|line| line.starts_with("Binary files "));
+    Ok(Diff {
+        group: group.into(),
+        path: path.into(),
+        patch: text.into_owned(),
+        binary,
+        truncated: output.truncated,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(root: &Path, args: &[&str]) {
+        // Use the same repository/environment isolation when this suite is
+        // launched by a Git hook that exported its own GIT_DIR and index.
+        let output = command(Path::new("git"), root)
+            .args([
+                "-c",
+                "user.name=PA Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn fixture() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init", "--initial-branch=main"]);
+        tmp
+    }
+
+    #[test]
+    fn separates_index_and_worktree_without_refreshing_index() {
+        let tmp = fixture();
+        let root = tmp.path().canonicalize().unwrap();
+        assert_eq!(status(&root).unwrap().branch, "main");
+        let path = "目录/单 文件[1].txt";
+        fs::create_dir(root.join("目录")).unwrap();
+        fs::write(root.join(path), "first\n").unwrap();
+        git(&root, &["add", "."]);
+        assert!(
+            diff(&root, path, "staged")
+                .unwrap()
+                .patch
+                .contains("+first")
+        );
+        git(&root, &["commit", "-m", "fixture"]);
+        fs::write(root.join(path), "index\n").unwrap();
+        git(&root, &["add", "."]);
+        fs::write(root.join(path), "current\n").unwrap();
+        let before = fs::read(root.join(".git/index")).unwrap();
+        let list = status(&root).unwrap();
+        assert!(!list.truncated);
+        assert_eq!(list.files.len(), 2);
+        assert!(list.files.iter().all(|f| f.status == "M" && f.path == path));
+        let cached = diff(&root, path, "staged").unwrap();
+        assert!(cached.patch.contains("-first") && cached.patch.contains("+index"));
+        let worktree = diff(&root, path, "unstaged").unwrap();
+        assert!(worktree.patch.contains("-index") && worktree.patch.contains("+current"));
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), before);
+        fs::remove_file(root.join(path)).unwrap();
+        assert!(
+            diff(&root, path, "unstaged")
+                .unwrap()
+                .patch
+                .contains("-index")
+        );
+    }
+
+    #[test]
+    fn rename_binary_untracked_and_limits() {
+        let tmp = fixture();
+        let root = tmp.path();
+        fs::write(root.join("before"), "rename me\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "fixture"]);
+        git(root, &["checkout", "--detach"]);
+        git(root, &["mv", "before", "after"]);
+        fs::write(root.join("binary"), [0u8, 1, 2]).unwrap();
+        fs::write(root.join("-untracked"), "new file\n").unwrap();
+        fs::write(root.join("large"), "line\n".repeat(OUTPUT_LIMIT / 4)).unwrap();
+        let list = status(root).unwrap();
+        assert_eq!(list.branch.len(), 8);
+        assert!(list.files.iter().any(|f| f.path == "after"
+            && f.status == "R"
+            && f.old_path.as_deref() == Some("before")));
+        assert!(
+            diff(root, "after", "staged")
+                .unwrap()
+                .patch
+                .contains("+rename me")
+        );
+        assert!(diff(root, "binary", "untracked").unwrap().binary);
+        let added = diff(root, "-untracked", "untracked").unwrap();
+        assert!(added.patch.contains("+new file"));
+        let long = diff(root, "large", "untracked").unwrap();
+        assert!(long.truncated);
+        assert!(long.patch.len() <= OUTPUT_LIMIT);
+    }
+
+    #[test]
+    fn requires_exact_visible_paths_in_an_independent_root() {
+        let tmp = fixture();
+        let root = tmp.path();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/file"), "text").unwrap();
+        fs::write(root.join(".gitignore"), "ignored\n").unwrap();
+        fs::write(root.join("ignored"), "not listed").unwrap();
+        assert_eq!(status(&root.join("sub")).unwrap_err(), "git_not_repository");
+        for path in [
+            ".",
+            ".git/config",
+            "../file",
+            "sub",
+            "ignored",
+            "sub/*",
+            ":(glob)**",
+        ] {
+            assert_eq!(diff(root, path, "untracked").unwrap_err(), INVALID_PATH);
+        }
+        assert_eq!(diff(root, "sub/file", "staged").unwrap_err(), INVALID_PATH);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("ignored", root.join("link")).unwrap();
+            assert_eq!(diff(root, "link", "untracked").unwrap_err(), INVALID_PATH);
+        }
+    }
+
+    #[test]
+    fn reads_do_not_run_configured_helpers() {
+        let tmp = fixture();
+        let root = tmp.path();
+        fs::write(root.join("file"), "first\n").unwrap();
+        git(root, &["add", "."]);
+        fs::write(
+            root.join(".gitattributes"),
+            "file filter=check diff=check\n",
+        )
+        .unwrap();
+        for name in [
+            "filter.check.clean",
+            "diff.check.command",
+            "diff.check.textconv",
+            "core.fsmonitor",
+        ] {
+            git(root, &["config", name, "echo unexpected > marker"]);
+        }
+        git(root, &["config", "filter.check.required", "true"]);
+        fs::write(root.join("file"), "second\n").unwrap();
+        let patch = diff(root, "file", "unstaged").unwrap().patch;
+        assert!(patch.contains("-first") && patch.contains("+second"));
+        assert!(!root.join("marker").exists());
+    }
+}

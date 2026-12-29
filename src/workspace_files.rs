@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub const CAPABILITIES: &[&str] = &[
+    "workspace.git.status",
+    "workspace.git.diff",
     "workspace.files.list",
     "workspace.files.read",
     "workspace.files.write",
@@ -255,6 +257,56 @@ where
     }
     ensure_not_protected(&canon, is_protected)?;
     Ok(canon)
+}
+
+/// Deleted files and rename sources can have no current directory entry.
+/// Apply the same live protection checks to their logical paths, and verify
+/// canonical targets for any files that do still exist.
+fn check_git_path<F>(root: &Path, path: &str, is_protected: &F) -> Result<(), RpcError>
+where
+    F: Fn(&Path) -> Result<bool, String>,
+{
+    let (rel, clean) = normalize_rel_path(path, false)?;
+    if clean != path || touches_git_dir(&rel) {
+        return Err(coded_error(-32602, "git_invalid_path", "invalid Git path"));
+    }
+    match resolve_existing_confined(root, &rel, is_protected) {
+        Ok(_) => Ok(()),
+        Err(e) if e.code == wire::NOT_FOUND => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn git_status<F>(root: &Path, params: Value, is_protected: F) -> Result<Value, RpcError>
+where
+    F: Fn(&Path) -> Result<bool, String>,
+{
+    use pa_plugin_protocol::{git_read, workspace};
+
+    parse_params::<workspace::GitStatusParams>(params)?;
+    let root = canonical_root(root)?;
+    ensure_not_protected(&root.join(".git"), &is_protected)?;
+    let mut status = git_read::status(&root).map_err(workspace::git_read_error)?;
+    let visible = |path: &str| check_git_path(&root, path, &is_protected).is_ok();
+    status
+        .files
+        .retain(|entry| visible(&entry.path) && entry.old_path.as_deref().is_none_or(visible));
+    Ok(json!(status))
+}
+
+pub(crate) fn git_diff<F>(root: &Path, params: Value, is_protected: F) -> Result<Value, RpcError>
+where
+    F: Fn(&Path) -> Result<bool, String>,
+{
+    use pa_plugin_protocol::{git_read, workspace};
+
+    let request: git_read::DiffParams = parse_params(params)?;
+    let root = canonical_root(root)?;
+    ensure_not_protected(&root.join(".git"), &is_protected)?;
+    check_git_path(&root, &request.path, &is_protected)?;
+    let diff =
+        git_read::diff(&root, &request.path, &request.group).map_err(workspace::git_read_error)?;
+    Ok(json!(diff))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

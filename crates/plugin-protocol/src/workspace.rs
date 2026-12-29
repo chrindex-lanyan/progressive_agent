@@ -93,6 +93,23 @@ pub const METHOD_FS_RENAME: &str = "fs.rename";
 pub const METHOD_FS_GLOB: &str = "fs.glob";
 pub const METHOD_FS_SEARCH: &str = "fs.search";
 
+pub const METHOD_GIT_STATUS: &str = "git.status";
+pub const METHOD_GIT_DIFF: &str = "git.diff";
+
+/// The workspace root comes only from the authenticated workspace binding.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitStatusParams {}
+
+pub fn git_read_error(reason: &'static str) -> crate::RpcError {
+    let code = match reason {
+        "git_invalid_group" | "git_invalid_path" => -32602,
+        "git_file_too_large" => crate::RESPONSE_TOO_LARGE,
+        _ => crate::NOT_READY,
+    };
+    crate::RpcError::new(code, reason).with_data(serde_json::json!({"code": reason}))
+}
+
 pub const METHOD_PROC_EXEC: &str = "proc.exec";
 pub const METHOD_PROC_CANCEL: &str = "proc.cancel";
 pub const METHOD_JOB_START: &str = "job.start";

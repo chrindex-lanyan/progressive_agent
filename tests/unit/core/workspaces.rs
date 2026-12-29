@@ -491,6 +491,62 @@ async fn workspace_lifecycle_live_model_busy_then_replay_restore_and_explicit_re
 }
 
 #[tokio::test]
+async fn git_reads_are_operator_only_and_use_the_bound_workspace() {
+    let f = Fixture::new(None).await;
+    let info = f.core.business("system.info", json!({})).await.unwrap();
+    let guest = f
+        .core
+        .business_with_subject("system.info", json!({}), "guest")
+        .await
+        .unwrap();
+    for method in ["workspace.git.status", "workspace.git.diff"] {
+        assert!(
+            info["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(method))
+        );
+        assert!(
+            !guest["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(method))
+        );
+        assert_eq!(
+            f.core
+                .business_with_subject(method, json!({}), "guest")
+                .await
+                .unwrap_err()
+                .code,
+            wire::NOT_FOUND
+        );
+    }
+    let err = f
+        .core
+        .business("workspace.git.status", json!({"root": f.data}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, -32602);
+    let err = f
+        .core
+        .business("workspace.git.status", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.data.unwrap()["code"], "git_not_repository");
+    assert_eq!(
+        f.core
+            .business(
+                "workspace.git.diff",
+                json!({"path":"../file","group":"staged"})
+            )
+            .await
+            .unwrap_err()
+            .code,
+        -32602
+    );
+}
+
+#[tokio::test]
 async fn workspace_get_and_tool_context_report_unified_local_location() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");

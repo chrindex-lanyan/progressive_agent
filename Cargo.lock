@@ -1935,6 +1935,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
  "zeroize",

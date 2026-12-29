@@ -25,6 +25,60 @@ function fixture(call,isVisible) {
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+test('a file beyond the commit list cap still opens through the exact historical path',async()=>{
+  const {view,state,get}=fixture(async(method,p)=>{
+    if(p.action==='history') return {commits:[{id:'tip',subject:'import',date:'today',author:'a'}]};
+    if(p.file) {
+      assert.deepEqual([p.file.path,p.file.range],['z.rs','base..tip']);
+      return {patch:'@@ -0,0 +1 @@\n+found\n'};
+    }
+    return {range:'base..tip',files:[{path:'a.rs',group:'committed',status:'M'}],truncated:true};
+  });
+  state.capabilities.add('workspace.git.review');
+  view.openHistory('z.rs');
+  await tick();
+  assert.match(get('body').textContent,/found/);
+});
+
+test('the next page stays on the original history while a new commit lands',async()=>{
+  const requests=[];
+  const {view,state,get}=fixture(async(method,p)=>{
+    if(p.action!=='history') return {range:'a..b',files:[]};
+    requests.push(p);
+    return {head:'abc',commits:[{id:p.skip?'older':'abc',subject:'test',date:'today',author:'a'}],more:!p.skip};
+  });
+  state.capabilities.add('workspace.git.review');
+  view.openHistory('a');
+  await tick();
+  get('older').click();
+  await tick();
+  assert.equal(requests[1].head,'abc');
+  get('refresh').click();
+  await tick();
+  assert.equal(requests[2].head,undefined);
+  assert.equal(requests[2].skip,0);
+});
+
+test('a run staging the selected file keeps the preview on that path',async()=>{
+  let staged=false;
+  const {view,state,get}=fixture(async(method,p)=>{
+    if(method==='workspace.git.status') return {files:[{path:'a',group:staged?'staged':'unstaged',status:'M'}]};
+    return {patch:'@@ -1 +1 @@\n-a\n+'+p.group+'\n'};
+  });
+  state.data={active_run_id:'r'};
+  view.sync();
+  view.select('git');
+  await tick();
+  get('list').querySelectorAll('button')[0].click();
+  await tick();
+  staged=true;
+  state.data.active_run_id=null;
+  view.sync();
+  await tick();
+  assert.match(get('body').textContent,/\+?staged/);
+  assert.doesNotMatch(get('body').textContent,/unstaged/);
+});
+
 test('file history opens the matching path, handles renames and clears the path on exit', async()=>{
   const requests=[];
   const {view,state,get}=fixture(async(method,p)=>{

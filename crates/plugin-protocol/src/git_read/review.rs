@@ -23,6 +23,7 @@ pub enum ReviewParams {
         #[serde(default)]
         skip: u32,
         path: Option<String>,
+        head: Option<String>,
     },
     Branches {},
     Changes {
@@ -50,6 +51,7 @@ pub struct File {
 #[serde(untagged)]
 pub enum Review {
     History {
+        head: String,
         commits: Vec<Commit>,
         more: bool,
     },
@@ -76,7 +78,7 @@ pub struct Commit {
 pub fn review(root: &Path, params: ReviewParams) -> Result<Review, &'static str> {
     let repo = Repository::open(root)?;
     match params {
-        ReviewParams::History { skip, path } => repo.history(skip, path.as_deref()),
+        ReviewParams::History { skip, path, head } => repo.history(skip, path.as_deref(), head),
         ReviewParams::Branches {} => repo.branches(),
         ReviewParams::Changes { target, file } => repo.changes(target, file),
     }
@@ -98,14 +100,38 @@ impl Repository<'_> {
         Ok(String::from_utf8_lossy(&output.data).trim().to_owned())
     }
 
-    fn history(&self, skip: u32, path: Option<&str>) -> Result<Review, &'static str> {
+    fn check_commit(&self, id: &str, head: &str) -> Result<(), &'static str> {
+        if id.is_empty() || id.len() != head.len() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("git_invalid_revision");
+        }
+        if id != head {
+            run(
+                self.git().args(["merge-base", "--is-ancestor", id, head]),
+                false,
+            )
+            .map_err(|_| STALE)?;
+        }
+        Ok(())
+    }
+
+    fn history(
+        &self,
+        skip: u32,
+        path: Option<&str>,
+        anchor: Option<String>,
+    ) -> Result<Review, &'static str> {
         if path.is_some_and(|p| !valid_path(p) || self.root.join(p).is_dir()) {
             return Err(INVALID_PATH);
         }
-        let head = self.head()?;
+        let mut head = self.head()?;
+        if let Some(id) = anchor {
+            self.check_commit(&id, &head)?;
+            head = id;
+        }
         let mut commits = Vec::new();
         if head.is_empty() {
             return Ok(Review::History {
+                head,
                 commits,
                 more: false,
             });
@@ -144,7 +170,11 @@ impl Repository<'_> {
         }
         let more = output.truncated || commits.len() > PAGE;
         commits.truncate(PAGE);
-        Ok(Review::History { commits, more })
+        Ok(Review::History {
+            head,
+            commits,
+            more,
+        })
     }
 
     fn branches(&self) -> Result<Review, &'static str> {
@@ -189,14 +219,7 @@ impl Repository<'_> {
         }
         match target {
             Target::Commit(id) => {
-                if id.len() != head.len() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err("git_invalid_revision");
-                }
-                run(
-                    self.git().args(["merge-base", "--is-ancestor", &id, &head]),
-                    false,
-                )
-                .map_err(|_| STALE)?;
+                self.check_commit(&id, &head)?;
                 let parents = run(
                     self.git().args(["rev-list", "--parents", "-1", &id, "--"]),
                     false,

@@ -12,7 +12,7 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
   const scope = get('scope'), picker = get('picker'), target = get('target'), summary = get('summary');
   const pages = [0];
   const filter = get('filter'), navigation = get('navigation');
-  let historyPath = '', files = [], visibleFiles = [], partial = false;
+  let historyPath = '', historyHead, files = [], visibleFiles = [], partial = false;
   let observedRun, refreshPending = false;
   scope.value = 'worktree';
   const modes = ['tree','turn','git'];
@@ -48,7 +48,7 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
     selected = file;
     get('log').hidden = !gitAvailable() || !state.capabilities.has('workspace.git.review') ||
       (mode === 'git' && !!historyPath);
-    if (mode === 'git') lastGit = {key:file.key,source};
+    if (mode === 'git') lastGit = {key:file.key,path:file.path,source};
     else lastTurn = {key:file.key,source,round:roundKey};
     get('preview').hidden = false;
     for (const row of list.querySelectorAll('button')) {
@@ -204,8 +204,10 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
     const history = scope.value === 'history';
     const params = history ? {action:'history',skip:pages.at(-1)} : {action:'branches'};
     if (history && historyPath) params.path = historyPath;
+    if (history && historyHead) params.head = historyHead;
     const data = await rpc.call('workspace.git.review', params, undefined, signal);
     if (signal.aborted) return;
+    historyHead = data.head;
     const previous = target.value;
     const choices = history ? data.commits.map(c=>({
       value:c.id,label:c.subject+' · '+c.author+' · '+c.date+' · '+c.id.slice(0,8),
@@ -260,15 +262,18 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
       if (worktree) get('branch').title = get('branch').textContent = data.branch || 'HEAD';
       const items = historyPath ? data.files.filter(f=>f.path === historyPath || f.old_path === historyPath) : data.files;
       partial = data.truncated;
+      // The file list is bounded independently of the exact-path patch endpoint.
+      if (historyPath && partial && !items.length) items.push({path:historyPath,group:'committed',status:''});
       if (historyPath && !items.length) {
-        list.replaceChildren(note(partial ? '本次提交的文件列表已截断，未找到该路径。' : '该提交没有可显示的文件差异。'));
+        list.replaceChildren(note('该提交没有可显示的文件差异。'));
         return;
       }
       files = Object.keys(groups).flatMap(group=>items.filter(f=>f.group === group).map(item=>({
         ...item,key:(revision?.branch ?? data.range ?? group)+':'+item.path,target:revision,range:data.range,
       })));
       renderFiles();
-      const match = visibleFiles.find(file=>file.key === lastGit?.key);
+      const match = visibleFiles.find(file=>file.key === lastGit?.key) ??
+        (worktree && visibleFiles.find(file=>file.path === lastGit?.path));
       if (match) await preview(match,lastGit.source && match.status !== 'D');
       else if (historyPath && visibleFiles.length) await preview(visibleFiles[0]);
       else lastGit = null;
@@ -360,15 +365,21 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
     }
     picker.hidden = summary.hidden = get('history').hidden = true;
     round.hidden = mode !== 'turn';
+    if (pages.length === 1) historyHead = undefined;
     if (mode === 'git') void refreshGit();
     else if (mode === 'turn') renderTurns();
   }
 
   for (const name of modes) get(name).onclick = () => select(name);
   syncTabs(get(mode));
-  get('refresh').onclick = () => void refreshGit();
+  get('refresh').onclick = () => {
+    pages.length = 1;
+    historyHead = undefined;
+    void refreshGit();
+  };
   function changeScope(path = '') {
     historyPath = path;
+    historyHead = undefined;
     filter.value = '';
     pages.length = 1;
     target.replaceChildren();
@@ -427,7 +438,10 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
         }
         observedRun = {session:state.session.id,active,last};
       }
-      if (mode === 'git' && refreshPending && isVisible()) void refreshGit();
+      if (mode === 'git' && refreshPending && isVisible()) {
+        if (pages.length === 1) historyHead = undefined;
+        void refreshGit();
+      }
     },
     open(turn,file) {
       filter.value = '';
@@ -446,6 +460,7 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
       observedRun = undefined;
       refreshPending = false;
       historyPath = '';
+      historyHead = undefined;
       get('path').title = get('path').textContent = '';
       filter.value = '';
       resetFiles();

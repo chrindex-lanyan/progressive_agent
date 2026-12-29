@@ -645,6 +645,20 @@ mod tests {
         assert_eq!(result["commits"].as_array().unwrap().len(), 2);
         assert_eq!(result["commits"][0]["subject"], "delete");
         assert_eq!(history(path, 1).unwrap()["commits"][0]["subject"], "add");
+        fs::write(root.join(path), "recreated\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "recreate"]);
+        let page = query(
+            root,
+            json!({"action":"history","path":path,"skip":1,"head":result["head"]}),
+        )
+        .unwrap();
+        assert_eq!(page["commits"][0]["subject"], "add");
+        assert_eq!(history(path, 1).unwrap()["commits"][0]["subject"], "delete");
+        assert_eq!(
+            query(root, json!({"action":"history","head":"HEAD~1"})).unwrap_err(),
+            "git_invalid_revision"
+        );
         for invalid in ["", "src", ".git/config", "../x"] {
             assert_eq!(history(invalid, 0).unwrap_err(), INVALID_PATH);
         }

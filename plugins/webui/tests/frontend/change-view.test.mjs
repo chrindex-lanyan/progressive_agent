@@ -25,6 +25,185 @@ function fixture(call,isVisible) {
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+const indexButtons = list => descendants(list).filter(el=>el.className.includes('change-index '));
+const stagedFiles = [
+  {group:'staged',path:'src/current.rs',status:'M'},
+  {group:'staged',path:'docs/新说明.md',old_path:'docs/原说明.md',status:'R'},
+  {group:'unstaged',path:'src/current.rs',status:'M'},
+];
+
+test('stage and unstage single paths once, then follow the same file across groups',async()=>{
+  const writes = [];
+  let finish;
+  const {state,view,get} = fixture(async (method,params)=>{
+    if (method==='workspace.git.status') return {branch:'main',index_token:'t'+writes.length,
+      files:[{path:'-a [1]',status:'M',group:writes.length===1?'staged':'unstaged'}]};
+    if (method==='workspace.git.diff') return {patch:'@@ -1 +1 @@\n-old\n+'+params.group+'\n'};
+    writes.push(params);
+    return new Promise(resolve=>{ finish=resolve; });
+  });
+  state.capabilities.add('workspace.git.write');
+  view.select('git');
+  await tick();
+  descendants(get('list')).find(el=>el.dataset.key).click();
+  await tick();
+  const button = indexButtons(get('list'))[0];
+  assert.equal(button.getAttribute('aria-label'),'暂存 -a [1]');
+  button.click();
+  button.click();
+  assert.deepEqual(writes,[{action:'stage',path:'-a [1]',index_token:'t0'}]);
+  finish({});
+  await tick();
+  assert.match(get('body').textContent,/staged/);
+  assert.doesNotMatch(get('body').textContent,/unstaged/);
+  const remove = indexButtons(get('list'))[0];
+  assert.equal(remove.title,'取消暂存 -a [1]');
+  remove.click();
+  finish({});
+  await tick();
+  assert.deepEqual(writes[1],{action:'unstage',path:'-a [1]',index_token:'t1'});
+  assert.match(get('body').textContent,/unstaged/);
+});
+
+test('commit review includes filtered-out renames, excludes unstaged edits and needs explicit confirmation',async()=>{
+  const writes=[];
+  const {state,view,get}=fixture(async(method,p)=>{
+    if(method==='workspace.git.status')return {branch:'main',index_token:'preview',files:stagedFiles};
+    writes.push(p);
+    return {commit:'0123456789'};
+  });
+  state.capabilities.add('workspace.git.write');
+  view.select('git');
+  await tick();
+  get('filter').value='src/';
+  get('filter').oninput();
+  assert.doesNotMatch(get('list').textContent,/docs/);
+  get('commit').click();
+  assert.match(get('destination').textContent,/main/);
+  assert.match(get('list').textContent,/docs\/原说明.md → docs\/新说明.md/);
+  assert.doesNotMatch(get('list').textContent,/未暂存/);
+  assert.equal(indexButtons(get('list')).length,0);
+  assert.equal(get('confirm').disabled,true);
+  get('message').value='  做好记录  ';
+  get('message').oninput();
+  get('cancel').click();
+  assert.doesNotMatch(get('list').textContent,/docs/);
+  assert.equal(writes.length,0);
+  get('commit').click();
+  assert.equal(get('confirm').disabled,false);
+  get('confirm').click();
+  get('confirm').click();
+  await tick();
+  assert.deepEqual(writes,[{action:'commit',index_token:'preview',message:'做好记录'}]);
+  assert.equal(get('editor').hidden,true);
+  assert.equal(get('message').value,'');
+  assert.match(get('feedback').textContent,/01234567/);
+});
+
+test('old helpers, read-only workspaces and truncated indexes have no Git write controls',async()=>{
+  let data={branch:'main',files:stagedFiles};
+  const {state,view,get}=fixture(async()=>data);
+  view.select('git');
+  for(const [capability,index_token,truncated] of [[false,'t',false],[true,undefined,false],[true,'t',true]]){
+    if(capability)state.capabilities.add('workspace.git.write');
+    data={...data,index_token,truncated};
+    get('refresh').click();
+    await tick();
+    assert.equal(get('commit').hidden,true);
+    assert.equal(indexButtons(get('list')).length,0);
+  }
+});
+
+test('a changed index closes the review without losing the message or reusing its confirmation',async()=>{
+  let token='base', writes=0;
+  const {state,view,get}=fixture(async method=>{
+    if(method==='workspace.git.status')return {branch:'main',index_token:token,files:stagedFiles};
+    writes++;
+    throw Object.assign(new Error('git_index_changed'),{data:{code:'git_index_changed'}});
+  });
+  state.capabilities.add('workspace.git.write');
+  view.select('git');
+  await tick();
+  get('commit').click();
+  get('message').value='draft';
+  get('message').oninput();
+  token='changed';
+  get('confirm').click();
+  await tick();
+  assert.equal(get('editor').hidden,true);
+  assert.equal(get('message').value,'draft');
+  assert.match(get('feedback').textContent,/重新核对/);
+  get('confirm').click();
+  assert.equal(writes,1);
+});
+
+test('a late SSH write cannot refresh or clear the next workspace',async()=>{
+  let finish,reads=0;
+  const {state,view,get}=fixture(async method=>{
+    if(method==='workspace.git.status')return {branch:'main',index_token:'t'+(++reads),files:stagedFiles};
+    return new Promise(resolve=>{ finish=resolve; });
+  });
+  state.capabilities.add('workspace.git.write');
+  view.select('git');
+  await tick();
+  get('commit').click();
+  get('message').value='first';
+  get('confirm').click();
+  view.reset();
+  view.select('git');
+  await tick();
+  get('commit').click();
+  assert.equal(get('message').value,'');
+  get('message').value='second';
+  finish({commit:'123456789'});
+  await tick();
+  assert.equal(reads,2);
+  assert.equal(get('message').value,'second');
+  assert.equal(get('editor').hidden,false);
+});
+
+test('a lost SSH reply keeps the uncertainty and draft visible after refreshing the index',async()=>{
+  let writes=0;
+  const {state,view,get}=fixture(async method=>{
+    if(method==='workspace.git.status')return {branch:'main',index_token:'state'+writes,files:writes?[]:stagedFiles};
+    writes++;
+    throw Object.assign(new Error('lost reply'),{data:{code:'remote_effect_unknown',effect:'unknown'}});
+  });
+  state.capabilities.add('workspace.git.write');
+  view.select('git');
+  await tick();
+  get('commit').click();
+  get('message').value='matched draft';
+  get('confirm').click();
+  await tick();
+  assert.equal(writes,1);
+  assert.equal(get('editor').hidden,true);
+  assert.equal(get('message').value,'matched draft');
+  assert.match(get('feedback').textContent,/无法确认|结果未确认/);
+  assert.match(get('list').textContent,/没有改动/);
+});
+
+test('a refresh while reviewing never switches the confirmation to a different index',async()=>{
+  let token='one', writes=0;
+  const {state,view,get}=fixture(async method=>{
+    if(method==='workspace.git.status')return {branch:'main',index_token:token,files:stagedFiles};
+    writes++;
+  });
+  state.capabilities.add('workspace.git.write');
+  view.select('git');
+  await tick();
+  get('commit').click();
+  get('message').value='keep me';
+  token='two';
+  get('refresh').click();
+  await tick();
+  get('confirm').click();
+  assert.equal(writes,0);
+  assert.equal(get('editor').hidden,true);
+  assert.match(get('feedback').textContent,/重新核对/);
+  assert.equal(get('message').value,'keep me');
+});
+
 test('a file beyond the commit list cap still opens through the exact historical path',async()=>{
   const {view,state,get}=fixture(async(method,p)=>{
     if(p.action==='history') return {commits:[{id:'tip',subject:'import',date:'today',author:'a'}]};

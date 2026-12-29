@@ -1,5 +1,6 @@
 import {humanizeError} from '../rpc.mjs';
 import {bindTabStrip} from './tabs.mjs';
+import {createGitActions} from './git-actions.mjs';
 import {buildCodeViewer} from '../renderers/code-highlight.mjs';
 import {editSections, parsePatch, renderDiff} from '../renderers/change-diff.mjs';
 
@@ -32,6 +33,10 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
   const note = text => make('p','change-note',text);
   const currentRound = () => turns.find(turn => turn.key === roundKey) ?? turns[0];
   const gitAvailable = () => state.capabilities.has('workspace.git.status') && state.capabilities.has('workspace.git.diff');
+  const actions = createGitActions(state, {
+    doc, get, rpc, onUnauthorized, refresh:refreshGit, render:renderFiles,
+    active:() => mode === 'git' && scope.value === 'worktree',
+  });
 
   function clearPreview() {
     reading?.abort();
@@ -51,7 +56,7 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
     if (mode === 'git') lastGit = {key:file.key,path:file.path,source};
     else lastTurn = {key:file.key,source,round:roundKey};
     get('preview').hidden = false;
-    for (const row of list.querySelectorAll('button')) {
+    for (const row of list.querySelectorAll('button[data-key]')) {
       const active = row.dataset.key === file.key;
       row.setAttribute('aria-pressed', String(active));
       if (active) row.scrollIntoView?.({block:'nearest'});
@@ -126,7 +131,7 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
   }
 
   function showSummary() {
-    summary.hidden = !files.length;
+    summary.hidden = !files.length || actions.reviewing();
     const count = items => new Set(items.map(file=>file.path)).size;
     const label = visibleFiles === files ? count(files) : count(visibleFiles)+' / '+count(files);
     summary.replaceChildren(make('span','',label+' 个文件'));
@@ -155,11 +160,15 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
     row.setAttribute('aria-pressed', String(file.key === selected?.key));
     const badge = make('span','change-kind',file.status);
     badge.dataset.kind = file.status;
-    row.append(badge,make('span','change-name',path.slice(split+1)));
-    if (split >= 0) row.append(make('span','change-dir',path.slice(0,split)));
+    if (actions.reviewing()) {
+      row.append(badge,make('span','change-full-path',(file.old_path ? file.old_path+' → ' : '')+path));
+    } else {
+      row.append(badge,make('span','change-name',path.slice(split+1)));
+      if (split >= 0) row.append(make('span','change-dir',path.slice(0,split)));
+    }
     if (file.lines) row.append(lineCounts(file.lines));
     row.onclick = () => void preview(file);
-    return row;
+    return actions.decorate(row,file);
   }
 
   function resetFiles() {
@@ -171,10 +180,11 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
 
   function renderFiles() {
     const query = filter.value.trim().replaceAll('\\','/').toLowerCase();
-    visibleFiles = query ? files.filter(f=>[f.path,f.old_path].some(p=>p?.toLowerCase().includes(query))) : files;
+    visibleFiles = actions.reviewing() ? files.filter(f=>f.group === 'staged')
+      : query ? files.filter(f=>[f.path,f.old_path].some(p=>p?.toLowerCase().includes(query))) : files;
     list.hidden = mode === 'git' && !!historyPath && visibleFiles.length === 1;
     if (mode === 'git' && !list.hidden) showSummary();
-    navigation.hidden = files.length < 2 && !filter.value;
+    navigation.hidden = actions.reviewing() || (files.length < 2 && !filter.value);
     get('file-prev').disabled = get('file-next').disabled = !visibleFiles.length;
     if (selected && !visibleFiles.some(f=>f.key === selected.key)) clearPreview();
     const rows = [];
@@ -233,6 +243,7 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
 
   async function refreshGit(reloadPicker = true) {
     refreshPending = false;
+    const scroll = scope.value === 'worktree' ? list.scrollTop : 0;
     listing?.abort();
     listing = new AbortController();
     const {signal} = listing;
@@ -241,6 +252,8 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
     get('history').hidden = !historyPath;
     get('path').title = get('path').textContent = historyPath;
     const worktree = scope.value === 'worktree';
+    if (worktree) actions.suspend();
+    else actions.leave();
     get('branch').title = get('branch').textContent = worktree ? 'Git' : 'HEAD';
     summary.hidden = true;
     if (reloadPicker) picker.hidden = true;
@@ -259,7 +272,10 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
       const data = worktree ? await rpc.call('workspace.git.status', {}, undefined, signal)
         : await rpc.call('workspace.git.review', {action:'changes',target:revision}, undefined, signal);
       if (signal.aborted) return;
-      if (worktree) get('branch').title = get('branch').textContent = data.branch || 'HEAD';
+      if (worktree) {
+        get('branch').title = get('branch').textContent = data.branch || 'HEAD';
+        actions.status(data);
+      }
       const items = historyPath ? data.files.filter(f=>f.path === historyPath || f.old_path === historyPath) : data.files;
       partial = data.truncated;
       // The file list is bounded independently of the exact-path patch endpoint.
@@ -272,6 +288,7 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
         ...item,key:(revision?.branch ?? data.range ?? group)+':'+item.path,target:revision,range:data.range,
       })));
       renderFiles();
+      list.scrollTop = scroll;
       const match = visibleFiles.find(file=>file.key === lastGit?.key) ??
         (worktree && visibleFiles.find(file=>file.path === lastGit?.path));
       if (match) await preview(match,lastGit.source && match.status !== 'D');
@@ -350,6 +367,7 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
     listing?.abort();
     clearPreview();
     mode = next;
+    actions.leave();
     resetFiles();
     filter.value = '';
     signature = '';
@@ -454,6 +472,7 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
       void preview(file);
     },
     reset() {
+      actions.reset();
       select('tree');
       lastTurn = lastGit = null;
       pages.length = 1;

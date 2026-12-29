@@ -22,6 +22,11 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/views/changes.mjs"),
     },
     StaticAsset {
+        path: "/static/views/git-actions.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/views/git-actions.mjs"),
+    },
+    StaticAsset {
         path: "/static/renderers/change-diff.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/renderers/change-diff.mjs"),

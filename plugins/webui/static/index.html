@@ -353,7 +353,16 @@
     <button type="button" id="changes-newer" title="上一页提交" aria-label="上一页提交"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m8 4-4 4 4 4m5-8-4 4 4 4"/></svg></button>
     <button type="button" id="changes-older" title="下一页提交" aria-label="下一页提交"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 4 4 4-4 4m5-8 4 4-4 4"/></svg></button>
   </div>
-  <div id="changes-summary" hidden></div>
+  <div id="changes-overview">
+    <div id="changes-summary" hidden></div>
+    <button id="changes-commit" type="button" hidden>提交…</button>
+  </div>
+  <section id="changes-editor" aria-label="核对暂存文件" hidden>
+    <div id="changes-destination"></div>
+    <textarea id="changes-message" rows="2" placeholder="提交说明" aria-label="提交说明" maxlength="4096"></textarea>
+    <div><button id="changes-cancel" type="button">取消</button><button id="changes-confirm" type="button" disabled>确认提交</button></div>
+  </section>
+  <div id="changes-feedback" role="status" aria-live="polite" hidden></div>
   <div id="changes-navigation" hidden>
     <input type="search" id="changes-filter" placeholder="筛选改动文件…" aria-label="按路径筛选改动文件" autocomplete="off" spellcheck="false">
     <button type="button" id="changes-file-prev" aria-label="上一文件" title="上一文件"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m10 3-5 5 5 5"/></svg></button>

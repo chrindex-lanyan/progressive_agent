@@ -32,7 +32,27 @@
 #wf-shell #changes-tools #changes-log{padding:0;width:26px;flex:none}
 #changes-log svg{width:15px;height:15px;stroke:currentColor;stroke-width:1.5;fill:none}
 #changes-tools:has(#changes-log:not([hidden])){flex-wrap:wrap}
-#changes-summary{padding:1px 8px;color:var(--muted);font-size:var(--text-xs);flex-wrap:wrap;gap:8px}
+#changes-overview,.change-index-row,#changes-editor>div:last-child{display:flex;align-items:center;gap:4px;min-width:0}
+#changes-overview:has(#changes-summary[hidden]):has(#changes-commit[hidden]){display:none}
+#changes-summary{flex:1;padding:1px 8px;color:var(--muted);font-size:var(--text-xs);flex-wrap:wrap;gap:8px}
+#wf-shell #changes-pane :is(#changes-commit,#changes-confirm,#changes-cancel){
+  flex:none;padding:4px 10px;min-height:28px;font-size:var(--text-xs);border-radius:7px;margin:0;box-shadow:none;
+}
+#wf-shell #changes-pane #changes-commit{color:var(--blue);background:var(--tint);border-color:transparent}
+#wf-shell #changes-pane #changes-confirm{background:var(--blue);color:var(--on-accent,#fff);border-color:transparent}
+#wf-shell #changes-pane :is(#changes-commit,#changes-confirm):hover:not(:disabled){filter:brightness(.92)}
+#changes-editor{border:1px solid var(--line);background:var(--card-bg);border-radius:9px;padding:9px;display:grid;gap:8px}
+#changes-destination{font-size:var(--text-xs);overflow-wrap:anywhere}
+#wf-shell #changes-message{width:100%;min-height:54px;max-height:18dvh;resize:vertical;font:inherit;font-size:13px;padding:6px 8px;margin:0}
+#changes-editor>div:last-child{justify-content:flex-end}
+#changes-feedback{font-size:var(--text-xs);padding-inline:8px;color:var(--ok);overflow-wrap:anywhere}
+#changes-feedback[data-error=true]{color:var(--danger)}
+#wf-shell .change-index-row button.change-file{flex:1;width:auto}
+#wf-shell #changes-pane .change-index{flex:none;width:28px;height:28px;min-height:28px;padding:5px;margin:0;color:var(--muted);background:transparent;border:none;box-shadow:none}
+#wf-shell #changes-pane .change-index:hover:not(:disabled){color:var(--blue);background:var(--tint)}
+#wf-shell #changes-pane .change-index:disabled{opacity:.45;cursor:progress}
+.change-index svg{width:16px;height:16px;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;fill:none}
+.change-full-path{overflow-wrap:anywhere;white-space:pre-wrap;text-align:left;font:12px/1.5 var(--font-mono)}
 .change-lines{margin-inline-start:auto;font:500 11px var(--font-mono)}
 #changes-summary .change-lines{margin:0;font-size:12px}
 #changes-branch{flex:1;font:500 13px var(--font-mono);padding-inline-start:3px}
@@ -41,6 +61,7 @@
 #wf-shell #changes-refresh{padding:5px;width:28px}
 #changes-refresh svg{width:16px;height:16px}
 #changes-list{
+  container:git-files / inline-size;
   flex:0 1 auto;max-height:min(31dvh,270px);min-height:min(80px,16dvh);
   overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;
 }
@@ -56,6 +77,9 @@
 .change-kind{width:16px;flex:none;font:600 12px var(--font-mono);text-align:center;color:var(--blue)}
 .change-kind:is([data-kind="A"],[data-kind="?"]),.change-add{color:var(--ok)}
 .change-kind:is([data-kind="D"],[data-kind="U"]),.change-del{color:var(--danger)}
+@container git-files (max-width:300px){
+  .change-full-path + .change-lines{display:none}
+}
 #changes-tools{border-top:1px solid var(--line);padding-block-start:6px;gap:2px}
 #changes-stat{flex:1;justify-content:flex-end;padding-inline:4px;font:500 11px var(--font-mono)}
 #wf-shell #changes-tools :is(#changes-prev,#changes-next){width:26px;font-size:16px;padding:0}

@@ -9,7 +9,7 @@ export function createGitActions(state, {rpc, get, doc, onUnauthorized, render, 
   const writable = () => token && active() && state.capabilities.has('workspace.git.write');
   function notify(text = '', error = false) {
     clearTimeout(timer);
-    feedback.hidden = !text;
+    feedback.hidden = !text || !active();
     feedback.textContent = text;
     feedback.dataset.error = String(error);
     if (text && !error) {
@@ -48,11 +48,9 @@ export function createGitActions(state, {rpc, get, doc, onUnauthorized, render, 
       // Keep the original outcome and require a new review before resending.
       review = undefined;
       if (error?.status === 401) onUnauthorized(error);
-      if (active()) {
-        const unknown = error?.data?.code === 'remote_effect_unknown';
-        notify(unknown && params.action === 'commit'
-          ? 'SSH 连接中断，提交结果未确认。请先核对远端提交历史。' : humanizeError(error),true);
-      }
+      const unknown = error?.data?.code === 'remote_effect_unknown';
+      notify(unknown && params.action === 'commit'
+        ? 'SSH 连接中断，提交结果未确认。请先核对远端提交历史。' : humanizeError(error),true);
     } finally {
       if (pending === request) {
         pending = undefined;
@@ -114,14 +112,20 @@ export function createGitActions(state, {rpc, get, doc, onUnauthorized, render, 
   function leave() {
     review = token = undefined;
     count = 0;
-    notify();
+    feedback.hidden = true;
     sync();
   }
   leave();
   return {
     decorate, leave,
     reviewing: () => !!review,
-    suspend() { token = undefined; sync(); },
+    suspend() {
+      token = undefined;
+      // A write may finish on another file tab. Keep its outcome scoped to
+      // this workspace, even if the subsequent SSH read also fails.
+      feedback.hidden = !feedback.textContent;
+      sync();
+    },
     status(data) {
       token = !data.truncated && data.index_token;
       count = data.files.filter(f=>f.group === 'staged').length;
@@ -135,6 +139,7 @@ export function createGitActions(state, {rpc, get, doc, onUnauthorized, render, 
       pending = undefined;
       get('list').setAttribute('aria-busy','false');
       message.value = '';
+      notify();
       leave();
     },
   };

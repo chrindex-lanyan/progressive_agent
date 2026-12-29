@@ -796,6 +796,33 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
                 .unwrap()
                 .contains("+pub fn remote_hello")
         );
+        assert!(
+            Command::new("git")
+                .args(["mv", "src/app.rs", "src/renamed.rs"])
+                .current_dir(&workspace)
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        let renamed = rpc(
+            &rt,
+            48,
+            METHOD_GIT_DIFF,
+            env_params(
+                "fs-box",
+                &workspace,
+                json!({"path":"src/renamed.rs","group":"staged"}),
+            ),
+        )
+        .await;
+        assert_eq!(renamed["result"]["old_path"], "src/app.rs");
+        assert!(
+            !renamed["result"]["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+pub fn remote_hello")
+        );
     }
 
     // 8. Kill the live remote helper / server mid-session -> mutating fs.write must

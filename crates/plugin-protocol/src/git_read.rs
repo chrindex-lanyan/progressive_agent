@@ -59,6 +59,8 @@ pub struct DiffParams {
 pub struct Diff {
     pub group: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
     pub patch: String,
     pub binary: bool,
     pub truncated: bool,
@@ -232,19 +234,28 @@ impl<'a> Repository<'a> {
     }
 
     pub(crate) fn status(&self, path: &str) -> Result<Status, &'static str> {
+        self.status_for(&[path], true)
+    }
+
+    fn status_for(&self, paths: &[&str], untracked: bool) -> Result<Status, &'static str> {
         let output = run(
-            self.git().args([
-                "status",
-                "--porcelain=v2",
-                "--branch",
-                "-z",
-                "--no-ahead-behind",
-                "--untracked-files=all",
-                "--find-renames",
-                "--ignore-submodules=all",
-                "--",
-                path,
-            ]),
+            self.git()
+                .args([
+                    "status",
+                    "--porcelain=v2",
+                    "--branch",
+                    "-z",
+                    "--no-ahead-behind",
+                    if untracked {
+                        "--untracked-files=all"
+                    } else {
+                        "--untracked-files=no"
+                    },
+                    "--find-renames",
+                    "--ignore-submodules=all",
+                    "--",
+                ])
+                .args(paths),
             false,
         )?;
         parse_status(output)
@@ -416,6 +427,17 @@ pub fn status(root: &Path) -> Result<Status, &'static str> {
 }
 
 pub fn diff(root: &Path, path: &str, group: &str) -> Result<Diff, &'static str> {
+    diff_with_rename_check(root, path, group, |_| true)
+}
+
+/// The caller has checked the requested path. Check any rename source
+/// discovered by Git against the same workspace policy before reading it.
+pub fn diff_with_rename_check(
+    root: &Path,
+    path: &str,
+    group: &str,
+    source_visible: impl Fn(&str) -> bool,
+) -> Result<Diff, &'static str> {
     if !matches!(group, "staged" | "unstaged" | "untracked") {
         return Err("git_invalid_group");
     }
@@ -440,9 +462,36 @@ pub fn diff(root: &Path, path: &str, group: &str) -> Result<Diff, &'static str> 
     // including for deleted files and newly ignored untracked paths.
     let list = repo.status(path)?;
     let mut selected = list.files.iter().filter(|f| f.group == group);
-    if list.truncated || selected.next().is_none_or(|f| f.path != path) || selected.next().is_some()
-    {
+    let entry = selected.next().ok_or(INVALID_PATH)?;
+    if list.truncated || entry.path != path || selected.next().is_some() {
         return Err(INVALID_PATH);
+    }
+    // A single-path query makes Git report the destination of a rename as
+    // an addition. Resolve its source on the Git host, never from user input.
+    let old_path = if group == "staged" && entry.status == "A" {
+        repo.status_for(&["."], false)?
+            .files
+            .into_iter()
+            .find(|f| f.group == group && f.path == path && f.status == "R")
+            .and_then(|f| f.old_path)
+    } else {
+        entry.old_path.clone()
+    };
+    if let Some(old) = old_path.as_deref() {
+        if !source_visible(old) {
+            return Err(INVALID_PATH);
+        }
+        // Check the pair together: neither side may select another change.
+        let pair = repo.status_for(&[old, path], false)?;
+        let mut selected = pair.files.iter().filter(|f| f.group == group);
+        if pair.truncated
+            || selected
+                .next()
+                .is_none_or(|f| f.path != path || f.old_path != old_path)
+            || selected.next().is_some()
+        {
+            return Err(INVALID_PATH);
+        }
     }
     let mut cmd = repo.git();
     // The patch reader counts context lines by their leading space.
@@ -456,7 +505,11 @@ pub fn diff(root: &Path, path: &str, group: &str) -> Result<Diff, &'static str> 
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
-        "--no-renames",
+        if old_path.is_some() {
+            "--find-renames"
+        } else {
+            "--no-renames"
+        },
         "--ignore-submodules=all",
         "-U3",
         "--",
@@ -464,8 +517,13 @@ pub fn diff(root: &Path, path: &str, group: &str) -> Result<Diff, &'static str> 
     if group == "untracked" {
         cmd.arg("/dev/null");
     }
-    let output = run(cmd.arg(path), group == "untracked")?;
-    diff_output(output, group, path)
+    let output = run(
+        cmd.args(old_path.as_deref()).arg(path),
+        group == "untracked",
+    )?;
+    let mut result = diff_output(output, group, path)?;
+    result.old_path = old_path;
+    Ok(result)
 }
 
 fn diff_output(output: Output, group: &str, path: &str) -> Result<Diff, &'static str> {
@@ -474,6 +532,7 @@ fn diff_output(output: Output, group: &str, path: &str) -> Result<Diff, &'static
     Ok(Diff {
         group: group.into(),
         path: path.into(),
+        old_path: None,
         patch,
         binary,
         truncated: output.truncated,
@@ -592,6 +651,38 @@ mod tests {
     }
 
     #[test]
+    fn staged_rename_shows_the_edit_instead_of_an_entire_new_file() {
+        let tmp = fixture();
+        let root = tmp.path();
+        let original = "unchanged text\n".repeat(14000) + "old ending\n";
+        fs::write(root.join("before"), &original).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "base"]);
+        git(root, &["mv", "before", "after"]);
+        fs::write(
+            root.join("after"),
+            original.replace("old ending", "edited ending"),
+        )
+        .unwrap();
+        git(root, &["add", "after"]);
+        fs::write(root.join("after"), "not staged\n").unwrap();
+        let listed = status(root).unwrap();
+        let staged = listed.files.iter().find(|e| e.group == "staged").unwrap();
+        assert_eq!(staged.old_path.as_deref(), Some("before"));
+        assert_eq!(
+            staged.lines,
+            Some(Lines {
+                added: 1,
+                removed: 1
+            })
+        );
+        let patch = diff(root, "after", "staged").unwrap();
+        assert!(!patch.truncated, "a single changed line should fit");
+        assert!(patch.patch.contains("-old ending") && patch.patch.contains("+edited ending"));
+        assert!(!patch.patch.contains("not staged"));
+    }
+
+    #[test]
     fn rename_binary_untracked_and_limits() {
         let tmp = fixture();
         let root = tmp.path();
@@ -608,11 +699,13 @@ mod tests {
         assert!(list.files.iter().any(|f| f.path == "after"
             && f.status == "R"
             && f.old_path.as_deref() == Some("before")));
-        assert!(
-            diff(root, "after", "staged")
-                .unwrap()
-                .patch
-                .contains("+rename me")
+        let renamed = diff(root, "after", "staged").unwrap();
+        assert_eq!(renamed.old_path.as_deref(), Some("before"));
+        assert!(renamed.patch.contains("rename from before"));
+        assert!(!renamed.patch.contains("+rename me"));
+        assert_eq!(
+            diff_with_rename_check(root, "after", "staged", |p| p != "before").unwrap_err(),
+            INVALID_PATH
         );
         assert!(diff(root, "binary", "untracked").unwrap().binary);
         let added = diff(root, "-untracked", "untracked").unwrap();

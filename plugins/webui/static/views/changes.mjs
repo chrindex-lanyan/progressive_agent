@@ -34,7 +34,7 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
   const currentRound = () => turns.find(turn => turn.key === roundKey) ?? turns[0];
   const gitAvailable = () => state.capabilities.has('workspace.git.status') && state.capabilities.has('workspace.git.diff');
   const actions = createGitActions(state, {
-    doc, get, rpc, onUnauthorized, refresh:refreshGit, render:renderFiles,
+    doc, get, rpc, onUnauthorized, refresh:refreshGit, render:renderReview,
     active:() => mode === 'git' && scope.value === 'worktree',
   });
 
@@ -82,7 +82,7 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
         if (data.truncated || data.has_more) body.append(note('仅显示文件开头。'));
         return;
       }
-      let sections, message = '', truncated = false;
+      let sections, message = '', truncated = false, wholeRename = false;
       if (mode === 'git') {
         if (file.status === 'U') {
           body.replaceChildren(note('存在合并冲突，请查看当前文件。'));
@@ -95,9 +95,11 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
         if (signal.aborted) return;
         sections = parsePatch(result.patch);
         truncated = result.truncated === true;
+        // Older helpers can only return the new file for a staged rename.
+        wholeRename = !!file.old_path && !file.target && !result.old_path;
         if (result.binary) message = '二进制文件，无法显示文本差异。';
         else if (result.truncated) message = '差异较大，仅显示部分内容。';
-        else if (file.old_path) message = '重命名自 '+file.old_path+(file.target ? '' : '，以下显示目标文件内容。');
+        else if (result.old_path || file.old_path) message = '重命名自 '+(result.old_path || file.old_path)+(wholeRename ? '，以下显示目标文件内容。' : '');
         else if (!sections.length) message = '没有可显示的文本差异。';
       } else {
         const detail = file.load ? await file.load(signal) : file;
@@ -110,7 +112,7 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
         const {added, removed, jump} = renderDiff(doc, file.path, sections, body);
         // The working file may have changed since the list was loaded.
         const counts = truncated ? (file.target && file.lines) : {added,removed};
-        if (counts && (!file.old_path || file.target) && (counts.added || counts.removed)) get('stat').append(lineCounts(counts));
+        if (counts && !wholeRename && (counts.added || counts.removed)) get('stat').append(lineCounts(counts));
         if (sections.length > 1) {
           prev.hidden = next.hidden = false;
           prev.onclick = () => jump(-1);
@@ -176,6 +178,16 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
     list.hidden = false;
     navigation.hidden = true;
     partial = false;
+  }
+
+  function renderReview() {
+    const path = selected?.path;
+    renderFiles();
+    // A disk preview may contain later edits to a partially staged file.
+    if (actions.reviewing() && path && (!selected || lastGit?.source)) {
+      const staged = visibleFiles.find(file=>file.path === path);
+      if (staged) void preview(staged);
+    }
   }
 
   function renderFiles() {
@@ -412,7 +424,13 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
   }
   scope.onchange = () => changeScope();
   get('all').onclick = () => changeScope();
-  get('log').onclick = () => { if (selected) openHistory(selected.path); };
+  get('log').onclick = () => {
+    if (!selected) return;
+    // History starts at HEAD, where a staged rename still has its old name.
+    const rename = mode === 'git' && scope.value === 'worktree' &&
+      files.find(f=>f.group === 'staged' && f.status === 'R' && f.path === selected.path);
+    openHistory(rename?.old_path ?? selected.path);
+  };
   filter.oninput = renderFiles;
   get('file-prev').onclick = () => moveFile(-1);
   get('file-next').onclick = () => moveFile(1);

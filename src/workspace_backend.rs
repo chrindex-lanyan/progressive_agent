@@ -2067,6 +2067,27 @@ mod tests {
             "file":{"path":"secret.txt","range":changes["range"]}}))
         .unwrap_err();
         assert_eq!(denied.data.unwrap()["code"], "harness_path_protected");
+        // The old name is protected, even though it no longer exists on disk.
+        let rename = |from: &str, to: &str| {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(workspace)
+                    .args(["mv", from, to])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        rename("secret.txt", "renamed.txt");
+        let denied = backend
+            .workspace_file_op(
+                WorkspaceFileOp::GitDiff,
+                false,
+                json!({"path":"renamed.txt","group":"staged"}),
+            )
+            .unwrap_err();
+        assert_eq!(denied.data.unwrap()["code"], "git_invalid_path");
+        rename("renamed.txt", "secret.txt");
         std::fs::write(&secret, "changed").unwrap();
         assert!(
             std::process::Command::new("git")

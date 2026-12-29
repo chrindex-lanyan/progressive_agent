@@ -204,6 +204,54 @@ test('a refresh while reviewing never switches the confirmation to a different i
   assert.equal(get('message').value,'keep me');
 });
 
+test('opening the commit review replaces current disk contents with the staged diff',async()=>{
+  const {state,view,get}=fixture(async(method,p)=>{
+    if(method==='workspace.git.status')return {branch:'main',index_token:'base',files:stagedFiles};
+    if(method==='workspace.files.read')return {encoding:'utf8',content:'unstaged only'};
+    assert.equal(p.group,'staged');
+    return {patch:'@@ -1 +1 @@\n-old\n+reviewed version\n'};
+  });
+  state.capabilities.add('workspace.git.write');
+  view.select('git');
+  await tick();
+  descendants(get('list')).find(n=>n.dataset.key==='staged:src/current.rs').click();
+  await tick();
+  get('source').click();
+  await tick();
+  assert.match(get('body').textContent,/unstaged only/);
+  get('commit').click();
+  await tick();
+  assert.match(get('body').textContent,/reviewed version/);
+  assert.doesNotMatch(get('body').textContent,/unstaged only/);
+});
+
+test('an SSH write failure survives a visit to the file tree, but not a workspace reset',async()=>{
+  let fail;
+  const {state,view,get}=fixture(async method=>{
+    if(method==='workspace.git.status')return {branch:'main',index_token:'base',files:stagedFiles};
+    return new Promise((resolve,reject)=>{fail=reject;});
+  });
+  state.capabilities.add('workspace.git.write');
+  view.select('git');
+  await tick();
+  get('commit').click();
+  get('message').value='reviewed';
+  get('confirm').click();
+  view.select('tree');
+  fail(Object.assign(new Error('lost'),{data:{code:'remote_effect_unknown'}}));
+  await tick();
+  view.select('git');
+  await tick();
+  assert.equal(get('feedback').hidden,false);
+  assert.match(get('feedback').textContent,/提交结果未确认/);
+  assert.equal(get('message').value,'reviewed');
+  view.reset();
+  view.select('git');
+  await tick();
+  assert.equal(get('feedback').hidden,true);
+  assert.equal(get('message').value,'');
+});
+
 test('a file beyond the commit list cap still opens through the exact historical path',async()=>{
   const {view,state,get}=fixture(async(method,p)=>{
     if(p.action==='history') return {commits:[{id:'tip',subject:'import',date:'today',author:'a'}]};
@@ -390,6 +438,44 @@ test('preview counts reflect the fetched patch, not a stale working tree or a pa
   get('diff').click();
   await tick();
   assert.equal(get('stat').textContent,'');
+});
+
+test('staged renames count only actual edits and work with older SSH helpers',async()=>{
+  let legacy=false;
+  const {view,get}=fixture(async method=>{
+    if(method==='workspace.git.status')return {files:[stagedFiles[1]]};
+    return legacy ? {patch:'@@ -0,0 +1,2 @@\n+unchanged\n+after\n'}
+      : {old_path:'docs/原说明.md',patch:'@@ -1 +1 @@\n-before\n+after\n'};
+  });
+  view.select('git');
+  await tick();
+  get('list').querySelectorAll('button')[0].click();
+  await tick();
+  assert.equal(get('stat').textContent,'+1−1');
+  assert.match(get('body').textContent,/重命名自 docs\/原说明.md/);
+  assert.doesNotMatch(get('body').textContent,/目标文件内容/);
+  legacy=true;
+  get('diff').click();
+  await tick();
+  assert.equal(get('stat').textContent,'');
+  assert.match(get('body').textContent,/以下显示目标文件内容/);
+});
+
+test('history of a staged rename opens the source path still in HEAD',async()=>{
+  let requested;
+  const {state,view,get}=fixture(async(method,p)=>{
+    if(method==='workspace.git.status')return {files:[stagedFiles[1]]};
+    if(p.action==='history'){requested=p.path;return {commits:[]};}
+    return {old_path:'docs/原说明.md',patch:'rename from docs/原说明.md\nrename to docs/新说明.md\n'};
+  });
+  state.capabilities.add('workspace.git.review');
+  view.select('git');
+  await tick();
+  get('list').querySelectorAll('button')[0].click();
+  await tick();
+  get('log').click();
+  await tick();
+  assert.equal(requested,'docs/原说明.md');
 });
 
 test('review pages select a commit or a cached base and request the matching historical patch',async()=>{

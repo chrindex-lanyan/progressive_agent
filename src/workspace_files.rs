@@ -366,8 +366,10 @@ where
     let root = canonical_root(root)?;
     ensure_not_protected(&root.join(".git"), &is_protected)?;
     check_git_path(&root, &request.path, &is_protected)?;
-    let diff =
-        git_read::diff(&root, &request.path, &request.group).map_err(workspace::git_error)?;
+    let diff = git_read::diff_with_rename_check(&root, &request.path, &request.group, |path| {
+        check_git_path(&root, path, &is_protected).is_ok()
+    })
+    .map_err(workspace::git_error)?;
     Ok(json!(diff))
 }
 

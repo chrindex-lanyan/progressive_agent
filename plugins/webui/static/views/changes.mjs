@@ -6,11 +6,14 @@ import {editSections, parsePatch, renderDiff} from '../renderers/change-diff.mjs
 const groups = {unstaged:'未暂存', staged:'已暂存', untracked:'未跟踪', committed:''};
 const statuses = {A:'新增', M:'修改', D:'删除', R:'重命名', T:'类型变更', U:'冲突', '?':'未跟踪'};
 
-export function createChangesView(state, {rpc, onUnauthorized, document: doc = globalThis.document}) {
+export function createChangesView(state, {rpc, onUnauthorized, isVisible = () => true, document: doc = globalThis.document}) {
   const get = id => doc.getElementById('changes-'+id);
   const body = get('body'), list = get('list'), round = get('round');
   const scope = get('scope'), picker = get('picker'), target = get('target'), summary = get('summary');
   const pages = [0];
+  const filter = get('filter'), navigation = get('navigation');
+  let historyPath = '', files = [], visibleFiles = [], partial = false;
+  let observedRun, refreshPending = false;
   scope.value = 'worktree';
   const modes = ['tree','turn','git'];
   const syncTabs = bindTabStrip(get('switch'), modes.map(get), {
@@ -43,6 +46,8 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
     reading = new AbortController();
     const {signal} = reading;
     selected = file;
+    get('log').hidden = !gitAvailable() || !state.capabilities.has('workspace.git.review') ||
+      (mode === 'git' && !!historyPath);
     if (mode === 'git') lastGit = {key:file.key,source};
     else lastTurn = {key:file.key,source,round:roundKey};
     get('preview').hidden = false;
@@ -120,17 +125,18 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
     return counts;
   }
 
-  function showSummary(files, truncated) {
+  function showSummary() {
     summary.hidden = !files.length;
-    const paths = new Set(files.map(file=>file.path));
-    summary.replaceChildren(make('span','',paths.size+' 个文件'));
-    const counted = files.filter(file=>file.lines);
+    const count = items => new Set(items.map(file=>file.path)).size;
+    const label = visibleFiles === files ? count(files) : count(visibleFiles)+' / '+count(files);
+    summary.replaceChildren(make('span','',label+' 个文件'));
+    const counted = visibleFiles.filter(file=>file.lines);
     if (counted.length) {
       const total = counted.reduce((sum,{lines})=>({
         added:sum.added+lines.added,removed:sum.removed+lines.removed,
       }),{added:0,removed:0});
       summary.append(lineCounts(total));
-      if (counted.length < files.length || truncated) summary.append(make('span','','部分统计'));
+      if (counted.length < visibleFiles.length || partial) summary.append(make('span','','部分统计'));
     }
     summary.title = scope.value === 'worktree'
       ? '文件按路径去重，行数分别累加已暂存和未暂存的文本改动，不含未跟踪文件。'
@@ -156,9 +162,48 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
     return row;
   }
 
+  function resetFiles() {
+    files = visibleFiles = [];
+    list.hidden = false;
+    navigation.hidden = true;
+    partial = false;
+  }
+
+  function renderFiles() {
+    const query = filter.value.trim().replaceAll('\\','/').toLowerCase();
+    visibleFiles = query ? files.filter(f=>[f.path,f.old_path].some(p=>p?.toLowerCase().includes(query))) : files;
+    list.hidden = mode === 'git' && !!historyPath && visibleFiles.length === 1;
+    if (mode === 'git' && !list.hidden) showSummary();
+    navigation.hidden = files.length < 2 && !filter.value;
+    get('file-prev').disabled = get('file-next').disabled = !visibleFiles.length;
+    if (selected && !visibleFiles.some(f=>f.key === selected.key)) clearPreview();
+    const rows = [];
+    let previousGroup;
+    for (const file of visibleFiles) {
+      if (mode === 'git' && groups[file.group] && previousGroup !== file.group) {
+        previousGroup = file.group;
+        const count = visibleFiles.filter(f=>f.group === file.group).length;
+        rows.push(make('div','change-group',groups[file.group]+' · '+count));
+      }
+      rows.push(fileRow(file));
+    }
+    if (partial) rows.push(note('仅显示部分变更。'));
+    if (!rows.length) rows.push(note(query ? '没有匹配的文件' :
+      scope.value === 'worktree' ? '工作区没有改动' : '没有文件差异'));
+    list.replaceChildren(...rows);
+  }
+
+  function moveFile(step) {
+    if (!visibleFiles.length) return;
+    const index = visibleFiles.findIndex(file=>file.key === selected?.key);
+    const start = index < 0 && step < 0 ? 0 : index;
+    void preview(visibleFiles[(start+step+visibleFiles.length)%visibleFiles.length]);
+  }
+
   async function loadPicker(signal) {
     const history = scope.value === 'history';
     const params = history ? {action:'history',skip:pages.at(-1)} : {action:'branches'};
+    if (history && historyPath) params.path = historyPath;
     const data = await rpc.call('workspace.git.review', params, undefined, signal);
     if (signal.aborted) return;
     const previous = target.value;
@@ -181,14 +226,18 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
     get('newer').disabled = pages.length === 1;
     get('older').disabled = !data.more;
     if (data.truncated) target.append(Object.assign(make('option','','仅显示部分分支'),{disabled:true}));
-    if (!choices.length) list.replaceChildren(note(history ? '暂无更多提交' : '没有其他可对比的分支'));
+    if (!choices.length) list.replaceChildren(note(historyPath ? '该路径暂无提交记录' : history ? '暂无更多提交' : '没有其他可对比的分支'));
   }
 
   async function refreshGit(reloadPicker = true) {
+    refreshPending = false;
     listing?.abort();
     listing = new AbortController();
     const {signal} = listing;
     clearPreview();
+    resetFiles();
+    get('history').hidden = !historyPath;
+    get('path').title = get('path').textContent = historyPath;
     const worktree = scope.value === 'worktree';
     get('branch').title = get('branch').textContent = worktree ? 'Git' : 'HEAD';
     summary.hidden = true;
@@ -209,23 +258,19 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
         : await rpc.call('workspace.git.review', {action:'changes',target:revision}, undefined, signal);
       if (signal.aborted) return;
       if (worktree) get('branch').title = get('branch').textContent = data.branch || 'HEAD';
-      showSummary(data.files,data.truncated);
-      const rows = [];
-      let match;
-      for (const [group, label] of Object.entries(groups)) {
-        const files = data.files.filter(file => file.group === group);
-        if (!files.length) continue;
-        if (label) rows.push(make('div','change-group',label+' · '+files.length));
-        for (const item of files) {
-          const file = {...item,key:(data.range ?? group)+':'+item.path,target:revision,range:data.range};
-          if (file.key === lastGit?.key) match = file;
-          rows.push(fileRow(file));
-        }
+      const items = historyPath ? data.files.filter(f=>f.path === historyPath || f.old_path === historyPath) : data.files;
+      partial = data.truncated;
+      if (historyPath && !items.length) {
+        list.replaceChildren(note(partial ? '本次提交的文件列表已截断，未找到该路径。' : '该提交没有可显示的文件差异。'));
+        return;
       }
-      if (data.truncated) rows.push(note('仅显示部分变更。'));
-      if (!rows.length) rows.push(note(worktree ? '工作区没有改动' : '没有文件差异'));
-      list.replaceChildren(...rows);
+      files = Object.keys(groups).flatMap(group=>items.filter(f=>f.group === group).map(item=>({
+        ...item,key:(revision?.branch ?? data.range ?? group)+':'+item.path,target:revision,range:data.range,
+      })));
+      renderFiles();
+      const match = visibleFiles.find(file=>file.key === lastGit?.key);
       if (match) await preview(match,lastGit.source && match.status !== 'D');
+      else if (historyPath && visibleFiles.length) await preview(visibleFiles[0]);
       else lastGit = null;
     } catch (error) {
       if (signal.aborted) return;
@@ -243,6 +288,7 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
       return option;
     }));
     if (!turn) {
+      resetFiles();
       clearPreview();
       list.replaceChildren(note(state.session ? '已加载的会话中暂无文件改动' : '请先打开会话'));
       return;
@@ -250,14 +296,16 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
     roundKey = round.value = turn.key;
     const file = lastTurn?.round === turn.key && turn.files.find(item => item.key === lastTurn.key);
     if (!file) clearPreview();
-    list.replaceChildren(...turn.files.map(fileRow));
-    if (file && (!selected || file.revision !== selected.revision)) void preview(file,lastTurn.source);
+    files = turn.files;
+    renderFiles();
+    if (file && visibleFiles.includes(file) && (!selected || file.revision !== selected.revision)) void preview(file,lastTurn.source);
   }
 
   function updateTurns(items) {
     const turn = state.session?.id;
     if (sessionId !== turn) {
       sessionId = turn;
+      if (mode === 'turn') filter.value = '';
       roundKey = '';
       lastTurn = null;
       signature = '';
@@ -297,6 +345,8 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
     listing?.abort();
     clearPreview();
     mode = next;
+    resetFiles();
+    filter.value = '';
     signature = '';
     get('tree-pane').hidden = mode !== 'tree';
     get('pane').hidden = mode === 'tree';
@@ -304,8 +354,11 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
     syncTabs(get(mode), true);
     get('branch').hidden = get('refresh').hidden = mode !== 'git';
     scope.hidden = mode !== 'git' || !state.capabilities.has('workspace.git.review');
-    if (scope.hidden && mode === 'git') scope.value = 'worktree';
-    picker.hidden = summary.hidden = true;
+    if (scope.hidden && mode === 'git') {
+      scope.value = 'worktree';
+      historyPath = '';
+    }
+    picker.hidden = summary.hidden = get('history').hidden = true;
     round.hidden = mode !== 'turn';
     if (mode === 'git') void refreshGit();
     else if (mode === 'turn') renderTurns();
@@ -314,12 +367,26 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
   for (const name of modes) get(name).onclick = () => select(name);
   syncTabs(get(mode));
   get('refresh').onclick = () => void refreshGit();
-  scope.onchange = () => {
+  function changeScope(path = '') {
+    historyPath = path;
+    filter.value = '';
     pages.length = 1;
     target.replaceChildren();
     lastGit = null;
-    void refreshGit();
-  };
+    if (mode === 'git') void refreshGit();
+    else select('git');
+  }
+  function openHistory(path) {
+    if (!gitAvailable() || !state.capabilities.has('workspace.git.review')) return;
+    scope.value = 'history';
+    changeScope(path);
+  }
+  scope.onchange = () => changeScope();
+  get('all').onclick = () => changeScope();
+  get('log').onclick = () => { if (selected) openHistory(selected.path); };
+  filter.oninput = renderFiles;
+  get('file-prev').onclick = () => moveFile(-1);
+  get('file-next').onclick = () => moveFile(1);
   get('older').onclick = () => {
     pages.push(pages.at(-1)+target.children.length);
     void refreshGit();
@@ -333,12 +400,13 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
   get('source').onclick = () => { if (selected) void preview(selected,true); };
   round.onchange = () => {
     roundKey = round.value;
+    filter.value = '';
     lastTurn = null;
     clearPreview();
     renderTurns();
   };
   return {
-    select, updateTurns,
+    select, updateTurns, openHistory,
     sync() {
       const git = get('git'), hidden = !gitAvailable();
       if (git.hidden !== hidden) {
@@ -349,8 +417,20 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
         if (lostFocus) get(mode).focus({preventScroll:true});
       }
       if (sessionId !== state.session?.id) updateTurns([]);
+      if (state.data && state.session) {
+        const active = state.data.active_run_id;
+        const last = state.data.runs?.at(-1)?.id;
+        if (mode === 'git' && observedRun?.session === state.session.id) {
+          const ended = observedRun.active && observedRun.active !== active;
+          const completedBetweenRenders = !active && last && observedRun.last !== last;
+          if (ended || completedBetweenRenders) refreshPending = true;
+        }
+        observedRun = {session:state.session.id,active,last};
+      }
+      if (mode === 'git' && refreshPending && isVisible()) void refreshGit();
     },
     open(turn,file) {
+      filter.value = '';
       if (!turns.some(t => t.key === turn.key)) turns = [turn,...turns];
       roundKey = turn.key;
       lastTurn = null;
@@ -363,6 +443,12 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
       select('tree');
       lastTurn = lastGit = null;
       pages.length = 1;
+      observedRun = undefined;
+      refreshPending = false;
+      historyPath = '';
+      get('path').title = get('path').textContent = '';
+      filter.value = '';
+      resetFiles();
       scope.value = 'worktree';
       target.replaceChildren();
       summary.replaceChildren();

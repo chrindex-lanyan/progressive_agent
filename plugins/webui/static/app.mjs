@@ -604,8 +604,8 @@ function closeInspector(){
   toggleInspector(false);terminalView.setVisible(false);browserView.sync(false);syncTeam();
   if(!inspectorTrigger.hidden)inspectorTrigger.focus();
 }
-const changes=createChangesView(state,{rpc,onUnauthorized:e=>onError(e,'chat-status')});
-const workspaceFiles=createWorkspaceFilesView(state,{rpc,onUnauthorized:e=>onError(e,'chat-status')});
+const changes=createChangesView(state,{rpc,isVisible:filesPaneVisible,onUnauthorized:e=>onError(e,'chat-status')});
+const workspaceFiles=createWorkspaceFilesView(state,{rpc,onFileHistory:changes.openHistory,onUnauthorized:e=>onError(e,'chat-status')});
 const terminalView=createTerminalView(state,{rpc,onUnauthorized:e=>onError(e,'chat-status')});
 terminalView.bind();
 const browserView=createBrowserView(state,{rpc,onUnauthorized:e=>onError(e,'chat-status')});
@@ -623,7 +623,7 @@ const inspectorSpace=createInspectorSpaceController({
   browserSpace:$('inspector-browser-space'),
   onChange:space=>{
     syncBrowser();
-    if(space==='files'){workspaceFiles.ensureLoaded();terminalView.setVisible(false);}
+    if(space==='files'){workspaceFiles.ensureLoaded();changes.sync();terminalView.setVisible(false);}
     else if(space==='terminal')terminalView.setVisible(!$('inspector').hidden);
     else{inspectorTabs.sync();terminalView.setVisible(false);}
     syncTeam();
@@ -647,7 +647,7 @@ async function openWorkspacePath(path){
 $('inspector-toggle').onclick=()=>{
   if(!$('inspector').hidden){closeInspector();return;}
   inspectorTrigger=$('inspector-toggle');toggleInspector(true);
-  if(inspectorSpace.current()==='files')workspaceFiles.ensureLoaded();
+  if(inspectorSpace.current()==='files'){workspaceFiles.ensureLoaded();changes.sync();}
   else if(inspectorSpace.current()==='terminal')terminalView.setVisible(true);
   else if(inspectorSpace.current()==='browser')syncBrowser();
   else inspectorTabs.sync();

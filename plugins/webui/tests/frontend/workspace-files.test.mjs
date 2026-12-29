@@ -125,6 +125,17 @@ function findButtons(root, predicate) {
   return out;
 }
 
+test('file preview requests Git history only on an explicit click', async()=>{
+  const {doc,state}=buildFixture(['workspace.files.list','workspace.files.read','workspace.git.review']);
+  const logs=[];
+  const rpc={async call(method,{path}){return {path,encoding:'utf8',content:'hello',bytes:5};}};
+  const view=createWorkspaceFilesView(state,{document:doc,rpc,onFileHistory:path=>logs.push(path)});
+  await view.openEntry('src/a.rs');
+  assert.equal(logs.length,0);
+  findButtons(doc.getElementById('wf-viewer-actions'),node=>node.title==='查看文件历史')[0].onclick();
+  assert.deepEqual(logs,['src/a.rs']);
+});
+
 test('Markdown preview resolves local files relative to the document, deduplicates reads and releases images', async () => {
   const {doc, state} = buildFixture();
   const content = [

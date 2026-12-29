@@ -3,10 +3,10 @@
 #changes-tree-pane{flex:1 1 0;min-width:0}
 #wf-shell :is(#changes-pane,#changes-preview,#changes-head,#changes-tools,#changes-switch) [hidden],
 #wf-shell :is(#changes-pane,#changes-preview,#changes-tree-pane)[hidden]{display:none!important}
-#changes-head,#changes-tools,#changes-stat,#changes-picker,#changes-summary,.change-lines{
+#changes-head,#changes-tools,#changes-stat,#changes-picker,#changes-summary,#changes-history,#changes-navigation,.change-lines{
   display:flex;align-items:center;gap:5px;min-width:0;flex:none;
 }
-#wf-shell #changes-tools button,#wf-shell #changes-refresh,#wf-shell #changes-picker button,
+#wf-shell #changes-tools button,#wf-shell #changes-refresh,#wf-shell :is(#changes-picker,#changes-navigation,#changes-history) button,
 #wf-shell button.change-file,#wf-shell button.change-more{
   display:flex;align-items:center;justify-content:center;gap:6px;
   margin:0;padding:4px 8px;min-height:28px;
@@ -25,7 +25,13 @@
 }
 #wf-shell #changes-pane #changes-scope{width:9em;max-width:50%;flex:none}
 #wf-shell #changes-target{min-width:0;flex:1}
-#wf-shell #changes-picker button{font-size:18px;padding:0;width:28px;flex:none}
+#wf-shell :is(#changes-picker,#changes-navigation,#changes-history) button{font-size:18px;padding:0;width:28px;flex:none}
+#wf-shell #changes-filter{flex:1;min-width:0;min-height:28px;height:28px;margin:0;padding:2px 9px;font-size:var(--text-xs)}
+#changes-history{padding-inline-start:8px;border-radius:7px;background:var(--soft)}
+#changes-path{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;direction:rtl;text-align:left;unicode-bidi:plaintext;font:500 12px var(--font-mono)}
+#wf-shell #changes-tools #changes-log{padding:0;width:26px;flex:none}
+#changes-log svg{width:15px;height:15px;stroke:currentColor;stroke-width:1.5;fill:none}
+#changes-tools:has(#changes-log:not([hidden])){flex-wrap:wrap}
 #changes-summary{padding:1px 8px;color:var(--muted);font-size:var(--text-xs);flex-wrap:wrap;gap:8px}
 .change-lines{margin-inline-start:auto;font:500 11px var(--font-mono)}
 #changes-summary .change-lines{margin:0;font-size:12px}

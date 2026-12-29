@@ -5,7 +5,7 @@ import {createChangesView} from '../../static/views/changes.mjs';
 import {collectTurnChanges} from '../../static/views/turn-changes.mjs';
 import {editSections,parsePatch,renderDiff} from '../../static/renderers/change-diff.mjs';
 
-function fixture(call) {
+function fixture(call,isVisible) {
   const fields = new Map();
   const document = {...doc, createElement:tag=>Object.assign(new Node(tag), {style:{}}),
     createDocumentFragment:()=>new Node('fragment'),
@@ -19,11 +19,112 @@ function fixture(call) {
       return fields.get(id);
     }};
   const state = {session:{id:'s1'}, capabilities:new Set(['workspace.git.status','workspace.git.diff'])};
-  const view = createChangesView(state,{document,rpc:{call}});
+  const view = createChangesView(state,{document,rpc:{call},isVisible});
   view.sync();
   return {document,state,view,get:id=>document.getElementById('changes-'+id)};
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+test('file history opens the matching path, handles renames and clears the path on exit', async()=>{
+  const requests=[];
+  const {view,state,get}=fixture(async(method,p)=>{
+    requests.push(p);
+    if (p.action==='history')return {commits:[{id:'abc',subject:'move file',author:'a',date:'2026-01-01'}]};
+    if (p.file)return {patch:'@@ -1 +1 @@\n-old\n+renamed\n'};
+    return {range:'a..abc',files:[
+      {path:'other',group:'committed',status:'M'},
+      {path:'new.txt',old_path:'old.txt',group:'committed',status:'R'},
+    ]};
+  });
+  state.capabilities.add('workspace.git.review');
+  view.openHistory('old.txt');
+  await tick();
+  assert.equal(requests[0].path,'old.txt');
+  assert.equal(requests[2].file.path,'new.txt');
+  assert.equal(requests[2].file.old_path,'old.txt');
+  assert.match(get('body').textContent,/renamed/);
+  assert.equal(get('list').hidden,true);
+  assert.equal(get('summary').hidden,true);
+  assert.equal(get('list').querySelectorAll('button').length,1);
+  get('all').click();
+  await tick();
+  assert.equal(requests[3].path,undefined);
+  assert.equal(get('list').hidden,false);
+  assert.equal(get('list').querySelectorAll('button').length,2);
+  get('list').querySelectorAll('button')[0].click();
+  get('log').click();
+  await tick();
+  assert.equal(get('path').textContent,'other');
+  view.reset();
+  assert.equal(get('path').textContent,'');
+});
+
+test('completed runs refresh a visible Git view once and defer hidden SSH reads',async()=>{
+  let count=0,visible=true;
+  const {view,state,get}=fixture(async method=>{
+    if(method==='workspace.git.status'){
+      count++;
+      return {files:[{group:'unstaged',path:'a',status:'M'}]};
+    }
+    return {patch:'@@ -1 +1 @@\n-old\n+revision '+count+'\n'};
+  },()=>visible);
+  state.data={active_run_id:'r1',runs:[{id:'r1'}]};
+  view.sync();
+  view.select('git');
+  await tick();
+  get('list').querySelectorAll('button')[0].click();
+  state.data.active_run_id=null;
+  view.sync();view.sync();
+  await tick();
+  assert.equal(count,2);
+  assert.match(get('body').textContent,/revision 2/);
+  visible=false;
+  state.data.runs.push({id:'r2'});
+  view.sync();view.sync();
+  assert.equal(count,2);
+  visible=true;
+  view.sync();view.sync();
+  await tick();
+  assert.equal(count,3);
+  view.select('turn');
+  state.data.runs.push({id:'r3'});
+  view.sync();
+  assert.equal(count,3);
+});
+
+test('file navigation follows filtered paths and preserves hunk navigation',async()=>{
+  const reads=[];
+  const {view,get}=fixture(async(method,p)=>{
+    if(method==='workspace.git.status')return {files:[
+      {path:'src/a',group:'unstaged',status:'M'},
+      {path:'other',group:'unstaged',status:'M'},
+      {path:'new',old_path:'src/b',group:'staged',status:'R'},
+    ]};
+    reads.push(p.path);
+    return {patch:'@@ -1 +1 @@\n-x\n+y\n@@ -8 +8 @@\n-a\n+b\n'};
+  });
+  view.select('git');
+  await tick();
+  const filter=get('filter');
+  filter.value='SRC\\';
+  filter.oninput();
+  assert.match(get('summary').textContent,/2 \/ 3 个文件/);
+  assert.equal(get('list').querySelectorAll('button').length,2);
+  get('file-prev').click();
+  get('file-next').click();
+  await tick();
+  assert.deepEqual(reads,['new','src/a']);
+  assert.equal(get('prev').hidden,false);
+  filter.value='absent';
+  filter.oninput();
+  assert.equal(get('preview').hidden,true);
+  assert.equal(get('file-next').disabled,true);
+  view.updateTurns([{key:'t',label:'turn',files:['a','b'].map(path=>({key:path,path,parts:[{old:'x',next:path}]}))}]);
+  view.select('turn');
+  assert.equal(filter.value,'');
+  get('file-next').click();
+  assert.match(get('body').textContent,/a/);
+});
 
 test('workspace totals count distinct paths and mark uncounted files without loading their contents',async()=>{
   const {view,get}=fixture(async method=>{

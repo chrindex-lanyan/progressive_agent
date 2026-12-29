@@ -178,6 +178,7 @@ export function createInspectorSpaceController({
  */
 export function createWorkspaceFilesView(state, {
   rpc,
+  onFileHistory,
   document: doc = globalThis.document,
   urlApi = globalThis.URL,
   docxLoader,
@@ -1127,6 +1128,8 @@ export function createWorkspaceFilesView(state, {
     svg.setAttribute('aria-hidden', 'true');
     const paths = kind === 'edit'
       ? ['m3 13 1-3 7.6-7.6a1.4 1.4 0 0 1 2 2L6 12l-3 1Z', 'm10.6 3.4 2 2']
+      : kind === 'history'
+        ? ['M2 3v4h4M2 7a6 6 0 1 1 .5 4M8 5v3l2 1']
       : kind === 'reload'
         ? ['M13.2 8a5.2 5.2 0 1 1-1.7-3.9', 'M13.2 3v3.2H10']
         : ['M3 4h10M3 8h7a2.5 2.5 0 0 1 0 5H8', 'm9.8 10.8-1.8 2.2 1.8 2.2'];
@@ -1306,6 +1309,11 @@ export function createWorkspaceFilesView(state, {
             refs.editor?.focus?.();
           };
           btns.push(editBtn);
+        }
+        if (onFileHistory && state.capabilities.has('workspace.git.review')) {
+          const historyBtn = viewerAction('history','查看文件历史','查看文件历史');
+          historyBtn.onclick = () => onFileHistory(currentFile.path);
+          btns.push(historyBtn);
         }
         const reloadBtn = viewerAction('reload', '重读', '重新读取磁盘文件');
         reloadBtn.onclick = () => openEntry(currentFile.path);

@@ -344,17 +344,27 @@
     <span id="changes-branch" hidden></span>
     <button id="changes-refresh" type="button" class="icon-button" title="刷新 Git 变更" aria-label="刷新 Git 变更" hidden><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.7-3.9"/><path d="M13.2 3v3.2H10"/></svg></button>
   </div>
+  <div id="changes-history" hidden>
+    <span id="changes-path"></span>
+    <button type="button" id="changes-all" title="查看全部提交" aria-label="查看全部提交"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 3 10 10M13 3 3 13"/></svg></button>
+  </div>
   <div id="changes-picker" hidden>
     <select id="changes-target" aria-label="选择提交"></select>
-    <button type="button" id="changes-newer" title="上一页提交" aria-label="上一页提交">‹</button>
-    <button type="button" id="changes-older" title="下一页提交" aria-label="下一页提交">›</button>
+    <button type="button" id="changes-newer" title="上一页提交" aria-label="上一页提交"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m8 4-4 4 4 4m5-8-4 4 4 4"/></svg></button>
+    <button type="button" id="changes-older" title="下一页提交" aria-label="下一页提交"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 4 4 4-4 4m5-8 4 4-4 4"/></svg></button>
   </div>
   <div id="changes-summary" hidden></div>
+  <div id="changes-navigation" hidden>
+    <input type="search" id="changes-filter" placeholder="筛选改动文件…" aria-label="按路径筛选改动文件" autocomplete="off" spellcheck="false">
+    <button type="button" id="changes-file-prev" aria-label="上一文件" title="上一文件"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m10 3-5 5 5 5"/></svg></button>
+    <button type="button" id="changes-file-next" aria-label="下一文件" title="下一文件"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3 5 5-5 5"/></svg></button>
+  </div>
   <div id="changes-list" aria-label="改动文件"></div>
   <div id="changes-preview" hidden>
     <div id="changes-tools">
       <button type="button" id="changes-diff" aria-pressed="true">差异</button>
       <button type="button" id="changes-source" aria-pressed="false" title="查看工作区当前文件">当前文件</button>
+      <button type="button" id="changes-log" class="icon-button" title="查看文件历史" aria-label="查看文件历史" hidden><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3v4h4M2 7a6 6 0 1 1 .5 4M8 5v3l2 1"/></svg></button>
       <span id="changes-stat"></span>
       <button type="button" id="changes-prev" title="上一处修改" aria-label="上一处修改">↑</button>
       <button type="button" id="changes-next" title="下一处修改" aria-label="下一处修改">↓</button>

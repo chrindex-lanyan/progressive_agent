@@ -2006,6 +2006,8 @@ mod tests {
             );
         }
         let review = |params| backend.workspace_file_op(WorkspaceFileOp::GitReview, false, params);
+        let denied = review(json!({"action":"history","path":"secret.txt"})).unwrap_err();
+        assert_eq!(denied.data.unwrap()["code"], "harness_path_protected");
         let history = review(json!({"action":"history"})).unwrap();
         let target = json!({"commit":history["commits"][0]["id"]});
         let changes = review(json!({"action":"changes","target":target})).unwrap();

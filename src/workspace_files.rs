@@ -303,6 +303,12 @@ where
     let request = parse_params(params)?;
     let root = canonical_root(root)?;
     ensure_not_protected(&root.join(".git"), &is_protected)?;
+    if let git_read::ReviewParams::History {
+        path: Some(path), ..
+    } = &request
+    {
+        check_git_path(&root, path, &is_protected)?;
+    }
     if let git_read::ReviewParams::Changes {
         file: Some(file), ..
     } = &request

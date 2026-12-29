@@ -22,6 +22,7 @@ pub enum ReviewParams {
     History {
         #[serde(default)]
         skip: u32,
+        path: Option<String>,
     },
     Branches {},
     Changes {
@@ -75,7 +76,7 @@ pub struct Commit {
 pub fn review(root: &Path, params: ReviewParams) -> Result<Review, &'static str> {
     let repo = Repository::open(root)?;
     match params {
-        ReviewParams::History { skip } => repo.history(skip),
+        ReviewParams::History { skip, path } => repo.history(skip, path.as_deref()),
         ReviewParams::Branches {} => repo.branches(),
         ReviewParams::Changes { target, file } => repo.changes(target, file),
     }
@@ -97,7 +98,10 @@ impl Repository<'_> {
         Ok(String::from_utf8_lossy(&output.data).trim().to_owned())
     }
 
-    fn history(&self, skip: u32) -> Result<Review, &'static str> {
+    fn history(&self, skip: u32, path: Option<&str>) -> Result<Review, &'static str> {
+        if path.is_some_and(|p| !valid_path(p) || self.root.join(p).is_dir()) {
+            return Err(INVALID_PATH);
+        }
         let head = self.head()?;
         let mut commits = Vec::new();
         if head.is_empty() {
@@ -107,19 +111,21 @@ impl Repository<'_> {
             });
         }
         let output = run(
-            self.git().args([
-                "log",
-                "--topo-order",
-                "--no-patch",
-                "--no-show-signature",
-                "--no-notes",
-                "-z",
-                "--format=%H%x00%cs%x00%an%x00%s",
-                &format!("--skip={skip}"),
-                &format!("-n{}", PAGE + 1),
-                &head,
-                "--",
-            ]),
+            self.git()
+                .args([
+                    "log",
+                    "--topo-order",
+                    "--no-patch",
+                    "--no-show-signature",
+                    "--no-notes",
+                    "-z",
+                    "--format=%H%x00%cs%x00%an%x00%s",
+                    &format!("--skip={skip}"),
+                    &format!("-n{}", PAGE + 1),
+                    &head,
+                    "--",
+                ])
+                .args(path),
             false,
         )?;
         let mut fields = complete_fields(&output).map(|v| String::from_utf8_lossy(v).into_owned());

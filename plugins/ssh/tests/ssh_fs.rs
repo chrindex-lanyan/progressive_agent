@@ -733,6 +733,18 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
             env_params("fs-box", &workspace, json!({"action":"history"})),
         )
         .await;
+        let filtered = rpc(
+            &rt,
+            38,
+            METHOD_GIT_REVIEW,
+            env_params(
+                "fs-box",
+                &workspace,
+                json!({"action":"history","path":"other.rs"}),
+            ),
+        )
+        .await;
+        assert_eq!(filtered["result"]["commits"], json!([]));
         let commit = &history["result"]["commits"][0];
         assert_eq!(commit["subject"], "remote change");
         let target = json!({"commit":commit["id"]});

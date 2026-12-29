@@ -625,6 +625,32 @@ mod tests {
     }
 
     #[test]
+    fn file_history_uses_literal_paths_and_includes_deleted_files() {
+        use serde_json::json;
+        let tmp = fixture();
+        let root = tmp.path();
+        fs::create_dir(root.join("src")).unwrap();
+        let path = "src/测试 [1].rs";
+        fs::write(root.join(path), "first\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "add"]);
+        fs::write(root.join("src/测试 1.rs"), "other\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "other"]);
+        fs::remove_file(root.join(path)).unwrap();
+        git(root, &["commit", "-am", "delete"]);
+        let history =
+            |p: &str, skip: u32| query(root, json!({"action":"history","path":p,"skip":skip}));
+        let result = history(path, 0).unwrap();
+        assert_eq!(result["commits"].as_array().unwrap().len(), 2);
+        assert_eq!(result["commits"][0]["subject"], "delete");
+        assert_eq!(history(path, 1).unwrap()["commits"][0]["subject"], "add");
+        for invalid in ["", "src", ".git/config", "../x"] {
+            assert_eq!(history(invalid, 0).unwrap_err(), INVALID_PATH);
+        }
+    }
+
+    #[test]
     fn compares_from_common_ancestor_excluding_worktree_and_detects_stale_selection() {
         use serde_json::json;
         let tmp = fixture();

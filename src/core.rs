@@ -2938,6 +2938,7 @@ impl Core {
             "workspace.files.list"
             | "workspace.git.status"
             | "workspace.git.diff"
+            | "workspace.git.review"
             | "workspace.files.read"
             | "workspace.files.write"
             | "workspace.files.mkdir"

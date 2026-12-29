@@ -29,11 +29,11 @@ use serde_json::{Value, json};
 use pa_plugin_protocol::workspace::{
     BrowserBridge, FsListResult, FsMkdirResult, FsReadEncoding, FsReadParams, FsReadResult,
     FsWriteResult, HandshakeResult, JobCancelParams, METHOD_FS_LIST, METHOD_FS_MKDIR,
-    METHOD_FS_READ, METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_STATUS, METHOD_JOB_CANCEL,
-    METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT,
-    METHOD_SHELL_RESIZE, METHOD_SSH_BROWSER_BRIDGE, METHOD_SSH_CLOSE, METHOD_SSH_OPEN,
-    METHOD_SSH_STATUS, RemoteWorkspaceState, SshAuthRef, SshOpenParams, SshOpenResult, SshTarget,
-    WorkspaceCallEnvelope,
+    METHOD_FS_READ, METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_REVIEW, METHOD_GIT_STATUS,
+    METHOD_JOB_CANCEL, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN,
+    METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, METHOD_SSH_BROWSER_BRIDGE, METHOD_SSH_CLOSE,
+    METHOD_SSH_OPEN, METHOD_SSH_STATUS, RemoteWorkspaceState, SshAuthRef, SshOpenParams,
+    SshOpenResult, SshTarget, WorkspaceCallEnvelope,
 };
 
 use crate::{
@@ -366,6 +366,7 @@ pub enum WorkspaceFileOp {
     Read,
     GitStatus,
     GitDiff,
+    GitReview,
     Write,
     Mkdir,
     OpenExternal,
@@ -379,6 +380,7 @@ impl WorkspaceFileOp {
             "workspace.files.read" => Some(Self::Read),
             "workspace.git.status" => Some(Self::GitStatus),
             "workspace.git.diff" => Some(Self::GitDiff),
+            "workspace.git.review" => Some(Self::GitReview),
             "workspace.files.write" => Some(Self::Write),
             "workspace.files.mkdir" => Some(Self::Mkdir),
             "workspace.files.open_external" => Some(Self::OpenExternal),
@@ -650,6 +652,9 @@ impl WorkspaceBackend for LocalBackend {
                     crate::workspace_files::git_status(root, params, check)
                 }
                 WorkspaceFileOp::GitDiff => crate::workspace_files::git_diff(root, params, check),
+                WorkspaceFileOp::GitReview => {
+                    crate::workspace_files::git_review(root, params, check)
+                }
                 WorkspaceFileOp::Read => {
                     crate::workspace_files::read(root, writable, params, check)
                 }
@@ -989,11 +994,13 @@ impl PluginWorkspaceBackend {
             ));
         }
         match op {
-            WorkspaceFileOp::GitStatus | WorkspaceFileOp::GitDiff => {
+            WorkspaceFileOp::GitStatus | WorkspaceFileOp::GitDiff | WorkspaceFileOp::GitReview => {
                 // Git reads are optional on older helpers. Do not make their
                 // absence a handshake failure or fall back to the local host.
                 let method = if op == WorkspaceFileOp::GitStatus {
                     METHOD_GIT_STATUS
+                } else if op == WorkspaceFileOp::GitReview {
+                    METHOD_GIT_REVIEW
                 } else {
                     METHOD_GIT_DIFF
                 };
@@ -1920,6 +1927,7 @@ mod tests {
         assert!(!WorkspaceFileOp::Read.requires_write_lease());
         assert!(!WorkspaceFileOp::GitStatus.requires_write_lease());
         assert!(!WorkspaceFileOp::GitDiff.requires_write_lease());
+        assert!(!WorkspaceFileOp::GitReview.requires_write_lease());
         assert!(WorkspaceFileOp::Write.requires_write_lease());
         assert!(WorkspaceFileOp::Mkdir.requires_write_lease());
         assert!(WorkspaceFileOp::OpenExternal.requires_write_lease());
@@ -1974,6 +1982,39 @@ mod tests {
                 .contains("+hello")
         );
         assert!(!workspace.join(".git/index").exists());
+        for args in [
+            &["add", "visible.txt", "secret.txt"][..],
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(workspace)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let review = |params| backend.workspace_file_op(WorkspaceFileOp::GitReview, false, params);
+        let history = review(json!({"action":"history"})).unwrap();
+        let target = json!({"commit":history["commits"][0]["id"]});
+        let changes = review(json!({"action":"changes","target":target})).unwrap();
+        assert_eq!(changes["files"].as_array().unwrap().len(), 1);
+        assert_eq!(changes["files"][0]["path"], "visible.txt");
+        let denied = review(json!({"action":"changes","target":target,
+            "file":{"path":"secret.txt","range":changes["range"]}}))
+        .unwrap_err();
+        assert_eq!(denied.data.unwrap()["code"], "harness_path_protected");
     }
 
     #[test]

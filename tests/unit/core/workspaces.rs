@@ -499,7 +499,11 @@ async fn git_reads_are_operator_only_and_use_the_bound_workspace() {
         .business_with_subject("system.info", json!({}), "guest")
         .await
         .unwrap();
-    for method in ["workspace.git.status", "workspace.git.diff"] {
+    for method in [
+        "workspace.git.status",
+        "workspace.git.diff",
+        "workspace.git.review",
+    ] {
         assert!(
             info["capabilities"]
                 .as_array()

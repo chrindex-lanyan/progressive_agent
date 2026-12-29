@@ -28,6 +28,7 @@ use uuid::Uuid;
 pub const CAPABILITIES: &[&str] = &[
     "workspace.git.status",
     "workspace.git.diff",
+    "workspace.git.review",
     "workspace.files.list",
     "workspace.files.read",
     "workspace.files.write",
@@ -292,6 +293,31 @@ where
         .files
         .retain(|entry| visible(&entry.path) && entry.old_path.as_deref().is_none_or(visible));
     Ok(json!(status))
+}
+
+pub(crate) fn git_review<F>(root: &Path, params: Value, is_protected: F) -> Result<Value, RpcError>
+where
+    F: Fn(&Path) -> Result<bool, String>,
+{
+    use pa_plugin_protocol::{git_read, workspace};
+    let request = parse_params(params)?;
+    let root = canonical_root(root)?;
+    ensure_not_protected(&root.join(".git"), &is_protected)?;
+    if let git_read::ReviewParams::Changes {
+        file: Some(file), ..
+    } = &request
+    {
+        check_git_path(&root, &file.path, &is_protected)?;
+        if let Some(old) = &file.old_path {
+            check_git_path(&root, old, &is_protected)?;
+        }
+    }
+    let mut result = git_read::review(&root, request).map_err(workspace::git_read_error)?;
+    if let git_read::Review::Changes { files, .. } = &mut result {
+        let visible = |path: &str| check_git_path(&root, path, &is_protected).is_ok();
+        files.retain(|entry| visible(&entry.path) && entry.old_path.as_deref().is_none_or(visible));
+    }
+    Ok(json!(result))
 }
 
 pub(crate) fn git_diff<F>(root: &Path, params: Value, is_protected: F) -> Result<Value, RpcError>

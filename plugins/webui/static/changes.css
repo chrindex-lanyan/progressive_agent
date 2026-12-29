@@ -3,10 +3,10 @@
 #changes-tree-pane{flex:1 1 0;min-width:0}
 #wf-shell :is(#changes-pane,#changes-preview,#changes-head,#changes-tools,#changes-switch) [hidden],
 #wf-shell :is(#changes-pane,#changes-preview,#changes-tree-pane)[hidden]{display:none!important}
-#changes-head,#changes-tools,#changes-stat{
+#changes-head,#changes-tools,#changes-stat,#changes-picker,#changes-summary,.change-lines{
   display:flex;align-items:center;gap:5px;min-width:0;flex:none;
 }
-#wf-shell #changes-tools button,#wf-shell #changes-refresh,
+#wf-shell #changes-tools button,#wf-shell #changes-refresh,#wf-shell #changes-picker button,
 #wf-shell button.change-file,#wf-shell button.change-more{
   display:flex;align-items:center;justify-content:center;gap:6px;
   margin:0;padding:4px 8px;min-height:28px;
@@ -19,11 +19,17 @@
   display:flex;flex-direction:column;flex:1 1 0;min-height:0;min-width:0;gap:7px;
 }
 #changes-head:has(#changes-round[hidden]):has(#changes-branch[hidden]){display:none}
-#wf-shell #changes-round{
+#wf-shell #changes-pane select{
   width:100%;padding-block:3px;padding-inline-start:9px;min-height:30px;height:30px;
   font-size:var(--text-xs);border-color:var(--line);background-color:var(--card-bg);
 }
-#changes-branch{flex:1;font:500 13px var(--font-mono);padding-inline-start:7px}
+#wf-shell #changes-pane #changes-scope{width:9em;max-width:50%;flex:none}
+#wf-shell #changes-target{min-width:0;flex:1}
+#wf-shell #changes-picker button{font-size:18px;padding:0;width:28px;flex:none}
+#changes-summary{padding:1px 8px;color:var(--muted);font-size:var(--text-xs);flex-wrap:wrap;gap:8px}
+.change-lines{margin-inline-start:auto;font:500 11px var(--font-mono)}
+#changes-summary .change-lines{margin:0;font-size:12px}
+#changes-branch{flex:1;font:500 13px var(--font-mono);padding-inline-start:3px}
 #changes-fork{width:15px;height:15px;margin-left:7px;color:var(--blue);stroke:currentColor;stroke-width:1.4;fill:none}
 #changes-head:has(#changes-branch[hidden]) #changes-fork{display:none}
 #wf-shell #changes-refresh{padding:5px;width:28px}
@@ -39,6 +45,7 @@
 #wf-shell #changes-pane button[aria-pressed=true]{background:var(--tint);color:var(--blue)}
 .change-name,.change-dir,#changes-branch{min-width:0;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
 .change-name{flex:0 1 auto;font-size:13px}
+.change-dir:has(+ .change-lines){flex-basis:0}
 .change-dir{flex:1 2 32px;color:var(--muted);font-size:11px;direction:rtl;text-align:left;unicode-bidi:plaintext}
 .change-kind{width:16px;flex:none;font:600 12px var(--font-mono);text-align:center;color:var(--blue)}
 .change-kind:is([data-kind="A"],[data-kind="?"]),.change-add{color:var(--ok)}

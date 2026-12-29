@@ -26,8 +26,8 @@ use pa_plugin_protocol::workspace::{
     FsGlobParams, FsListParams, FsMkdirParams, FsReadEncoding, FsReadParams, FsRemoveParams,
     FsRenameParams, FsSearchParams, FsStatParams, FsWriteEncoding, FsWriteParams, METHOD_FS_GLOB,
     METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_REMOVE, METHOD_FS_RENAME,
-    METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_STATUS,
-    METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN, RemoteEffect,
+    METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_REVIEW,
+    METHOD_GIT_STATUS, METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN, RemoteEffect,
     RemoteWorkspaceState, SshAuthRef, SshCloseParams, SshInstallHelperParams, SshOpenParams,
     SshTarget, WorkspaceCallEnvelope,
 };
@@ -702,6 +702,59 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
         let denied = rpc(&rt, 34, METHOD_GIT_DIFF, diff("escape.txt")).await;
         assert_eq!(denied["error"]["data"]["code"], "git_invalid_path");
         assert!(!workspace.join(".git/index").exists());
+        for args in [
+            vec!["add", "src/app.rs"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "-qm",
+                "remote change",
+            ],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&workspace)
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+        }
+        let history = rpc(
+            &rt,
+            35,
+            METHOD_GIT_REVIEW,
+            env_params("fs-box", &workspace, json!({"action":"history"})),
+        )
+        .await;
+        let commit = &history["result"]["commits"][0];
+        assert_eq!(commit["subject"], "remote change");
+        let target = json!({"commit":commit["id"]});
+        let changes = rpc(
+            &rt,
+            36,
+            METHOD_GIT_REVIEW,
+            env_params(
+                "fs-box",
+                &workspace,
+                json!({"action":"changes","target":target}),
+            ),
+        )
+        .await;
+        assert_eq!(changes["result"]["files"][0]["path"], "src/app.rs");
+        let patch = rpc(&rt,37,METHOD_GIT_REVIEW,env_params("fs-box",&workspace,json!({"action":"changes","target":target,"file":{"path":"src/app.rs","range":changes["result"]["range"]}}))).await;
+        assert!(
+            patch["result"]["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+pub fn remote_hello")
+        );
     }
 
     // 8. Kill the live remote helper / server mid-session -> mutating fs.write must

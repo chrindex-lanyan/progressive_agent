@@ -25,6 +25,85 @@ function fixture(call) {
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+test('workspace totals count distinct paths and mark uncounted files without loading their contents',async()=>{
+  const {view,get}=fixture(async method=>{
+    assert.equal(method,'workspace.git.status');
+    return {files:[
+      {path:'a',group:'staged',status:'M',lines:{added:4,removed:3}},
+      {path:'a',group:'unstaged',status:'M',lines:{added:1,removed:0}},
+      {path:'file',group:'untracked',status:'?'},
+    ]};
+  });
+  view.select('git');
+  await tick();
+  assert.equal(get('scope').hidden,true);
+  assert.match(get('summary').textContent,/2 个文件\+5−3部分统计/);
+  view.select('turn');
+  assert.equal(get('summary').hidden,true);
+});
+
+test('review pages select a commit or a cached base and request the matching historical patch',async()=>{
+  const calls=[];
+  const {state,view,get}=fixture(async(method,p)=>{
+    if(method==='workspace.git.status')return {files:[]};
+    assert.equal(method,'workspace.git.review');
+    calls.push(p);
+    if(p.action==='history')return {commits:[{id:p.skip?'first':'latest',subject:'<img>',author:'user',date:'2026-01-01'}],more:!p.skip};
+    if(p.action==='branches')return {branches:['refs/heads/dev','refs/heads/main','refs/remotes/origin/next']};
+    if(p.file)return {patch:'@@ -1 +1 @@\n-before\n+after\n'};
+    return {range:'a..b',files:[{path:'a',status:'M',group:'committed',lines:{added:1,removed:1}}]};
+  });
+  state.capabilities.add('workspace.git.review');
+  view.select('git');
+  await tick();
+  const change=async(id,value)=>{get(id).value=value;get(id).onchange();await tick();};
+  await change('scope','history');
+  assert.deepEqual(calls.at(-1).target,{commit:'latest'});
+  get('older').click();
+  await tick();
+  assert.equal(calls.at(-2).skip,1);
+  assert.equal(get('older').disabled,true);
+  get('list').querySelectorAll('button')[0].click();
+  await tick();
+  assert.equal(calls.at(-1).file.range,'a..b');
+  assert.equal(calls.at(-1).target.commit,'first');
+  assert.match(get('body').textContent,/after/);
+  get('newer').click();
+  await tick();
+  assert.equal(get('target').value,'latest');
+  await change('scope','branches');
+  assert.equal(get('preview').hidden,true);
+  assert.equal(get('older').hidden,true);
+  assert.deepEqual(calls.at(-1).target,{branch:'refs/heads/main'});
+  await change('target','refs/remotes/origin/next');
+  assert.deepEqual(calls.at(-1).target,{branch:'refs/remotes/origin/next'});
+  view.reset();
+  assert.equal(get('scope').value,'worktree');
+  assert.equal(get('target').children.length,0);
+});
+
+test('a late SSH history page cannot replace the branch comparison',async()=>{
+  let finish;
+  const {view,state,get}=fixture(async(method,p)=>{
+    if(method==='workspace.git.status') return {files:[]};
+    if(p.action==='history')return new Promise(resolve=>{finish=resolve;});
+    if(p.action==='branches')return {branches:['refs/heads/base']};
+    return {files:[{group:'committed',status:'D',path:'gone'}],range:'a..b'};
+  });
+  state.capabilities.add('workspace.git.review');
+  view.select('git');
+  await tick();
+  get('scope').value='history';
+  get('scope').onchange();
+  get('scope').value='branches';
+  get('scope').onchange();
+  await tick();
+  finish({commits:[]});
+  await tick();
+  assert.equal(get('target').value,'refs/heads/base');
+  assert.match(get('list').textContent,/gone/);
+});
+
 test('file tabs share keyboard navigation, keep one focus stop and skip unavailable Git',async()=>{
   let loads=0;
   const {view,state,get,document}=fixture(async()=>{loads++;return {files:[]};});

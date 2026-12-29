@@ -95,6 +95,7 @@ pub const METHOD_FS_SEARCH: &str = "fs.search";
 
 pub const METHOD_GIT_STATUS: &str = "git.status";
 pub const METHOD_GIT_DIFF: &str = "git.diff";
+pub const METHOD_GIT_REVIEW: &str = "git.review";
 
 /// The workspace root comes only from the authenticated workspace binding.
 #[derive(Deserialize)]
@@ -103,7 +104,7 @@ pub struct GitStatusParams {}
 
 pub fn git_read_error(reason: &'static str) -> crate::RpcError {
     let code = match reason {
-        "git_invalid_group" | "git_invalid_path" => -32602,
+        "git_invalid_group" | "git_invalid_path" | "git_invalid_revision" => -32602,
         "git_file_too_large" => crate::RESPONSE_TOO_LARGE,
         _ => crate::NOT_READY,
     };

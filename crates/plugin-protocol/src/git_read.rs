@@ -2,6 +2,8 @@
 //! Callers apply their workspace's protected-path checks before returning data.
 
 use serde::{Deserialize, Serialize};
+mod review;
+pub use review::{Review, ReviewParams, review};
 use std::{
     fs,
     io::{self, Read},
@@ -30,6 +32,14 @@ pub struct Entry {
     pub path: String,
     pub status: String,
     pub old_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<Lines>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub struct Lines {
+    pub added: u64,
+    pub removed: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -311,6 +321,7 @@ fn parse_status(output: Output) -> Result<Status, &'static str> {
                 return Ok(status);
             }
             status.files.push(Entry {
+                lines: None,
                 group: group.into(),
                 path: path.into(),
                 status: char::from(code).into(),
@@ -324,7 +335,10 @@ fn parse_status(output: Output) -> Result<Status, &'static str> {
 }
 
 pub fn status(root: &Path) -> Result<Status, &'static str> {
-    Repository::open(root)?.status(".")
+    let repo = Repository::open(root)?;
+    let mut status = repo.status(".")?;
+    review::worktree_stats(&repo, &mut status.files);
+    Ok(status)
 }
 
 pub fn diff(root: &Path, path: &str, group: &str) -> Result<Diff, &'static str> {
@@ -377,6 +391,10 @@ pub fn diff(root: &Path, path: &str, group: &str) -> Result<Diff, &'static str> 
         cmd.arg("/dev/null");
     }
     let output = run(cmd.arg(path), group == "untracked")?;
+    diff_output(output, group, path)
+}
+
+fn diff_output(output: Output, group: &str, path: &str) -> Result<Diff, &'static str> {
     let patch = patch_text(output.data, output.truncated)?;
     let binary = patch.lines().any(|line| line.starts_with("Binary files "));
     Ok(Diff {
@@ -477,6 +495,11 @@ mod tests {
         let list = status(&root).unwrap();
         assert!(!list.truncated);
         assert_eq!(list.files.len(), 2);
+        assert!(list.files.iter().all(|f| f.lines
+            == Some(Lines {
+                added: 1,
+                removed: 1
+            })));
         assert!(list.files.iter().all(|f| f.status == "M" && f.path == path));
         let cached = diff(&root, path, "staged").unwrap();
         assert!(cached.patch.contains("-first") && cached.patch.contains("+index"));
@@ -548,6 +571,110 @@ mod tests {
         {
             std::os::unix::fs::symlink("ignored", root.join("link")).unwrap();
             assert_eq!(diff(root, "link", "untracked").unwrap_err(), INVALID_PATH);
+        }
+    }
+
+    fn query(root: &Path, request: serde_json::Value) -> Result<serde_json::Value, &'static str> {
+        review(root, serde_json::from_value(request).unwrap()).map(|value| serde_json::json!(value))
+    }
+
+    #[test]
+    fn history_reviews_root_renames_and_merge_against_first_parent() {
+        use serde_json::json;
+        let tmp = fixture();
+        let root = tmp.path();
+        assert_eq!(
+            query(root, json!({"action":"history"})).unwrap()["commits"],
+            json!([])
+        );
+        fs::write(root.join("a"), "first\nsecond\nthird\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "初始"]);
+        git(root, &["checkout", "-b", "topic"]);
+        git(root, &["mv", "a", "new name"]);
+        fs::write(root.join("new name"), "first\nsecond\nnew\n").unwrap();
+        git(root, &["commit", "-am", "rename"]);
+        git(root, &["checkout", "main"]);
+        git(root, &["merge", "--no-ff", "topic", "-m", "merge"]);
+        let history = query(root, json!({"action":"history"})).unwrap();
+        let commits = &history["commits"];
+        assert_eq!(commits[2]["subject"], "初始");
+        assert_eq!(
+            query(root, json!({"action":"history","skip":2})).unwrap()["commits"][0],
+            commits[2]
+        );
+        for (index, path, old, added) in [(2, "a", None, 3), (0, "new name", Some("a"), 1)] {
+            let target = json!({"commit":commits[index]["id"]});
+            let data = query(root, json!({"action":"changes","target":target})).unwrap();
+            let file = &data["files"][0];
+            assert_eq!(file["path"], path);
+            assert_eq!(file["old_path"], json!(old));
+            assert_eq!(file["lines"]["added"], added);
+            let patch = query(
+                root,
+                json!({"action":"changes","target":target,
+                "file":{"path":path,"old_path":old,"range":data["range"]}}),
+            )
+            .unwrap();
+            assert!(patch["patch"].as_str().unwrap().contains(if index == 2 {
+                "+first"
+            } else {
+                "-third"
+            }));
+        }
+    }
+
+    #[test]
+    fn compares_from_common_ancestor_excluding_worktree_and_detects_stale_selection() {
+        use serde_json::json;
+        let tmp = fixture();
+        let root = tmp.path();
+        git(root, &["commit", "--allow-empty", "-m", "base"]);
+        git(root, &["branch", "topic"]);
+        fs::write(root.join("main-only"), "main\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "main only"]);
+        git(root, &["checkout", "topic"]);
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/a"), "committed\n").unwrap();
+        fs::write(root.join("binary"), [0, 1, 2]).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "topic"]);
+        fs::write(root.join("src/a"), "local\n").unwrap();
+        git(root, &["add", "."]);
+        let index = fs::read(root.join(".git/index")).unwrap();
+        assert_eq!(
+            query(root, json!({"action":"branches"})).unwrap()["branches"],
+            json!(["refs/heads/main"])
+        );
+        let target = json!({"branch":"refs/heads/main"});
+        let data = query(root, json!({"action":"changes","target":target})).unwrap();
+        assert_eq!(data["files"].as_array().unwrap().len(), 2);
+        assert_eq!(data["files"][0]["path"], "binary");
+        assert!(data["files"][0]["lines"].is_null());
+        assert_eq!(data["files"][1]["lines"], json!({"added":1,"removed":0}));
+        let patch = |path: &str| {
+            query(
+                root,
+                json!({"action":"changes","target":target,"file":{"path":path,"range":data["range"]}}),
+            )
+        };
+        assert!(
+            patch("src/a").unwrap()["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+committed")
+        );
+        assert_eq!(patch("src").unwrap_err(), INVALID_PATH);
+        assert_eq!(patch("../src/a").unwrap_err(), INVALID_PATH);
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+        git(root, &["commit", "-m", "advanced"]);
+        assert_eq!(patch("src/a").unwrap_err(), "git_revision_changed");
+        for target in [json!({"commit":"HEAD~1"}), json!({"branch":"--help"})] {
+            assert_eq!(
+                query(root, json!({"action":"changes","target":target})).unwrap_err(),
+                "git_invalid_revision"
+            );
         }
     }
 

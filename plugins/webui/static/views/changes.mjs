@@ -3,12 +3,15 @@ import {bindTabStrip} from './tabs.mjs';
 import {buildCodeViewer} from '../renderers/code-highlight.mjs';
 import {editSections, parsePatch, renderDiff} from '../renderers/change-diff.mjs';
 
-const groups = {unstaged:'未暂存', staged:'已暂存', untracked:'未跟踪'};
+const groups = {unstaged:'未暂存', staged:'已暂存', untracked:'未跟踪', committed:''};
 const statuses = {A:'新增', M:'修改', D:'删除', R:'重命名', T:'类型变更', U:'冲突', '?':'未跟踪'};
 
 export function createChangesView(state, {rpc, onUnauthorized, document: doc = globalThis.document}) {
   const get = id => doc.getElementById('changes-'+id);
   const body = get('body'), list = get('list'), round = get('round');
+  const scope = get('scope'), picker = get('picker'), target = get('target'), summary = get('summary');
+  const pages = [0];
+  scope.value = 'worktree';
   const modes = ['tree','turn','git'];
   const syncTabs = bindTabStrip(get('switch'), modes.map(get), {
     document: doc, scrollPrev: get('scroll-prev'), scrollNext: get('scroll-next'),
@@ -75,12 +78,15 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
           body.replaceChildren(note('存在合并冲突，请查看当前文件。'));
           return;
         }
-        const result = await rpc.call('workspace.git.diff', {path:file.path,group:file.group}, undefined, signal);
+        const result = file.target
+          ? await rpc.call('workspace.git.review', {action:'changes',target:file.target,
+              file:{path:file.path,old_path:file.old_path,range:file.range}}, undefined, signal)
+          : await rpc.call('workspace.git.diff', {path:file.path,group:file.group}, undefined, signal);
         if (signal.aborted) return;
         sections = parsePatch(result.patch);
         if (result.binary) message = '二进制文件，无法显示文本差异。';
         else if (result.truncated) message = '差异较大，仅显示部分内容。';
-        else if (file.old_path) message = '重命名自 '+file.old_path+'，以下显示目标文件内容。';
+        else if (file.old_path) message = '重命名自 '+file.old_path+(file.target ? '' : '，以下显示目标文件内容。');
         else if (!sections.length) message = '没有可显示的文本差异。';
       } else {
         const detail = file.load ? await file.load(signal) : file;
@@ -91,7 +97,7 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
       if (message) body.append(note(message));
       if (sections.length) {
         const {added, removed, jump} = renderDiff(doc, file.path, sections, body);
-        if (!file.old_path && (added || removed)) get('stat').append(make('span','change-add','+'+added), make('span','change-del','−'+removed));
+        if ((!file.old_path || file.target) && (added || removed)) get('stat').append(lineCounts(file.lines ?? {added,removed}));
         if (sections.length > 1) {
           prev.hidden = next.hidden = false;
           prev.onclick = () => jump(-1);
@@ -103,6 +109,29 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
       body.replaceChildren(note(humanizeError(error)));
       if (error?.status === 401) onUnauthorized(error);
     }
+  }
+
+  function lineCounts({added,removed}) {
+    const counts = make('span','change-lines');
+    counts.append(make('span','change-add','+'+added),make('span','change-del','−'+removed));
+    return counts;
+  }
+
+  function showSummary(files, truncated) {
+    summary.hidden = !files.length;
+    const paths = new Set(files.map(file=>file.path));
+    summary.replaceChildren(make('span','',paths.size+' 个文件'));
+    const counted = files.filter(file=>file.lines);
+    if (counted.length) {
+      const total = counted.reduce((sum,{lines})=>({
+        added:sum.added+lines.added,removed:sum.removed+lines.removed,
+      }),{added:0,removed:0});
+      summary.append(lineCounts(total));
+      if (counted.length < files.length || truncated) summary.append(make('span','','部分统计'));
+    }
+    summary.title = scope.value === 'worktree'
+      ? '文件按路径去重，行数分别累加已暂存和未暂存的文本改动，不含未跟踪文件。'
+      : '统计已列出的文本改动，二进制文件只计文件数。';
   }
 
   function fileRow(file) {
@@ -119,35 +148,79 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
     badge.dataset.kind = file.status;
     row.append(badge,make('span','change-name',path.slice(split+1)));
     if (split >= 0) row.append(make('span','change-dir',path.slice(0,split)));
+    if (file.lines) row.append(lineCounts(file.lines));
     row.onclick = () => void preview(file);
     return row;
   }
 
-  async function refreshGit() {
+  async function loadPicker(signal) {
+    const history = scope.value === 'history';
+    const params = history ? {action:'history',skip:pages.at(-1)} : {action:'branches'};
+    const data = await rpc.call('workspace.git.review', params, undefined, signal);
+    if (signal.aborted) return;
+    const previous = target.value;
+    const choices = history ? data.commits.map(c=>({
+      value:c.id,label:c.subject+' · '+c.author+' · '+c.date+' · '+c.id.slice(0,8),
+    })) : data.branches.map(ref=>({
+      value:ref,label:ref.startsWith('refs/heads/') ? ref.slice(11) : '远端 · '+ref.slice(13),
+    }));
+    target.setAttribute('aria-label',history ? '选择提交' : '选择对比基准分支');
+    target.replaceChildren(...choices.map(({value,label})=>{
+      const option = make('option','',label);
+      option.value = value;
+      return option;
+    }));
+    const defaults = ['refs/heads/main','refs/heads/master','refs/remotes/origin/main','refs/remotes/origin/master'];
+    target.value = [previous,...defaults].find(value=>choices.some(c=>c.value===value)) ?? choices[0]?.value ?? '';
+    target.hidden = !choices.length;
+    picker.hidden = !choices.length && pages.length === 1;
+    get('newer').hidden = get('older').hidden = !history || (!data.more && pages.length === 1);
+    get('newer').disabled = pages.length === 1;
+    get('older').disabled = !data.more;
+    if (data.truncated) target.append(Object.assign(make('option','','仅显示部分分支'),{disabled:true}));
+    if (!choices.length) list.replaceChildren(note(history ? '暂无更多提交' : '没有其他可对比的分支'));
+  }
+
+  async function refreshGit(reloadPicker = true) {
     listing?.abort();
     listing = new AbortController();
     const {signal} = listing;
     clearPreview();
-    get('branch').textContent = 'Git';
+    const worktree = scope.value === 'worktree';
+    get('branch').title = get('branch').textContent = worktree ? 'Git' : 'HEAD';
+    summary.hidden = true;
+    if (reloadPicker) picker.hidden = true;
     list.replaceChildren(note('正在读取变更…'));
     try {
-      const data = await rpc.call('workspace.git.status', {}, undefined, signal);
+      let revision;
+      if (!worktree) {
+        if (reloadPicker) await loadPicker(signal);
+        if (signal.aborted || !target.value) return;
+        const history = scope.value === 'history';
+        revision = history ? {commit:target.value} : {branch:target.value};
+        target.title = target.selectedOptions?.[0]?.textContent || target.value;
+        get('branch').textContent = history ? target.value.slice(0,8) : '→ HEAD';
+        get('branch').title = history ? target.value+' · 合并提交相对第一父提交' : '从所选分支与 HEAD 的共同祖先对比到 HEAD';
+      }
+      const data = worktree ? await rpc.call('workspace.git.status', {}, undefined, signal)
+        : await rpc.call('workspace.git.review', {action:'changes',target:revision}, undefined, signal);
       if (signal.aborted) return;
-      get('branch').title = get('branch').textContent = data.branch || 'HEAD';
+      if (worktree) get('branch').title = get('branch').textContent = data.branch || 'HEAD';
+      showSummary(data.files,data.truncated);
       const rows = [];
       let match;
       for (const [group, label] of Object.entries(groups)) {
         const files = data.files.filter(file => file.group === group);
         if (!files.length) continue;
-        rows.push(make('div','change-group',label+' · '+files.length));
+        if (label) rows.push(make('div','change-group',label+' · '+files.length));
         for (const item of files) {
-          const file = {...item,key:group+':'+item.path};
+          const file = {...item,key:(data.range ?? group)+':'+item.path,target:revision,range:data.range};
           if (file.key === lastGit?.key) match = file;
           rows.push(fileRow(file));
         }
       }
       if (data.truncated) rows.push(note('仅显示部分变更。'));
-      if (!rows.length) rows.push(note('工作区没有改动'));
+      if (!rows.length) rows.push(note(worktree ? '工作区没有改动' : '没有文件差异'));
       list.replaceChildren(...rows);
       if (match) await preview(match,lastGit.source && match.status !== 'D');
       else lastGit = null;
@@ -227,6 +300,9 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
     if (mode !== 'tree') get('pane').setAttribute('aria-labelledby','changes-'+mode);
     syncTabs(get(mode), true);
     get('branch').hidden = get('refresh').hidden = mode !== 'git';
+    scope.hidden = mode !== 'git' || !state.capabilities.has('workspace.git.review');
+    if (scope.hidden && mode === 'git') scope.value = 'worktree';
+    picker.hidden = summary.hidden = true;
     round.hidden = mode !== 'turn';
     if (mode === 'git') void refreshGit();
     else if (mode === 'turn') renderTurns();
@@ -235,6 +311,21 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
   for (const name of modes) get(name).onclick = () => select(name);
   syncTabs(get(mode));
   get('refresh').onclick = () => void refreshGit();
+  scope.onchange = () => {
+    pages.length = 1;
+    target.replaceChildren();
+    lastGit = null;
+    void refreshGit();
+  };
+  get('older').onclick = () => {
+    pages.push(pages.at(-1)+target.children.length);
+    void refreshGit();
+  };
+  get('newer').onclick = () => {
+    pages.pop();
+    void refreshGit();
+  };
+  target.onchange = () => void refreshGit(false);
   get('diff').onclick = () => { if (selected) void preview(selected); };
   get('source').onclick = () => { if (selected) void preview(selected,true); };
   round.onchange = () => {
@@ -268,6 +359,10 @@ export function createChangesView(state, {rpc, onUnauthorized, document: doc = g
     reset() {
       select('tree');
       lastTurn = lastGit = null;
+      pages.length = 1;
+      scope.value = 'worktree';
+      target.replaceChildren();
+      summary.replaceChildren();
       turns = [];
       roundKey = '';
       sessionId = undefined;

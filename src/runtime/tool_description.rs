@@ -446,12 +446,17 @@ mod tests {
 
     #[test]
     fn tool_description_survives_argument_preview_truncation() {
-        let raw = json!({"content":"界".repeat(12_000),"description":"保存示例"}).to_string();
+        let raw = json!({"content":"界".repeat(12_000),"description":"保存示例","path":"示例.txt"})
+            .to_string();
         let original = json!({"tool_calls":[{"function":{"name":"file_write","arguments":raw}}]});
-        let (presentation, clipped) = super::super::presentation_message(&original, false);
+        let (presentation, clipped) = super::super::presentation_message(&original, true);
         assert!(clipped);
         let call = &presentation["tool_calls"][0];
         assert_eq!(call["display_description"], "保存示例");
+        assert_eq!(call["display_path"], "示例.txt");
+        assert!(original["tool_calls"][0].get("display_path").is_none());
+        let (other, _) = super::super::presentation_message(&original, false);
+        assert!(other["tool_calls"][0].get("display_path").is_none());
         assert!(
             call["function"]["arguments"].as_str().unwrap().len()
                 <= super::super::TRANSCRIPT_TOOL_ARGS_BYTES

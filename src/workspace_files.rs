@@ -26,6 +26,10 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub const CAPABILITIES: &[&str] = &[
+    "workspace.git.status",
+    "workspace.git.diff",
+    "workspace.git.review",
+    "workspace.git.write",
     "workspace.files.list",
     "workspace.files.read",
     "workspace.files.write",
@@ -255,6 +259,118 @@ where
     }
     ensure_not_protected(&canon, is_protected)?;
     Ok(canon)
+}
+
+/// Deleted files and rename sources can have no current directory entry.
+/// Apply the same live protection checks to their logical paths, and verify
+/// canonical targets for any files that do still exist.
+fn check_git_path<F>(root: &Path, path: &str, is_protected: &F) -> Result<(), RpcError>
+where
+    F: Fn(&Path) -> Result<bool, String>,
+{
+    let (rel, clean) = normalize_rel_path(path, false)?;
+    if clean != path || touches_git_dir(&rel) {
+        return Err(coded_error(-32602, "git_invalid_path", "invalid Git path"));
+    }
+    match resolve_existing_confined(root, &rel, is_protected) {
+        Ok(_) => Ok(()),
+        Err(e) if e.code == wire::NOT_FOUND => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn git_status<F>(
+    root: &Path,
+    writable: bool,
+    params: Value,
+    is_protected: F,
+) -> Result<Value, RpcError>
+where
+    F: Fn(&Path) -> Result<bool, String>,
+{
+    use pa_plugin_protocol::{git_read, workspace};
+
+    parse_params::<workspace::GitStatusParams>(params)?;
+    let root = canonical_root(root)?;
+    ensure_not_protected(&root.join(".git"), &is_protected)?;
+    let mut status = git_read::status(&root).map_err(workspace::git_error)?;
+    let visible = |path: &str| check_git_path(&root, path, &is_protected).is_ok();
+    let mut complete = writable;
+    status.files.retain(|entry| {
+        let show = visible(&entry.path) && entry.old_path.as_deref().is_none_or(visible);
+        if !show && entry.group == "staged" {
+            complete = false;
+        }
+        show
+    });
+    if !complete {
+        status.index_token = None;
+    }
+    Ok(json!(status))
+}
+
+pub(crate) fn git_write<F>(root: &Path, params: Value, is_protected: F) -> Result<Value, RpcError>
+where
+    F: Fn(&Path) -> Result<bool, String>,
+{
+    use pa_plugin_protocol::{git_write, workspace};
+
+    let request = parse_params(params)?;
+    let root = canonical_root(root)?;
+    ensure_not_protected(&root.join(".git"), &is_protected)?;
+    let result = git_write::apply(&root, request, |path| {
+        check_git_path(&root, path, &is_protected).is_ok()
+    })
+    .map_err(workspace::git_error)?;
+    Ok(json!(result))
+}
+
+pub(crate) fn git_review<F>(root: &Path, params: Value, is_protected: F) -> Result<Value, RpcError>
+where
+    F: Fn(&Path) -> Result<bool, String>,
+{
+    use pa_plugin_protocol::{git_read, workspace};
+    let request = parse_params(params)?;
+    let root = canonical_root(root)?;
+    ensure_not_protected(&root.join(".git"), &is_protected)?;
+    if let git_read::ReviewParams::History {
+        path: Some(path), ..
+    } = &request
+    {
+        check_git_path(&root, path, &is_protected)?;
+    }
+    if let git_read::ReviewParams::Changes {
+        file: Some(file), ..
+    } = &request
+    {
+        check_git_path(&root, &file.path, &is_protected)?;
+        if let Some(old) = &file.old_path {
+            check_git_path(&root, old, &is_protected)?;
+        }
+    }
+    let mut result = git_read::review(&root, request).map_err(workspace::git_error)?;
+    if let git_read::Review::Changes { files, .. } = &mut result {
+        let visible = |path: &str| check_git_path(&root, path, &is_protected).is_ok();
+        files.retain(|entry| visible(&entry.path) && entry.old_path.as_deref().is_none_or(visible));
+    }
+    Ok(json!(result))
+}
+
+pub(crate) fn git_diff<F>(root: &Path, params: Value, is_protected: F) -> Result<Value, RpcError>
+where
+    F: Fn(&Path) -> Result<bool, String>,
+{
+    use pa_plugin_protocol::{git_read, workspace};
+
+    let request: git_read::DiffParams = parse_params(params)?;
+    let root = canonical_root(root)?;
+    ensure_not_protected(&root.join(".git"), &is_protected)?;
+    check_git_path(&root, &request.path, &is_protected)?;
+    let diff = git_read::diff_with_rename_check(&root, &request.path, &request.group, |path| {
+        check_git_path(&root, path, &is_protected).is_ok()
+    })
+    .map_err(workspace::git_error)?;
+    Ok(json!(diff))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

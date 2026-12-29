@@ -2,6 +2,36 @@ use crate::transport::StaticAsset;
 
 pub const ASSETS: &[StaticAsset] = &[
     StaticAsset {
+        path: "/static/turn-changes.css",
+        content_type: "text/css; charset=utf-8",
+        body: include_str!("../static/turn-changes.css"),
+    },
+    StaticAsset {
+        path: "/static/changes.css",
+        content_type: "text/css; charset=utf-8",
+        body: include_str!("../static/changes.css"),
+    },
+    StaticAsset {
+        path: "/static/views/turn-changes.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/views/turn-changes.mjs"),
+    },
+    StaticAsset {
+        path: "/static/views/changes.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/views/changes.mjs"),
+    },
+    StaticAsset {
+        path: "/static/views/git-actions.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/views/git-actions.mjs"),
+    },
+    StaticAsset {
+        path: "/static/renderers/change-diff.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/renderers/change-diff.mjs"),
+    },
+    StaticAsset {
         path: "/static/vendor/katex.min.js",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/vendor/katex.min.js"),

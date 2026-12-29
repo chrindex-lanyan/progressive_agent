@@ -2936,6 +2936,10 @@ impl Core {
                 Ok(response)
             }
             "workspace.files.list"
+            | "workspace.git.status"
+            | "workspace.git.diff"
+            | "workspace.git.review"
+            | "workspace.git.write"
             | "workspace.files.read"
             | "workspace.files.write"
             | "workspace.files.mkdir"

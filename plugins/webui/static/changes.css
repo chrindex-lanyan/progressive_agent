@@ -1,0 +1,111 @@
+/* File tree, session edits and Git use the same right-hand content area. */
+#wf-shell > .inspector-nav-shell{flex:none}
+#changes-tree-pane{flex:1 1 0;min-width:0}
+#wf-shell :is(#changes-pane,#changes-preview,#changes-head,#changes-tools,#changes-switch) [hidden],
+#wf-shell :is(#changes-pane,#changes-preview,#changes-tree-pane)[hidden]{display:none!important}
+#changes-head,#changes-tools,#changes-stat,#changes-picker,#changes-summary,#changes-history,#changes-navigation,.change-lines{
+  display:flex;align-items:center;gap:5px;min-width:0;flex:none;
+}
+#wf-shell #changes-tools button,#wf-shell #changes-refresh,#wf-shell :is(#changes-picker,#changes-navigation,#changes-history) button,
+#wf-shell button.change-file,#wf-shell button.change-more{
+  display:flex;align-items:center;justify-content:center;gap:6px;
+  margin:0;padding:4px 8px;min-height:28px;
+  font-size:var(--text-xs);font-weight:500;line-height:1.5;
+  background:transparent;color:var(--muted);box-shadow:none;border:none;border-radius:6px;
+}
+#changes-count{margin-inline-start:4px;padding:0 5px;border-radius:10px;background:var(--soft);font:500 11px/16px var(--font-mono)}
+#wf-shell #changes-pane button:hover:not(:disabled){background:var(--soft);color:var(--text)}
+#wf-shell :is(#changes-pane,#changes-preview){
+  display:flex;flex-direction:column;flex:1 1 0;min-height:0;min-width:0;gap:7px;
+}
+#changes-head:has(#changes-round[hidden]):has(#changes-branch[hidden]){display:none}
+#wf-shell #changes-pane select{
+  width:100%;padding-block:3px;padding-inline-start:9px;min-height:30px;height:30px;
+  font-size:var(--text-xs);border-color:var(--line);background-color:var(--card-bg);
+}
+#wf-shell #changes-pane #changes-scope{width:9em;max-width:50%;flex:none}
+#wf-shell #changes-target{min-width:0;flex:1}
+#wf-shell :is(#changes-picker,#changes-navigation,#changes-history) button{font-size:18px;padding:0;width:28px;flex:none}
+#wf-shell #changes-filter{flex:1;min-width:0;min-height:28px;height:28px;margin:0;padding:2px 9px;font-size:var(--text-xs)}
+#changes-history{padding-inline-start:8px;border-radius:7px;background:var(--soft)}
+#changes-path{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;direction:rtl;text-align:left;unicode-bidi:plaintext;font:500 12px var(--font-mono)}
+#wf-shell #changes-tools #changes-log{padding:0;width:26px;flex:none}
+#changes-log svg{width:15px;height:15px;stroke:currentColor;stroke-width:1.5;fill:none}
+#changes-tools:has(#changes-log:not([hidden])){flex-wrap:wrap}
+#changes-overview,.change-index-row,#changes-editor>div:last-child{display:flex;align-items:center;gap:4px;min-width:0}
+#changes-overview:has(#changes-summary[hidden]):has(#changes-commit[hidden]){display:none}
+#changes-summary{flex:1;padding:1px 8px;color:var(--muted);font-size:var(--text-xs);flex-wrap:wrap;gap:8px}
+#wf-shell #changes-pane :is(#changes-commit,#changes-confirm,#changes-cancel){
+  flex:none;padding:4px 10px;min-height:28px;font-size:var(--text-xs);border-radius:7px;margin:0;box-shadow:none;
+}
+#wf-shell #changes-pane #changes-commit{color:var(--blue);background:var(--tint);border-color:transparent}
+#wf-shell #changes-pane #changes-confirm{background:var(--blue);color:var(--on-accent,#fff);border-color:transparent}
+#wf-shell #changes-pane :is(#changes-commit,#changes-confirm):hover:not(:disabled){filter:brightness(.92)}
+#changes-editor{border:1px solid var(--line);background:var(--card-bg);border-radius:9px;padding:9px;display:grid;gap:8px}
+#changes-destination{font-size:var(--text-xs);overflow-wrap:anywhere}
+#wf-shell #changes-message{width:100%;min-height:54px;max-height:18dvh;resize:vertical;font:inherit;font-size:13px;padding:6px 8px;margin:0}
+#changes-editor>div:last-child{justify-content:flex-end}
+#changes-feedback{font-size:var(--text-xs);padding-inline:8px;color:var(--ok);overflow-wrap:anywhere}
+#changes-feedback[data-error=true]{color:var(--danger)}
+#wf-shell .change-index-row button.change-file{flex:1;width:auto}
+#wf-shell #changes-pane .change-index{flex:none;width:28px;height:28px;min-height:28px;padding:5px;margin:0;color:var(--muted);background:transparent;border:none;box-shadow:none}
+#wf-shell #changes-pane .change-index:hover:not(:disabled){color:var(--blue);background:var(--tint)}
+#wf-shell #changes-pane .change-index:disabled{opacity:.45;cursor:progress}
+.change-index svg{width:16px;height:16px;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;fill:none}
+.change-full-path{overflow-wrap:anywhere;white-space:pre-wrap;text-align:left;font:12px/1.5 var(--font-mono)}
+.change-lines{margin-inline-start:auto;font:500 11px var(--font-mono)}
+#changes-summary .change-lines{margin:0;font-size:12px}
+#changes-branch{flex:1;font:500 13px var(--font-mono);padding-inline-start:3px}
+#changes-fork{width:15px;height:15px;margin-left:7px;color:var(--blue);stroke:currentColor;stroke-width:1.4;fill:none}
+#changes-head:has(#changes-branch[hidden]) #changes-fork{display:none}
+#wf-shell #changes-refresh{padding:5px;width:28px}
+#changes-refresh svg{width:16px;height:16px}
+#changes-list{
+  container:git-files / inline-size;
+  flex:0 1 auto;max-height:min(31dvh,270px);min-height:min(80px,16dvh);
+  overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;
+}
+#changes-pane:has(#changes-preview[hidden]) #changes-list{max-height:none;flex:1 1 0}
+#wf-shell .change-group{color:var(--muted);font-size:11px;font-weight:600;padding:5px 8px}
+#wf-shell .change-group:not(:first-child){margin-top:5px}
+#wf-shell button.change-file{width:100%;color:var(--text);justify-content:start;gap:8px;min-width:0;text-align:left}
+#wf-shell #changes-pane button[aria-pressed=true]{background:var(--tint);color:var(--blue)}
+.change-name,.change-dir,#changes-branch{min-width:0;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+.change-name{flex:0 1 auto;font-size:13px}
+.change-dir:has(+ .change-lines){flex-basis:0}
+.change-dir{flex:1 2 32px;color:var(--muted);font-size:11px;direction:rtl;text-align:left;unicode-bidi:plaintext}
+.change-kind{width:16px;flex:none;font:600 12px var(--font-mono);text-align:center;color:var(--blue)}
+.change-kind:is([data-kind="A"],[data-kind="?"]),.change-add{color:var(--ok)}
+.change-kind:is([data-kind="D"],[data-kind="U"]),.change-del{color:var(--danger)}
+@container git-files (max-width:300px){
+  .change-full-path + .change-lines{display:none}
+}
+#changes-tools{border-top:1px solid var(--line);padding-block-start:6px;gap:2px}
+#changes-stat{flex:1;justify-content:flex-end;padding-inline:4px;font:500 11px var(--font-mono)}
+#wf-shell #changes-tools :is(#changes-prev,#changes-next){width:26px;font-size:16px;padding:0}
+#changes-body{
+  flex:1 1 0;overflow:auto;overscroll-behavior:contain;position:relative;min-height:0;
+  background:var(--card-bg);border:1px solid var(--line);border-radius:9px;
+  font:12px/1.65 var(--font-mono);tab-size:4;
+}
+#changes-body .diff-hunk,#changes-pane .change-note{
+  padding:6px 10px;overflow-wrap:anywhere;font-size:12px;line-height:1.5;
+  margin:0;color:var(--muted);
+}
+#changes-body .diff-hunk{position:sticky;left:0;background:var(--soft);font:11px/1.6 var(--font-mono)}
+#changes-body .diff-line{display:flex;width:max-content;min-width:100%;align-items:baseline;white-space:pre}
+#changes-body .diff-line[data-op="+"]{background:color-mix(in srgb,var(--ok) 11%,transparent)}
+#changes-body .diff-line[data-op="-"]{background:color-mix(in srgb,var(--danger) 10%,transparent)}
+#changes-body .diff-line code{color:var(--text);padding:0 8px 0 0;background:none;border:none;font:inherit;white-space:pre}
+#changes-body :is(.diff-lno,.diff-op){font-size:11px;user-select:none;color:var(--muted);text-align:right;width:5ch}
+#changes-body .diff-op{width:3ch;text-align:center;font-weight:bold}
+#changes-body .diff-ending{user-select:none;color:var(--muted);font-size:10px;padding-inline:4px}
+#changes-body [data-op="+"] .diff-op{color:var(--ok)}
+#changes-body [data-op="-"] .diff-op{color:var(--danger)}
+#wf-shell button.change-more{margin:6px auto;color:var(--blue)}
+#changes-body .wf-code-view{width:max-content;min-width:100%;height:auto}
+#changes-body .wf-code-pre{
+  flex:1 0 auto;margin:0;padding:10px 12px;overflow:visible;font:12px/19px var(--font-mono);
+  color:var(--text);white-space:pre;max-height:none;border:none;background:none;
+}
+#wf-shell .wf-toolbar :is(#wf-copy,#wf-download):disabled{display:none}

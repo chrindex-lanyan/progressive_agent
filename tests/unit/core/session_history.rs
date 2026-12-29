@@ -189,6 +189,55 @@ async fn transcript_preview_rpc_uses_display_origin_and_business_arguments() {
 }
 
 #[tokio::test]
+async fn transcript_preserves_file_evidence_when_both_previews_are_clipped() {
+    let (temp, core, session) = setup();
+    core.configure_runtime(
+        Arc::new(ToolHost::new(temp.path(), Default::default()).unwrap()),
+        None,
+        None,
+        RuntimeSettings::default(),
+    )
+    .await
+    .unwrap();
+    core.initialized();
+    let replacement = "\"\",".repeat(20_000);
+    let args = json!({"path":"./src/lib.rs","edits":[{"old":"old","new":replacement}]});
+    append(
+        &core,
+        session,
+        "model.response",
+        json!({"purpose":"main","message":{"role":"assistant","tool_calls":[
+            {"id":"c1","function":{"name":"file_edit","arguments":args.to_string()}}
+        ]}}),
+    );
+    let hash = "a".repeat(64);
+    let receipt = json!({"status":"completed","effect":"confirmed",
+        "result":{"sha256":hash,"created":false,"preview":replacement}});
+    append(
+        &core,
+        session,
+        "tool.result",
+        json!({"call_id":Uuid::new_v4(),"effect":"confirmed","status":"completed",
+            "message":{"role":"tool","tool_call_id":"c1","content":receipt.to_string()}}),
+    );
+    let page = core
+        .business("session.transcript", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let call = &page["messages"][0];
+    assert_eq!(
+        call["message"]["tool_calls"][0]["display_path"],
+        "./src/lib.rs"
+    );
+    assert_eq!(call["windows_paths"] == true, cfg!(windows));
+    let row = &page["messages"][1];
+    assert_eq!(row["body_truncated"], true);
+    assert_eq!(row["file_receipt"]["status"], "completed");
+    assert_eq!(row["file_receipt"]["result"]["sha256"], hash);
+    assert!(row["file_receipt"]["result"].get("preview").is_none());
+}
+
+#[tokio::test]
 async fn transcript_oversized_first_row_preserves_wire_cursor_and_tool_identity() {
     let (temp, core, session) = setup();
     core.configure_runtime(

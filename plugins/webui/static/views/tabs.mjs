@@ -1,3 +1,91 @@
+// Shared by the inspector spaces and their subviews. Each view owns its content.
+export function bindTabStrip(nav, buttons, {document: doc, scrollPrev, scrollNext, fallback}) {
+  for (const button of buttons) {
+    button.addEventListener('keydown', event => {
+      const keys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
+      if (!keys.includes(event.key)) return;
+      const available = buttons.filter(tab => !tab.hidden);
+      if (!available.length) return;
+      event.preventDefault();
+      const index = available.indexOf(button);
+      const delta = ['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 1;
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? available.length - 1
+        : (index + delta + available.length) % available.length;
+      available[next].click();
+      available[next].focus();
+    });
+  }
+
+  function updateScrollButtons() {
+    if (!scrollPrev && !scrollNext) return;
+    const focused = doc.activeElement;
+    const width = Number(nav.clientWidth) || 0;
+    const content = Number(nav.scrollWidth) || 0;
+    const overflow = width > 0 && content > width + 1;
+    const left = Number(nav.scrollLeft) || 0;
+    const max = Math.max(0, content - width);
+    for (const [button, disabled] of [[scrollPrev, !overflow || left <= 1],
+      [scrollNext, !overflow || left >= max - 1]]) {
+      if (!button) continue;
+      button.hidden = !overflow;
+      button.disabled = disabled;
+      button.setAttribute('aria-disabled', String(disabled));
+    }
+    const scrollFocusLost = [scrollPrev, scrollNext].some(
+      button => button && focused === button && (button.hidden || button.disabled),
+    );
+    if (scrollFocusLost) {
+      const target = buttons.find(tab => !tab.hidden && tab.tabIndex === 0)
+        ?? buttons.find(tab => !tab.hidden) ?? fallback;
+      target?.focus?.({preventScroll: true});
+    }
+  }
+
+  function scrollTabs(direction) {
+    const width = Number(nav.clientWidth) || 0;
+    const step = Math.max(96, Math.floor(width * 0.7));
+    if (typeof nav.scrollBy === 'function') nav.scrollBy({left: direction * step, behavior: 'smooth'});
+    else if (typeof nav.scrollLeft === 'number') {
+      const max = Math.max(0, (Number(nav.scrollWidth) || 0) - width);
+      nav.scrollLeft = Math.max(0, Math.min(max, (Number(nav.scrollLeft) || 0) + direction * step));
+    }
+    updateScrollButtons();
+  }
+
+  function revealSelected(button) {
+    if (!button) return;
+    const navRect = nav?.getBoundingClientRect?.();
+    const buttonRect = button.getBoundingClientRect?.();
+    if (!navRect || !buttonRect || !navRect.width || !buttonRect.width) return;
+    const padding = 8;
+    if (buttonRect.left < navRect.left + padding) {
+      nav.scrollLeft = Math.max(0, (Number(nav.scrollLeft) || 0) - (navRect.left + padding - buttonRect.left));
+    } else if (buttonRect.right > navRect.right - padding) {
+      nav.scrollLeft = (Number(nav.scrollLeft) || 0) + (buttonRect.right - navRect.right + padding);
+    }
+  }
+
+  if (scrollPrev) scrollPrev.onclick = () => scrollTabs(-1);
+  if (scrollNext) scrollNext.onclick = () => scrollTabs(1);
+  if (scrollPrev || scrollNext) {
+    nav.addEventListener?.('scroll', updateScrollButtons, {passive: true});
+    if (typeof globalThis.ResizeObserver === 'function') {
+      const observer = new globalThis.ResizeObserver(updateScrollButtons);
+      observer.observe(nav);
+      for (const button of buttons) observer.observe(button);
+    } else globalThis.addEventListener?.('resize', updateScrollButtons);
+  }
+  return function syncTabs(selected, reveal = false) {
+    for (const button of buttons) {
+      const active = button === selected;
+      button.tabIndex = active ? 0 : -1;
+      button.setAttribute('aria-selected', String(active));
+    }
+    if (reveal) revealSelected(selected);
+    updateScrollButtons();
+  };
+}
+
 // Local navigation only: selecting a panel preserves its draft and never sends RPC.
 export function createPanelTabs(nav, entries, {document: doc = globalThis.document, fallback = null, scrollPrev = null, scrollNext = null} = {}) {
   if (!nav) return {sync() {}, select() { return false; }};
@@ -33,18 +121,6 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
       if (summary && !grouped) summary.hidden = true;
     }
     button.onclick = () => select(entry.id);
-    button.addEventListener('keydown', event => {
-      const keys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
-      if (!keys.includes(event.key)) return;
-      const available = panels.filter(visible);
-      if (!available.length) return;
-      event.preventDefault();
-      const index = available.indexOf(entry);
-      const delta = ['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 1;
-      const next = event.key === 'Home' ? 0 : event.key === 'End' ? available.length - 1
-        : (index + delta + available.length) % available.length;
-      select(available[next].id, {focus: true});
-    });
     // Existing views may reveal a detail after an explicit user operation.
     for (const panel of entry.members) {
       panel.addEventListener?.('toggle', () => {
@@ -56,57 +132,11 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
     nav.append(button);
   }
 
-  function updateScrollButtons() {
-    if (!scrollPrev && !scrollNext) return;
-    const focused = doc.activeElement;
-    const width = Number(nav.clientWidth) || 0;
-    const content = Number(nav.scrollWidth) || 0;
-    const overflow = width > 0 && content > width + 1;
-    const left = Number(nav.scrollLeft) || 0;
-    const max = Math.max(0, content - width);
-    for (const [button, disabled] of [[scrollPrev, !overflow || left <= 1],
-      [scrollNext, !overflow || left >= max - 1]]) {
-      if (!button) continue;
-      button.hidden = !overflow;
-      button.disabled = disabled;
-      button.setAttribute('aria-disabled', String(disabled));
-    }
-    const scrollFocusLost = [scrollPrev, scrollNext].some(
-      button => button && focused === button && (button.hidden || button.disabled),
-    );
-    if (scrollFocusLost) {
-      const target = panels.find(entry => entry.id === selected && !entryHidden(entry))?.button
-        ?? panels.find(entry => !entryHidden(entry))?.button ?? fallback;
-      target?.focus?.({preventScroll: true});
-    }
-  }
+  const syncTabs = bindTabStrip(nav, panels.map(entry => entry.button), {
+    document: doc, scrollPrev, scrollNext, fallback,
+  });
 
-  function scrollTabs(direction) {
-    const width = Number(nav.clientWidth) || 0;
-    const step = Math.max(96, Math.floor(width * 0.7));
-    if (typeof nav.scrollBy === 'function') nav.scrollBy({left: direction * step, behavior: 'smooth'});
-    else if (typeof nav.scrollLeft === 'number') {
-      const max = Math.max(0, (Number(nav.scrollWidth) || 0) - width);
-      nav.scrollLeft = Math.max(0, Math.min(max, (Number(nav.scrollLeft) || 0) + direction * step));
-    }
-    updateScrollButtons();
-  }
-
-  function revealSelected(target) {
-    const button = target ?? panels.find(entry => entry.id === selected && !entryHidden(entry))?.button;
-    if (!button) return;
-    const navRect = nav.getBoundingClientRect?.();
-    const buttonRect = button.getBoundingClientRect?.();
-    if (!navRect || !buttonRect || !navRect.width || !buttonRect.width) return;
-    const padding = 8;
-    if (buttonRect.left < navRect.left + padding) {
-      nav.scrollLeft = Math.max(0, (Number(nav.scrollLeft) || 0) - (navRect.left + padding - buttonRect.left));
-    } else if (buttonRect.right > navRect.right - padding) {
-      nav.scrollLeft = (Number(nav.scrollLeft) || 0) + (buttonRect.right - navRect.right + padding);
-    }
-  }
-
-  function sync() {
+  function sync(reveal = false) {
     const focused=doc.activeElement;
     const owner=panels.find(entry=>focused===entry.button||entry.members.some(panel=>panel.contains?.(focused)));
     const previous = selected;
@@ -115,8 +145,6 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
     for (const entry of panels) {
       const active = visible(entry) && entry.id === selected;
       entry.button.hidden = entryHidden(entry);
-      entry.button.tabIndex = active ? 0 : -1;
-      entry.button.setAttribute('aria-selected', String(active));
       for (const panel of entry.members) {
         const panelActive = active && !panel.hidden;
         panel.dataset.tabActive = String(panelActive);
@@ -130,11 +158,9 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
       }
     }
     nav.hidden = available.length === 0;
-    if (selected !== previous) revealSelected();
-    updateScrollButtons();
+    syncTabs(available.find(entry => entry.id === selected)?.button, reveal || selected !== previous);
     const lostOwner=owner&&(!visible(owner)||(owner.members.some(panel=>panel.contains?.(focused))&&owner.id!==selected));
-    const scrollFocusLost=[scrollPrev, scrollNext].some(button => button && focused === button && (button.hidden || button.disabled));
-    if(lostOwner||scrollFocusLost) {
+    if(lostOwner) {
       (available.find(entry=>entry.id===selected)?.button??fallback)?.focus({preventScroll:true});
     }
   }
@@ -142,23 +168,13 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
     const entry = panels.find(item => owns(item, id) && !entryHidden(item));
     if (!entry) return false;
     selected = entry.id;
-    sync();
-    revealSelected(entry.button);
-    updateScrollButtons();
+    sync(true);
     if (focus) entry.button.focus();
     return true;
   }
-  if (scrollPrev) scrollPrev.onclick = () => scrollTabs(-1);
-  if (scrollNext) scrollNext.onclick = () => scrollTabs(1);
-  if (scrollPrev || scrollNext) {
-    nav.addEventListener?.('scroll', updateScrollButtons, {passive: true});
-    if (typeof globalThis.ResizeObserver === 'function') {
-      new globalThis.ResizeObserver(updateScrollButtons).observe(nav);
-    } else globalThis.addEventListener?.('resize', updateScrollButtons);
-  }
   // Capability and scope changes use hidden independently of tab selection.
   const observer = typeof globalThis.MutationObserver === 'function'
-    ? new globalThis.MutationObserver(sync) : null;
+    ? new globalThis.MutationObserver(() => sync()) : null;
   for (const entry of panels) for (const panel of entry.members) observer?.observe(panel, {attributes: true, attributeFilter: ['hidden']});
   sync();
   return {sync, select, selected: () => selected};

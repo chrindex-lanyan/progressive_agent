@@ -1,0 +1,27 @@
+/* Keep the file picker independent of the work fold and the side pane. */
+#transcript-list .turn-changes{
+  width:100%;max-width:var(--measure-chat);min-width:0;margin:0 auto 12px;
+  padding:0;border:1px solid var(--line-soft);border-radius:var(--radius-sm);
+  box-shadow:none;background:transparent;font-size:var(--text-sm);
+}
+#transcript-list .turn-changes-summary{
+  display:flex;align-items:center;gap:8px;cursor:pointer;
+  padding:7px 12px;margin:0;list-style:none;color:var(--muted-strong);font-weight:500;
+}
+.turn-changes-summary::-webkit-details-marker{display:none}
+.turn-changes-summary::before{
+  content:"";width:6px;height:6px;border:solid currentColor;
+  border-width:0 1px 1px 0;transform:rotate(-45deg);
+}
+.turn-changes[open]>.turn-changes-summary::before{transform:rotate(45deg)}
+#transcript-list .turn-change-file{
+  display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;
+  width:100%;min-height:30px;padding:4px 12px;border:0;border-radius:var(--radius-sm);
+  box-shadow:none;background:transparent;color:var(--text-strong);font:inherit;
+}
+.turn-change-file::before{
+  content:attr(data-status);display:inline-block;min-width:18px;font:600 12px var(--font-mono);color:var(--blue);
+}
+.turn-change-file[data-status=A]::before{color:var(--ok)}
+#transcript-list .turn-change-file:hover,
+#transcript-list .turn-changes-summary:hover{background:var(--state-hover,var(--soft));color:var(--blue)}

@@ -137,3 +137,10 @@ test('createRpc distinguishes caller AbortSignal cancellation from timeout and r
     assert.equal(calls, 2, method + ' must retry transient 503 once');
   }
 });
+
+test('a Git mutation is never resent after a transient HTTP error',async()=>{
+  let attempts=0;
+  const rpc=createRpc(async()=>{attempts++;return {ok:false,status:503};});
+  await assert.rejects(rpc.call('workspace.git.write',{action:'commit',message:'reviewed',index_token:'t'}));
+  assert.equal(attempts,1);
+});

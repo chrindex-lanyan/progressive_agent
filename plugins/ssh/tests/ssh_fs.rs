@@ -9,6 +9,7 @@
 //!   (UTF-8, base64, binary auto-omit, symlink escape rejection)
 //! - `fs.rename`, `fs.remove`
 //! - `fs.glob` and `fs.search`
+//! - Read-only Git status and diff against the same helper-bound directory
 //! - Disconnect mid-mutation surfacing structured `effect: "unknown"` (never retried)
 
 use std::{
@@ -25,7 +26,8 @@ use pa_plugin_protocol::workspace::{
     FsGlobParams, FsListParams, FsMkdirParams, FsReadEncoding, FsReadParams, FsRemoveParams,
     FsRenameParams, FsSearchParams, FsStatParams, FsWriteEncoding, FsWriteParams, METHOD_FS_GLOB,
     METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_REMOVE, METHOD_FS_RENAME,
-    METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER,
+    METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_REVIEW,
+    METHOD_GIT_STATUS, METHOD_GIT_WRITE, METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER,
     METHOD_SSH_OPEN, RemoteEffect, RemoteWorkspaceState, SshAuthRef, SshCloseParams,
     SshInstallHelperParams, SshOpenParams, SshTarget, WorkspaceCallEnvelope,
 };
@@ -651,6 +653,177 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
     )
     .await;
     assert_eq!(removed["result"]["removed"], true);
+
+    // A remote read must use the helper's workspace and never read through
+    // an escaping symlink, even with a valid Git repository on the client.
+    let status = rpc(
+        &rt,
+        31,
+        METHOD_GIT_STATUS,
+        env_params("fs-box", &workspace, json!({})),
+    )
+    .await;
+    assert_eq!(status["error"]["data"]["code"], "git_not_repository");
+    if Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&workspace)
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+    {
+        let status = rpc(
+            &rt,
+            32,
+            METHOD_GIT_STATUS,
+            env_params("fs-box", &workspace, json!({})),
+        )
+        .await;
+        assert!(
+            status["result"]["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["path"] == "src/app.rs" && f["group"] == "untracked")
+        );
+        let diff = |path: &str| {
+            env_params(
+                "fs-box",
+                &workspace,
+                json!({"path": path, "group":"untracked"}),
+            )
+        };
+        let patch = rpc(&rt, 33, METHOD_GIT_DIFF, diff("src/app.rs")).await;
+        assert!(
+            patch["result"]["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+pub fn remote_hello")
+        );
+        let denied = rpc(&rt, 34, METHOD_GIT_DIFF, diff("escape.txt")).await;
+        assert_eq!(denied["error"]["data"]["code"], "git_invalid_path");
+        assert!(!workspace.join(".git/index").exists());
+        for args in [
+            ["config", "user.name", "Test"],
+            ["config", "user.email", "test@example.invalid"],
+            ["config", "commit.gpgSign", "false"],
+            ["config", "core.hooksPath", ".git/hooks"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&workspace)
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+        }
+        let mut token = status["result"]["index_token"].clone();
+        assert!(token.is_string());
+        for (id, action) in [(40, "stage"), (42, "unstage"), (44, "stage")] {
+            let res = rpc(
+                &rt,
+                id,
+                METHOD_GIT_WRITE,
+                env_params(
+                    "fs-box",
+                    &workspace,
+                    json!({"action":action,"index_token":token,"path":"src/app.rs"}),
+                ),
+            )
+            .await;
+            assert!(res.get("error").is_none(), "{res}");
+            let updated = rpc(
+                &rt,
+                id + 1,
+                METHOD_GIT_STATUS,
+                env_params("fs-box", &workspace, json!({})),
+            )
+            .await;
+            assert_ne!(token, updated["result"]["index_token"]);
+            token = updated["result"]["index_token"].clone();
+        }
+        let write = |message: &str| {
+            env_params(
+                "fs-box",
+                &workspace,
+                json!({"action":"commit","message":message,"index_token":token}),
+            )
+        };
+        let saved = rpc(&rt, 46, METHOD_GIT_WRITE, write("remote change")).await;
+        assert!(saved["result"]["commit"].is_string(), "{saved}");
+        let stale = rpc(&rt, 47, METHOD_GIT_WRITE, write("replay")).await;
+        assert_eq!(stale["error"]["data"]["code"], "git_index_changed");
+        let history = rpc(
+            &rt,
+            35,
+            METHOD_GIT_REVIEW,
+            env_params("fs-box", &workspace, json!({"action":"history"})),
+        )
+        .await;
+        let filtered = rpc(
+            &rt,
+            38,
+            METHOD_GIT_REVIEW,
+            env_params(
+                "fs-box",
+                &workspace,
+                json!({"action":"history","path":"other.rs"}),
+            ),
+        )
+        .await;
+        assert_eq!(filtered["result"]["commits"], json!([]));
+        let commit = &history["result"]["commits"][0];
+        assert_eq!(commit["id"], saved["result"]["commit"]);
+        assert_eq!(commit["subject"], "remote change");
+        let target = json!({"commit":commit["id"]});
+        let changes = rpc(
+            &rt,
+            36,
+            METHOD_GIT_REVIEW,
+            env_params(
+                "fs-box",
+                &workspace,
+                json!({"action":"changes","target":target}),
+            ),
+        )
+        .await;
+        assert_eq!(changes["result"]["files"][0]["path"], "src/app.rs");
+        let patch = rpc(&rt,37,METHOD_GIT_REVIEW,env_params("fs-box",&workspace,json!({"action":"changes","target":target,"file":{"path":"src/app.rs","range":changes["result"]["range"]}}))).await;
+        assert!(
+            patch["result"]["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+pub fn remote_hello")
+        );
+        assert!(
+            Command::new("git")
+                .args(["mv", "src/app.rs", "src/renamed.rs"])
+                .current_dir(&workspace)
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        let renamed = rpc(
+            &rt,
+            48,
+            METHOD_GIT_DIFF,
+            env_params(
+                "fs-box",
+                &workspace,
+                json!({"path":"src/renamed.rs","group":"staged"}),
+            ),
+        )
+        .await;
+        assert_eq!(renamed["result"]["old_path"], "src/app.rs");
+        assert!(
+            !renamed["result"]["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+pub fn remote_hello")
+        );
+    }
 
     // 8. Kill the live remote helper / server mid-session -> mutating fs.write must
     //    surface effect: "unknown" and evict the dead session (never auto-retry!).

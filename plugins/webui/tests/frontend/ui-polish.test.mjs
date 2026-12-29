@@ -668,7 +668,9 @@ test('deep WebUI screening fixes protect field-help triggers, active/hover speci
   assert.match(styles, /:root\[data-style="material-design"\] button\.tool-raw-toggle:hover:not\(:disabled\)/);
   assert.match(styles, /:root\[data-style="material-design"\] \.history-gap-action,[\s\S]*?min-height:26px;/);
   assert.match(styles, /:root\[data-style="material-design"\] button\.wf-tree-row\.is-selected:hover:not\(:disabled\)/);
-  assert.match(styles, /:root\[data-style="material-design"\] \.inspector-space-switch button\{[^}]*border:1px solid transparent;/);
+  assert.match(html, /id="inspector-space-switch" class="inspector-nav" role="tablist"/);
+  assert.match(styles, /\.inspector-nav>button\{[^}]*border:1px solid transparent;/);
+  assert.ok(styles.includes('.section-heading button:where(:not([role="tab"]))'));
   assert.match(styles, /:root\[data-style="material-design"\] \.settings-head \.icon-button\{[^}]*width:32px;\s*height:32px;/);
   assert.doesNotMatch(styles, /:root\[data-style="material-design"\] :is\(input:not\(\[type=checkbox\]\):not\(\[type=radio\]\),textarea,select\)/);
   assert.doesNotMatch(styles, /:is\(\.cards>li,[^)]*#preview-box\)/);

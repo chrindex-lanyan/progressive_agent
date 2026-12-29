@@ -211,6 +211,7 @@ export function createTerminalView(state, {
     const dotEl = byId('term-dot');
     if (statusEl) {
       statusEl.textContent = text;
+      statusEl.title = text;
       statusEl.classList?.toggle?.('is-error', dotState === 'error');
     }
     if (dotEl?.setAttribute) {

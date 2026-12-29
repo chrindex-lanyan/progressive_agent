@@ -809,6 +809,25 @@ fn presentation_message_sections(
                 // producing a bounded, business-only argument preview.
                 let (business, title) = tool_description::split(args);
                 let arguments_truncated = business.len() > TRANSCRIPT_TOOL_ARGS_BYTES;
+                // Large writes often put content before path. Index the file without
+                // requiring the operator's change list to fetch every argument page.
+                let file_path = if arguments_truncated
+                    && operator_model_response
+                    && matches!(
+                        call["function"]["name"].as_str(),
+                        Some("file.edit" | "file_edit" | "file.write" | "file_write")
+                    ) {
+                    #[derive(serde::Deserialize)]
+                    struct FileTarget {
+                        path: String,
+                    }
+                    serde_json::from_str::<FileTarget>(&business)
+                        .ok()
+                        .map(|target| target.path)
+                        .filter(|path| path.len() <= 4096)
+                } else {
+                    None
+                };
                 let preview = if arguments_truncated {
                     let mut end = TRANSCRIPT_TOOL_ARGS_BYTES;
                     while !business.is_char_boundary(end) {
@@ -826,6 +845,9 @@ fn presentation_message_sections(
                 }
                 if arguments_truncated {
                     call["arguments_truncated"] = json!(true);
+                }
+                if let Some(path) = file_path {
+                    call["display_path"] = path.into();
                 }
                 if let Some(title) = title {
                     call["display_description"] = json!(title);
@@ -2334,6 +2356,7 @@ impl RuntimeService {
         if !(1..=128).contains(&limit) {
             return Err(RpcError::invalid_params("transcript limit must be 1..128"));
         }
+        let windows_paths = cfg!(windows) && self.backend.local_tool_host().is_some();
         self.db(move |store| match cursor {
             TranscriptCursor::After(after) if store.verified_transcript_end(session, after)? => {
                 Ok(json!({"session_id":session,"messages":[],"next_seq":after.to_string(),"has_more":false,
@@ -2423,6 +2446,9 @@ impl RuntimeService {
                         tool_description::restrict_display(&mut message, version);
                     }
                     let mut item = json!({"event_id":event.event_id,"seq":event.seq,"type":event.kind,"created_at":event.created_at,"message":message,"truncated":truncated,"message_asset":event.payload.get("message_asset")});
+                    if operator && windows_paths && item["message"]["tool_calls"].is_array() {
+                        item["windows_paths"] = json!(true);
+                    }
                     if let Some(turn) = turn_indexes.get(&event.event_id) {
                         item["turn_index"] = json!(turn);
                     }
@@ -2461,6 +2487,11 @@ impl RuntimeService {
                     }
                     if event.kind == "tool.result" {
                         item["tool_effect"] = event.payload["effect"].clone();
+                        if operator && truncated
+                            && let Some(receipt) = file_receipt_summary(&original_message)
+                        {
+                            item["file_receipt"] = receipt;
+                        }
                         if let Some(id) = event.payload["call_id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) {
                             item["call_id"] = json!(id);
                             if let Some(&started) = tool_starts.get(&id)
@@ -2549,6 +2580,30 @@ impl RuntimeService {
     }
 }
 
+// Keep evidence of a successful file change even if its replacement preview
+// was too large for the transcript. Skip the preview during deserialization.
+fn file_receipt_summary(message: &Value) -> Option<Value> {
+    #[derive(serde::Deserialize)]
+    struct Receipt<'a> {
+        status: &'a str,
+        effect: &'a str,
+        #[serde(borrow)]
+        result: FileVersion<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct FileVersion<'a> {
+        sha256: &'a str,
+        created: Option<bool>,
+    }
+    let receipt: Receipt<'_> = serde_json::from_str(message["content"].as_str()?).ok()?;
+    let hash = receipt.result.sha256;
+    if receipt.status != "completed" || receipt.effect != "confirmed" || hash.len() != 64 {
+        return None;
+    }
+    Some(json!({"status":receipt.status,"effect":receipt.effect,
+        "result":{"sha256":hash,"created":receipt.result.created}}))
+}
+
 const TRANSCRIPT_PAGE_BYTES: usize = {
     let wire_budget = crate::wire::MAX_FRAME_BYTES - 4096;
     if wire_budget < 512 * 1024 {
@@ -2573,6 +2628,9 @@ fn bounded_transcript_row(item: &Value, budget: usize, operator: bool) -> Result
         "request_duration_ms",
         "duration_ms",
         "turn_index",
+        "windows_paths",
+        "tool_effect",
+        "file_receipt",
     ] {
         if let Some(value) = item.get(key) {
             row[key] = value.clone();
@@ -2618,10 +2676,13 @@ fn bounded_transcript_row(item: &Value, budget: usize, operator: bool) -> Result
     if let Some(calls) = source["tool_calls"].as_array() {
         row["message"]["tool_calls"] = json!([]);
         for call in calls {
-            let compact = json!({"id":call["id"], "type":"function", "function": {
+            let mut compact = json!({"id":call["id"], "type":"function", "function": {
                 "name": call["function"]["name"], "arguments":""},
                 "arguments_truncated":call["arguments_truncated"] == true ||
                     call["function"]["arguments"].as_str().is_some_and(|args| !args.is_empty())});
+            if operator && let Some(path) = call.get("display_path") {
+                compact["display_path"] = path.clone();
+            }
             let entries = row["message"]["tool_calls"].as_array_mut().unwrap();
             entries.push(compact);
             if encode(&row)?.len() + 128 >= budget {

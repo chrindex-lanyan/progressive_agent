@@ -33,9 +33,9 @@ function page(saved, blocked = false) {
   return {dataset, select, toggle, listeners, saved: () => saved};
 }
 
-test('same-origin parser-blocking bootstrap and both styles precede the app', () => {
+test('same-origin parser-blocking bootstrap and styles precede the app', () => {
   const head = asset('index.html').split('</head>')[0];
-  assert.match(head, /<script src="\/static\/theme\.js"><\/script><link rel="stylesheet" href="\/static\/styles\.css"><link rel="stylesheet" href="\/static\/theme\.css"><script type="module" src="\/static\/app\.mjs">/);
+  assert.match(head, /<script src="\/static\/theme\.js"><\/script><link rel="stylesheet" href="\/static\/styles\.css"><link rel="stylesheet" href="\/static\/theme\.css"><link rel="stylesheet" href="\/static\/turn-changes\.css"><link rel="stylesheet" href="\/static\/changes\.css"><script type="module" src="\/static\/app\.mjs">/);
 });
 
 test('desktop, tray and WebUI use the same PA artwork', () => {
@@ -72,6 +72,14 @@ test('favicon, login and topbar share the same SVG brand mark with zero hardcode
   assert.doesNotMatch(styles, /#[0-9a-fA-F]{3,8}\b/, 'styles.css must rely on theme.css tokens, never hardcoded hex');
   assert.doesNotMatch(theme, /--shadow-xs/, 'theme.css must not define redundant --shadow-xs');
   assert.doesNotMatch(theme + styles, /inspector-extra-tabs|data-unified/, 'removed tab overflow grouping must not remain in selectors');
+});
+
+test('workspace files and session tools use the same inspector navigation styles', () => {
+  const html = asset('index.html');
+  for (const id of ['inspector-nav','changes-switch']) {
+    assert.ok(html.includes('<nav id="'+id+'" class="inspector-nav"'));
+  }
+  assert.doesNotMatch(asset('changes.css'), /#changes-switch\s+button/);
 });
 
 test('reads dark before DOM ready, synchronizes the settings control, and persists changes', () => {

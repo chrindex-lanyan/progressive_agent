@@ -8,6 +8,7 @@ import {imageInputAvailable,imageMetadataNodes} from '../images.mjs';
 import {artifactDeliveryAvailable} from '../artifacts.mjs';
 import {imageUploadSupported} from '../image-uploads.mjs';
 import {createTranscriptPreview} from './transcript-preview.mjs';
+import {createTurnChanges} from './turn-changes.mjs';
 import {modelFailureTags,runNotices,renderActivitySignal,runNoticeNode} from './run-notices.mjs';
 import {compactionReason} from './usage.mjs';
 export const TRANSCRIPT_ROW_LIMIT=1000;
@@ -955,7 +956,7 @@ export function createTitleControls(state,{rpc,refresh,render,onError,document})
   return {form,sync,focus};
 }
 
-export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews=null,{loadOlder,loadNewer,loadEarliest,showLatest,retryHistory,titleRpc,refreshTitle,onTitleError,previewRpc,onPreviewUnauthorized,openFile=null}={}) {
+export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews=null,{loadOlder,loadNewer,loadEarliest,showLatest,retryHistory,titleRpc,refreshTitle,onTitleError,previewRpc,onPreviewUnauthorized,openFile=null,onTurnChanges,openTurnChange}={}) {
   let transcriptSignature='',sessionSignature='',activitySignature='',headerSignature='',sessionEpoch=-1,deletedNoticeEpoch=-1,sessionQuery='',runsExpanded=false,lastRunsState=null;
   let headerIcon,headerLabel,selectedListMeta;
   const runActivity=createRunActivityView(state);
@@ -966,6 +967,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   let windowRevision=0,windowUnitKeys=[],lastWindow={start:0,end:0,total:0},pendingJump=null,windowShiftDirection=null,foldOps=null;
   const scroller=$('conversation-scroll');
   const lazyPreview=createTranscriptPreview(state,scroller,{rpc:previewRpc,onUnauthorized:onPreviewUnauthorized});
+  const changes=createTurnChanges(state,{rpc:previewRpc,onTurnChanges,openTurnChange});
   const previewBox=$('preview-box'),previewReply=$('preview-text'),previewMeta=$('preview-meta');
   const previewThought=$('live-reasoning'),previewThoughtSummary=$('preview-reasoning-summary'),thinking=$('preview-reasoning');
   const previewHomeParent=previewBox.parentNode??null,previewHomeBefore=$('interrupted-preview')??null;
@@ -1230,7 +1232,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       previewRaf=0;
     }
   }
-  function clearTranscript(){displayedMessages=null;cancelPendingPreviewFrame();cancelPendingScrollSync();restorePreviewHome();olderChainActive=false;olderChainToken++;liveReasoningPref=null;activePreviewRunKey='';expectedThoughtOpen=false;runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){changes.clear();displayedMessages=null;cancelPendingPreviewFrame();cancelPendingScrollSync();restorePreviewHome();olderChainActive=false;olderChainToken++;liveReasoningPref=null;activePreviewRunKey='';expectedThoughtOpen=false;runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
   // The message map owns the reading position. Eviction releases both;
   // never keep detached nodes, image handles or callbacks from an old epoch.
   const positions=new WeakMap();
@@ -1781,6 +1783,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       }else{
         allEntries.push(...makeEntries(records,0,false));
       }
+      const appendChanges=changes.sync(allEntries,canExpand);
       const includedKeys=new Set(allEntries.map(entry=>entry.key));
       const groups=new Map();
       for(const entry of allEntries){
@@ -2258,6 +2261,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           const groupNode=buildTurnGroup(unit.spec,{work:unit.entries,final:unit.final});
           if(groupNode)painted.push(groupNode);
           if(unit.final){const node=nodeForEntry(unit.final);if(node)painted.push(node);}
+          appendChanges(document,unit.final??unit.entries.at(-1),painted);
           continue;
         }
         const entry=unit.entry;
@@ -2283,6 +2287,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         }
         const node=nodeForEntry(entry);
         if(node)painted.push(node);
+        appendChanges(document,entry,painted);
       }
       for(const [groupKey,cached] of [...turnGroupsByKey]){
         if(!usedGroupKeys.has(groupKey)){releaseGroup(cached);turnGroupsByKey.delete(groupKey);}

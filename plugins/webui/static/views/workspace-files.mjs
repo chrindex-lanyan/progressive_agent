@@ -7,6 +7,7 @@
 // - Space selection stays strictly in memory (no browser persistence per boundary policy).
 
 import {humanizeError} from '../rpc.mjs';
+import {bindTabStrip} from './tabs.mjs';
 import {cancelStatusAutoClear, scheduleStatusAutoClear, STATUS_AUTO_CLEAR_MS} from './dom.mjs';
 import {boundedPre, el, markdown} from '../renderers/safe.mjs';
 import {copyPlainText} from '../renderers/messages.mjs';
@@ -110,6 +111,7 @@ function textToSvgBlobUrl(svgText, urlApi = globalThis.URL) {
  * Only the selected panel is visible, including capability-gated panels.
  */
 export function createInspectorSpaceController({
+  nav, scrollPrev, scrollNext,
   sessionBtn,
   filesBtn,
   terminalBtn = null,
@@ -125,6 +127,9 @@ export function createInspectorSpaceController({
     ['files', filesBtn, filesSpace], ['session', sessionBtn, sessionSpace],
     ['terminal', terminalBtn, terminalSpace], ['browser', browserBtn, browserSpace],
   ];
+  const syncTabs = bindTabStrip(nav, spaces.map(([,btn])=>btn).filter(Boolean), {
+    document:nav?.ownerDocument ?? globalThis.document, scrollPrev, scrollNext,
+  });
 
   function visibleSpaces() {
     return spaces.filter(([,btn]) => btn && !btn.hidden).map(([name]) => name);
@@ -135,10 +140,11 @@ export function createInspectorSpaceController({
       const selected = name === active;
       if (panel) panel.hidden = !selected;
       if (!btn) continue;
-      btn.setAttribute('aria-selected', String(selected));
       btn.classList.toggle('is-active', selected);
-      if (focus && selected) btn.focus?.();
     }
+    const selected = spaces.find(([name])=>name===active)?.[1];
+    syncTabs(selected, true);
+    if (focus) selected?.focus();
     if (notify) onChange(active);
   }
 
@@ -150,35 +156,16 @@ export function createInspectorSpaceController({
     return active;
   }
 
-  function bindKeys(btn) {
-    if (!btn) return;
-    btn.addEventListener?.('keydown', event => {
-      const order = visibleSpaces();
-      const idx = Math.max(0, order.indexOf(active));
-      if (event.key === 'ArrowRight') {
-        event.preventDefault();
-        select(order[(idx + 1) % order.length], {focus: true});
-      } else if (event.key === 'ArrowLeft') {
-        event.preventDefault();
-        select(order[(idx - 1 + order.length) % order.length], {focus: true});
-      } else if (event.key === 'Home') {
-        event.preventDefault();
-        select(order[0], {focus: true});
-      } else if (event.key === 'End') {
-        event.preventDefault();
-        select(order[order.length - 1], {focus: true});
-      }
-    });
-  }
-
   for (const [name, btn] of spaces) {
     if (btn) btn.onclick = () => select(name);
-    bindKeys(btn);
   }
   apply({notify: false});
 
   return {
     current: () => active,
+    sync() {
+      if (!visibleSpaces().includes(active)) select('files');
+    },
     select,
     reset() {
       select('files', {notify: false, force: true});
@@ -191,6 +178,7 @@ export function createInspectorSpaceController({
  */
 export function createWorkspaceFilesView(state, {
   rpc,
+  onFileHistory,
   document: doc = globalThis.document,
   urlApi = globalThis.URL,
   docxLoader,
@@ -1140,6 +1128,8 @@ export function createWorkspaceFilesView(state, {
     svg.setAttribute('aria-hidden', 'true');
     const paths = kind === 'edit'
       ? ['m3 13 1-3 7.6-7.6a1.4 1.4 0 0 1 2 2L6 12l-3 1Z', 'm10.6 3.4 2 2']
+      : kind === 'history'
+        ? ['M2 3v4h4M2 7a6 6 0 1 1 .5 4M8 5v3l2 1']
       : kind === 'reload'
         ? ['M13.2 8a5.2 5.2 0 1 1-1.7-3.9', 'M13.2 3v3.2H10']
         : ['M3 4h10M3 8h7a2.5 2.5 0 0 1 0 5H8', 'm9.8 10.8-1.8 2.2 1.8 2.2'];
@@ -1319,6 +1309,11 @@ export function createWorkspaceFilesView(state, {
             refs.editor?.focus?.();
           };
           btns.push(editBtn);
+        }
+        if (onFileHistory && state.capabilities.has('workspace.git.review')) {
+          const historyBtn = viewerAction('history','查看文件历史','查看文件历史');
+          historyBtn.onclick = () => onFileHistory(currentFile.path);
+          btns.push(historyBtn);
         }
         const reloadBtn = viewerAction('reload', '重读', '重新读取磁盘文件');
         reloadBtn.onclick = () => openEntry(currentFile.path);

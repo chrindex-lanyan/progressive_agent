@@ -665,6 +665,52 @@ test('the persistent list separates staged and unstaged edits and ignores a stal
   assert.equal(get('list').children.length,0);
 });
 
+test('the change badge and unselected list follow the latest edited turn together',()=>{
+  const {view,get}=fixture(()=>assert.fail('counting changes must not make a request'));
+  const turn=(key,...paths)=>({key,label:key,files:paths.map(path=>({path,key:path,status:'M'}))});
+  const first=turn('first','a.rs','b.rs','c.rs'), next=turn('next','d.rs');
+  view.updateTurns([first]);
+  view.select('turn');
+  assert.equal(get('count').textContent,'3');
+  view.updateTurns([next,first]);
+  assert.equal(get('count').textContent,'1');
+  assert.equal(get('round').value,'next');
+  assert.equal(get('list').children.length,1);
+  view.updateTurns([turn('next','d.rs','e.rs'),first]);
+  assert.equal(get('count').textContent,'2');
+  assert.equal(get('list').children.length,2);
+  get('round').value='first';
+  get('round').onchange();
+  assert.equal(get('count').textContent,'3');
+  assert.match(get('count').title,/first/);
+  view.updateTurns([turn('third','f.rs'),next,first]);
+  assert.equal(get('round').value,'first');
+  assert.equal(get('count').textContent,'3');
+  assert.equal(get('list').children.length,3);
+  view.reset();
+  assert.equal(get('count').hidden,true);
+  assert.equal(get('count').title,'');
+});
+
+test('opening a transcript file counts the reviewed turn, even while it is pinned across paging',()=>{
+  const {view,get}=fixture();
+  const file=path=>({path,key:path,status:'M',parts:[{old:'old',next:path}]});
+  const previous={key:'prev',label:'earlier',files:[file('a.rs'),file('b.rs')]};
+  const latest={key:'new',label:'new',files:[file('new.rs')]};
+  view.updateTurns([latest,previous]);
+  assert.equal(get('count').textContent,'1');
+  view.open(previous,previous.files[0]);
+  assert.equal(get('count').textContent,'2');
+  view.updateTurns([latest]);
+  assert.equal(get('count').textContent,'2');
+  assert.equal(get('round').value,'prev');
+  view.updateTurns([]);
+  assert.equal(get('count').hidden,false);
+  assert.equal(get('count').textContent,'2');
+  view.open(latest,latest.files[0]);
+  assert.equal(get('count').textContent,'1');
+});
+
 test('a selected turn survives history paging and keeps the source tab across another edit', async () => {
   const {get,view}=fixture(async()=>({encoding:'utf8',content:'current disk'}));
   const turn = (key,rev)=>({key,label:key,files:[{
@@ -718,9 +764,13 @@ test('backfilling a partial turn preserves selection without pinning a duplicate
   }});
   const op=write(2,'two.rs');
   view.updateTurns(collectTurnChanges([op]));
+  assert.equal(get('count').textContent,'1+');
+  assert.match(get('count').title,/已加载/);
   view.select('turn');
   get('list').children[0].click();
   view.updateTurns(collectTurnChanges([user,write(1,'one.rs'),op,write(3,'two.rs')]));
+  assert.equal(get('count').textContent,'2');
+  assert.doesNotMatch(get('count').title,/已加载/);
   assert.equal(get('round').children.length,1);
   assert.equal(get('round').value,'u');
   assert.equal(get('list').children.length,2);

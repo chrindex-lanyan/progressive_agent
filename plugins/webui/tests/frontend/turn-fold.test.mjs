@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {acceptPreview,createState,selectSession,TRANSCRIPT_WINDOW} from '../../static/state.mjs';
 import {createWorkspaceView,selectLiveTailRange,TURN_FOLD_BATCH,TURN_FOLD_WINDOW,TURN_LIVE_TAIL,TURN_RULER_LIMIT} from '../../static/views/workspace.mjs';
+import {createChangesView} from '../../static/views/changes.mjs';
 import {Node,doc,descendants} from './fake-dom.mjs';
 
 function fixture(t,options={}){
@@ -62,6 +63,28 @@ test('file changes stay accessible outside folded work and select the right turn
   assert.equal(opened[1].parts[0].next,'bar7');
   f.view.clearTranscript();
   assert.deepEqual(turns,[]);
+});
+
+test('the badge and collapsed transcript count confirmed files as tool results arrive',t=>{
+  const f=fixture(t,{onTurnChanges:items=>side.updateTurns(items)});
+  const side=createChangesView(f.state,{rpc:{call:()=>assert.fail('unexpected file read')}});
+  f.state.data.active_run_id='run';
+  f.set('u','user.message',1,{turn_index:1,message:{role:'user',content:'更新文件'}});
+  const calls=['a.rs','b.rs','a.rs','c.rs'].map((path,i)=>({id:'edit'+i,
+    function:{name:'file_edit',arguments:JSON.stringify({path,edits:[{old:'x',new:'y'}]})}}));
+  f.set('m','model.response',2,{message:{role:'assistant',tool_calls:calls}});
+  const confirm=i=>f.set('r'+i,'tool.result',3+i,{tool_effect:'confirmed',message:{
+    role:'tool',tool_call_id:calls[i].id,content:JSON.stringify({status:'completed',result:{}})}});
+  confirm(0);
+  const card=f.render().children.at(-1);
+  assert.equal(f.node('changes-count').textContent,'1');
+  side.select('turn');
+  confirm(1);confirm(2);confirm(3);
+  f.render();
+  assert.ok(!card.open);
+  assert.equal(card.children[0].textContent,'本轮改动 · 3 个文件');
+  assert.equal(f.node('changes-count').textContent,'3');
+  assert.equal(f.node('changes-list').children.length,3);
 });
 
 function noticeFixture(t){

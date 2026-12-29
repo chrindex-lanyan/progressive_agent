@@ -31,7 +31,8 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
     return el;
   };
   const note = text => make('p','change-note',text);
-  const currentRound = () => turns.find(turn => turn.key === roundKey) ?? turns[0];
+  // Follow the latest changes until the operator picks a round or a file.
+  const currentRound = () => roundKey ? turns.find(turn => turn.key === roundKey) : turns[0];
   const gitAvailable = () => state.capabilities.has('workspace.git.status') && state.capabilities.has('workspace.git.diff');
   const actions = createGitActions(state, {
     doc, get, rpc, onUnauthorized, refresh:refreshGit, render:renderReview,
@@ -54,7 +55,10 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
     get('log').hidden = !gitAvailable() || !state.capabilities.has('workspace.git.review') ||
       (mode === 'git' && !!historyPath);
     if (mode === 'git') lastGit = {key:file.key,path:file.path,source};
-    else lastTurn = {key:file.key,source,round:roundKey};
+    else {
+      roundKey = round.value;
+      lastTurn = {key:file.key,source,round:roundKey};
+    }
     get('preview').hidden = false;
     for (const row of list.querySelectorAll('button[data-key]')) {
       const active = row.dataset.key === file.key;
@@ -313,8 +317,19 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
     }
   }
 
+  function showTurnCount(turn) {
+    const badge = get('count');
+    const count = turn ? String(turn.files.length)+(turn.partial ? '+' : '') : '';
+    badge.title = turn ? turn.label+(turn.partial ? ' · 仅统计已加载的改动文件' : '改动文件数') : '';
+    if (badge.textContent === count) return;
+    badge.hidden = !turn;
+    badge.textContent = count;
+    syncTabs(get(mode), true);
+  }
+
   function renderTurns() {
     const turn = currentRound();
+    showTurnCount(turn);
     round.hidden = !turn;
     round.replaceChildren(...turns.map(entry => {
       const option = make('option','',entry.label+' · '+entry.files.length+' 个文件'+(entry.partial ? '（部分）' : ''));
@@ -327,7 +342,7 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
       list.replaceChildren(note(state.session ? '已加载的会话中暂无文件改动' : '请先打开会话'));
       return;
     }
-    roundKey = round.value = turn.key;
+    round.value = turn.key;
     const file = lastTurn?.round === turn.key && turn.files.find(item => item.key === lastTurn.key);
     if (!file) clearPreview();
     files = turn.files;
@@ -359,15 +374,11 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
       }
     }
     turns = pinned && !items.some(t => t.key === roundKey) ? [...items,pinned] : items;
-    const latest = items[0];
-    const count = latest ? String(latest.files.length) : '';
-    if (get('count').textContent !== count) {
-      get('count').hidden = !latest;
-      get('count').textContent = count;
-      syncTabs(get(mode), true);
+    if (roundKey && !turns.some(t => t.key === roundKey)) {
+      roundKey = '';
+      lastTurn = null;
     }
-    get('count').title = latest ? latest.label+'改动文件数' : '';
-    if (mode !== 'turn') return;
+    if (mode !== 'turn') return showTurnCount(currentRound());
     const key = JSON.stringify(turns.map(t => [t.key,t.label,t.partial,t.files.map(f => [f.key,f.revision])]));
     if (signature === key) return;
     signature = key;
@@ -507,8 +518,7 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
       turns = [];
       roundKey = '';
       sessionId = undefined;
-      get('count').hidden = true;
-      get('count').textContent = '';
+      showTurnCount(null);
       list.replaceChildren();
       round.replaceChildren();
       get('branch').textContent = '';

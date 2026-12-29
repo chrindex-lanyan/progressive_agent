@@ -234,6 +234,30 @@ test('inspector space controller switches in memory without touching detached co
   assert.equal(ctrl.current(), 'session');
 });
 
+test('terminal and browser use a single keyboard focus stop and fall back when unavailable',()=>{
+  const {doc}=buildFixture();
+  const files=doc.getElementById('inspector-space-files');
+  const session=doc.getElementById('inspector-space-session');
+  const terminal=doc.createElement('button'),browser=doc.createElement('button');
+  const view=createInspectorSpaceController({filesBtn:files,sessionBtn:session,terminalBtn:terminal,browserBtn:browser});
+  const press=(button,key)=>button.dispatchEvent({type:'keydown',key,preventDefault(){}});
+  const indices=()=>[files,session,terminal,browser].map(b=>b.tabIndex);
+  assert.deepEqual(indices(),[0,-1,-1,-1]);
+  press(files,'End');
+  assert.equal(view.current(),'browser');
+  assert.deepEqual(indices(),[-1,-1,-1,0]);
+  press(browser,'ArrowUp');
+  assert.equal(view.current(),'terminal');
+  assert.deepEqual(indices(),[-1,-1,0,-1]);
+  terminal.hidden=true;
+  view.sync();
+  assert.equal(view.current(),'files');
+  press(files,'ArrowLeft');
+  assert.equal(view.current(),'browser');
+  press(browser,'ArrowLeft');
+  assert.equal(view.current(),'session');
+});
+
 test('workspace files lists, filters, edits with SHA-256 CAS, handles conflict, and never probes python for text files', async () => {
   const {doc, state} = buildFixture();
   const calls = [];

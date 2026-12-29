@@ -610,6 +610,9 @@ const terminalView=createTerminalView(state,{rpc,onUnauthorized:e=>onError(e,'ch
 terminalView.bind();
 const browserView=createBrowserView(state,{rpc,onUnauthorized:e=>onError(e,'chat-status')});
 const inspectorSpace=createInspectorSpaceController({
+  nav:$('inspector-space-switch'),
+  scrollPrev:$('inspector-space-prev'),
+  scrollNext:$('inspector-space-next'),
   sessionBtn:$('inspector-space-session'),
   filesBtn:$('inspector-space-files'),
   terminalBtn:$('inspector-space-terminal'),
@@ -628,7 +631,7 @@ const inspectorSpace=createInspectorSpaceController({
 });
 function syncBrowser(){
   browserView.sync(!$('inspector').hidden&&inspectorSpace.current()==='browser');
-  if(inspectorSpace.current()==='browser'&&$('inspector-space-browser').hidden)inspectorSpace.select('files');
+  inspectorSpace.sync();
 }
 document.addEventListener('visibilitychange',syncBrowser);
 function filesPaneVisible(){return !$('inspector').hidden&&inspectorSpace.current()==='files';}

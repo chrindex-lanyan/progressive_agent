@@ -7,6 +7,7 @@
 // - Space selection stays strictly in memory (no browser persistence per boundary policy).
 
 import {humanizeError} from '../rpc.mjs';
+import {bindTabStrip} from './tabs.mjs';
 import {cancelStatusAutoClear, scheduleStatusAutoClear, STATUS_AUTO_CLEAR_MS} from './dom.mjs';
 import {boundedPre, el, markdown} from '../renderers/safe.mjs';
 import {copyPlainText} from '../renderers/messages.mjs';
@@ -110,6 +111,7 @@ function textToSvgBlobUrl(svgText, urlApi = globalThis.URL) {
  * Only the selected panel is visible, including capability-gated panels.
  */
 export function createInspectorSpaceController({
+  nav, scrollPrev, scrollNext,
   sessionBtn,
   filesBtn,
   terminalBtn = null,
@@ -125,6 +127,9 @@ export function createInspectorSpaceController({
     ['files', filesBtn, filesSpace], ['session', sessionBtn, sessionSpace],
     ['terminal', terminalBtn, terminalSpace], ['browser', browserBtn, browserSpace],
   ];
+  const syncTabs = bindTabStrip(nav, spaces.map(([,btn])=>btn).filter(Boolean), {
+    document:nav?.ownerDocument ?? globalThis.document, scrollPrev, scrollNext,
+  });
 
   function visibleSpaces() {
     return spaces.filter(([,btn]) => btn && !btn.hidden).map(([name]) => name);
@@ -135,10 +140,11 @@ export function createInspectorSpaceController({
       const selected = name === active;
       if (panel) panel.hidden = !selected;
       if (!btn) continue;
-      btn.setAttribute('aria-selected', String(selected));
       btn.classList.toggle('is-active', selected);
-      if (focus && selected) btn.focus?.();
     }
+    const selected = spaces.find(([name])=>name===active)?.[1];
+    syncTabs(selected, true);
+    if (focus) selected?.focus();
     if (notify) onChange(active);
   }
 
@@ -150,35 +156,16 @@ export function createInspectorSpaceController({
     return active;
   }
 
-  function bindKeys(btn) {
-    if (!btn) return;
-    btn.addEventListener?.('keydown', event => {
-      const order = visibleSpaces();
-      const idx = Math.max(0, order.indexOf(active));
-      if (event.key === 'ArrowRight') {
-        event.preventDefault();
-        select(order[(idx + 1) % order.length], {focus: true});
-      } else if (event.key === 'ArrowLeft') {
-        event.preventDefault();
-        select(order[(idx - 1 + order.length) % order.length], {focus: true});
-      } else if (event.key === 'Home') {
-        event.preventDefault();
-        select(order[0], {focus: true});
-      } else if (event.key === 'End') {
-        event.preventDefault();
-        select(order[order.length - 1], {focus: true});
-      }
-    });
-  }
-
   for (const [name, btn] of spaces) {
     if (btn) btn.onclick = () => select(name);
-    bindKeys(btn);
   }
   apply({notify: false});
 
   return {
     current: () => active,
+    sync() {
+      if (!visibleSpaces().includes(active)) select('files');
+    },
     select,
     reset() {
       select('files', {notify: false, force: true});

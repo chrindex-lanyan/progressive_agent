@@ -1,4 +1,4 @@
-// Shared by the session panels and the file views. Each view owns its content.
+// Shared by the inspector spaces and their subviews. Each view owns its content.
 export function bindTabStrip(nav, buttons, {document: doc, scrollPrev, scrollNext, fallback}) {
   for (const button of buttons) {
     button.addEventListener('keydown', event => {
@@ -54,7 +54,7 @@ export function bindTabStrip(nav, buttons, {document: doc, scrollPrev, scrollNex
 
   function revealSelected(button) {
     if (!button) return;
-    const navRect = nav.getBoundingClientRect?.();
+    const navRect = nav?.getBoundingClientRect?.();
     const buttonRect = button.getBoundingClientRect?.();
     if (!navRect || !buttonRect || !navRect.width || !buttonRect.width) return;
     const padding = 8;
@@ -70,7 +70,9 @@ export function bindTabStrip(nav, buttons, {document: doc, scrollPrev, scrollNex
   if (scrollPrev || scrollNext) {
     nav.addEventListener?.('scroll', updateScrollButtons, {passive: true});
     if (typeof globalThis.ResizeObserver === 'function') {
-      new globalThis.ResizeObserver(updateScrollButtons).observe(nav);
+      const observer = new globalThis.ResizeObserver(updateScrollButtons);
+      observer.observe(nav);
+      for (const button of buttons) observer.observe(button);
     } else globalThis.addEventListener?.('resize', updateScrollButtons);
   }
   return function syncTabs(selected, reveal = false) {

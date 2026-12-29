@@ -197,6 +197,7 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
       }
       owner.origin = frame.origin;
       node('state').textContent = owner.takeover ? '已接管' : owner.active ? '实时预览' : '未打开';
+      node('state').dataset.state = frame.blocked ? 'warning' : owner.takeover ? 'takeover' : 'preview';
       if (native) {
         node('origin').textContent = frame.origin ?? '';
       } else if (hasImage) {
@@ -231,6 +232,7 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
       // release and close available without accepting more blind input.
       clearPreview('已断开');
       node('state').textContent = owner.takeover ? '已接管 · 画面中断' : '已断开';
+      node('state').dataset.state = 'warning';
       controls();
       showError(error);
     } finally {

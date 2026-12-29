@@ -1,0 +1,149 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {doc, Node, descendants} from './fake-dom.mjs';
+import {createChangesView} from '../../static/views/changes.mjs';
+import {editSections,parsePatch,renderDiff} from '../../static/renderers/change-diff.mjs';
+
+function fixture(call) {
+  const fields = new Map();
+  const document = {...doc, createElement:tag=>Object.assign(new Node(tag), {style:{}}),
+    createDocumentFragment:()=>new Node('fragment'),
+    getElementById(id) {
+      if (!fields.has(id)) {
+        const node = new Node('div');
+        node.classList = {toggle:(name,active)=>{node.className=active?name:'';}};
+        node.querySelectorAll = () => node.children.filter(child => child.tagName === 'BUTTON');
+        fields.set(id,node);
+      }
+      return fields.get(id);
+    }};
+  const state = {session:{id:'s1'}, capabilities:new Set(['workspace.git.status','workspace.git.diff'])};
+  const view = createChangesView(state,{document,rpc:{call}});
+  view.sync();
+  return {document,state,view,get:id=>document.getElementById('changes-'+id)};
+}
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+test('unified diff reads hunk line numbers, including literal +++ and --- content, without parsing HTML', () => {
+  const parts = parsePatch('diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -12,2 +8,2 @@ fn\n keep\n---old\n+++<img>\n\\ No newline at end of file\n@@ -41 +37 @@\n-a\n+b\n');
+  assert.equal(parts.length,2);
+  assert.deepEqual(parts[0].rows.slice(0,3),[
+    {op:' ',left:12,right:8,text:'keep'}, {op:'-',left:13,right:null,text:'--old'},
+    {op:'+',left:null,right:9,text:'++<img>'},
+  ]);
+  assert.equal(parts[1].rows[1].right,37);
+  const {document,get} = fixture();
+  const stats = renderDiff(document,'file.rs',parts,get('body'));
+  assert.deepEqual([stats.added,stats.removed],[2,2]);
+  assert.equal(descendants(get('body')).some(n=>n.tagName==='IMG'),false);
+});
+
+test('model edits show changed lines and distinguish missing prior content from a new file', () => {
+  const [edit,write,create] = editSections({parts:[
+    {old:'a\nb\nc\nd\ne',next:'a\nB\nc\nD\ne',seq:'123'},
+    {old:null,next:'a\nb\n'},
+    {old:'',next:'a\nb\n'},
+  ]});
+  assert.match(edit.title,/相对行号/);
+  assert.deepEqual(edit.rows.map(row=>row.op),[' ','-','+',' ','-','+',' ']);
+  assert.equal(write.rows.some(r=>r.op==='+'),false);
+  assert.deepEqual(create.rows.map(r=>r.right),[1,2]);
+  assert.deepEqual(create.rows.map(r=>r.op),['+','+']);
+  const [large] = editSections({parts:[{old:'x\n'.repeat(5000),next:'y\n'.repeat(5000)}]});
+  assert.equal(large.rows.length,10000);
+});
+
+test('the persistent list separates staged and unstaged edits and ignores a stale SSH response', async () => {
+  let finish;
+  const {get,view} = fixture(async (method,params)=>{
+    if (method==='workspace.git.status') return {branch:'feature',files:[
+      {group:'staged',path:'src/a.rs',status:'M'},
+      {group:'unstaged',path:'src/a.rs',status:'M'},
+    ]};
+    if (method==='workspace.files.read') return {encoding:'utf8',content:'current'};
+    assert.equal(method,'workspace.git.diff');
+    if (params.group==='unstaged') return new Promise(resolve=>{finish=resolve;});
+    return {patch:'@@ -1 +1 @@\n-old\n+staged\n'};
+  });
+  view.select('git');
+  await tick();
+  const rows = get('list').querySelectorAll('button');
+  assert.equal(rows.length,2);
+  rows[0].click();
+  rows[1].click();
+  await tick();
+  finish({patch:'@@ -1 +1 @@\n-old\n+late\n'});
+  await tick();
+  assert.match(get('body').textContent,/staged/);
+  assert.doesNotMatch(get('body').textContent,/late/);
+  get('source').click();
+  await tick();
+  assert.match(get('body').textContent,/current/);
+  assert.equal(get('list').querySelectorAll('button')[1],rows[1]);
+  assert.equal(rows[1].getAttribute('aria-pressed'),'true');
+  get('refresh').click();
+  await tick();
+  assert.match(get('body').textContent,/current/);
+  view.reset();
+  assert.equal(get('body').textContent,'');
+  assert.equal(get('list').children.length,0);
+});
+
+test('a selected turn survives history paging and keeps the source tab across another edit', async () => {
+  const {get,view}=fixture(async()=>({encoding:'utf8',content:'current disk'}));
+  const turn = (key,rev)=>({key,label:key,files:[{
+    path:'x.rs',key:'x.rs',revision:rev,parts:[{old:'a',next:key}],
+  }]});
+  view.updateTurns([turn('first',1)]);
+  view.select('turn');
+  get('list').children[0].click();
+  get('source').click();
+  view.updateTurns([turn('first',2)]);
+  await tick();
+  assert.match(get('body').textContent,/current disk/);
+  get('diff').click();
+  view.updateTurns([turn('other',3)]);
+  assert.equal(get('round').value,'first');
+  assert.match(get('body').textContent,/first/);
+  assert.doesNotMatch(get('body').textContent,/other/);
+});
+
+test('conflicts and changes to newline endings are explicit', async () => {
+  const {get,view}=fixture(async()=>({files:[{status:'U',group:'unstaged',path:'x'}]}));
+  view.select('git');
+  await tick();
+  get('list').querySelectorAll('button')[0].click();
+  assert.match(get('body').textContent,/合并冲突/);
+  const [change] = editSections({parts:[{old:'line',next:'line\n'}]});
+  assert.match(change.title,/无换行 → LF/);
+});
+
+test('no Git invocation during startup or session review, and stale tool previews cannot cross sessions', async () => {
+  let finish;
+  const {get,view,state}=fixture(()=>assert.fail('unexpected RPC'));
+  state.capabilities.clear();
+  view.sync();
+  assert.equal(get('git').hidden,true);
+  const file={path:'file',key:'file',status:'M',load:()=>new Promise(resolve=>{finish=resolve;})};
+  view.updateTurns([{key:'t1',label:'第一轮',files:[file]}]);
+  view.select('turn');
+  get('list').children[0].click();
+  state.session={id:'s2'};
+  view.sync();
+  finish({parts:[{old:'a',next:'stale'}]});
+  await tick();
+  assert.equal(get('preview').hidden,true);
+  assert.doesNotMatch(get('body').textContent,/stale/);
+  assert.equal(get('list').querySelectorAll('button').length,0);
+});
+
+test('switching to the tree while status is pending does not repopulate a reset workspace', async () => {
+  let finish;
+  const {get,view}=fixture(()=>new Promise(resolve=>{finish=resolve;}));
+  view.select('git');
+  view.reset();
+  finish({branch:'old',files:[{group:'untracked',path:'old.txt',status:'?'}]});
+  await tick();
+  assert.equal(get('list').children.length,0);
+  assert.equal(get('pane').hidden,true);
+});

@@ -5,7 +5,7 @@ import {acceptPreview,createState,selectSession,TRANSCRIPT_WINDOW} from '../../s
 import {createWorkspaceView,selectLiveTailRange,TURN_FOLD_BATCH,TURN_FOLD_WINDOW,TURN_LIVE_TAIL,TURN_RULER_LIMIT} from '../../static/views/workspace.mjs';
 import {Node,doc,descendants} from './fake-dom.mjs';
 
-function fixture(t){
+function fixture(t,options={}){
   const nodes=new Map();
   const node=id=>{
     if(!nodes.has(id))nodes.set(id,Object.assign(new Node('div'),{id,scrollTop:0,scrollHeight:0,clientHeight:0}));
@@ -20,7 +20,7 @@ function fixture(t){
   selectSession(state,{id:'turn-session'});
   state.data={session:{id:'turn-session'},active_run_id:null,controls:{},runs:[]};
   const set=(id,type,seq,extra={})=>state.messages.set(id,{event_id:id,seq:String(seq),type,created_at:`2026-11-24T10:00:${String(seq).padStart(2,'0')}.000000Z`,...extra});
-  const view=createWorkspaceView(state,()=>{});
+  const view=createWorkspaceView(state,()=>{},null,null,options);
   const render=()=>{view.render();return node('transcript-list');};
   const work=transcript=>{
     const groups=descendants(transcript).filter(child=>child.className==='turn-work');
@@ -33,6 +33,36 @@ function fixture(t){
   };
   return {state,node,view,render,work,set};
 }
+
+test('file changes stay accessible outside folded work and select the right turn',t=>{
+  let turns,opened;
+  const f=fixture(t,{onTurnChanges:items=>{turns=items;},openTurnChange:(turn,file)=>{opened=[turn,file];}});
+  function addTurn(number,seq){
+    f.set('u'+number,'user.message',seq,{turn_index:number,message:{role:'user',content:'改动'}});
+    const calls=['a.txt','src/b.rs'].map((path,i)=>({id:'c'+i,
+      function:{name:'file_edit',arguments:JSON.stringify({path,edits:[{old:'foo',new:'bar'+number}]})}}));
+    f.set('m'+number,'model.response',seq+1,{message:{role:'assistant',content:'',tool_calls:calls}});
+    calls.forEach(({id},i)=>f.set('r'+number+id,'tool.result',seq+2+i,{tool_effect:'confirmed',message:{
+      role:'tool',tool_call_id:id,content:JSON.stringify({status:'completed',effect:'confirmed',result:{}})}}));
+    f.set('a'+number,'model.response',seq+4,{message:{role:'assistant',content:'已完成'}});
+  }
+  addTurn(7,1);
+  const first=f.render().children.at(-1);
+  assert.equal(first.className,'turn-changes');
+  assert.equal(first.children[0].textContent,'本轮改动 · 2 个文件');
+  first.open=true;
+  addTurn(8,6);
+  const transcript=f.render();
+  assert.equal(f.work(transcript).groups.length,2);
+  assert.ok(transcript.children.includes(first)&&first.open);
+  assert.deepEqual(turns.map(turn=>turn.label),['第 8 轮','第 7 轮']);
+  first.children[2].click();
+  assert.equal(opened[0],turns[1]);
+  assert.equal(opened[1].path,'src/b.rs');
+  assert.equal(opened[1].parts[0].next,'bar7');
+  f.view.clearTranscript();
+  assert.deepEqual(turns,[]);
+});
 
 function noticeFixture(t){
   const f=fixture(t),{state}=f;

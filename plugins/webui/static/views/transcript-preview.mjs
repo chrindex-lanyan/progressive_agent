@@ -18,6 +18,25 @@ function readWindow(value,direction,cursor,total,thinking){
   return {content,start,end,size};
 }
 
+// The change viewer needs valid JSON, unlike the scrolling raw preview.
+// Only assemble complete arguments, up to the same retained byte budget.
+export async function readToolArguments(rpc,params,signal,budget){
+  let total=null,cursor=0;
+  const pages=[];
+  do{
+    signal?.throwIfAborted();
+    const query={...params,section:'tool_arguments'};
+    if(cursor)query.from_byte=cursor;
+    const value=await rpc.call(TRANSCRIPT_PREVIEW,query,undefined,signal);
+    const page=readWindow(value,cursor?'after':'initial',cursor,total,false);
+    total=page.size;
+    if(total>budget||total>WINDOW_BYTES*RETAINED_WINDOWS)return null;
+    pages.push(page.content);
+    cursor=page.end;
+  }while(cursor<total);
+  return {text:pages.join(''),size:total};
+}
+
 // Keep a bounded run of adjacent windows for the one open viewport. The
 // transcript cache never keeps the large text.
 export function createTranscriptPreview(state,root,{rpc,onUnauthorized}){

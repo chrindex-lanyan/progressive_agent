@@ -809,6 +809,25 @@ fn presentation_message_sections(
                 // producing a bounded, business-only argument preview.
                 let (business, title) = tool_description::split(args);
                 let arguments_truncated = business.len() > TRANSCRIPT_TOOL_ARGS_BYTES;
+                // Large writes often put content before path. Index the file without
+                // requiring the operator's change list to fetch every argument page.
+                let file_path = if arguments_truncated
+                    && operator_model_response
+                    && matches!(
+                        call["function"]["name"].as_str(),
+                        Some("file.edit" | "file_edit" | "file.write" | "file_write")
+                    ) {
+                    #[derive(serde::Deserialize)]
+                    struct FileTarget {
+                        path: String,
+                    }
+                    serde_json::from_str::<FileTarget>(&business)
+                        .ok()
+                        .map(|target| target.path)
+                        .filter(|path| path.len() <= 4096)
+                } else {
+                    None
+                };
                 let preview = if arguments_truncated {
                     let mut end = TRANSCRIPT_TOOL_ARGS_BYTES;
                     while !business.is_char_boundary(end) {
@@ -826,6 +845,9 @@ fn presentation_message_sections(
                 }
                 if arguments_truncated {
                     call["arguments_truncated"] = json!(true);
+                }
+                if let Some(path) = file_path {
+                    call["display_path"] = path.into();
                 }
                 if let Some(title) = title {
                     call["display_description"] = json!(title);

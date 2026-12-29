@@ -1,0 +1,80 @@
+/* File tree, session edits and Git use the same right-hand content area. */
+#wf-shell.is-reviewing > :not(#changes-switch,#changes-pane){display:none!important}
+#wf-shell :is(#changes-pane,#changes-preview,#changes-head,#changes-tools,#changes-switch) [hidden],
+#wf-shell :is(#changes-pane,#changes-preview)[hidden]{display:none!important}
+#wf-shell #changes-switch,#changes-head,#changes-tools,#changes-stat{
+  display:flex;align-items:center;gap:5px;min-width:0;flex:none;
+}
+#wf-shell #changes-switch{border-bottom:1px solid var(--line);gap:3px}
+#wf-shell #changes-switch button,#wf-shell #changes-tools button,#wf-shell #changes-refresh,
+#wf-shell button.change-file,#wf-shell button.change-more{
+  display:flex;align-items:center;justify-content:center;gap:6px;
+  margin:0;padding:4px 8px;min-height:28px;
+  font-size:var(--text-xs);font-weight:500;line-height:1.5;
+  background:transparent;color:var(--muted);box-shadow:none;border:none;border-radius:6px;
+}
+#wf-shell #changes-switch button{
+  position:relative;flex:1 1 auto;padding:6px 3px 9px;white-space:nowrap;font-size:13px;
+}
+#wf-shell #changes-switch button[aria-pressed=true]{color:var(--blue);font-weight:600}
+#wf-shell #changes-switch button[aria-pressed=true]::after{
+  content:"";position:absolute;bottom:-1px;inset-inline:12%;height:2px;background:var(--blue);border-radius:2px;
+}
+#changes-count{padding:0 5px;border-radius:10px;background:var(--soft);font:500 11px/16px var(--font-mono)}
+#wf-shell :is(#changes-switch,#changes-pane) button:hover:not(:disabled){background:var(--soft);color:var(--text)}
+#wf-shell :is(#changes-pane,#changes-preview){
+  display:flex;flex-direction:column;flex:1 1 0;min-height:0;min-width:0;gap:7px;
+}
+#changes-head:has(#changes-round[hidden]):has(#changes-branch[hidden]){display:none}
+#wf-shell #changes-round{
+  width:100%;padding-block:3px;padding-inline-start:9px;min-height:30px;height:30px;
+  font-size:var(--text-xs);border-color:var(--line);background-color:var(--card-bg);
+}
+#changes-branch{flex:1;font:500 13px var(--font-mono);padding-inline-start:7px}
+#changes-fork{width:15px;height:15px;margin-left:7px;color:var(--blue);stroke:currentColor;stroke-width:1.4;fill:none}
+#changes-head:has(#changes-branch[hidden]) #changes-fork{display:none}
+#wf-shell #changes-refresh{padding:5px;width:28px}
+#changes-refresh svg{width:16px;height:16px}
+#changes-list{
+  flex:0 1 auto;max-height:min(31dvh,270px);min-height:min(80px,16dvh);
+  overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;
+}
+#changes-pane:has(#changes-preview[hidden]) #changes-list{max-height:none;flex:1 1 0}
+#wf-shell .change-group{color:var(--muted);font-size:11px;font-weight:600;padding:5px 8px}
+#wf-shell .change-group:not(:first-child){margin-top:5px}
+#wf-shell button.change-file{width:100%;color:var(--text);justify-content:start;gap:8px;min-width:0;text-align:left}
+#wf-shell #changes-pane button[aria-pressed=true]{background:var(--tint);color:var(--blue)}
+.change-name,.change-dir,#changes-branch{min-width:0;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+.change-name{flex:0 1 auto;font-size:13px}
+.change-dir{flex:1 2 32px;color:var(--muted);font-size:11px;direction:rtl;text-align:left;unicode-bidi:plaintext}
+.change-kind{width:16px;flex:none;font:600 12px var(--font-mono);text-align:center;color:var(--blue)}
+.change-kind:is([data-kind="A"],[data-kind="?"]),.change-add{color:var(--ok)}
+.change-kind:is([data-kind="D"],[data-kind="U"]),.change-del{color:var(--danger)}
+#changes-tools{border-top:1px solid var(--line);padding-block-start:6px;gap:2px}
+#changes-stat{flex:1;justify-content:flex-end;padding-inline:4px;font:500 11px var(--font-mono)}
+#wf-shell #changes-tools :is(#changes-prev,#changes-next){width:26px;font-size:16px;padding:0}
+#changes-body{
+  flex:1 1 0;overflow:auto;overscroll-behavior:contain;position:relative;min-height:0;
+  background:var(--card-bg);border:1px solid var(--line);border-radius:9px;
+  font:12px/1.65 var(--font-mono);tab-size:4;
+}
+#changes-body .diff-hunk,#changes-pane .change-note{
+  padding:6px 10px;overflow-wrap:anywhere;font-size:12px;line-height:1.5;
+  margin:0;color:var(--muted);
+}
+#changes-body .diff-hunk{position:sticky;left:0;background:var(--soft);font:11px/1.6 var(--font-mono)}
+#changes-body .diff-line{display:flex;width:max-content;min-width:100%;align-items:baseline;white-space:pre}
+#changes-body .diff-line[data-op="+"]{background:color-mix(in srgb,var(--ok) 11%,transparent)}
+#changes-body .diff-line[data-op="-"]{background:color-mix(in srgb,var(--danger) 10%,transparent)}
+#changes-body .diff-line code{color:var(--text);padding:0 8px 0 0;background:none;border:none;font:inherit;white-space:pre}
+#changes-body :is(.diff-lno,.diff-op){font-size:11px;user-select:none;color:var(--muted);text-align:right;width:5ch}
+#changes-body .diff-op{width:3ch;text-align:center;font-weight:bold}
+#changes-body [data-op="+"] .diff-op{color:var(--ok)}
+#changes-body [data-op="-"] .diff-op{color:var(--danger)}
+#wf-shell button.change-more{margin:6px auto;color:var(--blue)}
+#changes-body .wf-code-view{width:max-content;min-width:100%;height:auto}
+#changes-body .wf-code-pre{
+  flex:1 0 auto;margin:0;padding:10px 12px;overflow:visible;font:12px/19px var(--font-mono);
+  color:var(--text);white-space:pre;max-height:none;border:none;background:none;
+}
+#wf-shell .wf-toolbar :is(#wf-copy,#wf-download):disabled{display:none}

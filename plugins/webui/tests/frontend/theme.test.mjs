@@ -33,9 +33,9 @@ function page(saved, blocked = false) {
   return {dataset, select, toggle, listeners, saved: () => saved};
 }
 
-test('same-origin parser-blocking bootstrap and both styles precede the app', () => {
+test('same-origin parser-blocking bootstrap and styles precede the app', () => {
   const head = asset('index.html').split('</head>')[0];
-  assert.match(head, /<script src="\/static\/theme\.js"><\/script><link rel="stylesheet" href="\/static\/styles\.css"><link rel="stylesheet" href="\/static\/theme\.css"><script type="module" src="\/static\/app\.mjs">/);
+  assert.match(head, /<script src="\/static\/theme\.js"><\/script><link rel="stylesheet" href="\/static\/styles\.css"><link rel="stylesheet" href="\/static\/theme\.css"><link rel="stylesheet" href="\/static\/turn-changes\.css"><link rel="stylesheet" href="\/static\/changes\.css"><script type="module" src="\/static\/app\.mjs">/);
 });
 
 test('desktop, tray and WebUI use the same PA artwork', () => {

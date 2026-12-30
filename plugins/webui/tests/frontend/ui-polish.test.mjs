@@ -559,6 +559,15 @@ test('session tool lists align card padding and keep embedded disclosures inline
   assert.match(styles, /#approvals-panel \.approval-item > \.approval-raw > summary\{\s*padding-top:0;/);
 });
 
+test('About keeps license text and developer instructions behind named disclosures', () => {
+  const card = html.match(/<div class="about-license-card">([\s\S]*?)<\/section>/)[1];
+  const rows = [...card.matchAll(/<details class="about-license-details">\s*<summary><span>([^<]+)<\/span>[\s\S]*?<\/summary>([\s\S]*?)<\/details>/g)];
+  assert.deepEqual(rows.map(row => row[1]), ['Progressive Agent', 'HarmonyOS Sans SC', 'Noto Sans Mono', '第三方组件']);
+  for (const row of rows.slice(0, 3)) assert.match(row[2], /<pre class="about-license-text">[\s\S]*Copyright/);
+  assert.match(rows[3][2], /scripts\/license_inventory\.py/);
+  assert.doesNotMatch(card.replace(/<details[\s\S]*?<\/details>/g, ''), /Copyright|Cargo\.lock|license_inventory/);
+});
+
 test('settings and session tools share a centered measure and consistent disclosure cards', () => {
   assert.match(styles, /\.settings-dialog\[open\]:not\(\.settings-discovery-dialog,\.team-observer\) \.settings-body > \*\{[^}]*max-width:900px/);
   assert.match(styles, /:root\[data-style="material-design"\] \.settings-dialog:not\(\.settings-discovery-dialog,\.team-observer\) details:not\(\.about-license-details\):not\(\.pm-logs-details\),\s*:root\[data-style="material-design"\] #inspector-session-space details\{[^}]*border-radius:12px/);

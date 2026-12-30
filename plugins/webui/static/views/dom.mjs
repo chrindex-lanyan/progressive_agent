@@ -7,6 +7,12 @@ export function setText(node,value) {
 export function setValue(node,value) {
   if(node.value!==value)node.value=value;
 }
+// Busy identifies the operation in progress. Other controls may be disabled
+// at the same time without indicating that they are doing work.
+export function markBusy(button,busy) {
+  const value=String(busy);
+  if(button.ariaBusy!==value)button.ariaBusy=value;
+}
 export const STATUS_AUTO_CLEAR_MS=4000;
 const statusTimers=new WeakMap();
 export function cancelStatusAutoClear(node){

@@ -1,5 +1,5 @@
-import {el,markdown,boundedPre} from '../renderers/safe.mjs';
-import {TURN_LIVE_TAIL,selectLiveTailRange,messageCopyButton,messageNode,transcriptRows,toolCard} from '../renderers/messages.mjs';
+import {el,markdown} from '../renderers/safe.mjs';
+import {TURN_LIVE_TAIL,selectLiveTailRange,messageCopyButton,messageNode,transcriptRows,toolCard,userMessageBody} from '../renderers/messages.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
 import {context,current} from '../state.mjs';
 import {humanizeError} from '../rpc.mjs';
@@ -495,7 +495,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     const shownRuns = runsExpanded ? allRuns : allRuns.slice(0, OBSERVER_RUNS_INITIAL);
     const runsCount = $('team-observer-runs-count');
     if (runsCount) { runsCount.textContent = String(allRuns.length); runsCount.hidden = allRuns.length === 0; }
-    renderRows(runs, shownRuns, '[空]', run => {
+    renderRows(runs, shownRuns, '暂无运行记录', run => {
       const item = row(stateLabel(run.status), [
         '运行：' + value(run.run_id) + ' · 任务：' + value(run.task_id) + ' · 派发：' + value(run.dispatch_id)
           + (run.dispatch_attempt == null ? '' : ' · 第 ' + count(run.dispatch_attempt) + ' 次任务派发'),
@@ -529,7 +529,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     const shownTools = toolsExpanded ? allTools : allTools.slice(0, OBSERVER_TOOLS_INITIAL);
     const toolsCount = $('team-observer-tools-count');
     if (toolsCount) { toolsCount.textContent = String(allTools.length); toolsCount.hidden = allTools.length === 0; }
-    renderRows(tools, shownTools, '[空]', tool => row(value(tool.name) + ' · ' + stateLabel(tool.status), [
+    renderRows(tools, shownTools, '暂无工具调用', tool => row(value(tool.name) + ' · ' + stateLabel(tool.status), [
       (formatTimeRange(tool.created_at, tool.finished_at) ?? '—') + ' · ' + value(tool.run_id),
     ]));
     const toolsToggle = $('team-observer-tools-toggle');
@@ -555,7 +555,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     }
     history.replaceChildren();
     if (stepPage && !dto.runs.some(run => run.run_id === stepPage.run)) closeSteps();
-    if (!dto.history.messages.length) history.append(el(document, 'p', 'empty', '[空]'));
+    if (!dto.history.messages.length) history.append(el(document, 'p', 'empty', '暂无消息'));
     for (const message of dto.history.messages) {
       const isUser = message.role === 'user';
       const item = el(document, 'article', 'msg-row ' + (isUser ? 'msg-user' : 'msg-assistant') + ' team-observer-msg is-' + message.role);
@@ -570,7 +570,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       }
       item.append(head);
       if (isUser) {
-        item.append(boundedPre(document, message.content, 'message-text team-observer-message'));
+        item.append(userMessageBody(document, message.content, {truncated: message.truncated, cls: 'message-text team-observer-message'}));
       } else {
         item.append(markdown(document, message.content));
         if (copyable) {

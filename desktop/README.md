@@ -45,7 +45,8 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
   `org.freedesktop.StatusNotifierWatcher` 的 `IsStatusNotifierHostRegistered` 属性，
   并以 `StatusNotifierHost-*` 名称作为回退。Windows 使用系统托盘图标。菜单提供显示主窗口、
   打开日志目录、版本信息和「退出应用（停止运行中的任务）」。Linux AppIndicator 点击通常展开菜单，菜单首项可唤起主窗口。
-  桌面端启动时自动登录，工作台菜单不单独提供注销。浏览器仍可退出登录。
+  桌面端启动时自动登录，工作台菜单不单独提供注销。桌面和浏览器登录在本次 WebUI 服务运行期间有效。
+  空闲只回收 Core 连接，再次访问时自动建立连接。浏览器仍可主动退出。
   仅在检测到托盘宿主且 Core 未陷入致命错误时关闭窗口隐藏到托盘；若启动或恢复已彻底失败且无活动 Core，
   关闭窗口会直接退出进程，避免残留空壳阻塞后续单实例启动；无托盘宿主时弹出原生退出确认对话框。
   GNOME X11 上的 [Status Icons](https://extensions.gnome.org/extension/7332/status-icons/) 可接收传统托盘图标，无需额外安装 [AppIndicator](https://extensions.gnome.org/extension/615/appindicator-support/)。
@@ -68,10 +69,11 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
     到原生窗口标题。
   - 无边框窗口（`decorations(false)`，Linux 与 Windows 均启用）：WebUI 顶栏与启动/错误页（`frontend/index.html`）均充当自定义标题栏，提供
     拖拽与最小化/最大化/关闭按钮。Linux 通过 WebKit 脚本消息处理器、Windows 通过 WebView2 `WebMessageReceived` 接收 `minimize`、`toggle-maximize`、`close`、`drag` 四个窗口动作，不向页面开放 Tauri IPC。Linux 脚本处理器挂载失败时自动回退原生标题栏。
-    Linux 桌面版还可从「设置 → 系统」发送无参数的 `graphics-info`，在独立窗口打开 WebKitGTK 自带的 `webkit://gpu`。WebGL 可能隐藏显卡型号。排查卡顿时可核对加速策略、DMA-BUF 和诊断页中的 `GL_RENDERER`。例如 `llvmpipe` 表示该渲染器使用 CPU。
+    Linux 桌面版可在「设置 → 系统」查看 WebGL 探测结果。点击「查看 WebKit 图形详情」时，桌面壳通过无参数的 `graphics-info` 打开独立的 `webkit://gpu` 窗口。「WebKit 原生 GL」显示诊断页的 `GL_RENDERER`，不会发送给 Core。WebKitGTK 2.40 使用通用表中的离屏探测值，后续稳定版读取渲染进程表，缺失时显示「无法确认」。例如 `llvmpipe` 表示此次检测的 GL 上下文使用 CPU，主窗口的合成设备可能不同。
 - Linux 图形、图标与字体渲染：
   - AppImage 窗口与任务栏图标：Linux 启动时固定 GLib `prgname` / Wayland `app_id` 为 `progressive-agent-desktop`，并在 AppImage 环境（`APPDIR`/`APPIMAGE` 非空）自动在 `$XDG_DATA_HOME/applications/progressive-agent-desktop.desktop`（默认 `~/.local/share/applications/`）写入 `NoDisplay=true` 托管条目与 128×128 图标，使 GNOME / KDE Wayland 的任务栏、Dock 与 Alt-Tab 能正确匹配窗口图标（同时把 `tauri.conf.json` 默认窗口图标提升为 `128x128.png` 供 X11 使用）。若用户或 Gear Lever / AppImageLauncher 等工具已存在同名或含 `StartupWMClass=progressive-agent-desktop` 的外部 `.desktop` 条目，会自动避让不覆盖（并清理旧的托管隐藏条目）；可通过 `PA_DESKTOP_NO_DESKTOP_ENTRY=1` 关闭自动同步。
-  - AppImage 字体渲染：进程入口在 AppImage（`APPDIR` 非空）且调用方未在 `$APPDIR` 外显式配置 `FONTCONFIG_PATH`/`FONTCONFIG_FILE` 时自动指向宿主机 `/etc/fonts`（若调用方自定义外部 `FONTCONFIG_PATH` 但 AppRun 注入了内部 `FONTCONFIG_FILE`，则仅移除内部 `FONTCONFIG_FILE`）；未显式配置 `FREETYPE_PROPERTIES` 时默认启用 `cff:no-stem-darkening=0 autofitter:no-stem-darkening=0` 增强 WebKitGTK/Skia 笔画锐度；在创建首个 WebView 前启用 GTK 抗锯齿、轻微微调（`hintslight`）与 `rgb` 次像素渲染（可通过 `PA_DESKTOP_PRESERVE_GTK_XFT=1` 关闭），并将启动期显示器/XFT/FreeType 诊断写入 `desktop.log`。
+  - Linux 桌面沿用系统的 GTK 抗锯齿、字体微调与子像素顺序，保留 GNOME 的灰度设置，无需再设置 `PA_DESKTOP_PRESERVE_GTK_XFT=1`。可在 `desktop.log` 的 `linux font/display` 行查看启动时的显示器、Xft 和 FreeType 参数。
+  - AppImage（`APPDIR` 非空）优先保留调用方在 `$APPDIR` 外配置的 `FONTCONFIG_PATH` 和 `FONTCONFIG_FILE`。若仅配置了外部路径，PA 会移除 AppRun 注入的内部配置文件变量。未指定外部配置时使用宿主机的 `/etc/fonts`。Linux 启动时若未指定 `FREETYPE_PROPERTIES`，默认启用 `cff:no-stem-darkening=0 autofitter:no-stem-darkening=0` 加深字体笔画。
   - Linux 桌面「设置 → 系统 → 图形模式」与托盘「图形模式…」共用 PA 数据目录下的 `desktop-graphics.json`。选择后立即保存，完全退出再启动生效。托盘使用独立 GTK 对话框，主窗口白屏时也能操作。
     - 自动模式检测到 NVIDIA DRM 驱动时使用兼容加速，其他环境沿用 WebKit 默认值。
     - 兼容加速设置 `WEBKIT_FORCE_DMABUF_RENDERER=1` 和 `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1`，请求通过共享内存传递画面。实际合成策略请查看「系统」和 WebKit 诊断页。

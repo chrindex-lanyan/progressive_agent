@@ -78,11 +78,26 @@ test('workspace search filters the rendered list and explains an empty result', 
     for (const id of ['model-provider','model-select','model-save-btn']) assert.equal(node(id).disabled, disabled, id);
     assert.match(node('model-switch-note').textContent, message);
   };
-  checkSwitch(false, /不兼容时请新建会话/);
+  checkSwitch(false, /^$/);
+  assert.equal(node('archive-btn').hidden, false);
+  assert.equal(node('restore-btn').hidden, true);
+  assert.equal(node('delete-btn').hidden, false);
+  state.data.metadata.lifecycle = 'archived';
+  view.render();
+  assert.equal(node('archive-btn').hidden, true);
+  assert.equal(node('restore-btn').hidden, false);
+  assert.equal(node('delete-btn').hidden, false);
+  node('delete-confirm').hidden = false;
+  state.data.metadata.lifecycle = 'deleted';
+  view.render();
+  assert.equal(node('delete-btn').hidden, true);
+  assert.equal(node('delete-confirm').hidden, true);
+  assert.equal(node('restore-btn').hidden, false);
+  state.data.metadata.lifecycle = 'active';
   state.data.active_run_id = 'running';
   checkSwitch(true, /运行期间不能切换模型/);
   state.capabilities.add('session.settings.live');
-  checkSwitch(false, /下一个推理步骤生效.*不改变已冻结/);
+  checkSwitch(false, /下一步生效.*当前请求不受影响/);
   assert.equal(node('model-binding').textContent, '后续步骤模型：m');
   assert.match(node('model-binding').title, /服务商：p/);
   assert.match(node('model-binding').title, /模型 ID：m/);
@@ -110,10 +125,10 @@ test('workspace search filters the rendered list and explains an empty result', 
   assert.equal(node('send-btn').disabled, true);
   assert.equal(node('resume-btn').disabled, true);
   state.data.controls.needs_review = false;
-  checkSwitch(false, /不兼容时请新建会话/);
+  checkSwitch(false, /^$/);
   for (const busy of ['model','thinking']) {
     state.busy.add(busy);
-    checkSwitch(true, /不兼容时请新建会话/);
+    checkSwitch(true, /^$/);
     state.busy.delete(busy);
   }
   assert.equal(node('tool-outcome-notice').hidden, true);

@@ -498,7 +498,8 @@ fn installed_semantic_provider() -> (
     .unwrap();
     let manifest = json!({
         "id":"fixture", "name":"fixture", "kind":"provider", "version":"1.0.0",
-        "command":"node","args":["provider.mjs"], "lifecycle":"oneshot",
+        "command":crate::providers::subscription_fixture::node_command(),
+        "args":["provider.mjs"], "lifecycle":"oneshot",
         "capabilities":["provider.infer","web.search","web.extract"],
         "provides":{"providers":[{"id":"fixture","protocol":"open_ai",
             "default_base_url":"https://example.org/api","thinking_levels":["medium"],

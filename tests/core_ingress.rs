@@ -1044,7 +1044,7 @@ async fn shared_capacity_limits_four_clients_and_releases_after_logout() {
 }
 
 #[tokio::test]
-async fn idle_timeout_expires_and_releases_without_public_health_extending_it() {
+async fn idle_timeout_releases_capacity_without_revoking_login() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let token = new_token();
     let config = write_config(
@@ -1063,42 +1063,41 @@ async fn idle_timeout_expires_and_releases_without_public_health_extending_it() 
     let info = system_info(&api, &cookie).await;
     assert_eq!(info["active_clients"], 1);
 
-    // Public health is unauthenticated and must not extend the private lifetime.
+    // Public health must not keep the idle Core client allocated.
     let started = Instant::now();
     while started.elapsed() < Duration::from_millis(3200) {
         let health = api.get("/healthz").await;
         assert_eq!(health.status, StatusCode::OK);
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let expired = api
+    // A second browser can use the only slot. The first login is still valid.
+    let replacement = login_cookie(&api, &token).await;
+    assert_ne!(replacement, cookie);
+    let busy = api
         .rpc(
             Some(cookie.as_str()),
             &rpc_request(json!(11), "system.info", json!({})),
         )
         .await;
-    assert_eq!(expired.status, StatusCode::UNAUTHORIZED);
-
-    // The expired client capacity is reclaimed, so a fresh login succeeds.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let replacement = loop {
-        let outcome = api.login(&token, None).await;
-        match outcome.status {
-            StatusCode::OK => {
-                break outcome.set_cookie().expect("replacement session cookie");
-            }
-            StatusCode::TOO_MANY_REQUESTS => {
-                assert!(
-                    Instant::now() < deadline,
-                    "expired client capacity was not released"
-                );
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            other => panic!("unexpected login status {other}; body: {}", outcome.text()),
-        }
-    };
-    assert_ne!(replacement, cookie);
-    let info = system_info(&api, &replacement).await;
-    assert_eq!(info["active_clients"], 1);
+    assert_eq!(busy.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        api.logout(Some(&replacement)).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let (first, second) = tokio::join!(system_info(&api, &cookie), system_info(&api, &cookie));
+    assert_eq!(first["active_clients"], 1);
+    assert_eq!(second["active_clients"], 1);
+    assert_eq!(
+        api.logout(Some(&cookie)).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let revoked = api
+        .rpc(
+            Some(&cookie),
+            &rpc_request(json!(12), "system.info", json!({})),
+        )
+        .await;
+    assert_eq!(revoked.status, StatusCode::UNAUTHORIZED);
 
     core.stop();
     core.assert_token_hidden();

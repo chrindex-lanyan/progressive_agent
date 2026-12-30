@@ -21,16 +21,13 @@ export const TEAM_MANUAL_COMPLETION_WAKE_CAPABILITY = 'team.manual_completion.wa
 export const TEAM_TASK_INVOKE_CAPABILITY = 'team.member.task_invoke';
 const RECENT_TOOLS_LIMIT = 20;
 function text(value, fallback = '') { return typeof value === 'string' ? value : value === undefined || value === null ? fallback : String(value); }
-function list(value) { return Array.isArray(value) ? value : []; }
 function plain(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
 function shortId(value) { const v = text(value); return v.length > 8 ? v.slice(0, 8) : v; }
-function json(value) { try { return JSON.stringify(value ?? null, null, 2); } catch { return 'null'; } }
 function statusLabel(value) {
   return ({pending: '待处理', in_progress: '进行中', completed: '已完成', blocked: '阻塞', cancelled: '取消',
     done: '完成', active: '活跃', stopped: '已停止', idle: '空闲', busy: '忙碌',
     leader: '负责人', member: '成员'})[value] ?? text(value, '未知');
 }
-function sourceLabel(source) { return source === 'explicit' ? '显式' : source === 'detected' ? '检测' : source; }
 
 export function teamToolsEnabled(state, data) {
   return state?.capabilities?.has?.(TEAM_MEMBER_TOOLS_CAPABILITY) === true
@@ -58,7 +55,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     && scope.authenticated === state.authenticated;
   let activity = null, activityError = '', activityStale = false, activityEventNote = '';
   let activityTimer = null, activityReloadPending = false, activeView = false;
-  let completionRows = [], completionBusy = false, completionSequence = 0, completionSessionId = null;
+  let completionRows = [], completionBusy = false, completionSequence = 0;
   let completionGeneration = 0, completionLoaded = false, completionError = '', completionStale = false;
   const capabilitySignature = () => (state.capabilities?.has?.(TEAM_COMPLETION_LIST) ? '1' : '0')
     + ':' + (state.capabilities?.has?.(TEAM_COMPLETION_REPORT) ? '1' : '0')
@@ -116,8 +113,6 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     activeAction = null;
     setStatus('');
   }
-  function value(id) { return text($(id)?.value); }
-  function setValue(id, next) { const node = $(id); if (node) node.value = text(next); }
   function setText(id, next) { const node = $(id); if (node) node.textContent = text(next); }
   function setHidden(id, hidden) { const node = $(id); if (node) node.hidden = !!hidden; }
   function members() { return Array.isArray(data?.members) ? data.members : []; }
@@ -126,10 +121,6 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
   function completionReportReady() { return state.capabilities?.has?.(TEAM_COMPLETION_REPORT) === true; }
 
   function toolsEnabled() { return teamToolsEnabled(state, data); }
-  function memberToolsLabel(enabled = toolsEnabled()) {
-    if (!enabled) return '无工具';
-    return '只读工具';
-  }
   function safeCounter(value) { return Number.isSafeInteger(value) && value >= 0 ? value : null; }
   function counterSummary(run) {
     const fields = [['steps_used', run?.steps_used], ['requests_used', run?.requests_used], ['tools_used', run?.tools_used]];
@@ -175,7 +166,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       if (safeRows.length >= RECENT_TOOLS_LIMIT) break;
     }
     if (!safeRows.length) {
-      list.append(el(document, 'li', 'empty', '[空]'));
+      list.append(el(document, 'li', 'empty', '暂无工具调用'));
       return;
     }
     for (const item of safeRows) {
@@ -281,7 +272,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const leader = data?.leader;
     const leaderNode = $('settings-team-leader');
     if (leaderNode) {
-      leaderNode.textContent = leader ? '负责人：' + leader.name : (data?.team ? '负责人：—' : '[空]');
+      leaderNode.textContent = leader ? '负责人：' + leader.name : '';
       leaderNode.title = leader?.id ? '负责人 ID：' + leader.id : '';
     }
     const allMembers = members();
@@ -404,7 +395,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const list = $('settings-team-messages'); if (!list) return;
     list.replaceChildren();
     if (messagesError) { list.append(el(document, 'li', 'empty', '消息读取失败：' + messagesError)); return; }
-    if (!messages.length) { list.append(el(document, 'li', 'empty', '[空]')); return; }
+    if (!messages.length) { list.append(el(document, 'li', 'empty', '暂无团队消息')); return; }
     for (const message of messages.slice(-TEAM_MESSAGE_LIMIT).reverse()) {
       const li = el(document, 'li', 'card settings-team-message');
       const senderMember = message.sender_member_id ? messageMember(message.sender_member_id) : null;
@@ -547,7 +538,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       }
       if (recent) {
         recent.replaceChildren();
-        if (!activity.recent_completions.length) recent.append(el(document, 'li', 'empty', '[空]'));
+        if (!activity.recent_completions.length) recent.append(el(document, 'li', 'empty', '暂无完成记录'));
         for (const row of activity.recent_completions) recent.append(completionCard(row));
       }
     }
@@ -570,10 +561,8 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
         if (completionRows.length) {
           for (const row of completionRows) list.append(completionCard(row, 'settings-team-completion is-stale'));
         } else list.append(el(document, 'li', 'empty', '读取失败'));
-      } else if (!completionLoaded) {
-        list.append(el(document, 'li', 'empty', '[空]'));
-      } else if (!completionRows.length) {
-        list.append(el(document, 'li', 'empty', '[空]'));
+      } else if (completionLoaded && !completionRows.length) {
+        list.append(el(document, 'li', 'empty', '暂无完成记录'));
       } else {
         for (const row of completionRows) list.append(completionCard(row));
       }
@@ -737,7 +726,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     if (!id || completionBusy) return false;
     if (sessionId === null) { sessionId = id; scope = captureScope(); }
     const request = ++completionSequence, generation = completionGeneration;
-    completionSessionId = id; completionBusy = true; completionError = ''; renderActivity();
+    completionBusy = true; completionError = ''; renderActivity();
     try {
       const result = await rpc.call('team.completion.list', {session_id:id, limit:COMPLETION_LIMIT});
       if (!completionCurrent(request, id)) return false;
@@ -834,7 +823,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     membersExpanded = false;
     clearActivityRuntime();
     activity = null; activityError = '';
-    completionSequence++; completionRows = []; completionBusy = false; completionSessionId = null;
+    completionSequence++; completionRows = []; completionBusy = false;
     completionLoaded = false; completionError = ''; completionStale = false;
     completionCapabilitySignature = signature;
     render();
@@ -850,7 +839,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     membersExpanded = false;
     clearActivityRuntime();
     activity = null; activityError = '';
-    completionRows = []; completionBusy = false; completionSessionId = null;
+    completionRows = []; completionBusy = false;
     completionLoaded = false; completionError = ''; completionStale = false;
     render();
   }

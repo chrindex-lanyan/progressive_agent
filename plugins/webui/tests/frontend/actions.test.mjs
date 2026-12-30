@@ -189,6 +189,84 @@ test('image submit preserves original paths and reuses operation after ambiguous
   assert.deepEqual(f.calls[0].params.images,[{path:'images/a.png'},{path:'images/b.jpg'}]);
   assert.equal(f.node('composer-images').value,'');assert.equal(f.state.pendingSubmissions.size,0);
 });
+test('pasted text cannot trigger a slash action, and a failed send retries the same full message',async()=>{
+  let attempt=0;
+  const f=fixture(async()=>{if(!attempt++)throw Error('timeout');return {};});
+  const text='/stop\n'+'内容'.repeat(1500);
+  f.state.pasteDrafts.set('a',[{number:1,text}]);
+  f.node('composer-input').value='/compact';await f.actions.send();
+  assert.match(f.errors.at(-1).message,/文本附件/);assert.equal(f.calls.length,0);
+  f.node('composer-input').value='字'.repeat(43000);await f.actions.send();
+  assert.match(f.errors.at(-1).message,/128 KiB/);assert.equal(f.calls.length,0);
+  f.node('composer-input').value='';await f.actions.send();
+  assert.equal(f.calls[0].method,'session.submit');
+  assert.equal(f.calls[0].params.text,'【粘贴文本 1.txt】\n'+text);
+  assert.equal(f.state.pasteDrafts.get('a')[0].text,text);
+  await f.actions.send();assert.deepEqual(f.calls[0].params,f.calls[1].params);
+  assert.equal(f.state.pasteDrafts.size,0);
+});
+
+function pendingSubmitFixture(uploads=null){
+  const replies=[];
+  const f=fixture(()=>new Promise((resolve,reject)=>replies.push({resolve,reject})),uploads);
+  return {...f,replies};
+}
+
+test('a receipt clears the submitted paste but leaves subsequent pastes and edits in place',async()=>{
+  const f=pendingSubmitFixture();
+  const original={number:1,text:'x'.repeat(3000)},next={number:2,text:original.text};
+  f.state.pasteDrafts.set('a',[original]);f.node('composer-input').value='解释';
+  const sending=f.actions.send();
+  f.state.pasteDrafts.set('a',[original,next]);f.node('composer-input').value='新草稿';
+  f.replies[0].resolve({});await sending;
+  assert.equal(f.calls[0].params.text,'解释\n\n【粘贴文本 1.txt】\n'+original.text);
+  assert.deepEqual(f.state.pasteDrafts.get('a'),[next]);assert.equal(f.node('composer-input').value,'新草稿');
+});
+
+test('late acknowledgement and transcript reconciliation clear only the accepted session paste',async()=>{
+  for(const switched of [true,false]){
+    const f=pendingSubmitFixture();
+    const files=[{number:1,text:'x'.repeat(2100)}];
+    f.state.pasteDrafts.set('a',files);f.state.pasteDrafts.set('b',files);
+    const sending=f.actions.send(),params=f.calls[0].params;
+    if(switched){
+      selectSession(f.state,{id:'b'});
+      f.replies[0].resolve({session_id:'a',input:{session_id:'a',id:ACK_ID,operation_id:params.operation_id}});
+    }else f.replies[0].reject(Error('timeout'));
+    await sending;
+    if(!switched){
+      f.state.messages.set('1',{type:'user.message',input_operation_id:params.operation_id});
+      f.actions.reconcileLocalInput();
+    }
+    assert.ok(!f.state.pasteDrafts.has('a'));assert.equal(f.state.pasteDrafts.get('b'),files);
+  }
+});
+
+test('after a workspace reload, a confirmed text retry clears only a matching restored draft',async()=>{
+  for(const action of ['unchanged','edited','removed']){
+    const f=fixture(async()=>{throw Error('timeout');});
+    f.node('composer-input').value='请检查';
+    f.state.pasteDrafts.set('a',[{number:1,text:'日志'}]);
+    await f.actions.send();
+    const {signature,operation}=f.state.pendingSubmissions.get('a');
+    f.state.pendingSubmissions.set('a',{signature,operation,hasUploads:false});
+    if(action==='edited')f.node('composer-input').value='新内容';
+    if(action==='removed')f.state.pasteDrafts.clear();
+    f.state.messages.set('1',{type:'user.message',input_operation_id:operation});
+    f.actions.reconcileLocalInput();
+    assert.equal(f.node('composer-input').value,{unchanged:'',edited:'新内容',removed:'请检查'}[action]);
+    assert.equal(f.state.pasteDrafts.has('a'),action==='edited');
+  }
+});
+
+test('image acknowledgement checks the full message including pasted text',async()=>{
+  const f=fixture(async(_method,params)=>uploadAck(params),{readySources:()=>[{upload_id:'a1'}],accept(){}});
+  f.node('composer-input').value='结合图片';f.state.pasteDrafts.set('a',[{number:1,text:'补充'}]);
+  await f.actions.send();
+  assert.equal(f.errors.length,0);assert.equal(f.calls[0].params.text,'结合图片\n\n【粘贴文本 1.txt】\n补充');
+  assert.equal(f.state.pasteDrafts.size,0);assert.equal(f.node('composer-input').value,'');
+});
+
 test('image paths cannot be silently dropped on old Core or a control command',async()=>{
   const f=fixture();f.node('composer-input').value='describe';f.node('composer-images').value='image.png';await f.actions.send();assert.equal(f.calls.length,0);
   f.state.capabilities.add('session.input.images');f.state.info.image_input_limits={version:1,source:'workspace_path',formats:['image/png','image/jpeg']};
@@ -735,11 +813,7 @@ test('only stable first-attempt pre-admission errors release the frozen submit r
 });
 
 function pendingImageFixture(uploads){
-  const replies=[];
-  const f=fixture(()=>new Promise((resolve,reject)=>replies.push({resolve,reject})),{
-    readySources:()=>[{upload_id:'a1'}],...uploads,
-  });
-  return {...f,replies};
+  return pendingSubmitFixture({readySources:()=>[{upload_id:'a1'}],...uploads});
 }
 
 test('late attachment receipts settle the original draft without mutating the other session',async()=>{

@@ -1079,6 +1079,7 @@ test('busy state suppresses duplicate requests; failure is explicit and never au
   await flush();
   assert.equal(discoverCalls(f).length, 1);
   assert.equal(ui.start.disabled, true);
+  assert.equal(ui.start.ariaBusy, 'true');
   assert.equal(ui.start.textContent, '正在发现…');
   assert.equal(ui.keyInput.disabled, true);
   await f.view.startDiscovery();
@@ -1090,6 +1091,7 @@ test('busy state suppresses duplicate requests; failure is explicit and never au
   assert.match(ui.status.textContent, /没有自动重试/);
   assert.equal(ui.keyInput.value, '', 'one-time key is cleared even after failure');
   assert.equal(ui.start.disabled, false);
+  assert.equal(ui.start.ariaBusy, 'false');
   assert.equal(ui.dialog.open, true);
   ui.keyInput.value = oneTimeSecret;
   await f.view.startDiscovery();
@@ -1319,7 +1321,8 @@ test('empty results and truncated pages are rendered explicitly and add stays ga
   await f.view.startDiscovery();
   const ui = discoveryNodes(f);
   assert.equal(ui.empty.hidden, false);
-  assert.equal(ui.empty.textContent, '[空]');
+  assert.equal(ui.empty.textContent, '未发现可用模型');
+  assert.equal(ui.status.textContent, '');
   assert.equal(ui.add.disabled, true);
   assert.equal(ui.list.childNodes.length, 0);
   f.view.cancelDiscovery();
@@ -1332,8 +1335,7 @@ test('empty results and truncated pages are rendered explicitly and add stays ga
   const ui2 = discoveryNodes(g);
   assert.equal(ui2.truncated.hidden, false);
   assert.match(ui2.truncated.textContent, /截断/);
-  assert.match(ui2.meta.textContent, /页数：8/);
-  assert.match(ui2.meta.textContent, /已截断/);
+  assert.equal(ui2.meta.textContent, '', 'do not repeat the truncation notice or show transport data');
   select(boxes(g)[0]);
   assert.equal(ui2.add.disabled, false);
 });
@@ -1374,7 +1376,7 @@ test('partially invalid rows are counted while valid candidates remain usable', 
   await f.view.startDiscovery();
   const ui = discoveryNodes(f);
   assert.equal(boxes(f).length, 1);
-  assert.match(ui.meta.textContent, /已忽略不合法条目 2 个/);
+  assert.match(ui.meta.textContent, /已忽略 2 条无效结果/);
   select(boxes(f)[0]);
   assert.equal(f.view.addDiscoverySelection(), true);
 });
@@ -1458,7 +1460,7 @@ test('static HTML and CSS expose the explicit discovery surface without inline s
     'settings-discovery-status']) {
     assert.match(html, new RegExp('id="' + id + '"'), 'missing ' + id);
   }
-  for (const text of ['一次性 API 密钥', '不保存', '/models', '加入草稿', '使用默认模型模板']) {
+  for (const text of ['一次性 API 密钥', '不保存', '加入草稿', '保存服务商后生效']) {
     assert.ok(html.includes(text), 'missing discovery copy ' + text);
   }
   for (const id of ['settings-discovery-dialog', 'settings-discovery-key', 'settings-discovery-start',

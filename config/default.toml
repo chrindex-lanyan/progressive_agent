@@ -234,7 +234,7 @@ port = 8787
 # default password and no unauthenticated fallback.
 token_env = "PA_DEBUG_UI_TOKEN"
 
-# Idle timeout for a browser session, in seconds.
+# Release idle Core clients after this many seconds. Login remains valid.
 idle_timeout_seconds = 1800
 
 # M1手工多Provider目录：与上面的旧[provider]二选一，不同时启用。

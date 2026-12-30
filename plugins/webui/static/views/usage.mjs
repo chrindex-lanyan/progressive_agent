@@ -295,7 +295,10 @@ function cacheRate(usage) {
   const cached = integer(sample.cached_tokens), prompt = integer(sample.prompt_tokens);
   if (cached === null || prompt === null || prompt <= 0 || cached > prompt) return {text: '—'};
   const rate = decimal(cached * 100 / prompt);
-  return {text: rate === null ? '—' : rate + '%'};
+  return {
+    text: rate === null ? '—' : rate + '%',
+    detail: (paired ? '主请求命中' : '累计命中') + ' ' + grouped(cached) + ' / ' + grouped(prompt) + ' tok',
+  };
 }
 function currentInput(budget) {
   const compacted = integer(budget.compacted_input_tokens);
@@ -332,6 +335,7 @@ export function sessionPulseView(data) {
     tps: tps.text,
     totalTokens: compactTokens(totalCount),
     cacheRate: cache.text,
+    cacheDetail: cache.detail ?? '',
     context: (context.estimated ? '估算 ' : '') + context.percent, contextRatio: context.ratio ?? null,
     contextPercent: context.percent,
     contextSource: context.source, contextAmount: context.amount,
@@ -478,6 +482,8 @@ export function createUsageView(state) {
     set('usage-context-amount', pulse.contextAmount);
     set('usage-context-source', pulse.contextSource);
     set('usage-cache-rate', pulse.cacheRate);
+    const cache = $('usage-cache-rate');
+    if (cache) cache.title = pulse.cacheDetail;
     setHidden('session-pulse', !session);
     for (const [id, value] of Object.entries({
       'pulse-rounds': pulse.rounds, 'pulse-steps': pulse.steps, 'pulse-tps': pulse.tps,
@@ -498,14 +504,14 @@ export function createUsageView(state) {
     setHidden('usage-inspection', true);
     set('usage-inspection', '');
     if (!session) {
-      set('usage-empty', '[空]');
+      set('usage-empty', '请选择会话');
       setHidden('usage-empty', false); setHidden('usage-body', true);
       setHidden('usage-warning', true);
       hideCompaction();
       return;
     }
     if (!usage || typeof usage !== 'object' || Array.isArray(usage)) {
-      set('usage-empty', '[空]');
+      set('usage-empty', '暂无用量记录');
       setHidden('usage-empty', false); setHidden('usage-body', true);
       setHidden('usage-warning', true);
       hideCompaction();

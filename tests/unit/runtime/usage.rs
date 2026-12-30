@@ -867,6 +867,49 @@ fn cache_rate_pairs_counts_per_response_without_diluting_missing_reports() {
 }
 
 #[test]
+fn cache_rate_separates_auxiliary_usage_from_main_attempts() {
+    let summary = event(
+        2,
+        "model.failed",
+        json!({
+            "purpose": "context_summary",
+            "usage": {"prompt_tokens": 900, "prompt_cache_hit_tokens": 0}
+        }),
+    );
+    let config = configuration(None, "unavailable");
+    let settings = with_budget(1000);
+    let auxiliary = project(std::slice::from_ref(&summary), &config, &settings);
+    assert!(auxiliary["totals"]["cache_rate_tokens"].is_null());
+    assert_eq!(auxiliary["totals"]["prompt_tokens"], 900);
+
+    let history = [
+        event(
+            1,
+            "model.response",
+            json!({
+                "usage": {"prompt_tokens": 100, "prompt_cache_hit_tokens": 99}
+            }),
+        ),
+        summary,
+        event(
+            3,
+            "model.failed",
+            json!({
+                "purpose": "main",
+                "usage": {"prompt_tokens": 110, "prompt_tokens_details": {"cached_tokens": 101}}
+            }),
+        ),
+    ];
+    let projected = project(&history, &config, &settings);
+    assert_eq!(projected["totals"]["prompt_tokens"], 1110);
+    assert_eq!(projected["budget"]["last_prompt_tokens"], 110);
+    assert_eq!(
+        projected["totals"]["cache_rate_tokens"],
+        json!({"cached_tokens":200,"prompt_tokens":210})
+    );
+}
+
+#[test]
 fn auxiliary_responses_do_not_overwrite_last_main_prompt_tokens() {
     let mut summary = response(
         2,

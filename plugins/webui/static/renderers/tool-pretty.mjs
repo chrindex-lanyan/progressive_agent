@@ -1,7 +1,7 @@
 // Human-readable expanded views for tool calls & results.
 // Strictly DOM-safe (textContent only, never HTML parsing) and rendered ONLY
 // inside expanded <details>; collapsed headers stay governed by toolTitle().
-import {el,clipped,boundedPre,codePreview} from './safe.mjs';
+import {el,clipped,boundedPre,codePreview,formatBytes} from './safe.mjs';
 import {browserErrors} from '../browser-errors.mjs';
 import {remoteConnectionErrors} from '../workspace-copy.mjs';
 
@@ -32,12 +32,6 @@ function shellQuote(part){
   if(!s)return "''";
   if(/^[A-Za-z0-9_./:=,@+-]+$/.test(s))return s;
   return "'"+s.replaceAll("'","'\\''")+"'";
-}
-function formatBytes(n){
-  if(!Number.isFinite(n)||n<0)return '';
-  if(n<1024)return n+' B';
-  if(n<1024*1024)return (n/1024).toFixed(1).replace(/\.0$/,'')+' KB';
-  return (n/(1024*1024)).toFixed(2).replace(/\.?0+$/,'')+' MB';
 }
 function chip(doc,text,tone=''){
   return el(doc,'span','tool-pretty-chip'+(tone?' '+tone:''),text);
@@ -258,7 +252,7 @@ function renderListing(doc,parent,key,args,env){
   if(chips.length){const row=el(doc,'div','tool-pretty-chips');row.append(...chips);parent.append(row);}
   if(env.ok===false){appendErrorCallout(doc,parent,env.error,env.obj);return;}
   if(!list)return;
-  if(!list.length){parent.append(el(doc,'p','tool-pretty-empty','[空]'));return;}
+  if(!list.length){parent.append(el(doc,'p','tool-pretty-empty','没有匹配项'));return;}
   const lines=list.map(entry=>{
     if(typeof entry==='string')return entry;
     if(!isObject(entry))return String(entry??'');
@@ -285,7 +279,7 @@ function renderTaskPlan(doc,parent,args,env){
   const tasks=Array.isArray(p?.tasks)?p.tasks:Array.isArray(p?.items)?p.items:Array.isArray(a?.tasks)?a.tasks:Array.isArray(a?.items)?a.items:null;
   if(env.ok===false)appendErrorCallout(doc,parent,env.error,env.obj);
   if(!tasks){renderGenericKv(doc,parent,a,p);return;}
-  if(!tasks.length){parent.append(el(doc,'p','tool-pretty-empty','[空]'));return;}
+  if(!tasks.length){parent.append(el(doc,'p','tool-pretty-empty','暂无任务'));return;}
   const ul=el(doc,'ul','tool-pretty-tasks');
   for(const task of tasks){
     if(!isObject(task))continue;

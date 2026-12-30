@@ -889,7 +889,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const host = $('settings-tools-executors'); if (!host || !draft) return;
     host.replaceChildren();
     if (!draft.tools.executors.length) {
-      host.append(el(doc, 'p', 'empty', '[空]'));
+      host.append(el(doc, 'p', 'empty', '暂无执行器'));
       return;
     }
     for (const executor of draft.tools.executors) {
@@ -1042,7 +1042,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const host = $('settings-skills-extra-list');
     if (host) {
       host.replaceChildren();
-      if (!skills.extra.length) host.append(el(doc, 'p', 'empty', '[空]'));
+      if (!skills.extra.length) host.append(el(doc, 'p', 'empty', '未添加额外目录'));
       else for (const row of skills.extra) skillExtraRow(host, row);
     }
     const disabled = $('settings-skills-disabled');
@@ -1286,8 +1286,9 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     if (warnings) {
       warnings.replaceChildren();
       const list = Array.isArray(response?.warnings) ? response.warnings : [];
-      if (!list.length) warnings.append(el(doc, 'li', 'empty', '无'));
-      else for (const warning of list.slice(0, 50)) {
+      const alerts = $('settings-system-alerts');
+      if (alerts) alerts.hidden = !list.length;
+      for (const warning of list.slice(0, 50)) {
         const code = textOf(warning);
         const labels = {
           tools_restart_pending: '工具设置已保存，重启应用后生效。',
@@ -1551,7 +1552,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     isLoaded: () => loaded, isDirty,
     hasChangesToSave: () => nonRuntimeDirty || (runtimeUnlocked && runtimeDirty)
       || (Array.isArray(response?.warnings) && response.warnings.includes('settings_file_invalid')),
-    isBusy: () => busy !== null, draft: () => draft, response: () => response};
+    isBusy: () => busy !== null, pendingOperation: () => busy, draft: () => draft, response: () => response};
 }
 
 // ---------------------------------------------------------------------------
@@ -1849,7 +1850,7 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
   bind();
   render();
   return {load, save, reset, render, clear, syncSource, isLoaded: () => loaded, isDirty: () => dirty,
-    isBusy: () => busy !== null, draft: () => draft, response: () => response};
+    isBusy: () => busy !== null, pendingOperation: () => busy, draft: () => draft, response: () => response};
 }
 
 // Read-only detected executors for the Tools tab. It never mutates the explicit

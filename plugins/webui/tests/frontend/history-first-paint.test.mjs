@@ -232,7 +232,7 @@ test('first request failure persists through automatic rounds; manual retry is d
   assert.equal(reads,2);assert.equal(f.node('session-loading').hidden,false);
   assert.equal(f.retry().getAttribute('aria-disabled'),'true');
   retry.resolve(empty('a'));await setImmediate();
-  assert.equal(f.status(),'[空]');assert.equal(f.retry().hidden,true);
+  assert.equal(f.status(),'暂无消息');assert.equal(f.retry().hidden,true);
   assert.equal(f.node('session-loading').hidden,true);
   assert.equal(f.node('conversation-scroll').focused,true);
   assert.equal(f.node('transcript-list').getAttribute('aria-busy'),'false');
@@ -261,7 +261,7 @@ test('a run notice cannot replace a failed history read or hide the retry button
 
 test('raw ring failure and later transcript failure are independent of state and approvals',async t=>{
   let tail=true,phase=0;
-  const f=fixture(t,(method,args)=>{
+  const f=fixture(t,method=>{
     if(method==='session.events'&&phase===0)throw new Error('raw ring unavailable');
     if(method==='session.transcript'){
       if(tail){tail=false;return message('a','first');}

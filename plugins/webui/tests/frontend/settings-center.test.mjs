@@ -1,9 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
 import {createState,HARNESS_CAPABILITIES,harnessSupported,INGRESS_CAPABILITIES,ingressSupported,ingressOperationSupported} from '../../static/state.mjs';
 import {createSettingsView, renderGraphicsDiagnostics, settingsSupported, SETTINGS_CAPABILITIES} from '../../static/views/settings.mjs';
 import {Node, descendants} from './fake-dom.mjs';
+
+function graphicsWindow(graphics,actions) {
+  return Object.assign(new Node('window'),{
+    __PA_WEBKIT_GRAPHICS__:graphics,
+    webkit:{messageHandlers:{paDesktopWindow:{postMessage:action=>actions.push(action)}}},
+  });
+}
 
 test('graphics diagnostics separate WebKit policy from WebGL without retaining a context', () => {
   const grid=new Node('dl');
@@ -18,21 +24,20 @@ test('graphics diagnostics separate WebKit policy from WebGL without retaining a
   const doc={getElementById:()=>grid,createElement:tag=>tag==='canvas'?{getContext:()=>gl}:new Node(tag)};
   const win={__PA_WEBKIT_GRAPHICS__:{policy:'always',backend:'GdkWaylandDisplay',dmabufDisabled:true}};
   renderGraphicsDiagnostics(doc,win);
-  assert.match(grid.textContent,/WebKitGTK · Wayland.*始终启用.*DMA-BUF 渲染器已禁用.*软件渲染.*llvmpipe/);
+  assert.match(grid.textContent,/WebKitGTK · Wayland.*始终启用.*传输设置DMA-BUF 已禁用.*WebGL 探测软件渲染.*llvmpipe/);
   renderer='Mesa Intel(R) UHD Graphics';
   renderGraphicsDiagnostics(doc,win);
   assert.match(grid.textContent,/检测到 GPU 渲染/);
   assert.doesNotMatch(grid.textContent,/llvmpipe/);
   const actions=[];
-  win.webkit={messageHandlers:{paDesktopWindow:{postMessage:action=>actions.push(action)}}};
   renderer='Apple GPU';
-  win.__PA_WEBKIT_GRAPHICS__.policy='never';
-  renderGraphicsDiagnostics(doc,win);
+  const detach=renderGraphicsDiagnostics(doc,graphicsWindow({policy:'never'},actions));
   assert.match(grid.textContent,/硬件加速策略已禁用.*无法确认/);
   assert.doesNotMatch(grid.textContent,/Apple GPU|检测到 GPU 渲染|图形模式/);
   assert.deepEqual(actions,[]);
   descendants(grid).find(node=>node.tagName==='BUTTON').dispatch('click');
   assert.deepEqual(actions,['graphics-info']);
+  detach();
   renderer='';
   renderGraphicsDiagnostics(doc,{});
   assert.match(grid.textContent,/无法确认/);
@@ -42,17 +47,56 @@ test('graphics diagnostics separate WebKit policy from WebGL without retaining a
   assert.match(grid.textContent,/WebGL 不可用/);
 });
 
+test('native WebKit GL results stay separate from masked WebGL, SHM and saved mode',()=>{
+  const grid=new Node('dl'),actions=[];
+  let probes=0;
+  const gl={
+    getExtension:name=>name==='WEBGL_debug_renderer_info'?{UNMASKED_RENDERER_WEBGL:1}:null,
+    getParameter:()=>'Apple GPU',
+  };
+  const doc={getElementById:()=>grid,createElement:tag=>tag==='canvas'?{getContext(){probes++;return gl;}}:new Node(tag)};
+  const win=graphicsWindow({mode:'auto',startupMode:'auto',profile:'shm',forceShm:true,
+    policy:'always',nvidia:true,backend:'GdkX11Display'},actions);
+  const detach=renderGraphicsDiagnostics(doc,win);
+  assert.match(grid.textContent,/传输设置指定共享内存（SHM）.*WebGL 探测无法确认.*WebKit 原生 GL.*查看 WebKit 图形详情/);
+  assert.doesNotMatch(grid.textContent,/Apple GPU|检测到 GPU 渲染/);
+  assert.deepEqual(actions,[]);
+  const button=descendants(grid).find(node=>node.tagName==='BUTTON'&&node.textContent.includes('图形详情'));
+  button.dispatch('click');
+  assert.deepEqual(actions,['graphics-info']);
+  function update(change) {
+    Object.assign(win.__PA_WEBKIT_GRAPHICS__,change);
+    win.dispatch('pa-graphics-changed');
+  }
+  update({nativeRenderer:'llvmpipe (LLVM 19.1.7, 256 bits)'});
+  assert.match(grid.textContent,/WebGL 探测无法确认.*WebKit 原生 GL软件渲染.*llvmpipe \(LLVM 19\.1\.7, 256 bits\)/);
+  assert.ok(descendants(grid).some(node=>node.dataset.rendering==='software'));
+  update({error:'无法写入 PA 配置。'});
+  update({nativeRenderer:'Mesa Intel(R) UHD Graphics'});
+  assert.match(grid.textContent,/无法写入 PA 配置.*WebKit 原生 GL检测到 GPU 渲染.*Intel/);
+  assert.doesNotMatch(grid.textContent,/llvmpipe/);
+  update({nativeRenderer:null});
+  assert.match(grid.textContent,/WebKit 原生 GL无法确认/);
+  assert.ok(!descendants(grid).some(node=>node.dataset.rendering));
+  assert.ok(grid.contains(button));
+  assert.equal(probes,1);
+  detach();
+  update({nativeRenderer:'llvmpipe'});
+  assert.doesNotMatch(grid.textContent,/llvmpipe/);
+  const leave=renderGraphicsDiagnostics(doc,win);
+  assert.match(grid.textContent,/WebKit 原生 GL软件渲染.*llvmpipe/);
+  leave();
+});
+
 test('Linux graphics settings follow saved window and tray changes independently of startup and WebGL',()=>{
-  const grid=new Node('dl'),win=new Node('window'),actions=[];
+  const grid=new Node('dl'),actions=[];
   let probes=0;
   const doc={getElementById:()=>grid,createElement:tag=>{
     if (tag==='canvas') probes++;
     return new Node(tag);
   }};
-  win.webkit={messageHandlers:{paDesktopWindow:{postMessage:action=>actions.push(action)}}};
-  const initial={mode:'auto',startupMode:'auto',profile:'shm',forceShm:true,webkitVersion:'2.50.6',
-    backend:'GdkX11Display',policy:'always',nvidia:true};
-  win.__PA_WEBKIT_GRAPHICS__=initial;
+  const win=graphicsWindow({mode:'auto',startupMode:'auto',profile:'shm',forceShm:true,webkitVersion:'2.50.6',
+    backend:'GdkX11Display',policy:'always',nvidia:true},actions);
   const detach=renderGraphicsDiagnostics(doc,win);
   assert.match(grid.textContent,/WebKitGTK 2.50.6 · X11 · 检测到 NVIDIA.*本次启动自动 · 兼容加速（SHM）.*指定共享内存.*WebGL 不可用/);
   const buttons=descendants(grid).filter(node=>node.getAttribute('aria-pressed')!==null);
@@ -164,12 +208,6 @@ function fixture(t, capabilities, override = null) {
     if (method === 'harness.settings.save') return {...JSON.parse(JSON.stringify(harnessGet)), saved: true, source: 'settings'};
     if (method === 'harness.settings.reset') return {...JSON.parse(JSON.stringify(harnessGet)), source: 'config'};
     if (method === 'grant.list') return {grants:[]};
-    if (method === 'kb.observe.summary') return {scope:params.scope,schema_version:6,limits:{},usage:{used_bytes:1,limit_bytes:100,percent:1,warning:false,full:false},counts:{categories:1,tags:1,items:1,active_items:1,draft_items:0,evidence:0,relations:0,revisions:0},warnings:[],capabilities:[...KB_CAPABILITIES,KB_REVIEW_READ,KB_REVIEW_WRITE]};
-    if (method === 'kb.category.list') return {scope:params.scope,categories:[{id:'cat-1',parent_id:null,name:'Cat',depth:1,revision:1}]};
-    if (method === 'kb.tag.list') return {scope:params.scope,tags:[{id:'tag-1',name:'Tag One',revision:1}]};
-    if (method === 'kb.item.list') return {scope:params.scope,total:1,offset:0,limit:50,items:[{id:'item-1',category_id:'cat-1',title:'KB item',body:'body',process:'p',structure:'s',relation_summary:'r',status:'active',confidence:0.5,revision:2,tags:['Tag One'],related_labels:[]}]};
-    if (method === 'kb.item.get') return {scope:params.scope,item:{id:'item-1',category_id:'cat-1',title:'KB item',body:'body',process:'p',structure:'s',relation_summary:'r',status:'active',confidence:0.5,revision:2,tags:['Tag One'],related_labels:[],evidence:[],relations:[],revisions:[]}};
-    if (method === 'kb.proposal.list') return {scope:params.scope,total:1,offset:0,limit:20,proposals:[{scope:'workspace',id:'prop-1',target_item_id:'item-1',base_revision:2,candidate:{title:'KB candidate'},candidate_digest:'d',reason:'review',status:'pending_review',revision:1,created_by:'u',created_at:'now',reviewed_by:null,reviewed_at:null,review_note:null,applied_revision:null,result:null,error:null,operation_id:null}]};
     throw new Error('Unexpected RPC ' + method);
   }};
   const view = createSettingsView(state, {rpc, refreshCatalog() {},
@@ -205,6 +243,21 @@ test('closing during first runtime activation does not read settings until reope
   assert.deepEqual(f.calls.map(call => call.method), ['harness.settings.get']);
 });
 
+test('closed settings skip unchanged navigation but still react to capability changes', t => {
+  const f = fixture(t, [...SETTINGS_CAPABILITIES, ...HARNESS_CAPABILITIES]);
+  f.view.sync();
+  const tab = f.node('settings-tab-runtime');
+  const write = tab.setAttribute.bind(tab);
+  let paints = 0;
+  tab.setAttribute = (...args) => { paints++; write(...args); };
+  f.view.sync();
+  assert.equal(paints,0);
+  f.state.capabilities = new Set(SETTINGS_CAPABILITIES);
+  f.view.sync();
+  assert.equal(tab.hidden,true);
+  assert.ok(paints>0);
+});
+
 test('both capability groups expose tabs and route provider/harness operations', async t => {
   const f = fixture(t, [...SETTINGS_CAPABILITIES, ...HARNESS_CAPABILITIES]);
   f.view.sync();
@@ -231,7 +284,11 @@ test('both capability groups expose tabs and route provider/harness operations',
   steps.value = '3'; steps.oninput();
   assert.equal(save.disabled, true, 'restoring the loaded value removes the edit');
   steps.value = '4'; steps.oninput();
-  await f.view.save();
+  const saving = f.view.save();
+  assert.equal(save.ariaBusy, 'true');
+  assert.equal(f.node('settings-reload').ariaBusy, 'false');
+  await saving;
+  assert.equal(save.ariaBusy, 'false');
   assert.equal(save.disabled, true);
   assert.equal(f.calls.length, 3);
   assert.equal(f.calls[2].method, 'harness.settings.save');

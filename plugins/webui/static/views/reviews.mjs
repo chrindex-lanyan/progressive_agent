@@ -2,7 +2,7 @@ import {el,clipped} from '../renderers/safe.mjs';
 import {toolTitle} from '../renderers/messages.mjs';
 import {eligibility,approvalChecks,pendingApprovalId} from '../state.mjs';
 import {$,status} from './dom.mjs';
-import {formatLocalTime,formatTimeRange} from '../time.mjs';
+import {formatTimeRange} from '../time.mjs';
 
 // querySelectorAll returns a NodeList, not an Array: it has no filter/map.
 // Treat any array-like result uniformly so a real browser and the fake test DOM
@@ -183,9 +183,6 @@ export function approvalDeadline(a) {
   return typeof value === 'string' && value ? value : null;
 }
 function approvalCreatedAt(a) { return a?.created_at ?? requestOf(a).created_at; }
-function approvalCreated(a) {
-  return formatLocalTime(approvalCreatedAt(a)) ?? '—';
-}
 // Preserve the Core timestamp's sub-millisecond precision when merging the two feeds.
 function historyTime(value) {
   const ms=typeof value==='string'?Date.parse(value):NaN;
@@ -689,7 +686,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       next=node;
     }
     if(!approvalsList.children.length){
-      emptyHistory=el(document,'li','empty','[空]');
+      emptyHistory=el(document,'li','empty','暂无审批记录');
       approvalsList.append(emptyHistory);
     }
     if(paged&&(historyBusy||historyError||nextBefore)){

@@ -2,7 +2,7 @@
 // password field (never re-rendered), plus environment variable NAMES and
 // optional credential-file PATHS; secrets never enter the catalog summary.
 import {el} from '../renderers/safe.mjs';
-import {$,status,option} from './dom.mjs';
+import {$,status,option,markBusy,setText} from './dom.mjs';
 import {displayedHarnessCapabilities,harnessSupported,mcpSupported,mcpRefreshSupported,ingressSupported,ingressOperationSupported,pluginStatusSupported,pluginRegistrySupported,hasHostCapability,hasScopedCapability,hasHostCapabilities,hasGlobalOrScopedCapability,hasGlobalOrScopedCapabilities} from '../state.mjs';
 import {callGlobalOrScopedRpc,humanizeError,isRevisionConflict} from '../rpc.mjs';
 import {createWorkspaceLifecycle,workspaceLifecycleSupported,createWorkspaceArchive} from './workspace-lifecycle.mjs';
@@ -43,10 +43,19 @@ function bindGraphicsMode(doc,win,handler,field) {
       ?'已保存，完全退出 PA 并重新启动后生效。'
       :'更改自动保存，完全退出 PA 并重新启动后生效。');
   }
-  const refresh=()=>update();
-  refresh();
-  win.addEventListener('pa-graphics-changed',refresh);
-  return ()=>win.removeEventListener('pa-graphics-changed',refresh);
+  return update;
+}
+
+// Classify only what this context reports. The startup policy and the
+// system's display driver cannot tell us which device renders a page.
+function showRenderer(doc, field, value, fallback='无法确认') {
+  const renderer=typeof value==='string'?value.trim():'';
+  const software=/llvmpipe|softpipe|swiftshader|software rasterizer|microsoft basic render|lavapipe|\bwarp\b/i.test(renderer);
+  const hardware=!software&&/nvidia|geforce|radeon|intel|adreno|mali|apple m\d|videocore|powervr/i.test(renderer);
+  field.textContent=software?'软件渲染':hardware?'检测到 GPU 渲染':fallback;
+  if (renderer) field.append(el(doc,'div','settings-graphics-renderer',renderer));
+  if (software||hardware) field.dataset.rendering=software?'software':'hardware';
+  else delete field.dataset.rendering;
 }
 
 // Probe only on entry to System. The renderer belongs to this client, even
@@ -64,10 +73,10 @@ export function renderGraphicsDiagnostics(doc, win) {
   };
   const webkit=win?.__PA_WEBKIT_GRAPHICS__;
   const handler=win?.webkit?.messageHandlers?.paDesktopWindow;
-  let detach;
+  let updateMode;
   if (webkit) {
     if (handler?.postMessage && Object.hasOwn(graphicsModes,webkit.mode)) {
-      detach=bindGraphicsMode(doc,win,handler,metric('图形模式','','usage-metric settings-graphics-mode'));
+      updateMode=bindGraphicsMode(doc,win,handler,metric('图形模式','','usage-metric settings-graphics-mode'));
     }
     const backend=webkit.backend==='GdkWaylandDisplay'?'Wayland':webkit.backend==='GdkX11Display'?'X11':'';
     const engine=['WebKitGTK',webkit.webkitVersion].filter(Boolean).join(' ');
@@ -78,7 +87,7 @@ export function renderGraphicsDiagnostics(doc, win) {
       metric('本次启动',automatic?'自动 · '+profile:profile);
     }
     metric('硬件加速策略',({always:'请求始终启用','on-demand':'按需启用',never:'已禁用'})[webkit.policy]??'未知');
-    metric('DMA-BUF 渲染器',webkit.dmabufDisabled?'已禁用':webkit.forceShm?'指定共享内存（SHM）':'沿用系统设置');
+    metric('传输设置',webkit.dmabufDisabled?'DMA-BUF 已禁用':webkit.forceShm?'指定共享内存（SHM）':'沿用系统设置');
   }
   let gl, release, renderer='';
   try {
@@ -95,18 +104,23 @@ export function renderGraphicsDiagnostics(doc, win) {
   }
   // WebKitGTK reports "Apple GPU" even with llvmpipe on Linux.
   if (/^(Apple GPU|WebKit WebGL)$/i.test(renderer)) renderer='';
-  const software=/llvmpipe|softpipe|swiftshader|software rasterizer|microsoft basic render|lavapipe|\bwarp\b/i.test(renderer);
-  const hardware=!software&&/nvidia|geforce|radeon|intel|adreno|mali|apple m\d|videocore|powervr/i.test(renderer);
-  const status=metric('WebGL 硬件加速',software?'软件渲染':hardware?'检测到 GPU 渲染':gl?'无法确认':'WebGL 不可用');
-  if (software||hardware) status.dataset.rendering=software?'software':'hardware';
-  if (renderer) metric('WebGL 渲染器',renderer);
+  showRenderer(doc,metric('WebGL 探测',''),renderer,gl?'无法确认':'WebGL 不可用');
   if (webkit && handler?.postMessage) {
+    const native=el(doc,'div','settings-graphics-probe');
+    native.setAttribute('role','status');
     const button=el(doc,'button','', '查看 WebKit 图形详情');
     button.type='button';
     button.addEventListener('click',()=>handler.postMessage('graphics-info'));
-    metric('原生诊断','').append(button);
+    metric('WebKit 原生 GL','').append(native,button);
+    const refresh=()=>{
+      updateMode?.();
+      const {nativeRenderer}=win.__PA_WEBKIT_GRAPHICS__;
+      if (nativeRenderer!==undefined) showRenderer(doc,native,nativeRenderer);
+    };
+    refresh();
+    win.addEventListener('pa-graphics-changed',refresh);
+    return ()=>win.removeEventListener('pa-graphics-changed',refresh);
   }
-  return detach;
 }
 
 export const SETTINGS_CAPABILITIES = Object.freeze([
@@ -151,7 +165,6 @@ const MODEL_FIELDS = new Set(['id', 'wire_model', 'label', 'enabled', 'context_w
 
 const ID_PATTERN = /^[A-Za-z0-9_.-]+$/;
 const ENV_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
-const WIRE_PATTERN = /^[A-Za-z0-9\-_.:/]{1,256}$/;
 // A committed provider write only proves persistence: until the authoritative
 // catalog GET has been reviewed and applied, no control may unlock and the
 // footer must not keep promising that a write is still in flight.
@@ -356,10 +369,16 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     const error = reminderError();
     const validation = $('global-settings-reminder-validation');
     if (validation) { validation.textContent = error; validation.hidden = !error; }
-    if (reloadButton) reloadButton.disabled = !ready;
+    if (reloadButton) {
+      reloadButton.disabled = !ready;
+      markBusy(reloadButton,busy?.saving === false);
+    }
     const writable = reminderPatch() || proxyDirty() || switches.some(([key]) =>
       Object.hasOwn(baseline?.values ?? {}, key) && draft[key] !== baseline.values[key]);
-    if (saveButton) saveButton.disabled = !ready || needsRead || !writable || !!error || !!pError;
+    if (saveButton) {
+      saveButton.disabled = !ready || needsRead || !writable || !!error || !!pError;
+      markBusy(saveButton,busy?.saving === true);
+    }
     if (discardButton) { discardButton.hidden = !hasDirty(); discardButton.disabled = busy !== null; }
     if (dirtyNote) {
       dirtyNote.hidden = !hasDirty();
@@ -442,7 +461,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     }
     if (saving && !Object.keys(patch).length) return false;
     const params = saving ? {expected_revision: previous.revision, ...patch} : {};
-    const pending = {};
+    const pending = {saving};
     busy = pending;
     if (saving || baseline !== null) needsRead = true;
     update(); note(saving ? '正在保存通用设置…' : '正在读取通用设置…');
@@ -608,7 +627,7 @@ function parseJsonText(value, fallback) {
 function parseHeadersText(value) {
   const parsed = parseJsonText(value, {});
   if (!plain(parsed)) throw new Error('请求头必须是 JSON 对象');
-  for (const [name, source] of Object.entries(parsed)) {
+  for (const source of Object.values(parsed)) {
     if (!plain(source)) throw new Error('请求头条目必须是对象');
     const keys = Object.keys(source);
     if (keys.length !== 1 || keys[0] !== 'value_env' || typeof source.value_env !== 'string'
@@ -1467,12 +1486,15 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       prompts: '保存提示词', tools: '保存工具', system: '系统只读'};
     const resetLabels = {ingress: '恢复启动配置', mcp: '恢复启动配置'};
     const saveLabel = $('settings-save');
-    if (saveLabel) saveLabel.textContent = labels[activeTab] ?? '保存';
+    setText(saveLabel,labels[activeTab] ?? '保存');
     const resetLabel = $('settings-reset');
-    if (resetLabel) resetLabel.textContent = resetLabels[activeTab] ?? '恢复服务端配置';
+    setText(resetLabel,resetLabels[activeTab] ?? '恢复服务端配置');
+    const panel = useMcp ? mcp : useIngress ? ingress : useHarness ? harness : null;
+    const pending = useProvider ? busy : panel?.pendingOperation();
     for (const [id, operation] of [['settings-reload', 'get'], ['settings-reset', 'reset'], ['settings-save', 'save']]) {
       const node = $(id); if (!node) continue;
       node.hidden = panelOwnedActions;
+      markBusy(node,operation === (pending === 'load' ? 'get' : pending));
       let enabled = false;
       if (useProvider) {
         enabled = busy === null;
@@ -1610,7 +1632,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     const start = $('settings-discovery-start');
     if (start) {
       start.disabled = !discovery || busyNow || !!discovery.expired;
-      start.textContent = busyNow ? '正在发现…' : '开始发现';
+      markBusy(start,busyNow);
+      setText(start,busyNow ? '正在发现…' : '开始发现');
     }
     const cancel = $('settings-discovery-cancel');
     if (cancel) cancel.textContent = busyNow ? '取消等待' : '取消';
@@ -1626,11 +1649,10 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       add.textContent = selected > 0 ? '加入草稿（' + selected + '）' : '加入草稿';
     }
     const note = $('settings-discovery-add-note');
-    if (note) note.textContent = templateReady && discovery?.plan
-      ? '仅导入已知的模型能力，保存后生效。' : templateReady && discovery?.accountRef
-      ? '随模型导入上下文窗口、图片输入和思考档位，保存后生效。' : templateReady
-      ? '加入后使用默认模型模板，不会自动保存。'
-      : 'Core 未提供默认模型模板；不能加入草稿。已发现候选仍可查看，不会写入任何草稿。';
+    if (note) {
+      note.hidden = templateReady && !discovery?.models.length;
+      note.textContent = templateReady ? '加入草稿后，请保存服务商。' : '未提供默认模型模板，只能查看候选模型。';
+    }
   }
   function renderDiscoveryResults() {
     const host = $('settings-discovery-list');
@@ -1668,8 +1690,11 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
           if (thinking_levels.length) facts.push(thinking_levels.join(' / '));
           fact.textContent = facts.join(' · ');
           fact.hidden = !facts.length;
-        } else fact.append(doc.createTextNode('wire_model：'), el(doc, 'code', '', row.wire_model),
-          doc.createTextNode(' · 建议 ID：'), el(doc, 'code', '', row.suggested_id));
+        } else {
+          if (row.display_name !== row.wire_model) fact.append(el(doc, 'code', '', row.wire_model));
+          else fact.hidden = true;
+          label.title = '建议 ID · ' + row.suggested_id;
+        }
         item.append(fact);
         if (duplicate) item.append(el(doc, 'span', 'badge', '已在草稿中'));
         host.append(item);
@@ -1677,23 +1702,16 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     }
     if (empty) {
       empty.hidden = !(discovery.started && !discovery.failed && discovery.models.length === 0 && !discovery.busy);
-      empty.textContent = empty.hidden ? '' : '[空]';
+      empty.textContent = empty.hidden ? '' : '未发现可用模型';
     }
     if (truncatedNode) {
       truncatedNode.hidden = !discovery.truncated;
       truncatedNode.textContent = discovery.truncated
-        ? '服务端结果已截断（truncated=true）；这里只显示部分候选，请以服务商管理端为准。' : '';
+        ? '模型列表已截断，仅显示部分结果。' : '';
     }
     if (meta) {
-      if (!discovery.started || discovery.failed) meta.textContent = '';
-      else {
-        const parts = ['候选 ' + discovery.models.length + ' 个'];
-        if (discovery.responseProfile) parts.push('返回协议：' + discovery.responseProfile);
-        if (Number.isSafeInteger(discovery.pages)) parts.push('页数：' + discovery.pages);
-        if (discovery.invalidRows) parts.push('已忽略不合法条目 ' + discovery.invalidRows + ' 个');
-        if (discovery.truncated) parts.push('已截断');
-        meta.textContent = parts.join(' · ');
-      }
+      meta.textContent = discovery.started && !discovery.failed && discovery.invalidRows
+        ? '已忽略 ' + discovery.invalidRows + ' 条无效结果' : '';
     }
     renderDiscoveryState();
   }
@@ -1714,7 +1732,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     discovery = {providerKey, providerId: provider.id, profile: provider.profile, accountRef: provider.account_ref,
       base_url: provider.base_url, targetKey: discoveryTargetKey(provider.profile, provider.base_url),
       keySource, needsKey, plan: discoveryPlan(provider), generation: discoveryGeneration, busy: false, started: false, failed: false,
-      models: [], selected: new Set(), truncated: false, pages: null, invalidRows: 0, responseProfile: ''};
+      models: [], selected: new Set(), truncated: false, invalidRows: 0};
     const title = $('settings-discovery-title');
     if (title) title.textContent = '发现模型 · ' + (provider.name || provider.id || '未命名');
     const target = $('settings-discovery-target');
@@ -1740,9 +1758,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     if (truncated) { truncated.hidden = true; truncated.textContent = ''; }
     const meta = $('settings-discovery-meta');
     if (meta) meta.textContent = '';
-    setDiscoveryStatus(needsKey
-      ? '输入一次性 API 密钥后点击「开始发现」'
-      : '点击「开始发现」拉取候选');
+    setDiscoveryStatus('');
     renderDiscoveryState();
     openDiscoveryDialog(dialog);
     (needsKey ? keyInput : $('settings-discovery-start'))?.focus?.();
@@ -1796,9 +1812,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     discovery.models = [];
     discovery.selected = new Set();
     discovery.truncated = false;
-    discovery.pages = null;
     discovery.invalidRows = 0;
-    discovery.responseProfile = '';
     $('settings-discovery-list')?.replaceChildren();
     if ($('settings-discovery-empty')) { $('settings-discovery-empty').hidden = true; $('settings-discovery-empty').textContent = ''; }
     if ($('settings-discovery-truncated')) { $('settings-discovery-truncated').hidden = true; $('settings-discovery-truncated').textContent = ''; }
@@ -1859,13 +1873,11 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       discovery.failed = false;
       discovery.models = normalized.models;
       discovery.truncated = normalized.truncated;
-      discovery.pages = normalized.pages;
       discovery.invalidRows = normalized.invalid_rows;
-      discovery.responseProfile = isCodingPlan(provider) ? '' : normalized.profile;
       discovery.selected = new Set();
       setDiscoveryStatus(normalized.models.length
         ? '发现 ' + normalized.models.length + ' 个候选模型'
-        : '[空]', normalized.models.length ? 'is-ok' : '');
+        : '', normalized.models.length ? 'is-ok' : '');
       renderDiscoveryResults();
       return true;
     } catch (error) {
@@ -2018,9 +2030,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     discovery.models = [];
     discovery.selected = new Set();
     discovery.truncated = false;
-    discovery.pages = null;
     discovery.invalidRows = 0;
-    discovery.responseProfile = '';
     clearDiscoveryKey();
     const list = $('settings-discovery-list'); if (list) list.replaceChildren();
     const empty = $('settings-discovery-empty'); if (empty) { empty.hidden = true; empty.textContent = ''; }
@@ -2088,8 +2098,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     recomputeDirty();
     closeDiscovery({silent: true});
     renderProviders(); renderDefaults();
-    status('settings-status', '已把 ' + added + ' 个候选模型加入本地草稿（未保存，未改变默认选择或 revision）。'
-      + (skipped ? '已跳过 ' + skipped + ' 个重复项。' : '') + ' 请检查后点击“保存服务商”。', 'is-ok');
+    status('settings-status', '已将 ' + added + ' 个模型加入草稿，'
+      + (skipped ? '跳过 ' + skipped + ' 个重复项，' : '') + '请点击「保存服务商」。', 'is-ok');
     return true;
   }
   // Compare form values without parsing or collapsing invalid edits into a save payload.
@@ -3080,7 +3090,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     providerViews.clear(); modelViews.clear();
     if (!host) { syncProviderRail(); return; }
     if (!draft) { host.replaceChildren(el(doc, 'p', 'empty', '—')); syncProviderRail(); return; }
-    if (!draft.providers.length) { host.replaceChildren(el(doc, 'p', 'empty', '[空]')); syncProviderRail(); return; }
+    if (!draft.providers.length) { host.replaceChildren(el(doc, 'p', 'empty', '从上方添加服务商，开始配置模型')); syncProviderRail(); return; }
     const keys = new Set(draft.providers.map(provider => provider.key));
     for (const key of [...collapsedProviders]) if (!keys.has(key)) collapsedProviders.delete(key);
     const modelKeys = new Set(draft.providers.flatMap(provider => provider.models.map(model => model.key)));
@@ -3741,14 +3751,20 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     archive: 'settings-panel-archive', about: 'settings-panel-about'};
   const TAB_TITLES = {global: '通用设置', provider: '服务商与模型', ingress: '插件管理', mcp: 'MCP 服务', runtime: '运行参数',
     prompts: '提示词', tools: '工具', system: '系统', archive: '已归档工作区', about: '关于'};
+  let closedNavigation = '';
   function renderTabs(tabs = availableTabs()) {
     if (!tabs.includes(activeTab)) activeTab = tabs.includes('provider') ? 'provider' : tabs[0] ?? 'provider';
+    // Keep host/workspace capability changes visible while closed. Ordinary
+    // chat updates do not need to repaint a hidden settings dialog.
+    const locked = tabs.includes('global') && needsWorkspace();
+    const navigation = isOpen() ? '' : JSON.stringify([tabs,activeTab,locked]);
+    if (navigation && navigation === closedNavigation) return;
+    closedNavigation = navigation;
     if (activeTab !== 'runtime') harness?.lockRuntime();
     const entry = $('settings-btn');
     if (entry) { entry.hidden = !tabs.length; entry.disabled = !tabs.length; }
     const hostGroup = $('settings-nav-host');
     if (hostGroup) hostGroup.hidden = !tabs.includes('global');
-    const locked = tabs.includes('global') && needsWorkspace();
     const nav = $('settings-tabs'); if (nav) nav.hidden = !locked && tabs.length <= 1;
     const sidebar = $('settings-sidebar'); if (sidebar) sidebar.hidden = !nav || nav.hidden;
     if (!draft) syncProviderRail();

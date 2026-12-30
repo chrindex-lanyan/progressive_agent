@@ -77,7 +77,7 @@ test('capability and member gating; opening an archived member reads only that m
   assert.equal(f.dialog.open,true); assert.equal(f.get('close').focused,true);
   assert.deepEqual(f.get('member').options.map(item=>item.value),['a','b']);
   f.reads[0].resolve(dto()); await settle();
-  assert.match(f.get('history').textContent,/\[空\]/);
+  assert.equal(f.get('history').textContent,'暂无消息');
   let cancelled=false;
   f.dialog.dispatch('cancel',{preventDefault(){cancelled=true;}});
   assert.equal(cancelled,true); assert.equal(f.dialog.open,false); assert.equal(f.entry('a').focused,true);
@@ -256,7 +256,7 @@ test('not found, deleted and denied close with different notices; read errors re
   assert.doesNotMatch(f.get('status').textContent,/PRIVATE/);
   const refreshing=f.get('refresh').onclick(); assert.deepEqual(f.reads[1].params,expected('a'));
   f.reads[1].resolve(dto()); await refreshing;
-  assert.match(f.get('history').textContent,/\[空\]/);
+  assert.equal(f.get('history').textContent,'暂无消息');
 });
 
 const activity = (extra={})=>({session_id:'parent',member_id:'a',kind:'run',...extra});
@@ -491,7 +491,7 @@ test('index.html mounts subagent session page inside chat-section without compos
   const dialog=chat.match(/<dialog id="team-member-observer"[\s\S]*?<\/dialog>/)?.[0] ?? '';
   assert.ok(dialog,'subagent session page must live inside #chat-section');
   assert.match(dialog,/id="team-observer-back"/);
-  assert.match(dialog,/用户不能向子智能体发消息/);
+  assert.match(dialog,/子智能体会话只读/);
   assert.doesNotMatch(dialog,/<(?:textarea|input|form)\b|contenteditable/i);
   const backingStart=html.indexOf('<div id="team-internal-backing"');
   assert.ok(backingStart>=0,'redundant Team sections must live inside #team-internal-backing');

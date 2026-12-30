@@ -1,6 +1,16 @@
 use crate::plugin_registry::{PluginRegistry, RuntimeSnapshot};
 use serde_json::json;
 
+// The supervisor clears PATH. Resolve the fixture's interpreter before launch.
+// Manifest-only tests can still run on a host without Node.js.
+pub(crate) fn node_command() -> std::path::PathBuf {
+    let executable = if cfg!(windows) { "node.exe" } else { "node" };
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join(executable))
+        .find(|bin| bin.is_absolute() && bin.is_file())
+        .unwrap_or_else(|| "node".into())
+}
+
 pub(crate) fn install(version: &str) -> (tempfile::TempDir, PluginRegistry) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("fixture");
@@ -10,17 +20,9 @@ pub(crate) fn install(version: &str) -> (tempfile::TempDir, PluginRegistry) {
         include_str!("fixture-subscription.mjs"),
     )
     .unwrap();
-    // The supervisor intentionally clears PATH before launching plugins.
-    #[cfg(unix)]
-    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|dir| dir.join("node"))
-        .find(|bin| bin.is_absolute() && bin.is_file())
-        .expect("requires Node.js");
-    #[cfg(not(unix))]
-    let node = "node";
     let manifest = json!({
         "id":"fixture", "name":"fixture", "kind":"provider", "version":"1.0.0",
-        "command":node, "args":["provider.mjs", version], "lifecycle":"oneshot",
+        "command":node_command(), "args":["provider.mjs", version], "lifecycle":"oneshot",
         "capabilities":["provider.infer"],
         "provides":{"providers":[{"id":"fixture","protocol":"open_ai",
             "default_base_url":"https://example.org/api"}]}

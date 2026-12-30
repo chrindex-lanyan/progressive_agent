@@ -4,7 +4,7 @@ use crate::journal::{AssetRef, JournalEvent};
 use crate::providers::chat::{self, ProviderConfig};
 use crate::wire::{CONFLICT, RpcError};
 pub(crate) use checkpoint::{
-    CHECKPOINT_FIELD, CHECKPOINT_HINT_FIELD, CHECKPOINT_KIND, ContextCheckpoint,
+    CHECKPOINT_FIELD, CHECKPOINT_HINT_FIELD, CHECKPOINT_KIND, ContextCheckpoint, RETAIN_NOTE_FIELD,
     checkpoint_config_matches, context_checkpoint, is_main_projection, live_checkpoint,
 };
 use serde::Serialize;
@@ -1358,25 +1358,23 @@ fn project_snapshot_inner(
         event.seq.parse::<u64>().unwrap_or(u64::MAX) < snapshot.seq.parse::<u64>().unwrap_or(0)
     });
     let periodic_bound = delivered_periodic_notices(&history[..before_snapshot]);
+    // Restore the decision from this receipt and the note from its source.
+    // Neither depends on the board's contents at replay time.
+    let include_notes = p[CHECKPOINT_HINT_FIELD] == true;
+    let pending = match checkpoint {
+        Some(base) if include_notes && snapshot.kind != CHECKPOINT_KIND => {
+            base.pending_blackboard_hint(read, &history[..before_snapshot])?
+        }
+        _ => None,
+    };
     let mut messages = vec![frozen_system_message(&system, p, &config)];
     let mut frozen_history = Vec::new();
     let mut remaining = history.iter();
     for id in &ids {
-        if let Some(base) = checkpoint
-            && let Some((_, summary)) = base.summaries.get(id)
+        if let Some(summary) = checkpoint
+            .and_then(|base| base.summary_message(*id, &config, include_notes, pending.as_deref()))
         {
-            // The board may have been disabled or edited since this request.
-            // Reproduce the decision from the receipt and the text from the plan.
-            let hint = if *id == base.snapshot_id && p[CHECKPOINT_HINT_FIELD] == true {
-                base.pending_blackboard_hint(read, &history[..before_snapshot])?
-            } else {
-                None
-            };
-            messages.push(crate::compaction::l2_summary_message_with_hint(
-                summary,
-                hint.as_deref(),
-                &config,
-            ));
+            messages.push(summary);
             if version == 4 {
                 frozen_history.push(
                     history
@@ -1732,14 +1730,14 @@ fn apply_l2_context(
             return Err(problem("L2 coverage interval mismatch"));
         }
         let event = frozen[start + offset];
-        let (seq, kind) =
-            if let Some((cutoff, _)) = checkpoint.and_then(|base| base.summaries.get(&id)) {
-                (cutoff.as_str(), CHECKPOINT_KIND)
-            } else if is_history(event) {
-                (event.seq.as_str(), event.kind.as_str())
-            } else {
-                return Err(problem("L2 coverage references missing history"));
-            };
+        let (seq, kind) = if let Some(summary) = checkpoint.and_then(|base| base.summaries.get(&id))
+        {
+            (summary.cutoff.as_str(), CHECKPOINT_KIND)
+        } else if is_history(event) {
+            (event.seq.as_str(), event.kind.as_str())
+        } else {
+            return Err(problem("L2 coverage references missing history"));
+        };
         if seq != expected.seq {
             return Err(problem("L2 coverage sequence mismatch"));
         }

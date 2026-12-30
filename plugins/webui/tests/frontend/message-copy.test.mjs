@@ -32,6 +32,20 @@ function makeDoc({clipboard=null,execResult=true}={}) {
 
 const findCopyButtons=node=>descendants(node).filter(n=>n.tagName==='BUTTON'&&n.className==='msg-copy-btn');
 
+test('long user messages collapse to four lines without changing the copied text',async()=>{
+  const written=[],{doc}=makeDoc({clipboard:{writeText:async text=>{written.push(text);}}});
+  const first='一\n二\n三\n四',content=first+'\n五\n<script>正文</script>';
+  const user=value=>messageNode(doc,{event_id:'original',message:{role:'user',content:value}});
+  assert.equal(user(first).children[1].tagName,'PRE');
+  const card=user(content),details=card.children[1];
+  assert.equal(details.tagName,'DETAILS');assert.ok(!details.open);
+  assert.equal(details.children[0].children[0].textContent,first);
+  assert.equal(details.children[1].textContent,content);
+  assert.equal(user('长'.repeat(5000)).children[1].tagName,'DETAILS');
+  await findCopyButtons(card)[0].onclick({stopPropagation(){}});
+  assert.deepEqual(written,[content]);
+});
+
 test('user message card places a one-click copy button in its header and copies clean display_content via clipboard API',async()=>{
   const written=[];
   const {doc}=makeDoc({clipboard:{writeText:async text=>{written.push(text);}}});

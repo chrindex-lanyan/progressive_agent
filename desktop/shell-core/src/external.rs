@@ -22,7 +22,10 @@ pub enum OpenFailure {
 /// Run an external opener synchronously and return an explicit error when the
 /// command cannot start or exits non-zero.
 pub fn run_open_command(program: &OsStr, target: &OsStr) -> std::result::Result<(), OpenFailure> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    #[cfg(target_os = "linux")]
+    crate::supervisor::use_host_tool_paths(&mut command, |name| std::env::var_os(name));
+    let mut child = command
         .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

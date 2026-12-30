@@ -204,9 +204,12 @@ impl fmt::Debug for CoreProcess {
 }
 
 // AppRun prepends paths for its bundled GUI libraries and interpreters.
-// Host tools launched by the Core must not search that private runtime.
+// Host tools and desktop openers must not search that private runtime.
 #[cfg(target_os = "linux")]
-fn use_host_tool_paths(command: &mut Command, env: impl Fn(&str) -> Option<std::ffi::OsString>) {
+pub(crate) fn use_host_tool_paths(
+    command: &mut Command,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) {
     let Some(appdir) = env("APPDIR").filter(|s| !s.is_empty()).map(PathBuf::from) else {
         return;
     };
@@ -546,7 +549,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn appimage_does_not_override_host_python_in_core_shells() {
+    fn appimage_preserves_host_paths_for_shells_and_openers() {
         let mut command = Command::new("core");
         use_host_tool_paths(&mut command, |name| {
             Some(match name {
@@ -560,12 +563,15 @@ mod tests {
         assert_eq!(changes.len(), 2);
         assert!(changes.iter().all(|(_, value)| value.is_none()));
 
-        let mut command = Command::new("core");
+        let mut command = Command::new("xdg-open");
         use_host_tool_paths(&mut command, |name| {
             Some(match name {
                 "APPDIR" => "/tmp/.mount_pa".into(),
                 "PATH" => "/tmp/.mount_pa/usr/bin/:/home/me/bin:/usr/bin".into(),
                 "LD_LIBRARY_PATH" => "/tmp/.mount_pa/usr/lib/:/opt/lib".into(),
+                "XDG_DATA_DIRS" => "/tmp/.mount_pa/usr/share:/usr/share".into(),
+                "GIO_MODULE_DIR" => "/tmp/.mount_pa/usr/lib/gio/modules".into(),
+                "DBUS_SESSION_BUS_ADDRESS" => "unix:path=/run/user/1000/bus".into(),
                 "PYTHONHOME" => "/opt/python".into(),
                 "PYTHONPATH" => {
                     "/opt/user:/tmp/.mount_pa/usr/share/pyshared/:/tmp/.mount_pa2".into()
@@ -576,8 +582,10 @@ mod tests {
         let changes = command
             .get_envs()
             .collect::<std::collections::BTreeMap<_, _>>();
-        assert_eq!(changes.len(), 3);
+        assert_eq!(changes.len(), 5);
+        assert_eq!(changes[std::ffi::OsStr::new("GIO_MODULE_DIR")], None);
         for (key, value) in [
+            ("XDG_DATA_DIRS", "/usr/share"),
             ("PYTHONPATH", "/opt/user:/tmp/.mount_pa2"),
             ("PATH", "/home/me/bin:/usr/bin"),
             ("LD_LIBRARY_PATH", "/opt/lib"),

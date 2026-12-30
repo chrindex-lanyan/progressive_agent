@@ -665,11 +665,17 @@ test('large usage counts and cumulative budgets preserve all exact values and cu
   assert.equal(f.node('usage-cumulative-cost').hidden,true);
 });
 
-test('cache rate uses paired reported counts, not independent totals', () => {
+test('cache rate uses paired reported counts, not independent totals', t => {
   const totals = {prompt_tokens: 500, cached_tokens: 75,
     cache_rate_tokens: {prompt_tokens: 100, cached_tokens: 25}};
   assert.equal(sessionPulseView({usage: {totals}}).cacheRate, '25.0%');
   assert.equal(sessionPulseView({usage: {totals: {...totals, cache_rate_tokens: null}}}).cacheRate, '—');
+  const f = fixture(t, {usage: {totals}});
+  assert.equal(f.node('usage-cache-rate').title, '主请求命中 25 / 100 tok');
+  assert.equal(f.node('usage-cached').textContent, '75');
+  f.state.data.usage.totals.cache_rate_tokens = null;
+  f.view.render();
+  assert.equal(f.node('usage-cache-rate').title, '');
 });
 
 test('compactTokens formats readable units with clean rollover', () => {

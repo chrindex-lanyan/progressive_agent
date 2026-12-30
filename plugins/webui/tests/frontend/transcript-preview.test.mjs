@@ -22,6 +22,18 @@ const buttons=node=>node.children[2].children;
 
 async function resolve(f, pending, value){f.reads.at(-1).resolve(value);await pending;}
 
+test('truncated user messages have one short preview and read the body only when opened',async()=>{
+  const f=fixture(),card=messageNode(doc,{event_id:'u',display_content:'一\n二\n三\n四\n五',display_truncated:true,
+    message:{role:'user',content:'private wrapper'}},f.options);
+  const [body]=f.add(card);
+  assert.equal(f.reads.length,0);assert.doesNotMatch(card.textContent,/五|private wrapper/);
+  const read=fold(body,true);
+  assert.deepEqual(f.reads[0].params,{session_id:'s',event_id:'u',section:'body'});
+  await resolve(f,read,payload('完整正文'));
+  assert.equal(box(body).textContent,'完整正文');
+  await fold(body,false);assert.equal(box(body).textContent,'');
+});
+
 test('long sections read only after disclosure and discard the text on close',async()=>{
   const f=fixture(),[thinking,body]=f.add(messageNode(doc,assistant,f.options));
   assert.equal(f.reads.length,0);assert.equal(box(thinking).textContent,'');assert.equal(box(body).textContent,'');

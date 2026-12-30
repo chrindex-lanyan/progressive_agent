@@ -1,6 +1,6 @@
 import {context,current} from './state.mjs';
-import {el,clipped} from './renderers/safe.mjs';
-import {$,status} from './views/dom.mjs';
+import {el,clipped,formatBytes} from './renderers/safe.mjs';
+import {$,status,markBusy} from './views/dom.mjs';
 import {formatTimeRange} from './time.mjs';
 
 const ACTIVE=new Set(['starting','running','cancelling']);
@@ -65,11 +65,9 @@ function joinedChunks(record,stream) {
   return new TextDecoder().decode(joined);
 }
 export function jobOutputText(record) {
-  if(!record?.chunks?.length)return '[空]';
-  let text=`标准输出
-${joinedChunks(record,'stdout')}
-标准错误
-${joinedChunks(record,'stderr')}`;
+  if(!record?.chunks?.length)return '暂无输出';
+  const stdout=joinedChunks(record,'stdout'),stderr=joinedChunks(record,'stderr');
+  let text=[stdout&&'标准输出\n'+stdout,stderr&&'标准错误\n'+stderr].filter(Boolean).join('\n')||'暂无输出';
   if(text.length>MAX_OUTPUT_CHARS)text=`…（仅显示末尾 1 MiB）…
 ${text.slice(-MAX_OUTPUT_CHARS)}`;
   return text;
@@ -107,11 +105,11 @@ function olderJobSnapshot(incoming,current) {
 
 export function createJobsView(state,{rpc,onChange,onError}) {
   let epoch=-1,jobs=[],outputs=new Map(),openJobs=new Set(),busy=new Set(),jobVersions=new Map(),reconcileId=0;
-  let outputRequests=new Map(),outputRequestId=0,rows=new Map(),jobsExpanded=false;
+  let outputRequests=new Map(),outputRequestId=0,rows=new Map(),jobsExpanded=false,refreshing=null;
   function syncEpoch() {
     if(epoch===state.epoch)return;
     epoch=state.epoch;jobs=[];outputs=new Map();openJobs=new Set();busy=new Set();jobVersions=new Map();reconcileId=0;
-    outputRequests=new Map();outputRequestId=0;jobsExpanded=false;
+    outputRequests=new Map();outputRequestId=0;jobsExpanded=false;refreshing=null;
     for(const row of rows.values())row.node.remove();
     rows=new Map();
   }
@@ -206,7 +204,7 @@ export function createJobsView(state,{rpc,onChange,onError}) {
       if(details.open){openJobs.add(id);void refresh();}else openJobs.delete(id);
     };
     actions.append(wait,cancel);node.append(head,meta,actions,details);
-    return {node,title,badge,meta,actions,wait,cancel,outputTitle,hint,pre};
+    return {node,title,badge,meta,actions,wait,cancel,details,outputTitle,hint,pre,outputSeq:null};
   }
   function renderRow(row,job) {
     const active=jobActive(job),isBusy=busy.has(job.id),record=outputs.get(job.id);
@@ -217,12 +215,15 @@ export function createJobsView(state,{rpc,onChange,onError}) {
     text(row.title,summaryText);row.title.title=summaryText;
     text(row.badge,jobStatus(job));
     row.badge.className='badge '+(job.status==='completed'?'is-ok':active||job.status==='interrupted'?'is-warn':job.status==='failed'?'is-error':'');
-    const facts=[formatTimeRange(job.created_at,job.finished_at)??'—',Number(job.output_bytes??0)+' B'];
-    if(job.output_truncated===true)facts.push('已截断');
+    const facts=[formatTimeRange(job.created_at,job.finished_at)??'—'];
+    const size=Math.max(job.output_bytes??0,record?.output_bytes??0);
+    if(size)facts.push(formatBytes(size));
+    if(job.output_truncated||record?.output_truncated)facts.push('已截断');
     if(job.reason)facts.push(String(job.reason));
     if(job.result) {
-      if(Object.hasOwn(job.result,'business_success'))facts.push(job.result.business_success===true?'成功':job.result.business_success===false?'失败':'结果未知');
-      if(Object.hasOwn(job.result,'reaped'))facts.push(reapedText(job.result.reaped));
+      if(Object.hasOwn(job.result,'business_success')&&job.result.business_success!==true)
+        facts.push(job.result.business_success===false?'命令未成功':'结果未知');
+      if(Object.hasOwn(job.result,'reaped')&&job.result.reaped!==true)facts.push(reapedText(job.result.reaped));
     }
     text(row.meta,facts.join(' · '));
     row.actions.hidden=!active;
@@ -231,14 +232,28 @@ export function createJobsView(state,{rpc,onChange,onError}) {
       if(disabled&&document.activeElement===button)row.outputTitle.focus({preventScroll:true});
       button.disabled=disabled;button.onclick=()=>void operate(job,method);
     }
-    const trunc=(record?.output_truncated??job.output_truncated)===true;
-    text(row.hint,Number(record?.output_bytes??job.output_bytes??0)+' B'+(trunc?' · 已截断':'')+' · seq '+Number(record?.next_seq??0));
-    text(row.pre,jobOutputText(record));
+    if(!row.details.open)return;
+    text(row.hint,record?.has_more?'还有输出，刷新后继续读取':'');
+    row.hint.hidden=!record?.has_more;
+    if(!record){
+      text(row.pre,size?(refreshing?'正在读取…':'尚未读取输出'):'暂无输出');
+      return;
+    }
+    // Output chunks are append-only for each job. Decode the visible tail
+    // once per cursor, even if a poll returned a new page with no new chunks.
+    if(row.outputSeq!==record.next_seq){
+      row.outputSeq=record.next_seq;
+      row.outputTitle.title='输出序号 '+record.next_seq;
+      text(row.pre,jobOutputText(record));
+    }
   }
   function render() {
     syncEpoch();
     const supported=!!state.session&&state.capabilities.has('job.list');
     $('jobs-section').hidden=!supported;
+    const button=$('jobs-refresh-btn');
+    button.disabled=!supported||refreshing!==null;
+    markBusy(button,refreshing!==null);
     if(!supported)return;
     const active=jobs.filter(jobActive).length;
     $('jobs-count').hidden=!jobs.length;
@@ -267,12 +282,14 @@ export function createJobsView(state,{rpc,onChange,onError}) {
         :`展开其余 ${hiddenCount} 项`;
       toggle.onclick=()=>{jobsExpanded=!jobsExpanded;render();};
     }
-    $('jobs-refresh-btn').disabled=!state.capabilities.has('job.list');
   }
   async function refresh() {
+    syncEpoch();
     const ctx=context(state);
+    refreshing=ctx;onChange();
     try {await reconcile();}
     catch(error){if(current(state,ctx))onError(error,'jobs-status');}
+    finally{if(refreshing===ctx){refreshing=null;onChange();}}
   }
   function note(job) {syncEpoch();upsert(job);onChange();}
   return {render,reconcile,refresh,note,operate};

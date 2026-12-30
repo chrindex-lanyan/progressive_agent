@@ -153,9 +153,46 @@ async fn manual_checkpoint_survives_reopen_and_multiple_fitting_main_requests() 
 }
 
 #[tokio::test]
-async fn standalone_checkpoint_delivers_blackboard_hint_once_and_replays_after_mode_change() {
+async fn in_turn_summary_keeps_its_prefix_across_restart_and_board_edits() {
+    for notes in ["", "private pinned notes"] {
+        let mut f = compacted(false, Some(notes)).await;
+        let session = f.session;
+        reopen_fixture(&mut f).await;
+        f.runtime.activate();
+        f.runtime
+            .db(move |store| store.write_blackboard_file(session, "changed notes"))
+            .await
+            .unwrap();
+        send(&f, "resume after compaction").await;
+        f.runtime
+            .db(move |store| store.set_blackboard_mode(session, false))
+            .await
+            .unwrap();
+        send(&f, "board disabled").await;
+        assert_eq!(f.runtime.replay(session).await.unwrap()["replayable"], true);
+
+        let requests = f.mock.requests.lock().unwrap();
+        let before = requests[3]["messages"].as_array().unwrap();
+        let after = requests[4]["messages"].as_array().unwrap();
+        assert!(after.starts_with(before));
+        let summary = before[1]["content"].as_str().unwrap();
+        assert!(summary.contains("persistent goal"));
+        assert_eq!(summary.contains("Blackboard:"), !notes.is_empty());
+        assert!(!summary.contains("private pinned notes"));
+        assert!(!requests[4].to_string().contains("changed notes"));
+        assert!(
+            !requests[5]["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Blackboard:")
+        );
+    }
+}
+
+#[tokio::test]
+async fn standalone_checkpoint_preserves_one_blackboard_note_and_replays_after_mode_change() {
     const NOTES: &str = "private pinned notes";
-    let hint = crate::blackboard::l2_compaction_hint(true, 1, NOTES.len()).unwrap();
+    let hint = crate::blackboard::L2_NOTE;
     for enabled in [true, false] {
         let mut f = compacted(true, Some(NOTES)).await;
         reopen_fixture(&mut f).await;
@@ -180,17 +217,103 @@ async fn standalone_checkpoint_delivers_blackboard_hint_once_and_replays_after_m
         let requests = f.mock.requests.lock().unwrap().clone();
         assert_eq!(requests.len(), 5);
         let store = f.runtime.store.lock().unwrap();
-        for (n, request) in requests[3..].iter().enumerate() {
+        for request in &requests[3..] {
             let summary = request["messages"][1]["content"].as_str().unwrap();
             assert!(summary.contains("persistent goal"));
             assert!(!summary.contains(NOTES));
-            assert_eq!(summary.contains(&hint), enabled && n == 0);
+            assert_eq!(summary.matches(hint).count(), usize::from(enabled));
             let snapshot = mains.next().unwrap();
             let rebuilt =
                 crate::projection::project_snapshot(&|r| store.read_asset(r), snapshot, &history)
                     .unwrap();
             assert_eq!(&rebuilt, request);
         }
+    }
+}
+
+#[tokio::test]
+async fn legacy_standalone_receipts_replay_the_note_only_on_the_first_request() {
+    let f = compacted(true, Some("saved")).await;
+    send(&f, "first").await;
+    send(&f, "second").await;
+    let mut history = events(&f).await;
+    // Pre-retention snapshots have no source marker and record delivery only
+    // on the first main request. Rebuild using just their frozen assets.
+    for event in &mut history {
+        if event.kind == CHECKPOINT_KIND {
+            event
+                .payload
+                .as_object_mut()
+                .unwrap()
+                .remove(crate::projection::RETAIN_NOTE_FIELD);
+        }
+    }
+    // The pre-retention writer sent no note in the second body. Recreate its
+    // digest independently of projection, then verify all snapshots as a unit.
+    let mut second_body = f.mock.requests.lock().unwrap()[4].clone();
+    let content = &mut second_body["messages"][1]["content"];
+    *content = json!(
+        content
+            .as_str()
+            .unwrap()
+            .strip_suffix(&format!("\n\n{}", crate::blackboard::L2_NOTE))
+            .unwrap()
+    );
+    let second = history
+        .iter_mut()
+        .filter(|e| e.kind == "request.snapshot" && e.payload.get(CHECKPOINT_FIELD).is_some())
+        .nth(1)
+        .unwrap();
+    let payload = second.payload.as_object_mut().unwrap();
+    payload.remove(crate::projection::CHECKPOINT_HINT_FIELD);
+    payload.remove("request_body_asset");
+    payload.insert(
+        "request_sha256".into(),
+        json!(crate::compaction::digest(
+            &serde_json::to_vec(&second_body).unwrap()
+        )),
+    );
+    let store = f.runtime.store.lock().unwrap();
+    let report =
+        crate::projection::replay_events(f.session, &history, &|r| store.read_asset(r)).unwrap();
+    assert_eq!(report["replayable"], true, "{report}");
+}
+
+#[tokio::test]
+async fn blackboard_toggle_during_compaction_applies_on_the_next_step() {
+    let f = compacted(true, Some("private note")).await;
+    let session = f.session;
+    f.mock.replies.lock().unwrap().extend([
+        l2_reply("combined goal"),
+        text("updated"),
+        text("continued"),
+    ]);
+    send(&f, &"details ".repeat(800)).await;
+    send(&f, "keep this").await;
+
+    f.runtime.queue_compact(session).await.unwrap();
+    let gate = install_notify_race_gate(&f.runtime, NotifyRaceSite::PostPrepareMain);
+    f.runtime
+        .submit(session, Uuid::new_v4(), "compress".into())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    f.runtime
+        .db(move |s| s.set_blackboard_mode(session, false))
+        .await
+        .unwrap();
+    gate.release.notify_one();
+    done(&f).await;
+    send(&f, "next step").await;
+    assert_eq!(f.runtime.replay(session).await.unwrap()["replayable"], true);
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 8);
+    for (i, enabled) in [(6, true), (7, false)] {
+        let summary = requests[i]["messages"][1]["content"].as_str().unwrap();
+        assert!(summary.contains("combined goal"));
+        assert_eq!(summary.contains(crate::blackboard::L2_NOTE), enabled);
     }
 }
 

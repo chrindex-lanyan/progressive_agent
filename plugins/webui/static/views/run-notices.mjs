@@ -12,11 +12,18 @@ export function runNoticeNode(doc,item) {
 
 // Keep the sweep and glyphs mounted across elapsed-time ticks and observer polls.
 export function renderActivitySignal(icon,label,title,animated,detail='') {
-  if(label.textContent===title+detail)return;
+  const text=label.textContent;
+  if(text===title+detail&&animated===(icon.className==='run-activity-logo'))return;
   if(!animated){
     icon.className='chat-status-icon';
     icon.replaceChildren();
     label.textContent=title;
+    return;
+  }
+  // Only the retry count and its reason changed. Keep both animations in phase.
+  const suffix=label.lastChild;
+  if(detail&&suffix?.nodeType===3&&text===title+suffix.textContent){
+    suffix.textContent=detail;
     return;
   }
   icon.className='run-activity-logo';
@@ -32,7 +39,7 @@ export function renderActivitySignal(icon,label,title,animated,detail='') {
 
 // Only the display layer merges these rows. Their sequence numbers come from
 // the journal, but they never participate in transcript paging or model input.
-export function runNotices(state) {
+export function runNotices(state, displayedFailureId=null) {
   const notices=[],retries=new Map(),failures=new Map();
   const active=state.data?.active_run_id, compaction=state.data?.usage?.compaction;
   const history=Array.isArray(compaction?.history)?compaction.history:[];
@@ -47,7 +54,7 @@ export function runNotices(state) {
     if(typeof seq!=='string'||!/^(0|[1-9]\d*)$/.test(seq)||decimal(seq)<floor)return;
     notices.push({type:'runtime.notice',event_id:'notice:'+id,seq,run_id,text,tone});
   };
-  let summary=null,finished=false;
+  let summary=null,finished=false,failureRetries='',failureBlock=null;
   for(const event of state.events.values()){
     if(event.session_id&&event.session_id!==state.session?.id)continue;
     const p=event.payload;
@@ -77,13 +84,20 @@ export function runNotices(state) {
         const row=blocks.get(p.run_id);
         const detail=row&&compactionReason(row);
         const cause=row?.reason===p.context_block_reason?detail:[blocked,detail].filter(Boolean).join(' · ');
-        add(event.event_id,event.seq,'主请求未发送 · '+cause,'error',p.run_id);
+        if(p.run_id===displayedFailureId)failureBlock={reason:p.context_block_reason,cause};
+        else add(event.event_id,event.seq,'主请求未发送 · '+cause,'error',p.run_id);
         blocks.delete(p.run_id);
         continue;
       }
       const linked=failures.get(p.model_failure_attempt_id);
       const failure=linked?.run_id===p.run_id?linked:{kind:p.provider_kind,code:p.provider_code};
       const count=Number.isSafeInteger(failure.attempt)&&failure.attempt>0?'已重试 '+failure.attempt+' 次':'';
+      // The current failure already has an actionable explanation below the
+      // transcript. Restore its compact history entry once that banner leaves.
+      if(p.run_id===displayedFailureId){
+        failureRetries=count;
+        continue;
+      }
       const detail=modelFailureTags(failure)||modelFailureTags({code:p.reason});
       add(event.event_id,event.seq,['本轮运行失败',count,detail].filter(Boolean).join(' · '),'error',p.run_id);
     }
@@ -109,7 +123,9 @@ export function runNotices(state) {
     if(summary&&decimal(row.seq)>=decimal(summary.seq))summary=null;
     if(row.outcome==='blocked'){
       if(row.run_id?blocks.has(row.run_id):row.summary_failure){
-        add('compact:'+row.seq,row.seq,['主请求未发送',compactionReason(row)].filter(Boolean).join(' · '),'error',row.run_id);
+        const cause=compactionReason(row);
+        if(displayedFailureId&&row.run_id===displayedFailureId&&cause)failureBlock={reason:row.reason,cause};
+        else add('compact:'+row.seq,row.seq,['主请求未发送',cause].filter(Boolean).join(' · '),'error',row.run_id);
       }
       continue;
     }
@@ -122,5 +138,5 @@ export function runNotices(state) {
     add('compact:'+row.seq,row.seq,label+(detail?' · '+detail:''),failed?'error':'');
   }
   // Pending summaries belong to the live activity row, not the history.
-  return {notices,retry,summaryRunId:summary&&!finished?active:null};
+  return {notices,retry,summaryRunId:summary&&!finished?active:null,failureRetries,failureBlock};
 }

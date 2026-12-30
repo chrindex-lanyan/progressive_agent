@@ -594,11 +594,11 @@ impl RuntimeService {
         // Freeze the local instruction scopes and skill selection from the same
         // physically verified step-boundary history. Their files and assets
         // are still checked separately, and writes recheck current rules.
-        let (scope_dirs, skill_events) = self
+        let (scope_dirs, skill_events, blackboard_enabled) = self
             .db(move |store| {
                 let mut scope_dirs = Vec::new();
                 let skill_events = skills::step_evidence(store, session, Some(&mut scope_dirs))?;
-                Ok((scope_dirs, skill_events))
+                Ok((scope_dirs, skill_events, store.blackboard_mode(session)?))
             })
             .await?;
         let (instructions, instruction_scope_dirs) =
@@ -633,6 +633,7 @@ impl RuntimeService {
         };
         let step = Step {
             help_reminder: None,
+            blackboard_enabled,
             instructions,
             instruction_scope_dirs,
             skills,
@@ -1004,14 +1005,10 @@ impl RuntimeService {
                     let Some((round, max_rounds)) = round_pair else {
                         return Ok(TurnOutcome::NoWork);
                     };
-                    let blackboard_enabled = self
-                        .db(move |s| s.blackboard_mode(session))
-                        .await
-                        .unwrap_or(false);
                     let text = auto_continue_tools::continuation_prompt(
                         round,
                         max_rounds,
-                        blackboard_enabled,
+                        step.blackboard_enabled,
                     );
                     let injected_at = now();
                     let message = crate::context::render_harness_message(

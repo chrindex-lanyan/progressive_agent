@@ -1,5 +1,5 @@
 import {context,current,decimal} from './state.mjs';
-import {$,status} from './views/dom.mjs';
+import {$,status,setText,markBusy} from './views/dom.mjs';
 import {el} from './renderers/safe.mjs';
 import {formatLocalTime} from './time.mjs';
 
@@ -56,10 +56,12 @@ export function createSessionHistory(state,{rpc,onError}) {
     }
     $('history-workspace-option').disabled=!workspaceSupported();
     $('history-lifecycle').hidden=scope()!=='workspace';$('history-lifecycle-label').hidden=scope()!=='workspace';
-    $('history-scope-hint').textContent=scope()==='workspace'?'不含已删除会话 · 每页 ≤ '+PAGE_LIMIT+' 条':'';
+    setText($('history-scope-hint'),scope()==='workspace'?'不含已删除会话':'');
     $('history-controls').hidden=!supported();$('history-unavailable').hidden=!!supported();
-    $('history-unavailable').textContent=scope()==='workspace'?'工作区搜索暂不可用':'请先选择会话';
+    setText($('history-unavailable'),scope()==='workspace'?'工作区搜索暂不可用':'请先选择会话');
     $('history-search').disabled=!supported()||searching;
+    markBusy($('history-search'),searching&&!cursor);
+    markBusy($('history-more'),searching&&!!cursor);
     $('history-matches').hidden=!!selected;$('history-reader').hidden=!selected;
     $('history-more').hidden=cursor===null;$('history-more').disabled=searching;
     $('history-read-more').hidden=nextOffset===null;$('history-read-more').disabled=reading;

@@ -2622,6 +2622,15 @@ async fn l1_only_pv3_reuses_pinned_set_without_mutating_new_tail_until_soft_pres
 
 #[tokio::test]
 async fn l1_pv4_reuses_tail_l1_and_l2_summary_until_soft_pressure_returns() {
+    check_pv4_reuse(false).await;
+}
+
+#[tokio::test]
+async fn l1_pv4_reuses_original_blackboard_hint_after_reenabling() {
+    check_pv4_reuse(true).await;
+}
+
+async fn check_pv4_reuse(with_notes: bool) {
     // Window=256K, reserve=4096 -> hard=204.8K, soft=174_080.
     // Turn 1 seeds pv=2 anchor above soft pressure (185K).
     // Turn 2 enters pv=3 with tool A truncated (`L1 = 1`) and seeds pv=3 anchor above soft (180K).
@@ -2703,6 +2712,17 @@ async fn l1_pv4_reuses_tail_l1_and_l2_summary_until_soft_pressure_returns() {
             .await
             .unwrap();
     }
+    let session = f.session;
+    f.runtime
+        .db(move |s| s.set_blackboard_mode(session, true))
+        .await
+        .unwrap();
+    if with_notes {
+        f.runtime
+            .db(move |s| s.write_blackboard_file(session, "pinned goal"))
+            .await
+            .unwrap();
+    }
     context_turn(&f, "turn 2 enters pv3", false).await;
     context_turn(&f, "turn 3 enters pv4", false).await;
     let snap_t3 = events(&f)
@@ -2713,9 +2733,43 @@ async fn l1_pv4_reuses_tail_l1_and_l2_summary_until_soft_pressure_returns() {
         .expect("turn 3 main snapshot");
     assert_eq!(snap_t3.payload["projection_version"], 4);
 
+    // A disabled board suppresses an existing hint. A later first note must
+    // not retroactively annotate a summary originally emitted without one.
+    if with_notes {
+        f.runtime
+            .db(move |s| s.set_blackboard_mode(session, false))
+            .await
+            .unwrap();
+    } else {
+        f.runtime
+            .db(move |s| s.write_blackboard_file(session, "new note"))
+            .await
+            .unwrap();
+    }
     context_turn(&f, "list b", false).await;
-    let tool_b_id = events(&f)
-        .await
+    let history_t4 = events(&f).await;
+    if with_notes {
+        // Switching routes promotes the last (hidden) reuse to a checkpoint.
+        let config: ProviderConfig =
+            serde_json::from_value(snap_t3.payload["provider_config"].clone()).unwrap();
+        let store = f.runtime.store.lock().unwrap();
+        for committed_body in [true, false] {
+            let base = crate::projection::live_checkpoint(
+                &|r| store.read_asset(r),
+                &history_t4,
+                &json!({"model_id": "different-route"}),
+                &config,
+                committed_body,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                base.summaries[&base.snapshot_id].note.as_deref(),
+                Some(crate::blackboard::L2_NOTE)
+            );
+        }
+    }
+    let tool_b_id = history_t4
         .into_iter()
         .filter(|e| e.kind == "tool.result")
         .nth(1)
@@ -2724,6 +2778,12 @@ async fn l1_pv4_reuses_tail_l1_and_l2_summary_until_soft_pressure_returns() {
     for msg in ["after-1", "after-2"] {
         f.runtime
             .append(f.session, "user.message", old_user_payload(msg.into()))
+            .await
+            .unwrap();
+    }
+    if with_notes {
+        f.runtime
+            .db(move |s| s.set_blackboard_mode(session, true))
             .await
             .unwrap();
     }
@@ -2744,6 +2804,29 @@ async fn l1_pv4_reuses_tail_l1_and_l2_summary_until_soft_pressure_returns() {
         .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
         .expect("turn 5 main snapshot");
     assert_eq!(snap_t5.payload["projection_version"], 4);
+    assert_eq!(
+        snap_t3.payload["context_summary_candidate_event_id"],
+        snap_t5.payload["context_summary_candidate_event_id"]
+    );
+    let hints: Vec<_> = f
+        .mock
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|req| {
+            let summary = req["messages"][1]["content"].as_str()?;
+            summary
+                .contains("initial summary covering tool A")
+                .then_some(summary.contains(crate::blackboard::L2_NOTE))
+        })
+        .collect();
+    assert_eq!(hints, [with_notes, false, false, with_notes]);
+    assert_eq!(
+        snap_t5.payload[crate::projection::RETAIN_NOTE_FIELD] == true,
+        with_notes
+    );
+    assert_eq!(f.runtime.replay(session).await.unwrap()["replayable"], true);
     let plan_ref_t5: crate::journal::AssetRef =
         serde_json::from_value(snap_t5.payload["context_plan_asset"].clone()).unwrap();
     let plan_t5 = crate::compaction::decode_plan(

@@ -697,6 +697,110 @@ async fn admission_owner(f: &Fixture) -> (Uuid, Step) {
 }
 
 #[tokio::test]
+async fn offline_ssh_member_reports_a_workspace_failure_before_sending() {
+    let mut f = fixture(vec![], RuntimeSettings::default()).await;
+    let (backend, opening) = crate::workspace_backend::tests::pending_ssh_fixture(&f._temp);
+    backend.apply_ssh_open_outcome(None);
+    drop(opening);
+    Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
+    let (_, step) = admission_owner(&f).await;
+    let failure = f
+        .runtime
+        .member_tool_loop_with_cancel(
+            ActiveRunRegistry::new(),
+            f.session,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            step.model,
+            step.settings,
+            vec![],
+            step.instructions,
+            CancellationToken::new(),
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        failure.error.data,
+        Some(json!({"kind":"tool","code":"remote_disconnected"}))
+    );
+    assert!(f.mock.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn main_prefix_keeps_ssh_environment_and_tools_consistent_across_disconnect() {
+    let mut f = fixture(vec![], RuntimeSettings::default()).await;
+    let (backend, opening) = crate::workspace_backend::tests::pending_ssh_fixture(&f._temp);
+    backend.apply_ssh_open_outcome(Some(vec!["fs".into()]));
+    drop(opening);
+    Arc::get_mut(&mut f.runtime).unwrap().backend = backend.clone();
+    let (run, step) = admission_owner(&f).await;
+    let history = events(&f).await;
+    let prefix = f
+        .runtime
+        .prepare_main_prefix(f.session, run, &step, &history);
+    tokio::pin!(prefix);
+    {
+        let _store = f.runtime.store.lock().unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(prefix.as_mut(), &mut cx).is_pending());
+        backend.apply_ssh_open_outcome(None);
+    }
+    let prefix = prefix.await.unwrap();
+    assert_eq!(
+        prefix.system.contains("\"supported\":true"),
+        prefix
+            .tools
+            .iter()
+            .any(|t| t["function"]["name"] == "file_read")
+    );
+}
+
+#[tokio::test]
+async fn main_prefix_waits_for_ssh_capabilities_and_can_be_cancelled() {
+    for stop in [false, true] {
+        let mut f = fixture(vec![], RuntimeSettings::default()).await;
+        let (backend, opening) = crate::workspace_backend::tests::pending_ssh_fixture(&f._temp);
+        Arc::get_mut(&mut f.runtime).unwrap().backend = backend.clone();
+        let (run, step) = admission_owner(&f).await;
+        let history = events(&f).await;
+        let prefix = f
+            .runtime
+            .prepare_main_prefix(f.session, run, &step, &history);
+        tokio::pin!(prefix);
+        assert!(futures_util::poll!(&mut prefix).is_pending());
+        if stop {
+            f.runtime.token(f.session, run).unwrap().cancel();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), prefix)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            assert!(f.mock.requests.lock().unwrap().is_empty());
+        } else {
+            backend.apply_ssh_open_outcome(Some(vec!["fs".into()]));
+            drop(opening);
+            let prefix = prefix.await.unwrap();
+            assert!(
+                prefix
+                    .tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "file_read")
+            );
+            assert!(
+                !prefix
+                    .tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "command_execute")
+            );
+            assert!(prefix.system.contains("\"supported\":true"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn external_store_poison_revokes_existing_permit_at_real_tool_boundary() {
     for fail in [false, true] {
         for (name, args) in [
@@ -4708,7 +4812,7 @@ async fn manual_compact_forces_l2_on_a_fitting_request_and_replays_v4() {
     assert_eq!(proof.snapshot_id, anchor.event_id);
     assert!(
         proof.summaries[&proof.snapshot_id]
-            .1
+            .text
             .contains("manual summary")
     );
     next.payload["context_event_ids"]

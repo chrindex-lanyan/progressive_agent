@@ -7,7 +7,7 @@ import {createRpc,humanizeError,errorDiagnostic,loginFailureText,isTransientErro
 import {createWorkbenchClient,createWorkbenchView,parseWorkspaceHash,workspaceHash,browserTabWorkspaceDrafts,isArchivedWorkspace} from './workbench.mjs';
 import {createEvents} from './events.mjs';
 import {createActions,confirmLogout} from './actions.mjs';
-import {createExports} from './exports.mjs';
+import {createExports,finishDownload} from './exports.mjs';
 import {createImageViews,imageSources} from './images.mjs';
 import {createImageUploads,canUploadImages,imageUploadSupported,imageInputProblem} from './image-uploads.mjs';
 import {bindComposerAttachments,bindComposerFiles} from './composer-attachments.mjs';
@@ -85,7 +85,23 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   isSessionPendingApproval:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!pendingApprovalId(state)}).bind();
 let rendering=false,lastWorkbenchRunId,lastWorkbenchPendingApprovalId;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id),state.busy.has('composer-import'));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();if(typeof ResizeObserver!=='function')fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();workspaceFiles.syncCapabilities({visible:filesPaneVisible()});changes.sync();terminalView.sync({visible:terminalPaneVisible()});syncBrowser();reviews();navigation.sync();
+function render(){
+  if(rendering)return;
+  rendering=true;
+  try{
+    // Settings also synchronizes the workspace lifecycle used by the composer.
+    settings.sync();
+    if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);
+    $('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;
+    imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});
+    runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();
+    renderImageUploads();renderUploadSubmission();composerFiles.sync();
+    composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id),state.busy.has('composer-import'));
+    imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();
+    autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();
+    if(typeof ResizeObserver!=='function')fitComposerTextarea($('composer-input'));
+    syncTeam();syncInspectorHint();workspaceFiles.syncCapabilities({visible:filesPaneVisible()});changes.sync();
+    terminalView.sync({visible:terminalPaneVisible()});syncBrowser();reviews();navigation.sync();
     const workbenchRunId=state.data?.active_run_id??null;
     const workbenchPendingApprovalId=pendingApprovalId(state)??null;
     if(workbenchRunId!==lastWorkbenchRunId||workbenchPendingApprovalId!==lastWorkbenchPendingApprovalId){
@@ -236,6 +252,7 @@ const reviews=createReviewsView(state,{
   onApprovalReadError:onError,
 });
 const exports=createExports({state,rpc,render,onError});
+window.addEventListener('pa-download-result',finishDownload);
 const auditExport=createAuditExport({state,rpc,button:$('audit-export-btn'),status:$('audit-export-status')}).bind();
 function replaceHash(hash){
   if(location.hash!==hash)history.replaceState(null,'',location.pathname+location.search+hash);
@@ -274,7 +291,7 @@ function saveWorkspaceDrafts(){
   if(!state.workbench||!state.workspaceId)return;
   rememberInspector();
   rememberSessionDrafts();
-  tabDrafts.save(state.workspaceId,{session:state.session?.id,messages:state.drafts,images:state.imageDrafts,prompts:promptDrafts,title:$('session-title').value,retries:state.pendingSubmissions,inspectors:inspectorBySession});
+  tabDrafts.save(state.workspaceId,{session:state.session?.id,messages:state.drafts,images:state.imageDrafts,pastes:state.pasteDrafts,prompts:promptDrafts,title:$('session-title').value,retries:state.pendingSubmissions,inspectors:inspectorBySession});
 }
 let managementFocus=null;
 function mountWorkspaceManagement(){
@@ -531,7 +548,7 @@ async function bootstrap(){
         }):null,
       ]);
       if(!wanted())return;
-      state.workspaceId=row.id;state.workbenchArchived=row.archived===true||row.status==='archived';state.drafts=draft.messages;state.imageDrafts=draft.images;state.pendingSubmissions=draft.retries;
+      state.workspaceId=row.id;state.workbenchArchived=row.archived===true||row.status==='archived';state.drafts=draft.messages;state.imageDrafts=draft.images;state.pasteDrafts=draft.pastes;state.pendingSubmissions=draft.retries;
       inspectorBySession=draft.inspectors;
       promptDrafts=draft.prompts;
       $('session-title').value=draft.title;
@@ -558,7 +575,7 @@ function logoutLocal(){
   promptDrafts.clear();
   terminalView.reset();
   window.__paAuthBoot?.clear();state.workspaceLifecycleLoading=false;
-  $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.coreVersion=null;state.protocolVersion=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionManagement();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';
+  $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.coreVersion=null;state.protocolVersion=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionManagement();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pasteDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';
   permission.sync();autoContinue.sync();plan.sync();blackboard.sync();sessionHistory.render();syncInspectorHint();workspaceFiles.reset();changes.reset();terminalView.sync({visible:false});browserView.sync(false);inspectorSpace.reset();
   composerSlash.reset();$('app-view').hidden=true;$('login-view').hidden=false;$('token-input').value='';$('composer-input').value='';fitComposerTextarea($('composer-input'),undefined,{force:true});$('prompt-override').value='';
   $('session-search').value='';workspace.search('');navigation.close();sidebar.reset();
@@ -798,7 +815,7 @@ $('composer-input').oninput=()=>{if(state.session)state.drafts.set(state.session
 window.addEventListener('resize',()=>{const input=$('composer-input');fitComposerTextarea(input,window,{force:true});composerPickers.refit();});
 if(typeof ResizeObserver==='function'){const input=$('composer-input');let fitRaf=0;new ResizeObserver(()=>{if(fitRaf)return;fitRaf=requestAnimationFrame(()=>{fitRaf=0;fitComposerTextarea(input);});}).observe(input);}
 $('composer-images').oninput=()=>{const paths=$('composer-images').value;if(state.session)state.imageDrafts.set(state.session.id,paths);composerAttachments.summarize(paths);};
-bindComposerFiles($,{state,imageUploads,render,notify:notifyFile});
+const composerFiles=bindComposerFiles($,{state,imageUploads,render,notify:notifyFile});
 $('composer-upload-retry').onclick=actions.retrySubmission;
 $('composer-upload-list-btn').onclick=imageUploads.refreshRecovery;
 $('composer-upload-recovery-close').onclick=imageUploads.closeRecovery;

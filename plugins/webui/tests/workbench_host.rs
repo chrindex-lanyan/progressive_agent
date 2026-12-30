@@ -751,7 +751,7 @@ async fn websocket_lag_notifies_then_delivers_the_retained_window() {
 }
 
 #[tokio::test]
-async fn managed_ingress_handshake_keeps_lifecycle_stdio_and_sends_business_only_to_socket() {
+async fn managed_ingress_keeps_login_across_idle_socket_release_and_lifecycle_on_stdio() {
     let temp = tempfile::tempdir().unwrap();
     let listener = bind(temp.path());
     let (mut events, core) = fake_core(listener);
@@ -774,7 +774,8 @@ async fn managed_ingress_handshake_keeps_lifecycle_stdio_and_sends_business_only
             "plugin.initialize",
             json!({
                 "plugin_instance": B, "max_clients":2,
-                "core_version":"managed-core-fixture", "config":{"port":0,"token_env":TOKEN_ENV}
+                "core_version":"managed-core-fixture",
+                "config":{"port":0,"token_env":TOKEN_ENV,"idle_timeout_seconds":1}
             }),
         ),
     )
@@ -804,6 +805,36 @@ async fn managed_ingress_handshake_keeps_lifecycle_stdio_and_sends_business_only
         rpc(&browser, url, &cookie, Some(B), "fixture.read").await.1["result"]["scope"],
         B
     );
+    // Wait for actual socket reclamation, then resume from two concurrent requests.
+    notice(&mut events, Notice::Closed(1)).await;
+    let (list, read) = tokio::join!(
+        rpc(&browser, url, &cookie, None, "workbench.list"),
+        rpc(&browser, url, &cookie, Some(B), "fixture.read")
+    );
+    notice(&mut events, Notice::Connected(2)).await;
+    assert_eq!(list.1["result"]["client"], 2);
+    assert_eq!(read.1["result"]["client"], 2);
+    assert_eq!(read.1["result"]["scope"], B);
+
+    // Explicit logout must also revoke a login with no active socket.
+    notice(&mut events, Notice::Closed(2)).await;
+    assert_eq!(
+        browser
+            .post(format!("{url}/api/logout"))
+            .header("Origin", url)
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(
+        rpc(&browser, url, &cookie, None, "workbench.list").await.0,
+        401
+    );
+    let _new_login = login(&browser, url).await;
+    notice(&mut events, Notice::Connected(3)).await;
     assert!(
         tokio::time::timeout(Duration::from_millis(100), output.next_line())
             .await
@@ -823,7 +854,7 @@ async fn managed_ingress_handshake_keeps_lifecycle_stdio_and_sends_business_only
             .unwrap()
             .success()
     );
-    notice(&mut events, Notice::Closed(1)).await;
+    notice(&mut events, Notice::Closed(3)).await;
     core.abort();
     let _ = core.await;
 }

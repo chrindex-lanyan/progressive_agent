@@ -382,10 +382,17 @@ test('view loads, renders fields, save payload and restart hint', async t => {
   await f.view.save();
   assert.equal(f.calls[2].params.expected_revision, 8);
 });
+test('the system panel omits the warnings section when no settings need attention', async t => {
+  const f = fixture(t, () => ({...clone(getResult), warnings: []}));
+  await f.view.load();
+  assert.equal(f.node('settings-system-alerts').hidden, true);
+  assert.equal(f.node('settings-system-warnings').children.length, 0);
+});
 test('system warning reports a startup fallback without claiming file corruption', async t => {
   const f = fixture(t, () => ({...clone(getResult), source: 'config', warnings: ['settings_file_invalid']}));
   await f.view.load();
   const [warning] = f.node('settings-system-warnings').children;
+  assert.equal(f.node('settings-system-alerts').hidden, false);
   assert.equal(warning.dataset.code, 'settings_file_invalid');
   assert.equal(warning.textContent, '启动时未能加载保存的设置，已回退到启动配置；原文件已保留，下次保存会覆盖。');
 });

@@ -726,7 +726,7 @@ impl RuntimeService {
             self.begin_management(session, operation).await?
         };
         let prompts = self.live_prompts();
-        let definitions = self.backend.definitions();
+        let (environment, definitions) = self.backend.prompt_parts();
         let registry = self.registry();
         let runtime = self.clone();
         let (record, running, guard) = self.db(move |store| {
@@ -775,7 +775,7 @@ impl RuntimeService {
                 let layout = Self::request_prefix_layout(store, &history, &target.config)?;
                 let (system, schemas) = layout.probe_prefix(
                     &prompt.content,
-                    &runtime.backend.context_info(),
+                    &environment,
                     definitions,
                     target.capabilities.tools,
                 );

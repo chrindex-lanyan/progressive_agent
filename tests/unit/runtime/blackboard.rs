@@ -226,13 +226,11 @@ async fn blackboard_virtual_path_rejected_when_disabled_and_create_new_works_on_
 
 #[test]
 fn l2_compaction_hint_names_virtual_file_and_skips_when_disabled() {
-    assert_eq!(crate::blackboard::l2_compaction_hint(false, 5, 100), None);
-    let empty = crate::blackboard::l2_compaction_hint(true, 0, 0).unwrap();
-    assert!(empty.contains("@blackboard.md"));
-    assert!(empty.contains("empty"));
-    let populated = crate::blackboard::l2_compaction_hint(true, 12, 340).unwrap();
+    assert_eq!(crate::blackboard::l2_compaction_hint(false, true), None);
+    assert_eq!(crate::blackboard::l2_compaction_hint(true, false), None);
+    let populated = crate::blackboard::l2_compaction_hint(true, true).unwrap();
     assert!(populated.contains("@blackboard.md"));
-    assert!(populated.contains("12 lines"));
+    assert!(!populated.contains("bytes"));
     assert!(populated.contains("file_read"));
 }
 

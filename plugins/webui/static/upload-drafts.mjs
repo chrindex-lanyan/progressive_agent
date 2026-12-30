@@ -277,7 +277,7 @@ export function createUploadDrafts(state,{rpc,onChange=()=>{},onError=()=>{},mak
         throw Error('未提交'+noun+'列表无效');
       }
       view.items=items;
-      view.message=items.length?'':'[空]';
+      view.message=items.length?'':'没有未提交的图片';
     }catch(error){
       if(recoveryLive(view)){
         view.items=[];

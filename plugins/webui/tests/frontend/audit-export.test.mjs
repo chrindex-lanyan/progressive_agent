@@ -57,6 +57,7 @@ test('caps the scan, explicitly marks the possible partial result, and supports 
   assert.equal(f.downloads[0].report.events.length,5000);
   assert.equal(f.downloads[0].report.scan_limit_reached,true);
   assert.match(f.status.textContent,/达 5000 条上限/);
+  assert.match(f.status.textContent,/session-audit-.*\.json.*浏览器下载记录/);
 });
 
 test('rejects absent authority, deleted session and inconsistent selected state without RPC',async()=>{
@@ -88,8 +89,10 @@ test('deduplicates a busy click and suppresses late completion after session, wo
     const f=fixture(()=>new Promise(done=>resolve=done));
     const pending=f.ui.start();
     assert.equal(f.button.disabled,true);
+    assert.equal(f.button.ariaBusy,'true');
     assert.equal(await f.ui.start(),false);
     change(f.state);f.ui.render();
+    assert.equal(f.button.ariaBusy,'false');
     resolve(page([row(1)]));
     assert.equal(await pending,false);
     assert.equal(f.calls.length,1);

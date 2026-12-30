@@ -135,7 +135,7 @@ export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = glo
     unavailable = !state.capabilities.has(GET);
     if (changed) {
       $('task-panel').hidden = !state.authenticated || !state.session?.id;
-      resetView(!state.session ? '[空]' : unavailable ? '暂不支持' : '加载中…');
+      resetView(!state.session ? '请先选择会话' : unavailable ? '暂不支持' : '加载中…');
     } else if (signature !== null) {
       // A new socket invalidates its reads, not the authorized plan on screen.
       $('task-plan-stale').hidden = false;
@@ -186,7 +186,7 @@ export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = glo
         const token = JSON.stringify(plan);
         if (token !== signature) { project(plan); signature = token; }
         $('task-plan-stale').hidden = true;
-        setText('task-plan-status',plan.items.length ? '共 ' + plan.items.length + ' 项' : '[空]');
+        setText('task-plan-status',plan.items.length ? '共 ' + plan.items.length + ' 项' : '暂无任务');
       } catch (error) {
         if (!current()) return;
         if (error?.status === 401) {
@@ -238,7 +238,7 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
   const locked=()=>saving || lifecycleBusy;
   function statusSummary() {
     if (!enabled) return lineCount ? '已有 ' + lineCount + ' 行' : '';
-    return lineCount ? '@blackboard.md · ' + lineCount + ' 行' : '[空] · @blackboard.md';
+    return lineCount ? '@blackboard.md · ' + lineCount + ' 行' : '暂无内容';
   }
   function resetPreviewFit() {
     if (!preview?.style) return;

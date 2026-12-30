@@ -45,7 +45,7 @@ export function createPluginStatusView(state, {rpc, onStatus = (value, kind, opt
     if (!pluginRestartSupported(state)) return '';
     if (accepted) return '已接受重启，请重连后刷新。';
     if (busy === 'restart') return '正在重启…';
-    if (busy) return '加载中…';
+    if (busy) return '';
     if (!loaded) return '请先刷新状态。';
     if (response?.restart_supported !== true) {
       return '最新插件状态未确认支持重启，重启按钮不可用。';
@@ -84,14 +84,12 @@ export function createPluginStatusView(state, {rpc, onStatus = (value, kind, opt
     const list = $('settings-plugin-list');
     if (list) {
       list.replaceChildren();
-      if (!supported) list.append(el(document, 'li', 'empty', 'Core 未提供插件状态。'));
-      else if (!loaded) list.append(el(document, 'li', 'empty', '[空]'));
-      else {
+      if (supported && loaded) {
         const plugins = Array.isArray(response?.plugins) ? response.plugins : [];
         if (!plugins.length) {
           const empty = el(document, 'li', 'empty', response?.state === 'failed'
           ? '重启次数已耗尽，无可用插件'
-          : '[空]');
+          : '暂无运行中的插件');
           empty.append(protocolDetails(['state=' + text(response?.state)]));
           list.append(empty);
         }

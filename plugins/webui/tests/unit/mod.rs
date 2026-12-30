@@ -545,7 +545,7 @@ fn fixture_app() -> (Arc<App>, mpsc::Receiver<OutputFrame>) {
         Arc::new(App {
             bridge,
             sessions: Mutex::new(HashMap::new()),
-            login_lock: tokio::sync::Mutex::new(()),
+            logins: tokio::sync::Mutex::new(HashSet::new()),
             login_limiter: Mutex::new(LoginLimiter::standard()),
             trusted_proxies: Vec::new(),
             token_hash: token_digest(FIXTURE_TOKEN).unwrap(),
@@ -640,6 +640,23 @@ async fn cancelled_logout_retains_capacity_until_close_acknowledgement() {
     .await
     .unwrap();
     assert_eq!(app.operations.available_permits(), QUEUE_LIMIT);
+}
+
+#[tokio::test]
+async fn logout_revokes_dormant_login_without_opening_a_core_client() {
+    let (app, mut writer) = fixture_app();
+    let id = Uuid::new_v4().to_string();
+    app.logins.lock().await.insert(id.clone());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("pa_session={id}")).unwrap(),
+    );
+    let reply = logout(State(app.clone()), headers.clone()).await;
+    assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+    let rejected = app.authenticated(&headers).await.err().unwrap();
+    assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+    assert!(writer.try_recv().is_err());
 }
 
 #[tokio::test]

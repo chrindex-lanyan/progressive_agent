@@ -1,5 +1,11 @@
 // Untrusted text is never parsed by an HTML parser. No browser globals at import time.
 export const MAX_CHARS=1024*1024;
+export function formatBytes(n) {
+  if(!Number.isFinite(n)||n<0)return '';
+  if(n<1024)return n+' B';
+  if(n<1024*1024)return (n/1024).toFixed(1).replace(/\.0$/,'')+' KB';
+  return (n/(1024*1024)).toFixed(2).replace(/\.?0+$/,'')+' MB';
+}
 export const MAX_NODES=65536;
 export const HIGHLIGHT_MAX_TOKENS=32768;
 // A conservative file-reference shape for inline code. It only opts a token

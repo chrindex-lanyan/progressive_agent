@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Write},
     net::{IpAddr, SocketAddr},
     sync::{
@@ -164,6 +164,21 @@ fn token_matches(expected: &[u8; 32], candidate: &str) -> bool {
 fn session_cookie(headers: &HeaderMap) -> Result<Option<String>, ()> {
     named_session_cookie(headers, COOKIE_NAME)
 }
+
+fn authentication_required() -> Response {
+    http_error(StatusCode::UNAUTHORIZED, "authentication required")
+}
+
+// Called only after token validation. Never adopt a client-supplied ID that
+// this WebUI process did not issue or that was explicitly logged out.
+fn login_id(logins: &HashSet<String>, cookie: Result<Option<String>, ()>) -> String {
+    cookie
+        .ok()
+        .flatten()
+        .filter(|id| logins.contains(id))
+        .unwrap_or_else(|| Uuid::new_v4().to_string())
+}
+
 fn named_session_cookie(headers: &HeaderMap, cookie_name: &str) -> Result<Option<String>, ()> {
     let mut result = None;
     if headers.get_all(header::COOKIE).iter().count() > 1 {
@@ -432,7 +447,8 @@ struct Session {
 struct App {
     bridge: Arc<Bridge>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
-    login_lock: tokio::sync::Mutex<()>,
+    // Only the login ID survives release of an idle Core client.
+    logins: tokio::sync::Mutex<HashSet<String>>,
     login_limiter: Mutex<LoginLimiter>,
     trusted_proxies: Vec<IpAddr>,
     token_hash: [u8; 32],
@@ -469,20 +485,42 @@ impl App {
         }
         Ok(())
     }
-    fn authenticated(&self, headers: &HeaderMap) -> Option<Arc<Session>> {
-        let cookie = session_cookie(headers).ok()??;
+    fn active(&self, cookie: &str) -> Option<Arc<Session>> {
         let sessions = self.sessions.lock().unwrap();
-        let session = sessions.get(&cookie)?;
-        let mut seen = session.last_seen.lock().unwrap();
-        if session.closed.is_cancelled() || seen.elapsed() >= self.ttl {
-            return None;
+        let session = sessions.get(cookie)?;
+        self.touch(session).then(|| session.clone())
+    }
+    async fn authenticated(
+        self: &Arc<Self>,
+        headers: &HeaderMap,
+    ) -> Result<Arc<Session>, Response> {
+        let Some(cookie) = session_cookie(headers).ok().flatten() else {
+            return Err(authentication_required());
+        };
+        if let Some(session) = self.active(&cookie) {
+            return Ok(session);
         }
-        *seen = Instant::now();
-        Some(session.clone())
+        // Like login, client.open must finish even if the browser disconnects.
+        let app = self.clone();
+        let permit = self
+            .operations
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| bridge_error(RpcError::new(wire::BUSY, "core bridge busy")))?;
+        tokio::spawn(async move {
+            let _permit = permit;
+            let logins = app.logins.lock().await;
+            if !logins.contains(&cookie) {
+                return Err(authentication_required());
+            }
+            app.activate(&cookie).await.map_err(bridge_error)
+        })
+        .await
+        .map_err(|_| bridge_error(offline()))?
     }
     fn touch(&self, session: &Session) -> bool {
         let mut seen = session.last_seen.lock().unwrap();
-        if session.closed.is_cancelled() || seen.elapsed() >= self.ttl {
+        if session.closed.is_cancelled() {
             return false;
         }
         *seen = Instant::now();
@@ -526,14 +564,18 @@ impl App {
         }
     }
     async fn register(self: Arc<Self>, headers: HeaderMap) -> Result<String, RpcError> {
-        let _serial = self.login_lock.lock().await;
+        let mut logins = self.logins.lock().await;
+        let cookie = login_id(&logins, session_cookie(&headers));
+        self.activate(&cookie).await?;
+        logins.insert(cookie.clone());
+        Ok(cookie)
+    }
+    async fn activate(self: &Arc<Self>, cookie: &str) -> Result<Arc<Session>, RpcError> {
         if self.bridge.stop.is_cancelled() {
             return Err(offline());
         }
-        if let Ok(Some(cookie)) = session_cookie(&headers)
-            && self.authenticated(&headers).is_some()
-        {
-            return Ok(cookie);
+        if let Some(session) = self.active(cookie) {
+            return Ok(session);
         }
         // Release locally expired slots first: the reaper may be up to 30s away,
         // and a returning user must not be told capacity is full meanwhile.
@@ -541,7 +583,6 @@ impl App {
         if self.sessions.lock().unwrap().len() >= self.max_clients {
             return Err(RpcError::new(wire::CAPACITY_FULL, "client capacity full"));
         }
-        let cookie = Uuid::new_v4().to_string();
         let key = Uuid::new_v4().to_string();
         let result = self
             .bridge
@@ -586,9 +627,8 @@ impl App {
         self.sessions
             .lock()
             .unwrap()
-            .insert(cookie.clone(), session);
-        // If HTTP is cancelled, the unseen cookie still has a bounded idle lifetime.
-        Ok(cookie)
+            .insert(cookie.to_owned(), session.clone());
+        Ok(session)
     }
 }
 async fn protocol_reader(mut input: mpsc::Receiver<Result<Vec<u8>, FrameError>>, app: Arc<App>) {
@@ -897,30 +937,22 @@ async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     // Signing out never depends on a well-formed cookie: the HttpOnly value may
     // be malformed or already released, and the page still needs the clear
     // header to escape a login deadlock (WEBUI-003).
-    let session = session_cookie(&headers).ok().flatten().and_then(|cookie| {
-        let sessions = app.sessions.lock().unwrap();
-        let session = sessions.get(&cookie)?;
-        if session.closed.is_cancelled() {
-            return None;
-        }
-        session.closed.cancel();
-        Some(session.clone())
-    });
-    let Some(session) = session else {
+    let Ok(Some(cookie)) = session_cookie(&headers) else {
         return logout_cookie(StatusCode::NO_CONTENT, secure);
     };
-    let Ok(permit) = app.operations.clone().try_acquire_owned() else {
-        // Still clear the browser cookie; the slot expires with the idle TTL.
-        return logout_cookie(StatusCode::TOO_MANY_REQUESTS, secure);
+    let session = {
+        let mut logins = app.logins.lock().await;
+        logins.remove(&cookie);
+        let sessions = app.sessions.lock().unwrap();
+        let Some(session) = sessions.get(&cookie).filter(|s| !s.closed.is_cancelled()) else {
+            return logout_cookie(StatusCode::NO_CONTENT, secure);
+        };
+        session.closed.cancel();
+        session.clone()
     };
-    // Release must survive a cancelled HTTP response as well.
+    // At most one close per active slot. Finish release even if HTTP is cancelled.
     let app = app.clone();
-    let status = match tokio::spawn(async move {
-        let _permit = permit;
-        app.close_session(session).await
-    })
-    .await
-    {
+    let status = match tokio::spawn(async move { app.close_session(session).await }).await {
         Ok(Ok(())) => StatusCode::NO_CONTENT,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
@@ -995,8 +1027,9 @@ async fn rpc(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Re
     if let Some(error) = check_origin(&headers) {
         return error;
     }
-    let Some(session) = app.authenticated(&headers) else {
-        return http_error(StatusCode::UNAUTHORIZED, "authentication required");
+    let session = match app.authenticated(&headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     let request = match parse_business_request(&body) {
         Ok(request) => request,
@@ -1016,8 +1049,9 @@ async fn ws(
     if let Some(error) = check_origin(&headers) {
         return error;
     }
-    let Some(session) = app.authenticated(&headers) else {
-        return http_error(StatusCode::UNAUTHORIZED, "authentication required");
+    let session = match app.authenticated(&headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     if app.bridge.stop.is_cancelled() {
         return bridge_error(offline());
@@ -1250,6 +1284,7 @@ async fn reap_sessions(app: Arc<App>) {
             _ = app.bridge.stop.cancelled() => break,
             _ = interval.tick() => {}
         }
+        let _logins = app.logins.lock().await;
         if app.expire_sessions().await.is_err() {
             return;
         }
@@ -1802,7 +1837,7 @@ async fn serve_managed(
     let app = Arc::new(App {
         bridge: bridge.clone(),
         sessions: Mutex::new(HashMap::new()),
-        login_lock: tokio::sync::Mutex::new(()),
+        logins: tokio::sync::Mutex::new(HashSet::new()),
         login_limiter: Mutex::new(LoginLimiter::standard()),
         trusted_proxies: config.trusted_proxies,
         token_hash,

@@ -559,7 +559,7 @@ button.danger:hover:not(:disabled) {
   color: var(--warn);
   border-color: var(--warn-line);
 }
-.settings-warning, .settings-tab[data-dirty="true"]::after { color: var(--warn); }
+.status.is-warn, .settings-warning, .settings-tab[data-dirty="true"]::after { color: var(--warn); }
 
 /* Code & syntax previews */
 pre, .markdown code, .settings-discovery-fact code {

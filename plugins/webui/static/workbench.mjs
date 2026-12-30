@@ -38,6 +38,10 @@ const TAB_KEY='pa.workbench.tab.v1';
 function validDraftMap(value){
   return new Map(Array.isArray(value)?value.filter(row=>Array.isArray(row)&&workspaceId(row[0])&&typeof row[1]==='string'):[]);
 }
+function pasteDrafts(value){
+  return new Map((Array.isArray(value)?value:[]).filter(row=>Array.isArray(row)&&workspaceId(row[0])
+    &&Array.isArray(row[1])&&row[1].every(file=>Number.isSafeInteger(file?.number)&&typeof file.text==='string')));
+}
 function promptDrafts(value){
   return new Map((Array.isArray(value)?value:[]).filter(row=>Array.isArray(row)&&workspaceId(row[0])
     &&typeof row[1]?.text==='string'&&['override','append'].includes(row[1].mode)));
@@ -59,15 +63,15 @@ export function tabWorkspaceDrafts(storage){
     const inspectors=new Map(Array.isArray(data?.inspectors)?data.inspectors.filter(row=>
       Array.isArray(row)&&workspaceId(row[0])&&typeof row[1]?.open==='boolean'&&
       ['files','session','terminal','browser'].includes(row[1].space)&&typeof row[1].tab==='string'):[]);
-    return {session:workspaceId(data?.session),messages:validDraftMap(data?.messages),images:validDraftMap(data?.images),prompts:promptDrafts(data?.prompts),title:typeof data?.title==='string'?data.title:'',retries:textRetries(data?.retries),inspectors};
+    return {session:workspaceId(data?.session),messages:validDraftMap(data?.messages),images:validDraftMap(data?.images),pastes:pasteDrafts(data?.pastes),prompts:promptDrafts(data?.prompts),title:typeof data?.title==='string'?data.title:'',retries:textRetries(data?.retries),inspectors};
   }
-  function save(workspace,{session,messages,images,prompts=new Map(),title,retries=new Map(),inspectors=new Map()}){
+  function save(workspace,{session,messages,images,pastes=new Map(),prompts=new Map(),title,retries=new Map(),inspectors=new Map()}){
     const id=workspaceId(workspace);
     if(!id)return;
     const data=read();
     data.workspaces[id]={session:workspaceId(session),messages:[...validDraftMap([...messages])].filter(([,v])=>v!==''),
       images:[...validDraftMap([...images])].filter(([,v])=>v!==''),title:String(title??'').slice(0,200),
-      prompts:[...promptDrafts([...prompts])],inspectors:[...inspectors],
+      pastes:[...pastes],prompts:[...promptDrafts([...prompts])],inspectors:[...inspectors],
       retries:[...retries].filter(([id,row])=>workspaceId(id)&&row.hasUploads===false&&workspaceId(row.operation)&&typeof row.signature==='string').map(([id,row])=>[id,row.operation,row.signature])};
     storage.setItem(TAB_KEY,JSON.stringify(data));
   }
@@ -1302,7 +1306,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     setCollapsed(branch,!branch.collapsed);
   }
   function mark(branch){
-    const {item,toggle,panel,add,manage,name,runningSessions}=branch;
+    const {item,toggle,panel,add,manage,name}=branch;
     const collapsed=branchCollapsed(branch);
     name.set(item.name,workspaceRunning(branch),workspacePendingApproval(branch));
     toggle.title=item.path;
@@ -1647,7 +1651,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       for(const branch of branches.values())if(!branch.li.hidden)matched+=1;
     }
     empty.hidden=matched>0;
-    if(!empty.hidden)empty.textContent=total?'无匹配':'[空]';
+    if(!empty.hidden)empty.textContent=total?'无匹配':'暂无工作区';
   }
   function renderList(){
     const output=$('workbench-list');

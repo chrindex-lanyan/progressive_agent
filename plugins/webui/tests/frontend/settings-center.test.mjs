@@ -239,7 +239,11 @@ test('both capability groups expose tabs and route provider/harness operations',
   steps.value = '3'; steps.oninput();
   assert.equal(save.disabled, true, 'restoring the loaded value removes the edit');
   steps.value = '4'; steps.oninput();
-  await f.view.save();
+  const saving = f.view.save();
+  assert.equal(save.ariaBusy, 'true');
+  assert.equal(f.node('settings-reload').ariaBusy, 'false');
+  await saving;
+  assert.equal(save.ariaBusy, 'false');
   assert.equal(save.disabled, true);
   assert.equal(f.calls.length, 3);
   assert.equal(f.calls[2].method, 'harness.settings.save');

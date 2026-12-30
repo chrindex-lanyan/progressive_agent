@@ -1552,7 +1552,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     isLoaded: () => loaded, isDirty,
     hasChangesToSave: () => nonRuntimeDirty || (runtimeUnlocked && runtimeDirty)
       || (Array.isArray(response?.warnings) && response.warnings.includes('settings_file_invalid')),
-    isBusy: () => busy !== null, draft: () => draft, response: () => response};
+    isBusy: () => busy !== null, pendingOperation: () => busy, draft: () => draft, response: () => response};
 }
 
 // ---------------------------------------------------------------------------
@@ -1850,7 +1850,7 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
   bind();
   render();
   return {load, save, reset, render, clear, syncSource, isLoaded: () => loaded, isDirty: () => dirty,
-    isBusy: () => busy !== null, draft: () => draft, response: () => response};
+    isBusy: () => busy !== null, pendingOperation: () => busy, draft: () => draft, response: () => response};
 }
 
 // Read-only detected executors for the Tools tab. It never mutates the explicit

@@ -1,5 +1,5 @@
 import {context, current, decimal} from './state.mjs';
-import {cancelStatusAutoClear} from './views/dom.mjs';
+import {cancelStatusAutoClear,markBusy} from './views/dom.mjs';
 import {downloadFile,showDownload} from './exports.mjs';
 
 const PAGE_SIZE = 100;
@@ -86,6 +86,7 @@ export function createAuditExport({state, rpc, button, status, download=download
       cancelStatusAutoClear(status);
     }
     button.disabled = !session || pending !== null;
+    markBusy(button,pending !== null);
   }
   async function start() {
     render();

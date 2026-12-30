@@ -238,14 +238,17 @@ test('operation UUID has a cryptographic fallback where randomUUID is unavailabl
   assert.throws(()=>operationId({}),/安全随机数/);
 });
 
-test('desktop exports bind save, cancel and failure to the visible download only',t=>{
+test('desktop exports bind save, copy, cancel and failure to the visible download only',async t=>{
   const oldDoc=globalThis.document;
+  const copied=[];
   const makeStatus=()=>({
-    set textContent(text){this.firstChild=text?{text}:null;},
-    get textContent(){return this.firstChild?.text??'';}
+    set textContent(text){this.firstChild=text?{text}:null;this.action=null;},
+    get textContent(){return this.firstChild?.text??'';},
+    append(button){this.action=button;}
   });
   const session=makeStatus(),audit=makeStatus();
-  globalThis.document={documentElement:{dataset:{desktopShell:'true'}},
+  globalThis.document={...doc,documentElement:{dataset:{desktopShell:'true'}},
+    defaultView:{navigator:{clipboard:{writeText:async text=>copied.push(text)}}},
     getElementById:id=>id==='export-status'?session:audit};
   t.after(()=>{globalThis.document=oldDoc;});
   const finish=(url,status,path)=>finishDownload({detail:{url,result:{status,path}}});
@@ -254,6 +257,11 @@ test('desktop exports bind save, cancel and failure to the visible download only
   assert.doesNotMatch(session.textContent,/已保存|已导出/);
   finish('blob:2','saved','/home/测试 1/<日志>.json');
   assert.equal(audit.textContent,'已保存到 /home/测试 1/<日志>.json · 18 条');
+  assert.equal(audit.action.getAttribute('aria-label'),'复制文件路径');
+  await audit.action.onclick();
+  assert.deepEqual(copied,['/home/测试 1/<日志>.json']);
+  showDownload(audit,'blob:5','next.json');
+  assert.equal(audit.action,null);
   finish('blob:1','cancelled');
   assert.equal(session.textContent,'已取消保存');
   showDownload(session,'blob:3','session.json');

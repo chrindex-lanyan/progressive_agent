@@ -180,9 +180,14 @@ test('empty retries show the tighter remaining budget, including mixed errors',t
   f.emit(2,'model.failed',{...failed,attempt:0,empty_replies:1});
   f.render();
   assert.match(f.node('run-activity-label').textContent,/正在重试（1\/2）/);
+  const label=f.node('run-activity-label'),icon=f.node('run-activity-icon');
+  const glyph=label.children[0],sweep=icon.children[0];
+  assert.ok(glyph&&sweep);
   f.emit(3,'model.failed',{...failed,attempt:1,empty_replies:2});
   f.render();
   assert.match(f.node('run-activity-label').textContent,/正在重试（2\/2）/);
+  assert.equal(label.children[0],glyph,'updating the attempt count does not restart the wave');
+  assert.equal(icon.children[0],sweep,'the logo stays in sync with the wave');
   f.emit(4,'model.failed',{...failed,attempt:2,empty_replies:2,max_attempts:4});
   f.render();
   assert.match(f.node('run-activity-label').textContent,/正在重试（3\/3）/);

@@ -89,8 +89,10 @@ test('deduplicates a busy click and suppresses late completion after session, wo
     const f=fixture(()=>new Promise(done=>resolve=done));
     const pending=f.ui.start();
     assert.equal(f.button.disabled,true);
+    assert.equal(f.button.ariaBusy,'true');
     assert.equal(await f.ui.start(),false);
     change(f.state);f.ui.render();
+    assert.equal(f.button.ariaBusy,'false');
     resolve(page([row(1)]));
     assert.equal(await pending,false);
     assert.equal(f.calls.length,1);

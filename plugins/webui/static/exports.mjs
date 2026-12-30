@@ -1,5 +1,6 @@
 import {context,current,operationId} from './state.mjs';
 import {sha256} from './sha256.mjs';
+import {copyTextButton} from './renderers/messages.mjs';
 import {$,cancelStatusAutoClear,scheduleStatusAutoClear,status} from './views/dom.mjs';
 
 export function downloadFile(blob, filename, isCurrent) {
@@ -40,9 +41,10 @@ export function finishDownload(event) {
     const pending=downloads.get(node?.firstChild);
     if(!pending||pending.url!==detail?.url)continue;
     const result=detail.result;
-    if(result?.status==='saved'&&result.path){
+    if(result?.status==='saved'&&typeof result.path==='string'&&result.path){
       node.className='status is-ok';
       node.textContent='已保存到 '+result.path+pending.summary;
+      node.append(copyTextButton(document,result.path,'复制文件路径'));
     }else if(result?.status==='cancelled'){
       node.textContent='已取消保存';
       scheduleStatusAutoClear(node,node.textContent);

@@ -2,7 +2,7 @@
 // password field (never re-rendered), plus environment variable NAMES and
 // optional credential-file PATHS; secrets never enter the catalog summary.
 import {el} from '../renderers/safe.mjs';
-import {$,status,option} from './dom.mjs';
+import {$,status,option,markBusy,setText} from './dom.mjs';
 import {displayedHarnessCapabilities,harnessSupported,mcpSupported,mcpRefreshSupported,ingressSupported,ingressOperationSupported,pluginStatusSupported,pluginRegistrySupported,hasHostCapability,hasScopedCapability,hasHostCapabilities,hasGlobalOrScopedCapability,hasGlobalOrScopedCapabilities} from '../state.mjs';
 import {callGlobalOrScopedRpc,humanizeError,isRevisionConflict} from '../rpc.mjs';
 import {createWorkspaceLifecycle,workspaceLifecycleSupported,createWorkspaceArchive} from './workspace-lifecycle.mjs';
@@ -355,10 +355,16 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     const error = reminderError();
     const validation = $('global-settings-reminder-validation');
     if (validation) { validation.textContent = error; validation.hidden = !error; }
-    if (reloadButton) reloadButton.disabled = !ready;
+    if (reloadButton) {
+      reloadButton.disabled = !ready;
+      markBusy(reloadButton,busy?.saving === false);
+    }
     const writable = reminderPatch() || proxyDirty() || switches.some(([key]) =>
       Object.hasOwn(baseline?.values ?? {}, key) && draft[key] !== baseline.values[key]);
-    if (saveButton) saveButton.disabled = !ready || needsRead || !writable || !!error || !!pError;
+    if (saveButton) {
+      saveButton.disabled = !ready || needsRead || !writable || !!error || !!pError;
+      markBusy(saveButton,busy?.saving === true);
+    }
     if (discardButton) { discardButton.hidden = !hasDirty(); discardButton.disabled = busy !== null; }
     if (dirtyNote) {
       dirtyNote.hidden = !hasDirty();
@@ -441,7 +447,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     }
     if (saving && !Object.keys(patch).length) return false;
     const params = saving ? {expected_revision: previous.revision, ...patch} : {};
-    const pending = {};
+    const pending = {saving};
     busy = pending;
     if (saving || baseline !== null) needsRead = true;
     update(); note(saving ? '正在保存通用设置…' : '正在读取通用设置…');
@@ -1466,12 +1472,15 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       prompts: '保存提示词', tools: '保存工具', system: '系统只读'};
     const resetLabels = {ingress: '恢复启动配置', mcp: '恢复启动配置'};
     const saveLabel = $('settings-save');
-    if (saveLabel) saveLabel.textContent = labels[activeTab] ?? '保存';
+    setText(saveLabel,labels[activeTab] ?? '保存');
     const resetLabel = $('settings-reset');
-    if (resetLabel) resetLabel.textContent = resetLabels[activeTab] ?? '恢复服务端配置';
+    setText(resetLabel,resetLabels[activeTab] ?? '恢复服务端配置');
+    const panel = useMcp ? mcp : useIngress ? ingress : useHarness ? harness : null;
+    const pending = useProvider ? busy : panel?.pendingOperation();
     for (const [id, operation] of [['settings-reload', 'get'], ['settings-reset', 'reset'], ['settings-save', 'save']]) {
       const node = $(id); if (!node) continue;
       node.hidden = panelOwnedActions;
+      markBusy(node,operation === (pending === 'load' ? 'get' : pending));
       let enabled = false;
       if (useProvider) {
         enabled = busy === null;
@@ -1609,7 +1618,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     const start = $('settings-discovery-start');
     if (start) {
       start.disabled = !discovery || busyNow || !!discovery.expired;
-      start.textContent = busyNow ? '正在发现…' : '开始发现';
+      markBusy(start,busyNow);
+      setText(start,busyNow ? '正在发现…' : '开始发现');
     }
     const cancel = $('settings-discovery-cancel');
     if (cancel) cancel.textContent = busyNow ? '取消等待' : '取消';

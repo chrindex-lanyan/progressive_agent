@@ -9,6 +9,7 @@ export class Node {
   contains(node){return node===this||this.childNodes.some(child=>child?.contains?.(node));}
   replaceChildren(...nodes){this.childNodes=[];this.append(...nodes);}
   get children(){return this.childNodes;}
+  get lastChild(){return this.childNodes.at(-1)??null;}
   addEventListener(type,handler){const list=((this.listeners??={})[type]??=[]);if(!list.includes(handler))list.push(handler);}
   removeEventListener(type,handler){const list=this.listeners?.[type];if(!list)return;const index=list.indexOf(handler);if(index>=0)list.splice(index,1);}
   dispatch(type,event={}){let last;for(const handler of [...(this.listeners?.[type]??[])]){const value=handler(event);if(value!==undefined)last=value;}return last;}

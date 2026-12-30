@@ -1072,6 +1072,7 @@ export function createMcpSettingsView(state, {
     probeServer,
     isLoaded: () => loaded,
     isBusy: () => busy !== null,
+    pendingOperation: () => busy,
     isDirty,
     hasRevisionConflict: () => revisionRejected,
     draft: () => rows,

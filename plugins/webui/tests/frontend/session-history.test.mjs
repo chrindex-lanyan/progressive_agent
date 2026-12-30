@@ -35,6 +35,25 @@ test('zero-hit scan page remains resumable and sends the exact cursor',async t=>
   await f.view.search(true);assert.equal(f.calls[1].params.cursor,'next');assert.match(f.node('history-results').textContent,/needle/);
 });
 
+test('search progress follows the requested page and clears when its query changes',async t=>{
+  const first=deferred(),more=deferred(),pages=[first,more];
+  const f=fixture(t,()=>pages.shift().promise);
+  const search=f.node('history-search'),next=f.node('history-more');
+  const pending=f.view.search();
+  assert.equal(search.ariaBusy,'true');
+  assert.equal(next.ariaBusy,'false');
+  first.resolve(page([],'next'));await pending;
+  assert.equal(search.ariaBusy,'false');
+  const pendingMore=f.view.search(true);
+  assert.equal(next.ariaBusy,'true');
+  assert.equal(search.ariaBusy,'false');
+  f.node('history-query').oninput();
+  assert.equal(next.ariaBusy,'false');
+  assert.equal(search.disabled,false);
+  more.resolve(page());await pendingMore;
+  assert.equal(f.node('history-results').children.length,0);
+});
+
 test('search highlights the exact UTF-8 match in a compact preview and respects the case toggle',async t=>{
   const prefix='🙂'.repeat(100),text=prefix+'NeeDle'+'文'.repeat(100);
   const longHit={...hit,text,match_start:400,match_end:406,text_bytes:706,excerpt_end:706};
@@ -114,7 +133,7 @@ function workspaceFixture(t,handler,{emptySelection=false}={}) {
   return f;
 }
 test('workspace search rechecks sources and reads another session without changing the selected conversation',async t=>{
-  const f=workspaceFixture(t,(method,params)=>method==='session.metadata'?sourceMetadata():method==='session.event.get'?{...chunk(),session_id:'other'}:workspacePage());
+  const f=workspaceFixture(t,method=>method==='session.metadata'?sourceMetadata():method==='session.event.get'?{...chunk(),session_id:'other'}:workspacePage());
   await f.view.search();
   assert.deepEqual(f.calls.map(c=>c.method),['session.search.page','session.metadata']);
   assert.equal(f.calls[0].params.session_id,undefined);assert.equal(f.calls[0].params.lifecycle,'all');

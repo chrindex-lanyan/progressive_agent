@@ -12,11 +12,18 @@ export function runNoticeNode(doc,item) {
 
 // Keep the sweep and glyphs mounted across elapsed-time ticks and observer polls.
 export function renderActivitySignal(icon,label,title,animated,detail='') {
-  if(label.textContent===title+detail)return;
+  const text=label.textContent;
+  if(text===title+detail&&animated===(icon.className==='run-activity-logo'))return;
   if(!animated){
     icon.className='chat-status-icon';
     icon.replaceChildren();
     label.textContent=title;
+    return;
+  }
+  // Only the retry count and its reason changed. Keep both animations in phase.
+  const suffix=label.lastChild;
+  if(detail&&suffix?.nodeType===3&&text===title+suffix.textContent){
+    suffix.textContent=detail;
     return;
   }
   icon.className='run-activity-logo';

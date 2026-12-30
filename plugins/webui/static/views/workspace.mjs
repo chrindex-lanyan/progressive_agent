@@ -1,7 +1,7 @@
 import {el,clipped,patchChildren} from '../renderers/safe.mjs';
 import {TURN_LIVE_TAIL,selectLiveTailRange,messageNode,messageReasoningNode,renderPreview,followReasoningOnOpen,syncReasoningSummary,transcriptRows,toolCard} from '../renderers/messages.mjs';
 import {decimal,mergeRecords,TRANSCRIPT_WINDOW,eligibility,workspaceWritable,context,current,operationId,activeSession,pendingApprovalId,permissionScope,outcomeAcknowledgementSupported,outcomeAcknowledgementEligible,sessionSettingBlock,LIVE_SESSION_SETTINGS,SESSION_PERMISSION_SET,currentModelSelection,settleModelOptimistic} from '../state.mjs';
-import {$,status,setText,setValue,option,capabilityControls,STATUS_AUTO_CLEAR_MS} from './dom.mjs';
+import {$,status,setText,setValue,markBusy,option,capabilityControls,STATUS_AUTO_CLEAR_MS} from './dom.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
 import {matchesSession} from '../search-match.mjs';
 import {imageInputAvailable,imageMetadataNodes} from '../images.mjs';
@@ -2712,14 +2712,21 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if($('composer-images'))$('composer-images').disabled=$('composer-input').disabled;
     syncRunActions();
     for(const id of ['prompt-save-btn','prompt-clear-btn'])$(id).disabled=!state.capabilities.has('session.prompt.set')||!e.manage||!e.active||blocked||promptBusy;
+    $('archive-btn').hidden=e.life!=='active';
+    $('restore-btn').hidden=e.life!=='archived'&&e.life!=='deleted';
+    $('delete-btn').hidden=e.life!=='active'&&e.life!=='archived';
+    if($('delete-btn').hidden)$('delete-confirm').hidden=true;
     $('archive-btn').disabled=!state.capabilities.has('session.archive')||!e.manage||!e.active||blocked;
     $('delete-btn').disabled=!state.capabilities.has('session.delete')||!e.manage||e.life==='deleted'||blocked;
     $('restore-btn').disabled=!state.capabilities.has('session.restore')||!e.manage||e.active||blocked;
-    $('export-btn').disabled=$('export-btn').disabled||!session||state.busy.has('export');
+    const exporting=state.busy.has('export'),exportButton=$('export-btn');
+    exportButton.disabled=!state.capabilities.has('session.export')||!session||exporting;
+    markBusy(exportButton,exporting);
     const exportFormat=/** @type {HTMLSelectElement} */ ($('export-format'));
-    exportFormat.disabled=state.busy.has('export');
+    if(exportFormat.disabled!==exporting)exportFormat.disabled=exporting;
     $('model-probe-btn').disabled=!state.capabilities.has('provider.test')||!binding
       ||bindingProvider?.provider_version===2||state.busy.has('probe');
+    markBusy($('model-probe-btn'),state.busy.has('probe'));
     sessions(header);
   }
   return {render,renderPreviewFrame,syncRunActions,sessions,search,catalog,models,clearTranscript,beginSessionOpen,focusTitle:()=>titles?.focus()};

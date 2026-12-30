@@ -1079,6 +1079,7 @@ test('busy state suppresses duplicate requests; failure is explicit and never au
   await flush();
   assert.equal(discoverCalls(f).length, 1);
   assert.equal(ui.start.disabled, true);
+  assert.equal(ui.start.ariaBusy, 'true');
   assert.equal(ui.start.textContent, '正在发现…');
   assert.equal(ui.keyInput.disabled, true);
   await f.view.startDiscovery();
@@ -1090,6 +1091,7 @@ test('busy state suppresses duplicate requests; failure is explicit and never au
   assert.match(ui.status.textContent, /没有自动重试/);
   assert.equal(ui.keyInput.value, '', 'one-time key is cleared even after failure');
   assert.equal(ui.start.disabled, false);
+  assert.equal(ui.start.ariaBusy, 'false');
   assert.equal(ui.dialog.open, true);
   ui.keyInput.value = oneTimeSecret;
   await f.view.startDiscovery();

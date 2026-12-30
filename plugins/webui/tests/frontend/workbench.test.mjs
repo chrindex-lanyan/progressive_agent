@@ -955,7 +955,7 @@ test('active workbench search refreshes when async sessions arrive and branch lo
   assert.equal(f.get('workbench-empty').hidden, true);
 });
 
-test('workspace status dots reflect connected, connecting and disconnected states and update via activity polling and reconnect', async () => {
+test('only SSH workspaces show connection dots across activity polling and reconnect', async () => {
   const localOk = {...row(A, '/host/local'), location: 'local', connection_state: 'connected'};
   let remote = {...row(B, 'ssh://u@host:22/srv/app'), status: 'stopped', location: 'remote', connection_state: 'disconnected'};
   let activityConn = 'connecting';
@@ -984,8 +984,8 @@ test('workspace status dots reflect connected, connecting and disconnected state
 
   const [branchA, branchB] = f.get('workbench-list').children;
   const dotOf = branch => descendants(branch).find(n => n.className === 'workbench-conn-dot');
-  assert.equal(dotOf(branchA).hidden, false);
-  assert.equal(dotOf(branchA).dataset.conn, 'connected');
+  assert.equal(dotOf(branchA).hidden, true);
+  assert.equal(dotOf(branchA).dataset.conn, undefined);
   assert.equal(dotOf(branchB).hidden, false);
   assert.equal(dotOf(branchB).dataset.conn, 'disconnected');
 
@@ -1058,7 +1058,7 @@ test('hanging remote workspace open never freezes sidebar controls or blocks swi
   assert.equal(dotA.dataset.conn, 'disconnected');
 });
 
-test('missing local workspace folder shows red dot and inline notice without spawning a worker or blocking others', async () => {
+test('missing local workspace folder shows a text status and inline notice without spawning a worker or blocking others', async () => {
   const missingLocal = {...row(A, '/host/deleted'), status: 'stopped', location: 'local', connection_state: 'disconnected'};
   const healthyLocal = {...row(B, '/host/alive'), status: 'ready', location: 'local', connection_state: 'connected'};
   const opened = [], errors = [];
@@ -1083,16 +1083,19 @@ test('missing local workspace folder shows red dot and inline notice without spa
   const noteA = descendants(branchA).find(n => n.className === 'workbench-branch-note');
   const retryA = descendants(branchA).find(n => n.tagName === 'BUTTON' && n.textContent === '重试');
   const archiveA = descendants(branchA).find(n => n.tagName === 'BUTTON' && n.textContent === '已归档会话');
-  assert.equal(dotA.dataset.conn, 'disconnected');
+  const statusA = descendants(branchA).find(n => n.className === 'workbench-project-status');
+  assert.equal(dotA.hidden, true);
+  assert.equal(statusA.textContent, '目录不可用');
   assert.match(noteA.textContent, /目录不存在/);
   assert.equal(retryA.hidden, false);
   assert.equal(archiveA.hidden, true, 'archive filter button must stay hidden when local directory is missing');
 
-  // Restoring the folder and clicking Retry turns the dot green and loads sessions.
+  // Restoring the folder and clicking Retry clears the warning and loads sessions.
   dirRestored = true;
   retryA.onclick();
   await settle();
-  assert.equal(dotA.dataset.conn, 'connected');
+  assert.equal(dotA.hidden, true);
+  assert.equal(statusA.textContent, '');
   assert.equal(archiveA.hidden, false);
   assert.equal(descendants(branchA).find(n => n.dataset.sessionId === S)?.textContent, 'Recovered');
 });

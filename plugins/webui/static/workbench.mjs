@@ -258,6 +258,8 @@ function createNameTooltip(doc,clock){
     if(bounds.bottom<=rail.top||bounds.top>=rail.bottom){close();return;}
     if(content.textContent!==label.textContent){content.textContent=label.textContent;content.scrollTop=0;}
     const {clientWidth:width,clientHeight:height}=doc.documentElement;
+    // Short name hints must not intercept clicks on the next session.
+    panel.style.pointerEvents=content.scrollHeight>content.clientHeight?'auto':'none';
     const box=panel.getBoundingClientRect(),edge=8;
     const boxWidth=panel.offsetWidth||box.width,boxHeight=panel.offsetHeight||box.height;
     // No hover gap between the source and panel. Flip upward near the bottom.
@@ -547,15 +549,13 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     branch.item=row;
     rows=rows.map(item=>item.id===row.id?row:item);
   }
-  function workspaceConnectionState(branch){
+  function remoteConnectionState(branch){
     const item=branch.item;
+    if(item.location!=='remote')return null;
     if(branch.connecting||item.status==='starting')return 'connecting';
     const raw=item.connection_state;
     if(raw==='connected'||raw==='connecting'||raw==='disconnected')return raw;
-    if(item.status==='failed')return 'disconnected';
-    if(item.location==='remote')return item.status==='ready'?'connected':'disconnected';
-    if(item.location==='local')return 'connected';
-    return null;
+    return item.status==='ready'?'connected':'disconnected';
   }
   function needsHelperInstall(state){
     return state==='helper_missing'||state==='helper_version_mismatch'||state==='helper_upgrade_required';
@@ -1317,15 +1317,14 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     panel.hidden=collapsed;
     toggle.setAttribute('aria-expanded',String(!collapsed));
     toggle.setAttribute('aria-label',(collapsed?'展开':'收起')+' '+item.name+' 会话');
-    const connState=workspaceConnectionState(branch);
+    const connState=remoteConnectionState(branch);
     if(branch.connDot){
       if(connState){
         branch.connDot.hidden=false;
         branch.connDot.dataset.conn=connState;
-        const connLabel=connState==='connected'?'已连接':connState==='connecting'?'连接中':(item.location==='local'?'目录不存在':'已断连');
+        const connLabel=connState==='connected'?'已连接':connState==='connecting'?'连接中':'已断连';
         const connTitle=connState==='connected'?'已连接'
           :connState==='connecting'?'正在连接…'
-          :item.location==='local'?'本地工作区目录不存在或不可访问'
           :needsHelperInstall(branch.remoteState)?(branch.remoteState==='helper_missing'?'远端未安装 pa-helper':'远端 pa-helper 版本不匹配，需升级')
           :'远端工作区已断连，请点击「重新连接」';
         branch.connDot.setAttribute('aria-label',connLabel);
@@ -1338,7 +1337,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       }
     }
     if(branch.reconnect){
-      const showReconnect=item.location==='remote'&&connState==='disconnected'&&typeof client.sshReconnect==='function';
+      const showReconnect=connState==='disconnected'&&typeof client.sshReconnect==='function';
       branch.reconnect.hidden=!showReconnect;
       branch.reconnect.disabled=branch.connecting||branch.installingHelper||pickerSelecting;
     }
@@ -1350,7 +1349,8 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       branch.installHelper.disabled=branch.connecting||branch.installingHelper||pickerSelecting;
       branch.installHelper.title=branch.remoteDetail||'';
     }
-    branch.status.textContent=labels[item.status]??'';
+    const missingLocal=item.location==='local'&&(branch.missingDir||item.connection_state==='disconnected');
+    branch.status.textContent=labels[item.status]??(missingLocal?'目录不可用':'');
     branch.locate.hidden=!isCurrent||!collapsed||!!filterQuery.trim()||!branch.sessionButtons.has(sessionId);
     add.disabled=pickerSelecting;manage.disabled=pickerSelecting;
     add.setAttribute('aria-label','在 '+item.name+' 新建会话');manage.setAttribute('aria-label','管理 '+item.name);
@@ -1394,7 +1394,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     }
     branch.sessionButtons=buttons;items.replaceChildren(...list);
     mark(branch);
-    const helperHint=!branch.installingHelper&&branch.item.location==='remote'&&workspaceConnectionState(branch)==='disconnected'&&needsHelperInstall(branch.remoteState)
+    const helperHint=!branch.installingHelper&&remoteConnectionState(branch)==='disconnected'&&needsHelperInstall(branch.remoteState)
       ?(branch.remoteState==='helper_missing'?'远端未安装 pa-helper，请点击「安装 helper」':'远端 pa-helper 版本不匹配，请点击「升级 helper」')
       :'';
     const isLoadingEmpty=branch.loading&&!branch.sessions.size;

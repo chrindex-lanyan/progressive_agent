@@ -27,17 +27,21 @@ fn patch_script(patch: serde_json::Value) -> String {
     )
 }
 
-// WebKit's built-in page may show both UI and render process contexts. Read
-// only the offscreen GL probe. The table is absent when compositing is off.
+// WebKitGTK 2.40 put its offscreen probe in the general table. Since 2.42
+// that table can describe the UI process, even when the render table is absent.
 const READ_RENDERER: &str = r#"(() => {
-    for (const table of document.querySelectorAll('table')) {
-        if (!/\(render process\)/i.test(table.previousElementSibling?.textContent)) continue;
-        for (const row of table.rows) {
-            if (row.cells[0]?.textContent.trim() === 'GL_RENDERER')
+    const tables = Array.from(document.querySelectorAll('table'));
+    const field = (heading, key) => {
+        const table = tables.find(t => heading.test(t.previousElementSibling?.textContent));
+        for (const row of table?.rows ?? []) {
+            if (row.cells[0]?.textContent.trim() === key)
                 return row.cells[1]?.textContent.trim() || '';
         }
-    }
-    return '';
+        return '';
+    };
+    const version = field(/^Version Information$/, 'WebKit version');
+    return field(version.startsWith('WebKitGTK 2.40.')
+        ? /^Hardware Acceleration Information$/ : /\(render process\)/i, 'GL_RENDERER');
 })()"#;
 
 /// Keep the native diagnostics isolated from the desktop script handlers.
@@ -171,21 +175,27 @@ pub(super) fn choose(state: &ShellState, window: Option<&WebviewWindow>) {
 
 #[cfg(test)]
 #[test]
-fn native_probe_only_reads_the_render_process() {
+fn native_probe_distinguishes_the_legacy_table_from_the_ui_process() {
     use javascriptcore::{Context, ContextExt, ValueExt};
 
     let context = Context::new();
     context.evaluate(
-        r#"const table = (process, renderer) => ({
-            previousElementSibling: {textContent:'Hardware Acceleration Information (' + process + ')'},
-            rows: [{cells: [{textContent:'GL_RENDERER'}, {textContent:renderer}]}]
+        r#"const table = (heading, key, value) => ({
+            previousElementSibling: {textContent:heading},
+            rows: [{cells: [{textContent:key}, {textContent:value}]}]
         });
-        const tables = [table('UI process', 'NVIDIA')];
+        const version = name => table('Version Information', 'WebKit version', name);
+        const tables = [version('WebKitGTK 2.40.5 (tarball)'),
+            table('Hardware Acceleration Information', 'GL_RENDERER', 'NVIDIA')];
         const document = {querySelectorAll: () => tables};"#,
     );
     let probe = || context.evaluate(READ_RENDERER).unwrap().to_str();
+    assert_eq!(probe(), "NVIDIA");
+    context.evaluate("tables[0] = version('WebKitGTK 2.50.6 (tarball)')");
     assert_eq!(probe(), "");
-    context.evaluate("tables.push(table('Render process', ' llvmpipe '))");
+    context.evaluate(
+        "tables.push(table('Hardware Acceleration Information (Render Process)', 'GL_RENDERER', ' llvmpipe '))",
+    );
     assert_eq!(probe(), "llvmpipe");
 }
 

@@ -111,7 +111,7 @@ export function renderGraphicsDiagnostics(doc, win) {
     const button=el(doc,'button','', '查看 WebKit 图形详情');
     button.type='button';
     button.addEventListener('click',()=>handler.postMessage('graphics-info'));
-    metric('原生离屏 GL','').append(native,button);
+    metric('WebKit 原生 GL','').append(native,button);
     const refresh=()=>{
       updateMode?.();
       const {nativeRenderer}=win.__PA_WEBKIT_GRAPHICS__;

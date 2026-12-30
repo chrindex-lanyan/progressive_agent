@@ -47,7 +47,7 @@ test('graphics diagnostics separate WebKit policy from WebGL without retaining a
   assert.match(grid.textContent,/WebGL 不可用/);
 });
 
-test('native offscreen GL results stay separate from masked WebGL, SHM and saved mode',()=>{
+test('native WebKit GL results stay separate from masked WebGL, SHM and saved mode',()=>{
   const grid=new Node('dl'),actions=[];
   let probes=0;
   const gl={
@@ -58,7 +58,7 @@ test('native offscreen GL results stay separate from masked WebGL, SHM and saved
   const win=graphicsWindow({mode:'auto',startupMode:'auto',profile:'shm',forceShm:true,
     policy:'always',nvidia:true,backend:'GdkX11Display'},actions);
   const detach=renderGraphicsDiagnostics(doc,win);
-  assert.match(grid.textContent,/传输设置指定共享内存（SHM）.*WebGL 探测无法确认.*原生离屏 GL.*查看 WebKit 图形详情/);
+  assert.match(grid.textContent,/传输设置指定共享内存（SHM）.*WebGL 探测无法确认.*WebKit 原生 GL.*查看 WebKit 图形详情/);
   assert.doesNotMatch(grid.textContent,/Apple GPU|检测到 GPU 渲染/);
   assert.deepEqual(actions,[]);
   const button=descendants(grid).find(node=>node.tagName==='BUTTON'&&node.textContent.includes('图形详情'));
@@ -69,14 +69,14 @@ test('native offscreen GL results stay separate from masked WebGL, SHM and saved
     win.dispatch('pa-graphics-changed');
   }
   update({nativeRenderer:'llvmpipe (LLVM 19.1.7, 256 bits)'});
-  assert.match(grid.textContent,/WebGL 探测无法确认.*原生离屏 GL软件渲染.*llvmpipe \(LLVM 19\.1\.7, 256 bits\)/);
+  assert.match(grid.textContent,/WebGL 探测无法确认.*WebKit 原生 GL软件渲染.*llvmpipe \(LLVM 19\.1\.7, 256 bits\)/);
   assert.ok(descendants(grid).some(node=>node.dataset.rendering==='software'));
   update({error:'无法写入 PA 配置。'});
   update({nativeRenderer:'Mesa Intel(R) UHD Graphics'});
-  assert.match(grid.textContent,/无法写入 PA 配置.*原生离屏 GL检测到 GPU 渲染.*Intel/);
+  assert.match(grid.textContent,/无法写入 PA 配置.*WebKit 原生 GL检测到 GPU 渲染.*Intel/);
   assert.doesNotMatch(grid.textContent,/llvmpipe/);
   update({nativeRenderer:null});
-  assert.match(grid.textContent,/原生离屏 GL无法确认/);
+  assert.match(grid.textContent,/WebKit 原生 GL无法确认/);
   assert.ok(!descendants(grid).some(node=>node.dataset.rendering));
   assert.ok(grid.contains(button));
   assert.equal(probes,1);
@@ -84,7 +84,7 @@ test('native offscreen GL results stay separate from masked WebGL, SHM and saved
   update({nativeRenderer:'llvmpipe'});
   assert.doesNotMatch(grid.textContent,/llvmpipe/);
   const leave=renderGraphicsDiagnostics(doc,win);
-  assert.match(grid.textContent,/原生离屏 GL软件渲染.*llvmpipe/);
+  assert.match(grid.textContent,/WebKit 原生 GL软件渲染.*llvmpipe/);
   leave();
 });
 

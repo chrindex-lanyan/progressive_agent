@@ -46,8 +46,8 @@ fn sandbox_args(host: &ToolHost, plan: &PreparedTool, index: usize) -> Vec<OsStr
         &mut command,
         script,
         script.sandbox_scope.unwrap(),
-        Vec::new(),
-    );
+        Default::default(),
+    ).unwrap();
     command.get_args().map(OsString::from).collect()
 }
 

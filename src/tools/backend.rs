@@ -374,8 +374,21 @@ impl PreparedTool {
         {
             return None;
         }
-        // A mixed batch is labelled by its widest mount; the audit summary
-        // still lists the separate boundary of every script in order.
+        // A mixed batch must request the union, even when two scans observed
+        // different files. A Git grant alone cannot approve project secrets.
+        let scopes = scripts.iter().filter_map(|s| s.sandbox_scope);
+        if scopes
+            .clone()
+            .any(|scope| matches!(scope, Scope::ProjectFiles { .. }))
+        {
+            return Some(
+                Scope::ProjectFiles {
+                    bash: false,
+                    nested_git: scopes.clone().any(Scope::includes_nested_git),
+                }
+                .rule_reason(),
+            );
+        }
         [
             Scope::WorkspaceRepositories,
             Scope::BashWorkspaceRepositories,
@@ -538,18 +551,48 @@ fn seal(p: &PreparedTool) -> String {
 }
 pub(crate) fn secret_component(value: &str) -> bool {
     let s = value.to_ascii_lowercase();
-    s == ".env" || s.starts_with(".env.") || s == ".ssh" || s == ".gnupg"
-            || s == ".aws" || s == ".azure" || s == ".kube" || s == ".netrc"
-            || s == ".npmrc" || s == ".pypirc" || s == ".git-credentials"
-            || s == "credentials" || s.starts_with("credentials.")
-            || s == "secrets" || s.starts_with("secrets.")
-            || s == "id_rsa" || s.starts_with("id_rsa.") || s.starts_with("id_ed25519")
-            || s.starts_with("id_ecdsa") || s.starts_with("id_dsa")
-            || s.ends_with(".pem") || s.ends_with(".key") || s.ends_with(".p12")
-            || s.ends_with(".pfx") || s.ends_with(".keystore")
-            || s == ".git" // Sensitive by default; writable workspace scans have scoped exceptions.
-            || s.starts_with(".progressive-agent-tmp-")
+    s == ".git" || private_component(&s) || project_file_pattern(&s)
 }
+
+fn private_component(s: &str) -> bool {
+    matches!(
+        s,
+        ".ssh"
+            | ".gnupg"
+            | ".aws"
+            | ".azure"
+            | ".kube"
+            | ".netrc"
+            | ".pypirc"
+            | ".git-credentials"
+            | "id_rsa"
+    ) || s.starts_with("id_rsa.")
+        || s.starts_with("id_ed25519")
+        || s.starts_with("id_ecdsa")
+        || s.starts_with("id_dsa")
+        || s.starts_with(".progressive-agent-tmp-")
+}
+
+fn project_file_pattern(s: &str) -> bool {
+    s == ".npmrc"
+        || s == ".env"
+        || s.starts_with(".env.")
+        || s == "credentials"
+        || s.starts_with("credentials.")
+        || s == "secrets"
+        || s.starts_with("secrets.")
+        || s.ends_with(".pem")
+        || s.ends_with(".key")
+        || s.ends_with(".p12")
+        || s.ends_with(".pfx")
+        || s.ends_with(".keystore")
+}
+
+fn project_file_candidate(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !private_component(&lower) && project_file_pattern(&lower)
+}
+
 fn check_search_start_path(path: &Path) -> Result<(), ToolError> {
     for component in path.components() {
         if let Component::Normal(name) = component {
@@ -732,14 +775,22 @@ fn check_external_file_path(path: &Path) -> Result<(), ToolError> {
 }
 
 fn check_sensitive(path: &Path) -> Result<(), ToolError> {
-    check_sensitive_components(path, false)
+    check_sensitive_components(path, None)
 }
 
-fn check_sensitive_components(path: &Path, workspace_git: bool) -> Result<(), ToolError> {
+fn check_sensitive_components(
+    path: &Path,
+    scan: Option<workspace_sandbox::Scope>,
+) -> Result<(), ToolError> {
     for c in path.components() {
         if let Component::Normal(v) = c {
             let s = v.to_str().ok_or_else(|| err("unsupported_path_encoding"))?;
-            if !(workspace_git && s == ".git") && secret_component(s) {
+            if secret_component(s)
+                && !(s == ".git"
+                    && scan.is_some_and(workspace_sandbox::Scope::whole_workspace_writable))
+                && !(matches!(scan, Some(workspace_sandbox::Scope::ProjectFiles { .. }))
+                    && project_file_candidate(s))
+            {
                 return Err(err("sensitive_path_denied"));
             }
         }
@@ -903,7 +954,7 @@ fn io_error(e: io::Error) -> ToolError {
 }
 impl Inner {
     fn check_handle_location(&self, fd: i32, expected: &Path) -> Result<(), ToolError> {
-        self.check_scanned_handle_location(fd, expected, false)
+        self.check_scanned_handle_location(fd, expected, None)
     }
 
     fn is_excluded_external_path(&self, absolute: &Path) -> bool {
@@ -919,7 +970,7 @@ impl Inner {
         &self,
         fd: i32,
         expected: &Path,
-        workspace_git: bool,
+        scan: Option<workspace_sandbox::Scope>,
     ) -> Result<(), ToolError> {
         // Kernel-provided handle metadata, NOT a path used to reopen a user
         // file. This catches ancestor relocation and sensitive-directory
@@ -944,7 +995,7 @@ impl Inner {
             .strip_prefix(&self.root_path)
             .map_err(|_| err("outside_workspace"))?;
         // The scanner verifies the allowed .git depth before descending.
-        check_sensitive_components(relative, workspace_git)?;
+        check_sensitive_components(relative, scan)?;
         if actual != self.root_path.join(expected) {
             return Err(err("conflict"));
         }

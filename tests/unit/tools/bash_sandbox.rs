@@ -504,12 +504,18 @@ fn bash_writable_preflights_keep_git_builds_and_private_paths_separate() {
         "bubblewrap_bash_workspace_repositories", "bubblewrap_bash_workspace_repositories", "bubblewrap_workspace_repositories",
     ]);
     std::fs::write(root.path().join("module/.git/.env"), "private").unwrap();
+    let masked = permission_prepare(&host, "command.execute", PermissionMode::WorkspaceWrite, json!([bash])).unwrap();
+    assert_eq!(masked.workspace_command_rule_reason(), Some("workspace_project_files_and_git"));
+    std::fs::hard_link(root.path().join("module/.git/.env"), root.path().join("alias")).unwrap();
     assert_eq!(permission_prepare(&host, "command.execute", PermissionMode::WorkspaceWrite, json!([bash]))
         .unwrap_err().code, "workspace_sandbox_sensitive_workspace_path");
 
     let private = root.path().join(".git/private");
     std::fs::write(&private, "protected synthetic data").unwrap();
     host.protect(&private).unwrap();
+    let denied = permission_prepare(&host, "command.execute", PermissionMode::WorkspaceWrite,
+        json!([bash_view_item("-c", "git log", "module")])).unwrap_err();
+    assert_eq!(denied.code, "workspace_sandbox_protected_workspace_overlap");
     assert_eq!(
         permission_prepare(
             &host,
@@ -555,7 +561,7 @@ fn bash_workspace_root_scan_budget_does_not_rule_out_a_verified_explicit_cwd() {
             &host.inner,
             Scope::BashWorkspace,
             cwd,
-            false,
+            Some(PermissionMode::WorkspaceWrite),
             false,
             &cancel,
             deadline,
@@ -599,6 +605,7 @@ async fn workspace_build_links_keep_git_and_manifest_visible_only_when_all_links
     let root = checkout.path();
     bash_view_git(root, &["init", "--quiet"]);
     std::fs::create_dir(root.join("member")).unwrap();
+    std::fs::write(root.join(".env"), "private").unwrap();
     std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"member\"]\n").unwrap();
     // A Cargo build links its executable into both debug/ and debug/deps/.
     let output = root.join("target/debug");
@@ -614,7 +621,7 @@ async fn workspace_build_links_keep_git_and_manifest_visible_only_when_all_links
     let plan = prepare("member").unwrap();
     let result = host.execute(plan, CancellationToken::new(), Box::new(|| Ok(()))).await;
     let script = &result.result["scripts"][0];
-    assert_eq!(script["execution_boundary"], BASH_WORKSPACE_BOUNDARY, "{}", result.result);
+    assert_eq!(script["execution_boundary"], "bubblewrap_project_files", "{}", result.result);
     assert_eq!(script["stdout"]["preview"], "/workspace\n");
     assert_eq!(result.result["business_success"], true);
 
@@ -699,6 +706,203 @@ async fn git_branch_from_child_keeps_workspace_root_and_nested_repositories_sand
     let result = execute(approved).await;
     assert_eq!(result.result["business_success"], true, "{}", result.result);
     bash_view_git(root, &["rev-parse", "--verify", "refs/heads/requested"]);
+}
+
+#[test]
+fn unavailable_host_protection_is_not_reported_as_a_git_permission_problem() {
+    let project = tempfile::tempdir().unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let path = private.path().join("protected");
+    std::fs::write(&path, "fixture").unwrap();
+    let mut host = bash_view_host(project.path(), Some(true));
+    host.protect(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let error = host
+        .prepare_with_mode(
+            Uuid::new_v4(),
+            "command.execute",
+            json!({
+                "scripts":[bash_view_item("-c", "git log", ".")],
+                "escalate":"host", "justification":"Read repository history"
+            }),
+            PermissionMode::WorkspaceWrite,
+            &CancellationToken::new(),
+            std::time::Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "workspace_sandbox_protected_path_unavailable");
+    let result = error.rejection_result();
+    assert!(
+        result["preflight"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("protected host path")
+    );
+    assert!(
+        !result
+            .to_string()
+            .contains(private.path().to_str().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn project_files_added_after_planning_are_not_implicitly_authorized() {
+    if !available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let host = bash_view_host(root.path(), None);
+    let plan = permission_prepare(
+        &host, "command.execute", PermissionMode::WorkspaceWrite,
+        json!([bash_view_item("-c", "test ! -r .env", ".")]),
+    ).unwrap();
+    assert_eq!(plan.workspace_command_rule_reason(), Some("os_sandboxed_workspace_command"));
+    std::fs::write(root.path().join(".env"), "fixture").unwrap();
+    let out = host.execute(plan, CancellationToken::new(), Box::new(|| Ok(()))).await;
+    assert_eq!(out.result["business_success"], true, "{}", out.result);
+
+    // A separate network approval must not inherit project file access.
+    let network = host.prepare_with_mode(
+        Uuid::new_v4(), "command.execute",
+        json!({
+            "scripts":[bash_view_item("-c", "test ! -r .env", ".")],
+            "escalate":"network", "justification":"Check network sandbox boundary"
+        }),
+        PermissionMode::WorkspaceWrite,
+        &CancellationToken::new(),
+        std::time::Instant::now() + Duration::from_secs(10),
+    ).unwrap();
+    assert_eq!(network.risk, Risk::Manual);
+    assert_eq!(network.workspace_command_rule_reason(), None);
+    let out = host.execute(network, CancellationToken::new(), Box::new(|| Ok(()))).await;
+    assert_eq!(out.result["business_success"], true, "{}", out.result);
+}
+
+#[tokio::test]
+async fn approved_project_files_preserve_real_git_state_and_private_masks() {
+    if !available() {
+        eprintln!("Bubblewrap unavailable: skipping workspace mask test");
+        return;
+    }
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    bash_view_git(root, &["init", "--quiet"]);
+    std::fs::create_dir_all(root.join("docs/site")).unwrap();
+    std::fs::create_dir(root.join(".ssh")).unwrap();
+    std::fs::write(root.join(".ssh/config"), "private").unwrap();
+    std::fs::create_dir(root.join("credentials")).unwrap();
+    std::fs::write(root.join("credentials/example.txt"), "demo").unwrap();
+    std::fs::write(root.join("credentials/id_rsa"), "private").unwrap();
+    std::fs::write(root.join(".npmrc"), "save-exact=true").unwrap();
+    std::fs::write(root.join(".env.example"), "EXAMPLE=demo").unwrap();
+    std::fs::write(
+        root.join("Makefile"),
+        "all:\n\t@test -f .git/HEAD && test -r .env.example\n",
+    )
+    .unwrap();
+    std::fs::write(root.join(".gitignore"), ".ssh/\ncredentials/id_rsa\ndocs/.env\n").unwrap();
+    std::fs::write(root.join("test.pem"), "public fixture").unwrap();
+    bash_view_git(root, &["add", ".env.example", "test.pem", "Makefile", ".gitignore", ".npmrc", "credentials/example.txt"]);
+    bash_view_git(
+        root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    );
+    let host = bash_view_host(root, None);
+    let prepare = |source, cwd| {
+        permission_prepare(
+            &host,
+            "command.execute",
+            PermissionMode::WorkspaceWrite,
+            json!([bash_view_item("-c", source, cwd)]),
+        )
+    };
+    let execute = |plan| host.execute(plan, CancellationToken::new(), Box::new(|| Ok(())));
+    let plan = prepare(
+        r#"
+set -eu
+git --no-pager log --oneline -n 8
+test -z "$(git status --short)"
+git diff --exit-code
+test "$(cat .env.example)" = EXAMPLE=demo
+test "$(cat .npmrc)" = save-exact=true
+test "$(cat credentials/example.txt)" = demo
+if cat .ssh/config || cat credentials/id_rsa; then exit 1; fi
+if (echo changed > .ssh/config); then exit 2; fi
+git add -A
+git diff --cached --quiet
+git switch -c topic
+echo ordinary > docs/file.txt
+git add -A
+test "$(git diff --cached --name-only)" = docs/file.txt
+git -c user.name=Fixture -c user.email=test@example.invalid commit -qm ordinary
+test -z "$(git status --short)"
+echo changed > .env.example
+git diff -- .env.example | grep -q '^+changed'
+git restore -- .env.example
+"#,
+        ".",
+    )
+    .unwrap();
+    assert_eq!(plan.workspace_command_rule_reason(), Some("workspace_project_files"));
+    let out = execute(plan).await;
+    assert_eq!(out.result["business_success"], true, "{}", out.result);
+    assert_eq!(
+        out.result["scripts"][0]["execution_boundary"],
+        "bubblewrap_project_files"
+    );
+    bash_view_git(
+        root,
+        &["diff", "--exit-code", "HEAD^", "HEAD", "--", ".env.example"],
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".env.example")).unwrap(),
+        "EXAMPLE=demo"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".ssh/config")).unwrap(),
+        "private"
+    );
+    let build = permission_prepare(
+        &host,
+        "command.execute",
+        PermissionMode::WorkspaceWrite,
+        json!([{"executor":"make","args":["all"]}]),
+    )
+    .unwrap();
+    let out = execute(build).await;
+    assert_eq!(
+        out.result["scripts"][0]["execution_boundary"],
+        "bubblewrap_project_files"
+    );
+    assert_eq!(out.result["business_success"], true, "{}", out.result);
+
+    bash_view_git(&root.join("docs/site"), &["init", "--quiet"]);
+    for cwd in [".", "docs"] {
+        let nested = prepare(
+            "git --no-pager log --oneline -n 4 && git status --short",
+            cwd,
+        )
+        .unwrap();
+        assert_eq!(
+            nested.workspace_command_rule_reason(),
+            Some("workspace_project_files_and_git")
+        );
+        let out = execute(nested).await;
+        assert_eq!(out.result["business_success"], true, "{}", out.result);
+    }
+    std::fs::hard_link(root.join(".ssh/config"), root.join("alias")).unwrap();
+    assert_eq!(
+        prepare("true", ".").unwrap_err().code,
+        "workspace_sandbox_scope_unsupported"
+    );
 }
 
 #[tokio::test]

@@ -50,7 +50,7 @@ async fn bash_writable_preflight_names_the_rejected_script_without_approving_or_
             host.protect(&protected).unwrap();
         } else {
             std::fs::create_dir_all(f.workspace.join("nested/.git")).unwrap();
-            std::fs::write(f.workspace.join("nested/.git/.env"), "private").unwrap();
+            std::os::unix::fs::symlink("target", f.workspace.join("nested/.git/.env")).unwrap();
         }
         install_bash_host(&mut f, host).await;
         let config = f.runtime.session_configuration(f.session).await.unwrap();
@@ -127,10 +127,16 @@ async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
     for (i, script) in [
         "git init -q && git status --short",
         "git switch -c topic && git branch --show-current",
+        "test -r .env.example",
+        "test -r .env.example && echo approved > marker",
+        "test -r .env.example && test -f marker",
     ]
     .iter()
     .enumerate()
     {
+        if i == 2 {
+            std::fs::write(f.workspace.join(".env.example"), "EXAMPLE=demo").unwrap();
+        }
         let slot = CallSlot {
             index: 0,
             provider_tool_id: format!("git-{i}"),
@@ -147,17 +153,34 @@ async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
         let step = step.clone();
         let id = slot.call_id;
         let call = tokio::spawn(async move { rt.call(session, run, &step, &slot).await });
-        if i == 0 {
+        if matches!(i, 0 | 2 | 3) {
             let pending = waiting(&f, None).await;
             let detail = f.runtime.inspect_approval(session, pending).await.unwrap();
             assert_eq!(detail["can_remember_session"], true, "{detail}");
-            assert!(!f.workspace.join(".git").exists());
+            if i == 0 {
+                assert!(!f.workspace.join(".git").exists());
+            } else {
+                assert!(!f.workspace.join("marker").exists());
+                assert!(
+                    detail
+                        .to_string()
+                        .contains("bubblewrap_project_files_and_git")
+                );
+            }
+            let remember = i != 2;
             let decision = f
                 .runtime
-                .approve_with_options(session, pending, true, "workspace repos".into(), true, true)
+                .approve_with_options(
+                    session,
+                    pending,
+                    true,
+                    "workspace repos".into(),
+                    true,
+                    remember,
+                )
                 .await
                 .unwrap();
-            assert_eq!(decision["remembered"], true);
+            assert_eq!(decision["remembered"], remember);
         }
         tokio::time::timeout(Duration::from_secs(10), call)
             .await
@@ -180,7 +203,7 @@ async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
             .iter()
             .filter(|e| e.kind == "approval.requested")
             .count(),
-        1
+        3
     );
     let other = f
         .runtime
@@ -189,7 +212,7 @@ async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
         .unwrap();
     f.runtime.hydrate(other).await.unwrap();
     let state = f.runtime.lock();
-    assert_eq!(state.sessions[&session].session_grants.len(), 1);
+    assert_eq!(state.sessions[&session].session_grants.len(), 2);
     assert!(state.sessions[&other].session_grants.is_empty());
 }
 

@@ -913,6 +913,75 @@ async fn manual_file_read_uses_two_requests_and_durable_evidence() {
 }
 
 #[tokio::test]
+async fn member_read_batch_preserves_call_order_and_write_boundaries() {
+    let f = fixture().await;
+    f.start_team().await;
+    let session = f.session().await;
+    let member = f.member(session, "reader", "tools", "").await;
+    establish_direct_authority(&f, session).await;
+    f.mock.push(calls_message(vec![
+        call("first", "file_read", json!({"path":"note.txt"})),
+        call("before", "file_read", json!({"path":"created.txt"})),
+        call(
+            "create",
+            "file_write",
+            json!({"path":"created.txt","content":"after-write","create_new":true}),
+        ),
+        call("after", "file_read", json!({"path":"created.txt"})),
+        call("last", "file_list", json!({})),
+    ]));
+    f.mock.push(text_message("verified"));
+    let invocation = f.call(
+        "team.member.invoke",
+        json!({"session_id":session, "member_id":member, "input":"read and create", "tools":true}),
+    ).await.unwrap();
+    assert_eq!(invocation["run"]["tools_used"], 5);
+    let next = f.mock.request(2);
+    let order = ["first", "before", "create", "after", "last"];
+    assert_eq!(
+        next["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["tool_call_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        order,
+    );
+    assert_eq!(chat_tool_result(&next, "before")["status"], "failed");
+    assert_eq!(chat_tool_result(&next, "create")["effect"], "confirmed");
+    assert!(
+        chat_tool_result(&next, "after")
+            .to_string()
+            .contains("after-write")
+    );
+
+    let id: Uuid = serde_json::from_value(invocation["run"]["id"].clone()).unwrap();
+    let rows = f.tool_rows(id);
+    assert_eq!(rows.len(), order.len());
+    for (row, provider_id) in rows.iter().zip(order) {
+        assert_eq!(row["provider_tool_id"], provider_id);
+        let evidence: Value = serde_json::from_str(row["result"].as_str().unwrap()).unwrap();
+        assert_eq!(evidence, chat_tool_result(&next, provider_id));
+    }
+    // Check the durable intent boundaries, without relying on wall-clock speed.
+    let db = f.db();
+    let created = |id: &str| -> String {
+        db.query_row(
+            "SELECT created_at FROM team_member_tool_calls WHERE run_id=?1 AND provider_tool_id=?2",
+            [invocation["run"]["id"].as_str().unwrap(), id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert!(created("before").as_str() <= rows[0]["started_at"].as_str().unwrap());
+    assert!(created("create").as_str() >= rows[0]["finished_at"].as_str().unwrap());
+    assert!(created("create").as_str() >= rows[1]["finished_at"].as_str().unwrap());
+    assert!(created("after").as_str() >= rows[2]["finished_at"].as_str().unwrap());
+    assert!(created("last").as_str() <= rows[3]["started_at"].as_str().unwrap());
+}
+
+#[tokio::test]
 async fn member_timeout_returns_evidence_and_skips_the_rest_of_the_batch() {
     let f = fixture().await;
     f.start_team().await;

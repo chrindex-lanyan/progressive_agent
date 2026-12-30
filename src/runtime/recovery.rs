@@ -233,6 +233,9 @@ impl RuntimeService {
                         super::questions::reconcile(self, session, &slot).await?
                     {
                         outcome
+                    } else if started && super::tool_loop::is_file_read(&slot.name) {
+                        // The read may have run, but it cannot have changed the workspace.
+                        synthetic("interrupted", "read")
                     } else if started {
                         synthetic("outcome_unknown", "unknown")
                     } else {

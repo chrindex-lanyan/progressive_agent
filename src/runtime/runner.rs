@@ -1256,11 +1256,22 @@ impl RuntimeService {
                 empty = 0;
                 let required_descriptions = self.required_descriptions(session, snapshot.0).await?;
                 let mut replan = false;
-                for slot in slots {
+                let mut pending = slots.as_slice();
+                while let Some((slot, rest)) = pending.split_first() {
+                    if !replan {
+                        let count = self
+                            .run_read_batch(session, run, &step, pending, &required_descriptions)
+                            .await?;
+                        if count > 0 {
+                            pending = &pending[count..];
+                            continue;
+                        }
+                    }
+                    pending = rest;
                     if replan {
                         self.settle(
                             session,
-                            &slot,
+                            slot,
                             synthetic("previous_command_uncertain", "none"),
                             false,
                             false,
@@ -1268,29 +1279,16 @@ impl RuntimeService {
                         .await?;
                         continue;
                     }
-                    // An individual failure must not strand later manifest slots.
-                    if let Err(error) = self
+                    let result = self
                         .call_from_snapshot(
                             session,
                             run,
                             &step,
-                            &slot,
+                            slot,
                             Some((snapshot.0, required_descriptions.contains(&slot.name))),
                         )
-                        .await
-                    {
-                        if self.is_poisoned() {
-                            return Err(error);
-                        }
-                        self.settle(
-                            session,
-                            &slot,
-                            synthetic("interrupted", "none"),
-                            false,
-                            false,
-                        )
-                        .await?;
-                    }
+                        .await;
+                    self.finish_slot(session, slot, result).await?;
                     if slot.name == "command.execute" {
                         replan = self
                             .lock()

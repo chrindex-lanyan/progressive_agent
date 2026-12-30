@@ -347,8 +347,12 @@ test('view loads, renders fields, save payload and restart hint', async t => {
   assert.equal(f.node('settings-runtime-empty-reply-limit').value, '2');
   assert.equal(f.node('settings-runtime-empty-reply-limit').title, '允许范围：1–100 次');
   const capabilities = f.node('settings-system-capabilities');
-  assert.match(capabilities.textContent, /读取设置 · 保存设置 · 恢复启动配置/);
-  assert.match(capabilities.children.find(child => child.tagName === 'DETAILS').textContent, /harness.settings.get/);
+  assert.deepEqual(capabilities.children.map(row => row.children.map(cell => cell.textContent)), [
+    ['读取设置','harness.settings.get'], ['保存设置','harness.settings.save'], ['恢复启动配置','harness.settings.reset'],
+  ]);
+  assert.deepEqual(f.node('settings-system-apply').children.map(row => row.children.map(cell => cell.textContent)), [
+    ['运行参数','—','下一步生效'], ['系统提示','—','下一步生效'], ['工具','—','待重启'],
+  ]);
   assert.equal(f.node('settings-compaction-l2-enabled').checked, true);
   assert.equal(f.node('settings-prompt-global-mode').value, 'inherit');
   assert.equal(f.node('settings-prompt-workspace-mode').value, 'custom');
@@ -441,6 +445,18 @@ test('revision conflict is reported, keeps the draft and never retries', async t
   assert.match(f.node('settings-status').textContent, /设置已在其他窗口更新/);
   assert.equal(f.view.isDirty(), true);
 });
+test('different startup values and pending restarts are independent per section', async t => {
+  const f = fixture(t, () => ({
+    ...clone(getResult), overridden: ['runtime','tools'], restart_required: [],
+  }));
+  await f.view.load();
+  const rows = f.node('settings-system-apply').children;
+  assert.deepEqual(rows.map(row => row.children.map(cell => cell.textContent)), [
+    ['运行参数','已覆盖','下一步生效'], ['系统提示','一致','下一步生效'], ['工具','已覆盖','重启后生效'],
+  ]);
+  assert.ok(rows.every(row => row.children[2].className !== 'is-pending'));
+});
+
 test('save response restart note is cleared by a later get without changes', async t => {
   let getRestart = [];
   const f = fixture(t, (method) => {

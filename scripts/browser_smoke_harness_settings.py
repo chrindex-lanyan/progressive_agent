@@ -102,9 +102,14 @@ def exercise_harness_settings(ui, output, report, caps_now, settings_tabs):
             ||!Array.isArray(get.overridden))return false;
           const labels={runtime:'运行参数',prompts:'系统提示',tools:'工具'};
           if(!get.overridden.every(section=>Object.hasOwn(labels,section)))return false;
-          const overridden=get.overridden.length ? get.overridden.map(section=>labels[section]).join(' · ')
-            : '无（当前设置与启动配置一致）';
-          return panel.querySelector('#settings-system-overridden')?.textContent.trim()==='相对启动基线已覆盖：'+overridden
+          const rows=panel.querySelectorAll('#settings-system-apply tr');
+          return rows.length===3 && Object.keys(labels).every((key,i)=>{
+            const [section,comparison,timing]=rows[i].cells;
+            const expected=get.restart_required.includes(key)?'待重启':
+              (get.apply[key]==='next_step'?'下一步生效':'重启后生效');
+            return section.textContent===labels[key] && timing.textContent===expected
+              && comparison.textContent===(get.overridden.includes(key)?'已覆盖':'一致');
+          })
             && panel.querySelector('#settings-system-semantics')?.textContent.trim()===
               '保存会完整替换运行参数、系统提示和工具设置；恢复会重新使用启动时的 TOML 和环境变量配置。';
         })()""")

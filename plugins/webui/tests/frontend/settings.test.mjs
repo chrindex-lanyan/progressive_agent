@@ -2545,6 +2545,8 @@ test('direct API key is write-only, sent in credentials and cleared without DOM 
   assert.equal(afterDot.dataset.tone, 'ok');
   const clear = providerNodes().find(node => node.id === 'settings-provider-' + afterKey + '-clear-credentials');
   assert.ok(clear);
+  const keyField = providerNodes().find(node => node.className.includes('settings-field-wide') && node.contains(after));
+  assert.ok(keyField.contains(clear), 'clearing a saved key belongs to the key field, not a separate grid cell');
   clear.onclick();
   await f.view.save();
   const cleared = f.calls.filter(call => call.method === 'provider.settings.save').at(-1);
@@ -3754,7 +3756,12 @@ test('DeepSeek plugin selector and search toggle stay hidden unless deepseek pro
   await fOn.view.load();
   const keyOn = fOn.view.draft().providers[0].key;
   const nodesOn = descendants(fOn.node('settings-providers'));
-  assert.ok(nodesOn.find(n => n.id === `settings-provider-${keyOn}-plugin`));
+  const routeFields = nodesOn.filter(node => node.className.includes('settings-field') && node.children.some(child => child.id?.startsWith('settings-provider-' + keyOn + '-')));
+  const fieldIndex = name => routeFields.findIndex(node => node.children.some(child => child.id === 'settings-provider-' + keyOn + '-' + name));
+  assert.ok(fieldIndex('profile') >= 0);
+  assert.equal(fieldIndex('plugin'), fieldIndex('profile') + 1);
+  assert.equal(fieldIndex('base_url'), fieldIndex('plugin') + 1);
+  assert.match(routeFields[fieldIndex('base_url')].className, /settings-field-wide/);
   assert.ok(nodesOn.find(n => n.id === `settings-provider-${keyOn}-web_search`));
 
   // 3) Previously saved plugin='deepseek' while plugin is now disabled -> still shown with inactive label so user can switch back.

@@ -29,11 +29,18 @@ test('graphics diagnostics separate WebKit policy from WebGL without retaining a
   renderGraphicsDiagnostics(doc,win);
   assert.match(grid.textContent,/检测到 GPU 渲染/);
   assert.doesNotMatch(grid.textContent,/llvmpipe/);
+  const trigger=descendants(grid).find(n=>n.className==='field-help-trigger');
+  const panel=descendants(grid).find(n=>n.id===trigger.getAttribute('aria-controls'));
+  assert.equal(trigger.getAttribute('aria-expanded'),'false');
+  assert.equal(panel.hidden,true);
+  assert.equal(panel.textContent,'渲染器：'+renderer);
+  assert.ok(!descendants(grid).some(n=>n.tagName==='DETAILS'));
   const actions=[];
   renderer='Apple GPU';
   const detach=renderGraphicsDiagnostics(doc,graphicsWindow({policy:'never'},actions));
   assert.match(grid.textContent,/硬件加速策略已禁用.*无法确认/);
   assert.doesNotMatch(grid.textContent,/Apple GPU|检测到 GPU 渲染|图形模式/);
+  assert.ok(!descendants(grid).some(n=>n.className==='field-help-trigger'));
   assert.deepEqual(actions,[]);
   descendants(grid).find(node=>node.tagName==='BUTTON').dispatch('click');
   assert.deepEqual(actions,['graphics-info']);
@@ -75,7 +82,11 @@ test('native WebKit GL results stay separate from masked WebGL, SHM and saved mo
   update({nativeRenderer:'Mesa Intel(R) UHD Graphics'});
   assert.match(grid.textContent,/无法写入 PA 配置.*WebKit 原生 GL检测到 GPU 渲染.*Intel/);
   assert.doesNotMatch(grid.textContent,/llvmpipe/);
+  const notes=descendants(grid).filter(n=>n.className==='field-help-panel');
+  assert.deepEqual(notes.map(n=>n.id),['settings-renderer-native-help']);
+  assert.match(notes[0].textContent,/Intel/);
   update({nativeRenderer:null});
+  assert.ok(!descendants(grid).some(n=>n.className==='field-help-trigger'));
   assert.match(grid.textContent,/WebKit 原生 GL无法确认/);
   assert.ok(!descendants(grid).some(node=>node.dataset.rendering));
   assert.ok(grid.contains(button));
@@ -937,27 +948,28 @@ test('system tab distinguishes loading/unavailable/unopened workspace and preser
   await f.view.open('system');
   assert.equal(f.node('settings-system-workspace-dir').textContent, '正在读取…');
   const caps = f.node('settings-system-capabilities');
-  const details = caps.children.find(child => child.tagName === 'DETAILS');
+  const details = f.node('settings-system-protocol');
+  const first = caps.children[0];
   assert.ok(details, 'protocol details disclosure must exist');
   details.open = true;
   // Unrelated WS render -> sync() must NOT rebuild or collapse the open <details>.
   f.view.sync();
-  assert.strictEqual(caps.children.find(child => child.tagName === 'DETAILS'), details);
+  assert.strictEqual(caps.children[0], first);
   assert.equal(details.open, true);
   // Lifecycle finishes without a workspace_dir in standalone mode -> shows 不可得, never 未打开工作区.
   f.state.workspaceLifecycleLoading = false;
   f.view.sync();
   assert.equal(f.node('settings-system-workspace-dir').textContent, '不可得');
-  assert.equal(caps.children.find(child => child.tagName === 'DETAILS').open, true);
+  assert.equal(details.open, true);
   // Arriving workspace_dir refreshes both system workspace-dir and skills diagnostic scope.
   f.state.workspaceLifecycle = {workspace_dir: '/repo/demo'};
   f.view.sync();
   assert.equal(f.node('settings-system-workspace-dir').textContent, '/repo/demo');
   assert.match(f.node('settings-skills-diagnostic-scope').textContent, /\/repo\/demo/);
-  const afterDirDetails = caps.children.find(child => child.tagName === 'DETAILS');
-  assert.equal(afterDirDetails.open, true);
+  assert.equal(details.open, true);
+  const afterDir = caps.children[0];
   f.view.sync();
-  assert.strictEqual(caps.children.find(child => child.tagName === 'DETAILS'), afterDirDetails);
+  assert.strictEqual(caps.children[0], afterDir);
 });
 
 test('system protocol details track only the displayed harness settings methods', async t => {
@@ -965,14 +977,16 @@ test('system protocol details track only the displayed harness settings methods'
   f.state.workbench = true;
   f.state.workspaceId = 'ws-1';
   await f.view.open('system');
-  const details = () => f.node('settings-system-capabilities').children.find(child => child.tagName === 'DETAILS');
-  const original = details();
-  assert.equal(original.textContent, '协议明细harness.settings.get · harness.settings.save · harness.settings.reset');
-  original.open = true;
+  const caps = f.node('settings-system-capabilities');
+  const details = f.node('settings-system-protocol');
+  const methods = () => caps.children.map(row => row.children[1].textContent);
+  assert.deepEqual(methods(), ['harness.settings.get','harness.settings.save','harness.settings.reset']);
+  details.open = true;
+  const first = caps.children[0];
   const syncUnchanged = () => {
     f.view.sync();
-    assert.strictEqual(details(), original);
-    assert.equal(original.open, true);
+    assert.strictEqual(caps.children[0], first);
+    assert.equal(details.open, true);
   };
   f.state.capabilities.add('harness.settings.export');
   syncUnchanged();
@@ -986,8 +1000,8 @@ test('system protocol details track only the displayed harness settings methods'
   // Fall back to the scoped list without borrowing the host's remaining reset method.
   f.state.hostCapabilities = new Set(['workbench.harness.settings.reset']);
   f.view.sync();
-  assert.equal(details().textContent, '协议明细harness.settings.get · harness.settings.save');
-  assert.equal(details().open, true);
+  assert.deepEqual(methods(), ['harness.settings.get','harness.settings.save']);
+  assert.equal(details.open, true);
   assert.deepEqual(f.calls.map(call => call.method), ['harness.settings.get']);
 });
 

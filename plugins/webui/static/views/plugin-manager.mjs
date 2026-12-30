@@ -61,11 +61,6 @@ const RUNTIME_LABELS = Object.freeze({
   error: '异常',
 });
 
-const LIFECYCLE_LABELS = Object.freeze({
-  daemon: '常驻',
-  oneshot: '按次',
-});
-
 const WARNING_LABELS = Object.freeze({
   plugin_registry_corrupt: '插件注册表文件损坏，已只读降级；请先修复或备份 data_dir/plugins/registry.json。',
   plugin_registry_oversized: '插件注册表超出大小上限。',
@@ -108,11 +103,6 @@ function runtimeTone(plugin) {
   if (plugin?.runtime_state === 'starting' || plugin?.runtime_state === 'stopping' || plugin?.runtime_state === 'backoff' || plugin?.runtime_state === 'restarting') return 'pm-badge-restart';
   if (plugin?.runtime_state === 'failed' || plugin?.runtime_state === 'error') return 'is-error';
   return '';
-}
-
-function lifecycleLabel(plugin) {
-  const key = plugin?.lifecycle;
-  return Object.hasOwn(LIFECYCLE_LABELS, key) ? LIFECYCLE_LABELS[key] : '常驻';
 }
 
 function originLabel(plugin) {
@@ -215,6 +205,7 @@ export function createPluginManagerView(state, {
   rpc,
   document = globalThis.document,
   confirm = message => typeof globalThis.confirm === 'function' ? globalThis.confirm(message) : true,
+  onDraftChange = () => {},
   onOpenLegacyIngress = null,
   onOpenProviderSettings = null,
   onPluginsChanged = null,
@@ -240,6 +231,13 @@ export function createPluginManagerView(state, {
   let clearSecretBoxes = new Map();
   let configActionButtons = [];
   let renderedConfig = null;
+  const fieldValue = node => node.type === 'checkbox' ? !!node.checked : node.value;
+  function isDirty() {
+    return !!renderedConfig?.fields?.some(([node, initial]) => fieldValue(node) !== initial);
+  }
+  function allowDiscard() {
+    return !isDirty() || confirm('放弃当前插件未保存的配置修改？');
+  }
 
   const current = token => token === sequence && state?.authenticated === true;
   const currentDetail = token => token === detailSequence && state?.authenticated === true;
@@ -446,7 +444,8 @@ export function createPluginManagerView(state, {
       : (isProviderManaged(plugin) ? 'provider' : 'schema');
     const hasContent = (container.childNodes?.length ?? container.children?.length ?? 0) > 0;
     if (renderedConfig && hasContent && renderedConfig.pluginId === plugin.id
-      && renderedConfig.managedBy === managedBy && renderedConfig.enabled === plugin.enabled && renderedConfig.config === detailConfig) {
+      && renderedConfig.managedBy === managedBy && (managedBy === 'schema' || renderedConfig.enabled === plugin.enabled)
+      && renderedConfig.config === detailConfig) {
       if (managedBy === 'schema' && detailConfig) {
         const disabled = !canSave || busy !== null;
         for (const node of configControls.values()) node.disabled = disabled;
@@ -660,12 +659,14 @@ export function createPluginManagerView(state, {
           else if (prop.type === 'array') node.value = Array.isArray(def) ? def.join('\n') : '';
           else node.value = def !== undefined ? String(def) : '';
         }
+        onDraftChange();
         setStatus('pm-config-status', '已填入默认值，点击「保存配置」生效。');
       };
       configActionButtons.push(resetBtn);
       actions.append(resetBtn);
     }
     container.append(actions);
+    renderedConfig.fields = [...configControls.values(), ...clearSecretBoxes.values()].map(node => [node, fieldValue(node)]);
   }
 
   function renderDetail() {
@@ -674,12 +675,14 @@ export function createPluginManagerView(state, {
     const plugin = plugins.find(item => item.id === selectedId);
     if (!plugin) {
       panel.hidden = true;
+      $('pm-config-form')?.replaceChildren();
+      configControls.clear();
+      clearSecretBoxes.clear();
+      configActionButtons = [];
       renderedConfig = null;
       return;
     }
     panel.hidden = false;
-    const title = $('pm-detail-title');
-    if (title) title.textContent = `${text(plugin.title, plugin.name)} · v${text(plugin.version)}`;
     const meta = $('pm-detail-meta');
     if (meta) {
       meta.replaceChildren();
@@ -712,7 +715,7 @@ export function createPluginManagerView(state, {
       if (plugin.source_path) rows.push(['路径', plugin.source_path]);
       if (plugin.manifest_digest) rows.push(['清单摘要', shortDigest(plugin.manifest_digest)]);
       for (const [label, value] of rows) {
-        const cell = el(document, 'div', 'usage-metric');
+        const cell = el(document, 'div');
         cell.append(el(document, 'dt', '', label));
         const dd = el(document, 'dd', label === '最近错误' ? 'pm-error-text' : '', value);
         if (label === '清单摘要' && plugin.manifest_digest) dd.title = plugin.manifest_digest;
@@ -754,9 +757,13 @@ export function createPluginManagerView(state, {
     }
   }
 
-  function renderBrowserDependency(plugin, body) {
+  function renderBrowserDependency(plugin, body, head) {
     const info = browserDependency(plugin);
     if (!info) return;
+    if (info.native && !info.hint) {
+      head.append(el(document, 'span', 'pm-platform', info.label));
+      return;
+    }
     const row = el(document, 'div', 'pm-browser-check');
     const status = el(document, 'span', info.hint ? 'badge pm-badge-restart' : 'badge', info.label);
     status.setAttribute('role', 'status');
@@ -789,6 +796,9 @@ export function createPluginManagerView(state, {
   function renderList() {
     const list = $('pm-list');
     if (!list) return;
+    // The single configuration form (including unsaved fields) follows the expanded row.
+    const panel = $('pm-detail');
+    if (panel && list.contains(panel)) list.after?.(panel);
     list.replaceChildren();
     if (!loaded) {
       list.append(el(document, 'li', 'empty', busy === 'load' ? '加载中…' : '尚未加载插件'));
@@ -806,38 +816,23 @@ export function createPluginManagerView(state, {
     const canUninstall = pluginRegistryOperationSupported(state, 'uninstall');
     for (const plugin of plugins) {
       const perWorkspace = workspaceTool(plugin);
-      const li = el(document, 'li', 'card pm-card' + (plugin.id === selectedId ? ' is-selected' : ''));
+      const selected = plugin.id === selectedId;
+      const name = text(plugin.title, plugin.name);
+      const li = el(document, 'li', selected ? 'pm-card is-selected' : 'pm-card');
       li.dataset.pluginId = plugin.id;
       const body = el(document, 'div', 'pm-card-body');
       const head = el(document, 'div', 'pm-card-head');
-      head.append(el(document, 'strong', '', text(plugin.title, plugin.name)));
-      const more = el(document, 'details', 'plugin-options');
-      more.append(el(document, 'summary', '', '版本与管理'));
-      const meta = el(document, 'div', 'pm-card-head');
-      meta.append(el(document, 'span', 'badge', 'v' + text(plugin.version)));
-      if (plugin.origin === 'preset') meta.append(el(document, 'span', 'badge pm-badge-builtin', '内置'));
-      meta.append(el(document, 'span', 'badge', kindLabel(plugin.kind)));
-      if (!plugin.protected && plugin.lifecycle) {
-        meta.append(el(document, 'span', 'badge', perWorkspace ? '按工作区调用' : lifecycleLabel(plugin)));
-      }
-      more.append(meta);
-      if (perWorkspace && !plugin.source_missing) {
-        head.append(el(document, 'span', 'badge', plugin.enabled ? '已启用' : '已禁用'));
-      } else {
-        const rtTone = runtimeTone(plugin);
-        head.append(el(document, 'span', rtTone ? 'badge ' + rtTone : 'badge', runtimeLabel(plugin)));
-      }
-      if (plugin.protected) {
-        head.append(el(document, 'span', 'badge pm-badge-protected', '内置保护'));
-      }
-      if (!perWorkspace && plugin.restart_required) {
-        head.append(el(document, 'span', 'badge pm-badge-restart', '待重启'));
-      }
+      head.append(el(document, 'strong', '', name));
+      if (plugin.version) head.append(el(document, 'span', 'pm-version', 'v' + text(plugin.version)));
+      if (plugin.protected) head.append(el(document, 'span', 'badge pm-badge-protected', '内置保护'));
+      if (!perWorkspace && plugin.restart_required) head.append(el(document, 'span', 'badge pm-badge-restart', '待重启'));
       body.append(head);
-      if (plugin.description) more.append(el(document, 'p', 'hint pm-card-desc', plugin.description));
+      renderBrowserDependency(plugin, body, head);
 
-      renderBrowserDependency(plugin, body);
-
+      const scoped = perWorkspace && !plugin.source_missing;
+      const tone = scoped ? (plugin.enabled ? 'is-ok' : '') : runtimeTone(plugin);
+      const label = scoped ? (plugin.enabled ? '已启用' : '已禁用') : runtimeLabel(plugin);
+      const stateLabel = el(document, 'span', 'pm-state ' + tone, label);
       const controls = el(document, 'div', 'pm-card-actions');
       const toggle = document.createElement('input');
       toggle.type = 'checkbox';
@@ -851,23 +846,25 @@ export function createPluginManagerView(state, {
       toggle.onchange = () => togglePlugin(plugin.id, !!toggle.checked);
       controls.append(toggle);
 
-      const detailBtn = el(document, 'button', '', plugin.id === selectedId ? '收起' : '详情');
+      const detailBtn = el(document, 'button', 'pm-expand', selected ? '收起' : '详情');
       detailBtn.type = 'button';
       detailBtn.dataset.pluginDetail = plugin.id;
       detailBtn.disabled = busy !== null;
+      detailBtn.setAttribute('aria-expanded', String(selected));
+      detailBtn.setAttribute('aria-controls', 'pm-detail');
+      detailBtn.setAttribute('aria-label', (selected ? '收起' : '查看') + name + '详情');
       detailBtn.onclick = () => {
-        if (selectedId === plugin.id) {
-          selectedId = null;
-          detailConfig = null;
-          setStatus('pm-config-status', '');
-          render();
-        } else {
-          void openDetail(plugin.id);
-        }
+        if (selected) closeDetail();
+        else void openDetail(plugin.id);
       };
       controls.append(detailBtn);
+      li.append(body, stateLabel, controls);
+      list.append(li);
+      if (!selected) continue;
 
+      if (plugin.description) li.append(el(document, 'p', 'hint pm-card-desc', plugin.description));
       if (!plugin.protected) {
+        const actions = el(document, 'div', 'pm-maintenance');
         if (!perWorkspace && plugin.lifecycle !== 'oneshot') {
           if (isDaemonActive(plugin)) {
             if (canStop) {
@@ -876,7 +873,7 @@ export function createPluginManagerView(state, {
               stopBtn.dataset.pluginStop = plugin.id;
               stopBtn.disabled = busy !== null;
               stopBtn.onclick = () => stopPlugin(plugin.id);
-              controls.append(stopBtn);
+              actions.append(stopBtn);
             }
             if (canReload) {
               const restartBtn = el(document, 'button', '', '重启');
@@ -884,7 +881,7 @@ export function createPluginManagerView(state, {
               restartBtn.dataset.pluginRestart = plugin.id;
               restartBtn.disabled = busy !== null;
               restartBtn.onclick = () => reloadPlugin(plugin.id, true);
-              controls.append(restartBtn);
+              actions.append(restartBtn);
             }
           } else if (canStart) {
             const startBtn = el(document, 'button', '', '启动');
@@ -893,7 +890,7 @@ export function createPluginManagerView(state, {
             startBtn.disabled = !plugin.enabled || !!plugin.source_missing || busy !== null;
             startBtn.title = !plugin.enabled ? '请先启用插件' : (plugin.source_missing ? '插件目录缺失' : '启动托管进程');
             startBtn.onclick = () => startPlugin(plugin.id);
-            controls.append(startBtn);
+            actions.append(startBtn);
           }
         }
         const updBtn = el(document, 'button', '', '更新');
@@ -901,19 +898,17 @@ export function createPluginManagerView(state, {
         updBtn.dataset.pluginUpdate = plugin.id;
         updBtn.disabled = !canUpdate || busy !== null;
         updBtn.onclick = () => updatePlugin(plugin.id);
-        meta.append(updBtn);
+        actions.append(updBtn);
 
         const rmBtn = el(document, 'button', 'danger', '卸载');
         rmBtn.type = 'button';
         rmBtn.dataset.pluginUninstall = plugin.id;
         rmBtn.disabled = !canUninstall || busy !== null;
         rmBtn.onclick = () => uninstallPlugin(plugin);
-        meta.append(rmBtn);
+        actions.append(rmBtn);
+        li.append(actions);
       }
-
-      body.append(more);
-      li.append(body, controls);
-      list.append(li);
+      if (panel) li.append(panel);
     }
   }
 
@@ -937,6 +932,7 @@ export function createPluginManagerView(state, {
     renderInstallPanel();
     renderList();
     renderDetail();
+    onDraftChange();
   }
 
   async function load({quiet = false} = {}) {
@@ -1073,7 +1069,7 @@ export function createPluginManagerView(state, {
   }
 
   async function updatePlugin(id, overridePath = null) {
-    if (busy) return false;
+    if (busy || (selectedId === id && !allowDiscard())) return false;
     busy = 'update';
     render();
     setStatus('pm-status', `正在更新 ${id}…`);
@@ -1097,7 +1093,7 @@ export function createPluginManagerView(state, {
         : `${id} 已是最新清单。${cfgWarn}`, result?.hot_reload_error ? 'is-error' : 'is-ok', cfgWarn ? {autoClearMs: 0} : null);
       if (selectedId === id) {
         busy = null;
-        await openDetail(id);
+        await openDetail(id, {confirmed:true});
       }
       return true;
     } catch (error) {
@@ -1248,7 +1244,16 @@ export function createPluginManagerView(state, {
     }
   }
 
-  async function openDetail(id) {
+  function focusDetailButton(id) {
+    const rows = $('pm-list')?.children ?? [];
+    const row = Array.from(rows).find(item => item.dataset.pluginId === id);
+    const button = row?.querySelector?.('.pm-expand');
+    button?.focus({preventScroll:true});
+    button?.scrollIntoView({block:'nearest'});
+  }
+
+  async function openDetail(id, {confirmed=false}={}) {
+    if (busy || (!confirmed && !allowDiscard())) return false;
     detailSequence++;
     logsSequence++;
     selectedId = id;
@@ -1259,6 +1264,7 @@ export function createPluginManagerView(state, {
     if (logsEl) logsEl.open = false;
     setStatus('pm-config-status', '');
     render();
+    focusDetailButton(id);
     const selectedPlugin = plugins.find(item => item.id === id);
     if (id === 'webui' || isProviderManaged(selectedPlugin, null) || !pluginRegistryOperationSupported(state, 'config.get')) return true;
     const token = ++detailSequence;
@@ -1327,7 +1333,10 @@ export function createPluginManagerView(state, {
     if (installOpen) $('pm-install-path')?.focus?.();
   });
   $('pm-inspect-btn') && ($('pm-inspect-btn').onclick = () => void inspectPath());
-  $('pm-detail-close-btn') && ($('pm-detail-close-btn').onclick = () => {
+  $('pm-config-form')?.addEventListener?.('input', onDraftChange);
+  function closeDetail() {
+    if (busy || !allowDiscard()) return;
+    const id = selectedId;
     detailSequence++;
     logsSequence++;
     selectedId = null;
@@ -1336,7 +1345,9 @@ export function createPluginManagerView(state, {
     renderedConfig = null;
     setStatus('pm-config-status', '');
     render();
-  });
+    focusDetailButton(id);
+  }
+  if ($('pm-detail-close-btn')) $('pm-detail-close-btn').onclick = closeDetail;
 
   return {
     render,
@@ -1349,6 +1360,7 @@ export function createPluginManagerView(state, {
     stopPlugin,
     reloadPlugin,
     loadLogs,
+    isDirty,
     isLoaded: () => loaded,
     isBusy: () => busy !== null,
   };

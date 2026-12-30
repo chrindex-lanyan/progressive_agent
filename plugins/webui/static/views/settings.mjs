@@ -46,17 +46,38 @@ function bindGraphicsMode(doc,win,handler,field) {
   return update;
 }
 
+function helpTrigger(doc, id, label, helpId) {
+  const trigger=el(doc,'button','field-help-trigger','说明');
+  trigger.type='button';
+  trigger.id=id+'-help-trigger';
+  trigger.setAttribute('data-field-help','');
+  trigger.setAttribute('aria-label','说明：'+label);
+  trigger.setAttribute('aria-controls',helpId);
+  trigger.setAttribute('aria-expanded','false');
+  return trigger;
+}
+
+function helpPanel(doc, helpId, text) {
+  const note=el(doc,'span','field-help-panel',text);
+  note.id=helpId;
+  note.setAttribute('role','note');
+  note.hidden=true;
+  return note;
+}
+
 // Classify only what this context reports. The startup policy and the
 // system's display driver cannot tell us which device renders a page.
-function showRenderer(doc, field, value, fallback='无法确认') {
+function showRenderer(doc, field, source, value, fallback='无法确认') {
   const renderer=typeof value==='string'?value.trim():'';
   const software=/llvmpipe|softpipe|swiftshader|software rasterizer|microsoft basic render|lavapipe|\bwarp\b/i.test(renderer);
   const hardware=!software&&/nvidia|geforce|radeon|intel|adreno|mali|apple m\d|videocore|powervr/i.test(renderer);
   field.textContent=software?'软件渲染':hardware?'检测到 GPU 渲染':fallback;
   if (renderer) {
-    const info=el(doc,'details','settings-graphics-renderer');
-    info.append(el(doc,'summary','','渲染器'),el(doc,'span','',renderer));
-    field.append(info);
+    const id='settings-renderer-'+source;
+    const helpId=id+'-help';
+    const label=source==='webgl'?'WebGL 渲染器':'WebKit 原生 GL 渲染器';
+    const panel=helpPanel(doc,helpId,'渲染器：'+renderer);
+    field.append(helpTrigger(doc,id,label,helpId),panel);
   }
   if (software||hardware) field.dataset.rendering=software?'software':'hardware';
   else delete field.dataset.rendering;
@@ -108,7 +129,7 @@ export function renderGraphicsDiagnostics(doc, win) {
   }
   // WebKitGTK reports "Apple GPU" even with llvmpipe on Linux.
   if (/^(Apple GPU|WebKit WebGL)$/i.test(renderer)) renderer='';
-  showRenderer(doc,metric('WebGL 探测',''),renderer,gl?'无法确认':'WebGL 不可用');
+  showRenderer(doc,metric('WebGL 探测',''),'webgl',renderer,gl?'无法确认':'WebGL 不可用');
   if (webkit && handler?.postMessage) {
     const native=el(doc,'div','settings-graphics-probe');
     native.setAttribute('role','status');
@@ -119,7 +140,7 @@ export function renderGraphicsDiagnostics(doc, win) {
     const refresh=()=>{
       updateMode?.();
       const {nativeRenderer}=win.__PA_WEBKIT_GRAPHICS__;
-      if (nativeRenderer!==undefined) showRenderer(doc,native,nativeRenderer);
+      if (nativeRenderer!==undefined) showRenderer(doc,native,'native',nativeRenderer);
     };
     refresh();
     win.addEventListener('pa-graphics-changed',refresh);
@@ -1418,6 +1439,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
           pluginStatus = plugin.createPluginStatusView(state, {rpc});
           pluginManager = manager.createPluginManagerView(state, {
             rpc,
+            onDraftChange: renderDirty,
             onOpenProviderSettings: () => selectTab('provider'),
             onPluginsChanged: enabledProviderIds => {
               onProviderPluginsChanged();
@@ -1454,7 +1476,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
   }
   function renderDirty() { updateDirtyLine(); }
   function updateDirtyLine() {
-    const unsaved = {global: globalSettings.hasDirty(), provider: !!(loaded && dirty), ingress: ingress?.isDirty() ?? false, mcp: mcp?.isDirty() ?? false};
+    const unsaved = {global: globalSettings.hasDirty(), provider: !!(loaded && dirty), ingress: !!(ingress?.isDirty() || pluginManager?.isDirty()), mcp: mcp?.isDirty() ?? false};
     const changed = harness?.dirtyTabs() ?? [];
     for (const tab of ['runtime','prompts','tools']) unsaved[tab] = changed.includes(tab);
     for (const [tab, value] of Object.entries(unsaved)) $('settings-tab-' + tab)?.setAttribute('data-dirty', String(value));
@@ -1471,7 +1493,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
         ? '配置已在外部变更，请重新读取后再写入。'
         : mcp?.isLoaded() ? (mcp.isDirty() ? '有未保存修改' : '已同步') : '';
     } else if (activeTab === 'ingress') {
-      node.textContent = ingress?.isLoaded() ? (ingress.isDirty() ? '有未保存修改（重启生效）' : '已同步') : '';
+      node.textContent = pluginManager?.isDirty() ? '插件配置有未保存修改' : ingress?.isLoaded() ? (ingress.isDirty() ? '有未保存修改（重启生效）' : '已同步') : '';
     } else if (activeTab === 'archive' || activeTab === 'global' || activeTab === 'about') {
       node.textContent = '';
     } else if (harnessAvailable()) {
@@ -2210,7 +2232,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     const {tone, label} = credentialIndicator(provider);
     applyCredentialDot(dot, tone, label);
   }
-  function textField(parent, id, labelText, value, onInput, {type = 'text', placeholder = '', hint = '', min = null, max = null, maxLength = null, className = ''} = {}) {
+  function textField(parent, id, labelText, value, onInput, {type = 'text', placeholder = '', hint = '', min = null, max = null, maxLength = null, className = '', action = null} = {}) {
     const wrap = el(doc, 'div', 'settings-field' + (className ? ' ' + className : ''));
     const label = el(doc, 'label', '', labelText); label.setAttribute('for', id);
     const input = el(doc, 'input'); input.id = id; input.type = type; input.value = value;
@@ -2219,7 +2241,11 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     if (max !== null) input.max = String(max);
     if (maxLength !== null) input.maxLength = maxLength;
     input.oninput = event => onInput(event.target.value, event);
-    wrap.append(label, input);
+    if (action) {
+      const heading = el(doc, 'div', 'settings-field-heading');
+      heading.append(label, action);
+      wrap.append(heading, input);
+    } else wrap.append(label, input);
     if (hint) { wrap.append(el(doc, 'p', 'hint', hint)); input.title = hint; }
     parent.append(wrap); return input;
   }
@@ -2249,14 +2275,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     if (help) {
       name.setAttribute('for', id);
       const line = el(doc, 'span', 'settings-toggle-label-line');
-      const trigger = el(doc, 'button', 'field-help-trigger', '说明');
-      trigger.type = 'button';
-      trigger.id = id + '-help-trigger';
-      trigger.setAttribute('data-field-help', '');
-      trigger.setAttribute('aria-label', '说明：' + labelText);
-      trigger.setAttribute('aria-controls', helpId);
-      trigger.setAttribute('aria-expanded', 'false');
-      line.append(name, trigger);
+      line.append(name, helpTrigger(doc,id,labelText,helpId));
       copy.append(line);
     } else {
       copy.append(name);
@@ -2274,13 +2293,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     else if (hint) input.setAttribute('aria-describedby',hintId);
     input.onchange = event => onChange(!!event.target.checked);
     row.append(copy, input);
-    if (help) {
-      const note = el(doc, 'span', 'field-help-panel', help);
-      if (helpId) note.id = helpId;
-      note.setAttribute('role', 'note');
-      note.hidden = true;
-      row.append(note);
-    }
+    if (help) row.append(helpPanel(doc,helpId,help));
     parent.append(row);
     return input;
   }
@@ -2445,14 +2458,24 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
         pasteTimer = null;
       }
     };
+    let clear = null;
+    const saved = savedProviderTargets.get(provider.id);
+    if (canEditCredentials && !newProviderKeys.has(provider.key) && (saved?.api_key_file || saved?.api_key_env || credentialStates[provider.id] === 'configured')) {
+      clear = el(doc, 'button', 'settings-clear-credentials', clearCredentialKeys.has(provider.key) ? '保存时清除密钥' : '清除已保存密钥');
+      clear.type = 'button'; clear.id = fieldId(provider, 'clear-credentials');
+      clear.onclick = () => clearProviderCredentials(provider.key);
+    }
     const apiKey = textField(grid, fieldId(provider, 'api-key'), isCodingPlan(provider) ? '订阅密钥' : 'API 密钥（直填）', '',
       (value, event) => {
         if (!credentialsAvailable()) return;
         const fromPaste = pastePending || event?.inputType === 'insertFromPaste';
         pastePending = false;
         clearOwnPasteTimer();
-        if (value) { pendingKeys.set(provider.key, value); clearCredentialKeys.delete(provider.key); }
-        else { pendingKeys.delete(provider.key); cancelAutoDiscovery({clearStatus: true}); }
+        if (value) {
+          pendingKeys.set(provider.key, value);
+          clearCredentialKeys.delete(provider.key);
+          if (clear) clear.textContent = '清除已保存密钥';
+        } else { pendingKeys.delete(provider.key); cancelAutoDiscovery({clearStatus: true}); }
         syncCredentialDot(provider);
         recomputeDirty();
         if (fromPaste && value && provider.models.length === 0) {
@@ -2465,14 +2488,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
            ? '密钥不回显，留空保留原值。粘贴密钥后若尚无模型将自动检测并添加首个模型。'
            : '密钥不回显，留空保留原值。')
          : '当前 Core 不支持托管密钥，请在下方高级选项配置环境变量或文件。',
-       className: 'settings-field-wide'});
-    const saved = savedProviderTargets.get(provider.id);
-    if (canEditCredentials && !newProviderKeys.has(provider.key) && (saved?.api_key_file || saved?.api_key_env || credentialStates[provider.id] === 'configured')) {
-      const clear = el(doc, 'button', 'settings-clear-credentials', clearCredentialKeys.has(provider.key) ? '保存时清除密钥' : '清除已保存密钥');
-      clear.type = 'button'; clear.id = fieldId(provider, 'clear-credentials');
-      clear.onclick = () => clearProviderCredentials(provider.key);
-      grid.append(clear);
-    }
+       className: 'settings-field-wide', action: clear});
     apiKey.autocomplete = 'new-password';
     apiKey.disabled = !canEditCredentials;
     apiKey.value = '';
@@ -2632,9 +2648,22 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       advanced.append(el(doc, 'p', 'hint', plan ? '接口地址 · ' + provider.base_url : 'PA v2 · ' + provider.plugin));
     } else selectField(grid, fieldId(provider, 'profile'), '协议类型', provider.profile,
       profileChoices, value => updateProviderField(provider.key, 'profile', value));
+    const plugins = adapterPlugins(adapterCapabilities, provider.profile);
+    const routes = plugins?.filter(row => row.id !== OPENAI_OAUTH && row.id !== CODING_PLANS) ?? (provider.profile === 'deep_seek' && providerDefaults?.preset_plugins?.includes('deepseek')
+      ? [{id:'deepseek', web_search:true}] : []);
+    const showRoute = !protocolV2 && (routes.length > 0 || !!provider.plugin);
+    if (showRoute) {
+      const pluginLabel = id => id === 'deepseek' ? 'DeepSeek 预置插件' : id + ' 插件';
+      const choices = [['', '内置 Chat 适配'], ...routes.map(row => [row.id, pluginLabel(row.id)])];
+      if (provider.plugin && !routes.some(row => row.id === provider.plugin)) {
+        choices.push([provider.plugin, pluginLabel(provider.plugin) + '（未安装或未启用）']);
+      }
+      selectField(grid, fieldId(provider, 'plugin'), provider.profile === 'deep_seek' ? 'DeepSeek 调用方式' : '调用方式', provider.plugin || '', choices,
+        value => updateProviderField(provider.key, 'plugin', value));
+    }
     if (!subscription && !plan) textField(grid, fieldId(provider, 'base_url'), '接口地址', provider.base_url,
       value => updateProviderField(provider.key, 'base_url', value),
-      {placeholder: 'https://api.example.com/v1', maxLength: limitValue(providerLimits, 'max_base_url_bytes'),
+      {className: showRoute ? 'settings-field-wide' : '', placeholder: 'https://api.example.com/v1', maxLength: limitValue(providerLimits, 'max_base_url_bytes'),
        hint: 'Anthropic 可只填域名；自定义网关填完整路径。'});
     if (provider.account_ref && !subscription) {
       grid.append(el(doc, 'span', 'badge', '插件账号 · ' + provider.account_ref));
@@ -2646,18 +2675,6 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     toggleField(behaviors, fieldId(provider, 'enabled'), '启用该服务商', provider.enabled,
       checked => updateProviderField(provider.key, 'enabled', checked),
       {help: '停用后不可用于新会话。'});
-    const plugins = adapterPlugins(adapterCapabilities, provider.profile);
-    const routes = plugins?.filter(row => row.id !== OPENAI_OAUTH && row.id !== CODING_PLANS) ?? (provider.profile === 'deep_seek' && providerDefaults?.preset_plugins?.includes('deepseek')
-      ? [{id:'deepseek', web_search:true}] : []);
-    if (!protocolV2 && (routes.length || provider.plugin)) {
-      const pluginLabel = id => id === 'deepseek' ? 'DeepSeek 预置插件' : id + ' 插件';
-      const choices = [['', '内置 Chat 适配'], ...routes.map(row => [row.id, pluginLabel(row.id)])];
-      if (provider.plugin && !routes.some(row => row.id === provider.plugin)) {
-        choices.push([provider.plugin, pluginLabel(provider.plugin) + '（未安装或未启用）']);
-      }
-      selectField(grid, fieldId(provider, 'plugin'), provider.profile === 'deep_seek' ? 'DeepSeek 调用方式' : '调用方式', provider.plugin || '', choices,
-        value => updateProviderField(provider.key, 'plugin', value));
-    }
     const searchPlugins = searchRoutes(routes, provider.profile, provider.plugin);
     const searchable = searchPlugins.some(row => row.web_search === true);
     if (!subscription && !provider.account_ref && (searchable || provider.web_search)) {
@@ -3666,9 +3683,9 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     else if (activeTab === 'mcp') mcp?.collapseDetails();
     renderDirty(); syncButtons(); scrollSettingsTop();
   }
-  function hasWorkspaceDirty() { return !!((loaded && dirty) || harness?.isDirty() || ingress?.isDirty() || mcp?.isDirty()); }
+  function hasWorkspaceDirty() { return !!((loaded && dirty) || harness?.isDirty() || ingress?.isDirty() || pluginManager?.isDirty() || mcp?.isDirty()); }
   function hasDirty() { return hasWorkspaceDirty() || globalSettings.hasDirty(); }
-  function settingsBusy() { return busy !== null || harness?.isBusy() || ingress?.isBusy() || mcp?.isBusy() || workspaceLifecycle.isBusy(); }
+  function settingsBusy() { return busy !== null || harness?.isBusy() || ingress?.isBusy() || pluginManager?.isBusy() || mcp?.isBusy() || workspaceLifecycle.isBusy(); }
   function discardChanges() {
     if (settingsBusy() || globalSettings.isBusy()) {
       status('settings-status', '操作仍在进行中，请等待结果后再放弃草稿。');
@@ -3919,7 +3936,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     if (discovery) closeDiscovery({silent: true});
     harness?.clear(); ingress?.clear(); mcp?.clear();
     if (!preserveWork) { workspaceLifecycle.clear(); archive.clear(); }
-    if (!preserveWork) { pluginStatus?.clear(); pluginManager?.clear(); globalSettings.clear(); }
+    if (!preserveWork || pluginManager?.isDirty()) pluginManager?.clear();
+    if (!preserveWork) { pluginStatus?.clear(); globalSettings.clear(); }
     close(true);
     $('settings-providers')?.replaceChildren();
     status('settings-status', '');

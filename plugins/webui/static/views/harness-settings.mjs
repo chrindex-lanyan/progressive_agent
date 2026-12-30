@@ -1284,25 +1284,41 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
         : state.workspaceLifecycleLoading ? '正在读取…' : '不可得'));
     setText('settings-system-max-clients', Number.isSafeInteger(readOnly.max_clients) ? String(readOnly.max_clients) : '不可得');
     setText('settings-system-ingress', ingressText(readOnly));
-    const caps = $('settings-system-capabilities');
-    if (caps) {
-      const wasOpen = (caps.querySelector?.('details') ?? caps.children?.find?.(child => child.tagName === 'DETAILS'))?.open === true;
-      const supported = displayedHarnessCapabilities(state);
-      const labels = ['读取设置', '保存设置', '恢复启动配置'];
-      caps.textContent = supported.map(cap => labels[HARNESS_CAPABILITIES.indexOf(cap)]).join(' · ') || '不可得';
-      if (supported.length) {
-        const details = el(doc, 'details');
-        if (wasOpen) details.open = true;
-        details.append(el(doc, 'summary', '', '协议明细'), el(doc, 'code', '', supported.join(' · ')));
-        caps.append(details);
+    const apply = plain(response?.apply) ? response.apply : {};
+    const restart = Array.isArray(response?.restart_required) ? response.restart_required : [];
+    const overridden = Array.isArray(response?.overridden) ? response.overridden : null;
+    setText('settings-system-restart', restart.length ? restart.map(sectionLabel).join(' · ') : '无');
+    const rows = $('settings-system-apply');
+    if (rows) {
+      rows.replaceChildren();
+      for (const [key, label] of Object.entries(SECTION_LABELS)) {
+        const row = el(doc, 'tr');
+        const heading = el(doc, 'th', '', label);
+        heading.setAttribute('scope', 'row');
+        const changed = overridden?.includes(key);
+        const comparison = el(doc, 'td', changed ? 'is-overridden' : '',
+          overridden ? (changed ? '已覆盖' : '一致') : '—');
+        const pending = restart.includes(key);
+        const timing = el(doc, 'td', pending ? 'is-pending' : '',
+          pending ? '待重启' : applyText(apply[key]));
+        row.append(heading, comparison, timing);
+        rows.append(row);
       }
     }
-    const apply = plain(response?.apply) ? response.apply : {};
-    setText('settings-system-apply', Object.keys(SECTION_LABELS).map(key => sectionLabel(key) + '：' + applyText(apply[key])).join(' · '));
-    const restart = Array.isArray(response?.restart_required) ? response.restart_required : [];
-    setText('settings-system-restart', restart.length ? restart.map(sectionLabel).join(' · ') : '无');
-    const overridden = Array.isArray(response?.overridden) ? response.overridden : [];
-    setText('settings-system-overridden', '相对启动基线已覆盖：' + (overridden.length ? overridden.map(sectionLabel).join(' · ') : '无（当前设置与启动配置一致）'));
+    const caps = $('settings-system-capabilities');
+    if (caps) {
+      const supported = displayedHarnessCapabilities(state);
+      const labels = ['读取设置', '保存设置', '恢复启动配置'];
+      caps.replaceChildren();
+      for (const method of supported) {
+        const entry = el(doc, 'div');
+        const value = el(doc, 'dd');
+        value.append(el(doc, 'code', '', method));
+        entry.append(el(doc, 'dt', '', labels[HARNESS_CAPABILITIES.indexOf(method)]), value);
+        caps.append(entry);
+      }
+      if (!supported.length) caps.textContent = '不可得';
+    }
     const semantics = plain(response?.semantics) ? response.semantics : {};
     setText('settings-system-semantics', semantics.save === 'full_replace'
       ? '保存会完整替换运行参数、系统提示和工具设置；恢复会重新使用启动时的 TOML 和环境变量配置。' : '保存和恢复方式：不可得');

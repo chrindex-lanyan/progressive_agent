@@ -385,7 +385,7 @@ pub fn run(launch: LaunchOptions, #[cfg(target_os = "linux")] graphics: shell::G
             #[cfg(target_os = "linux")]
             let font_diag = {
                 gtk::Window::set_default_icon_name(shell::APP_DESKTOP_ID);
-                configure_linux_font_rendering()
+                linux_font_diagnostics()
             };
             #[cfg(not(target_os = "linux"))]
             let font_diag: Option<String> = None;
@@ -609,7 +609,7 @@ pub fn run(launch: LaunchOptions, #[cfg(target_os = "linux")] graphics: shell::G
 }
 
 #[cfg(target_os = "linux")]
-fn configure_linux_font_rendering() -> Option<String> {
+fn linux_font_diagnostics() -> Option<String> {
     use gtk::prelude::{GtkSettingsExt, MonitorExt};
 
     let display = gdk::Display::default();
@@ -623,35 +623,9 @@ fn configure_linux_font_rendering() -> Option<String> {
         .map(|m| m.scale_factor())
         .unwrap_or(1);
 
-    let preserved =
-        std::env::var_os("PA_DESKTOP_PRESERVE_GTK_XFT").is_some_and(|v| !v.is_empty() && v != "0");
+    // GTK's "none" is a valid choice. Forcing LCD subpixels can tint glyphs
+    // on transparent WebKit scrolling tiles.
     let settings = gtk::Settings::default()?;
-    if !preserved {
-        if settings.gtk_xft_antialias() <= 0 {
-            settings.set_gtk_xft_antialias(1);
-        }
-        if settings.gtk_xft_hinting() <= 0 {
-            settings.set_gtk_xft_hinting(1);
-        }
-        let hintstyle = settings
-            .gtk_xft_hintstyle()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        if hintstyle.is_empty() || hintstyle.eq_ignore_ascii_case("hintnone") {
-            settings.set_gtk_xft_hintstyle(Some("hintslight"));
-        }
-        let rgba = settings
-            .gtk_xft_rgba()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        if rgba.is_empty() || rgba.eq_ignore_ascii_case("none") {
-            // GNOME defaults to grayscale antialiasing, which softens
-            // WebKitGTK text on 1x and Wayland fractional-scaled displays;
-            // enable RGB subpixel rendering unless the user configured a
-            // specific subpixel order (bgr/vrgb/vbgr).
-            settings.set_gtk_xft_rgba(Some("rgb"));
-        }
-    }
     Some(format!(
         "linux font/display: display={display_name} scale={scale} xft_aa={} xft_hint={} xft_hintstyle={} xft_rgba={} gdk_backend={} wayland={} dmabuf_disabled={} freetype_props={}",
         settings.gtk_xft_antialias(),

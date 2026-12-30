@@ -40,6 +40,52 @@ fn user(core: &Arc<Core>, session: Uuid, text: &str) -> Uuid {
     append(core, session, "user.message", payload)
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ssh_job_shutdown_drains_before_plugin_and_does_not_wake() {
+    use std::time::Duration;
+    let (temp, core, session) = setup();
+    let (backend, supervisor) = crate::workspace_backend::mock_remote_backend(&temp).await;
+    core.configure_plugin_supervisor(supervisor).unwrap();
+    core.configure_runtime(
+        Arc::new(ToolHost::new(temp.path(), Default::default()).unwrap()),
+        None,
+        None,
+        RuntimeSettings::default(),
+    )
+    .await
+    .unwrap();
+    let jobs = core.runtime().unwrap().jobs().unwrap();
+    let id = Uuid::new_v4();
+    let plan = backend
+        .prepare_remote_tool(
+            id,
+            "job.start",
+            json!({"scripts":[{"executor":"managed-hang","args":[]}]}),
+            crate::permission::PermissionMode::WorkspaceWrite,
+        )
+        .unwrap()
+        .unwrap();
+    jobs.start_remote(session, plan, Box::new(|| Ok(())), backend)
+        .await
+        .unwrap();
+    let query = json!({"session_id":session,"job_id":id});
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while jobs.handle("job.status", query.clone()).await.unwrap()["job"]["output_bytes"] != 7 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    core.drain_runtime(Duration::from_secs(5)).await;
+    let storage = core.storage.lock().unwrap();
+    let job = storage.background_job(session, id).unwrap();
+    assert_eq!(job.status, "cancelled");
+    assert_eq!(job.reason.as_deref(), Some("core_shutdown"));
+    assert_eq!(job.result.unwrap()["reaped"], true);
+    assert!(!storage.has_pending_job_notice(session).unwrap());
+}
+
 #[tokio::test]
 async fn transcript_tail_indexes_recent_user_turns_outside_the_message_window() {
     let (temp, core, session) = setup();
@@ -291,6 +337,61 @@ async fn transcript_keeps_outcome_separate_from_tool_output_clipping() {
     assert_eq!(rows[0]["tool_failed"], true);
     assert_eq!(rows[1]["tool_failed"], true);
     assert!(rows[2].get("tool_failed").is_none());
+}
+
+#[tokio::test]
+async fn clipped_job_receipts_keep_managed_and_legacy_outcomes_without_output() {
+    let (temp, core, session) = setup();
+    core.configure_runtime(
+        Arc::new(ToolHost::new(temp.path(), Default::default()).unwrap()),
+        None,
+        None,
+        RuntimeSettings::default(),
+    )
+    .await
+    .unwrap();
+    core.initialized();
+    let id = Uuid::new_v4();
+    let mut payloads = [
+        json!({"job_id":id,"state":"failed","reason":"timeout","exit_code":null,"signal":9}),
+        json!({"job":{"id":id,"request":{"secret":"do not copy"},"status":"interrupted","reason":"core_restarted",
+                    "effect":"unknown","output_truncated":true,
+                    "result":{"code":"core_restarted","business_success":false,"reaped":false}}}),
+    ];
+    for result in &mut payloads {
+        result["output"] = json!("x".repeat(100_000));
+        let receipt = json!({"status":"completed","effect":"read","result":result});
+        append(
+            &core,
+            session,
+            "tool.result",
+            json!({"status":"completed","effect":"read",
+          "message":{"role":"tool","tool_call_id":"test","content":receipt.to_string()}}),
+        );
+    }
+    let page = core
+        .business("session.transcript", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let rows = page["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let legacy = &rows[0]["job_receipt"];
+    assert_eq!(legacy["state"], "failed");
+    assert_eq!(legacy["reason"], "timeout");
+    assert_eq!(legacy["signal"], 9);
+    let managed = &rows[1]["job_receipt"]["job"];
+    assert_eq!(managed["status"], "interrupted");
+    assert_eq!(managed["effect"], "unknown");
+    assert_eq!(managed["result"]["reaped"], false);
+    assert_eq!(managed["result"]["business_success"], false);
+    for row in rows {
+        assert_eq!(row["body_truncated"], true);
+        let compact = &row["job_receipt"];
+        assert!(compact.to_string().len() < 512);
+        assert!(compact["job"].get("request").is_none());
+        assert!(compact.get("output").is_none());
+        assert!(row.get("tool_failed").is_none());
+    }
 }
 
 #[tokio::test]

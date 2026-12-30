@@ -313,6 +313,8 @@ body[data-resizing="true"]{cursor:col-resize;-webkit-user-select:none;user-selec
 .msg-row.tool-card[data-tool-tone="is-warn"]{--tool-accent:var(--warn)}
 .msg-row.tool-card[data-tool-tone="is-error"]{--tool-accent:var(--danger)}
 .msg-row.tool-card[data-tool-tone="is-muted"]{--tool-accent:var(--muted)}
+.msg-row.tool-card[data-tool-tone="is-running"]{--tool-accent:var(--blue)}
+.job-head .badge.is-running,.tool-outcome.is-running{background:var(--tint);color:var(--blue)}
 /* Extend the header through the card padding without covering the disclosure body. */
 .msg-row.tool-card>header{
   display:flex;align-items:baseline;align-content:center;flex-wrap:wrap;gap:3px 10px;
@@ -6107,7 +6109,7 @@ button.list-fold-toggle.list-fold-toggle-inline{
 }
 :root[data-style="material-design"] #jobs-list > .job-item.is-active,
 #jobs-list > .job-item.is-active{
-  border-left:3px solid var(--warn);
+  border-left:3px solid var(--blue);
   padding-left:8px;
 }
 :root[data-style="material-design"] #jobs-list > .job-item.is-failed,

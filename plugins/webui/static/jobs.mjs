@@ -1,6 +1,6 @@
 import {context,current} from './state.mjs';
 import {el,clipped,formatBytes} from './renderers/safe.mjs';
-import {$,status,markBusy} from './views/dom.mjs';
+import {$,status,markBusy,STATUS_AUTO_CLEAR_MS} from './views/dom.mjs';
 import {formatTimeRange} from './time.mjs';
 
 const ACTIVE=new Set(['starting','running','cancelling']);
@@ -24,10 +24,33 @@ export function selectVisibleJobs(jobs,openJobs,expanded=false,limit=JOBS_INITIA
   return {ordered:prioritized,visible:prioritized.filter(job=>visibleSet.has(job.id))};
 }
 export function jobActive(job) {return ACTIVE.has(job?.status);}
-export function jobStatus(job) {
-  return ({starting:'接收中',running:'运行中',cancelling:'取消中',completed:'已完成',failed:'失败',cancelled:'已取消',interrupted:'已中断'})[job?.status]
-    ?? clipped(String(job?.status??'未知'),60);
+export function jobExitCode(job) {
+  const result=job?.result??job;
+  const exit=result?.exit_code??(Array.isArray(result?.scripts)?result.scripts.at(-1)?.exit_code:null);
+  return Number.isSafeInteger(exit)?exit:null;
 }
+// A successful read can report a failed job. Legacy SSH receipts have a
+// flat state/exit_code, while managed jobs carry the command result inside.
+export function jobOutcome(job) {
+  const state=job?.status??job?.state;
+  const result=job?.result??job;
+  const reason=job?.reason??result?.code;
+  if(state==='running')return {label:'运行中',tone:'is-running'};
+  if(state==='starting')return {label:'启动中',tone:'is-running'};
+  if(state==='cancelling')return {label:'取消中',tone:'is-warn'};
+  if(state==='cancelled')return {label:'已取消',tone:'is-muted'};
+  if(reason==='timeout')return {label:'执行超时',tone:'is-error'};
+  if(job?.effect==='unknown'||['remote_disconnected','remote_effect_unknown','core_restarted'].includes(reason)){
+    return {label:'执行结果未知',tone:'is-warn'};
+  }
+  if(state==='interrupted')return {label:'已中断',tone:'is-warn'};
+  if(state==='failed'||result?.business_success===false||jobExitCode(job)||result?.signal){
+    return {label:'执行失败',tone:'is-error'};
+  }
+  if(state==='completed'||state==='exited')return {label:'已完成',tone:'is-ok'};
+  return {label:clipped(String(state??'未知'),60),tone:'is-muted'};
+}
+export function jobStatus(job) {return jobOutcome(job).label;}
 function sequence(value) {
   if(!Number.isSafeInteger(value)||value<0)throw new Error('后台输出 seq 不是非负安全整数');
   return value;
@@ -64,10 +87,10 @@ function joinedChunks(record,stream) {
   for(const chunk of chunks){joined.set(chunk.bytes,offset);offset+=chunk.bytes.length;}
   return new TextDecoder().decode(joined);
 }
-export function jobOutputText(record) {
+export function jobOutputText(record,merged=false) {
   if(!record?.chunks?.length)return '暂无输出';
   const stdout=joinedChunks(record,'stdout'),stderr=joinedChunks(record,'stderr');
-  let text=[stdout&&'标准输出\n'+stdout,stderr&&'标准错误\n'+stderr].filter(Boolean).join('\n')||'暂无输出';
+  let text=[stdout&&(merged?'合并输出\n':'标准输出\n')+stdout,stderr&&'标准错误\n'+stderr].filter(Boolean).join('\n')||'暂无输出';
   if(text.length>MAX_OUTPUT_CHARS)text=`…（仅显示末尾 1 MiB）…
 ${text.slice(-MAX_OUTPUT_CHARS)}`;
   return text;
@@ -98,6 +121,7 @@ export function selectJobsForRefresh(jobs,openJobs) {
 }
 
 function olderJobSnapshot(incoming,current) {
+  if(jobActive(incoming)!==jobActive(current))return jobActive(incoming);
   const incomingTime=String(incoming.updated_at??''),currentTime=String(current.updated_at??'');
   if(incomingTime&&currentTime&&incomingTime!==currentTime)return incomingTime<currentTime;
   return !incoming.finished_at&&!!current.finished_at;
@@ -162,28 +186,27 @@ export function createJobsView(state,{rpc,onChange,onError}) {
   }
   async function operate(job,method) {
     if(!job||busy.has(job.id)||!state.capabilities.has(method))return;
-    const ctx=context(state),version=jobVersions.get(job.id)??0;busy.add(job.id);onChange();
+    const ctx=context(state);busy.add(job.id);onChange();
     status('jobs-status',method==='job.cancel'?'正在取消…':'等待中…');
     try {
       const params={session_id:ctx.session_id,job_id:job.id};
       if(method==='job.wait')params.timeout_ms=5000;
       const result=await rpc.call(method,params);
       if(!current(state,ctx))return;
-      const accepted=(jobVersions.get(job.id)??0)===version&&upsert(result.job);
+      upsert(result.job);
       await loadOutput(ctx,job.id);
       if(!current(state,ctx))return;
-      if(!accepted) {
-        const visible=jobs.find(item=>item.id===job.id);
-        if(visible&&!jobActive(visible)) {
-          status('jobs-status',method==='job.cancel'
-            ?'已取消（'+reapedText(visible.result?.reaped)+'）'
-            :'作业已结束',visible.result?.reaped===true?'is-ok':'is-warn');
-        }
-        return;
+      const visible=jobs.find(item=>item.id===job.id);
+      if(!visible)return;
+      const feedback={autoClearMs:STATUS_AUTO_CLEAR_MS};
+      if(jobActive(visible)){
+        status('jobs-status',method==='job.cancel'?'已请求取消，等待回收':'仍在运行','is-warn',feedback);
+      }else if(visible.status==='cancelled'){
+        status('jobs-status','已取消（'+reapedText(visible.result?.reaped)+'）',visible.result?.reaped===true?'is-ok':'is-warn',feedback);
+      }else{
+        const {label,tone}=jobOutcome(visible);
+        status('jobs-status','作业'+label,tone,feedback);
       }
-      status('jobs-status',method==='job.cancel'
-        ?(result.timed_out?'已请求取消，等待回收':'已取消（'+reapedText(result.job?.result?.reaped)+'）')
-        :(result.timed_out?'仍在运行':'作业已结束'),result.timed_out?'is-warn':'is-ok');
       onChange();
     } catch(error) {if(current(state,ctx))onError(error,'jobs-status');}
     finally {if(current(state,ctx)){busy.delete(job.id);onChange();}}
@@ -209,22 +232,25 @@ export function createJobsView(state,{rpc,onChange,onError}) {
   function renderRow(row,job) {
     const active=jobActive(job),isBusy=busy.has(job.id),record=outputs.get(job.id);
     const text=(node,value)=>{if(node.textContent!==value)node.textContent=value;};
-    row.node.className='card job-item'+(active?' is-active':job.status==='failed'?' is-failed':' is-finished');
+    const {label,tone}=jobOutcome(job);
+    row.node.className='card job-item'+(active?' is-active':tone==='is-error'?' is-failed':' is-finished');
     row.node.title='作业 ID：'+job.id;
     const summaryText=requestSummary(job);
     text(row.title,summaryText);row.title.title=summaryText;
-    text(row.badge,jobStatus(job));
-    row.badge.className='badge '+(job.status==='completed'?'is-ok':active||job.status==='interrupted'?'is-warn':job.status==='failed'?'is-error':'');
+    text(row.badge,label);
+    row.badge.className='badge '+tone;
     const facts=[formatTimeRange(job.created_at,job.finished_at)??'—'];
     const size=Math.max(job.output_bytes??0,record?.output_bytes??0);
     if(size)facts.push(formatBytes(size));
     if(job.output_truncated||record?.output_truncated)facts.push('已截断');
-    if(job.reason)facts.push(String(job.reason));
-    if(job.result) {
-      if(Object.hasOwn(job.result,'business_success')&&job.result.business_success!==true)
-        facts.push(job.result.business_success===false?'命令未成功':'结果未知');
-      if(Object.hasOwn(job.result,'reaped')&&job.result.reaped!==true)facts.push(reapedText(job.result.reaped));
+    if(job.reason&&!['timeout','cancelled','user_cancelled','nonzero_exit','command_failed','remote_effect_unknown'].includes(job.reason)){
+      facts.push(({remote_disconnected:'SSH 已断开',terminated_by_signal:'进程被信号终止',
+        job_not_found:'远端作业已不可查',wait_failed:'未取得退出状态',remote_job_unavailable:'远端作业不可用',
+        core_restarted:'服务已重启',core_shutdown:'服务已退出',session_stopped:'会话已停止'})[job.reason]??String(job.reason));
     }
+    const exit=jobExitCode(job);
+    if(exit)facts.push('退出码 '+exit);
+    if(job.result?.reaped===false)facts.push('回收未确认');
     text(row.meta,facts.join(' · '));
     row.actions.hidden=!active;
     for(const [button,method] of [[row.wait,'job.wait'],[row.cancel,'job.cancel']]){
@@ -244,7 +270,7 @@ export function createJobsView(state,{rpc,onChange,onError}) {
     if(row.outputSeq!==record.next_seq){
       row.outputSeq=record.next_seq;
       row.outputTitle.title='输出序号 '+record.next_seq;
-      text(row.pre,jobOutputText(record));
+      text(row.pre,jobOutputText(record,job.request?.source==='ssh'));
     }
   }
   function render() {

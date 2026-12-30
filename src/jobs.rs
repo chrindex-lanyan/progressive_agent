@@ -9,6 +9,7 @@ use crate::tools::{
     OutputFn, PreparedTool, ProcessTracker, StartFn, ToolError, ToolHost, ToolOutcome,
 };
 use crate::wire::{CONFLICT, NOT_READY, RpcError, STORAGE_ERROR, notification};
+use crate::workspace_backend::{RemoteToolPlan, WorkspaceBackend};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -71,6 +72,11 @@ fn active(job: &BackgroundJob) -> bool {
 
 fn unavailable(message: &'static str) -> RpcError {
     RpcError::new(NOT_READY, message)
+}
+
+enum JobPlan {
+    Local(Box<PreparedTool>),
+    Remote(Box<RemoteToolPlan>, Arc<dyn WorkspaceBackend>),
 }
 
 struct ActiveJob {
@@ -205,15 +211,60 @@ impl JobService {
     }
 
     /// Runtime calls this only after tool.started and the ordinary approval chain.
-    /// The one-shot permit is consumed synchronously before the first await.
+    /// The one-shot permit is consumed before durable registration and dispatch.
     pub(crate) async fn start(
         self: &Arc<Self>,
         session: Uuid,
         prepared: PreparedTool,
         admission: StartFn,
     ) -> Result<BackgroundJob, RpcError> {
+        self.start_managed(session, JobPlan::Local(Box::new(prepared)), admission)
+            .await
+    }
+
+    pub(crate) async fn start_remote(
+        self: &Arc<Self>,
+        session: Uuid,
+        prepared: RemoteToolPlan,
+        admission: StartFn,
+        backend: Arc<dyn WorkspaceBackend>,
+    ) -> Result<BackgroundJob, RpcError> {
+        self.start_managed(
+            session,
+            JobPlan::Remote(Box::new(prepared), backend),
+            admission,
+        )
+        .await
+    }
+
+    async fn start_managed(
+        self: &Arc<Self>,
+        session: Uuid,
+        plan: JobPlan,
+        admission: StartFn,
+    ) -> Result<BackgroundJob, RpcError> {
         let workspace_lease = self.workspace_gate.execute()?;
-        if prepared.name != "job.start" || prepared.call_id.is_nil() {
+        let (id, name, arguments, risk, reasons, summary, hash) = match &plan {
+            JobPlan::Local(p) => (
+                p.call_id,
+                &p.name,
+                &p.arguments,
+                &p.risk,
+                &p.risk_reasons,
+                &p.summary,
+                &p.digest,
+            ),
+            JobPlan::Remote(p, _) => (
+                p.call_id,
+                &p.name,
+                &p.arguments,
+                &p.risk,
+                &p.risk_reasons,
+                &p.summary,
+                &p.digest,
+            ),
+        };
+        if name != "job.start" || id.is_nil() {
             return Err(RpcError::invalid_params(
                 "invalid background job prepared plan",
             ));
@@ -231,27 +282,18 @@ impl JobService {
             return Err(unavailable("session is stopped or Core is shutting down"));
         }
         admission().map_err(|error| RpcError::new(CONFLICT, error.code))?;
-        let id = prepared.call_id;
-        let request = json!({
-            "call_id":id,"name":prepared.name.clone(),"arguments":prepared.arguments.clone(),
-            "risk":prepared.risk,"risk_reasons":prepared.risk_reasons.clone(),
-            "summary":prepared.summary.clone(),"plan_hash":prepared.digest.clone(),
+        let mut request = json!({
+            "call_id":id,"name":name,"arguments":arguments,"risk":risk,
+            "risk_reasons":reasons,"summary":summary,"plan_hash":hash,
         });
+        if matches!(plan, JobPlan::Remote(..)) {
+            request["source"] = json!("ssh");
+        }
         let (job, existing) = self
             .db(move |store| store.create_background_job(id, session, request))
             .await?;
         if existing {
             return Ok(job);
-        }
-        let observer = Arc::new(ProcessTracker::new());
-        {
-            let mut observations = self.observations.lock().unwrap_or_else(|e| e.into_inner());
-            // A bounded diagnostic cache. Eviction releases only observation,
-            // never process supervision; a missing entry is unverifiable.
-            if observations.len() >= 128 {
-                observations.pop_front();
-            }
-            observations.push_back((id, observer.clone()));
         }
         let cancel = self.stop.child_token();
         // begin_session_stop uses the same lock order. The fence recheck and
@@ -279,9 +321,7 @@ impl JobService {
         let service = self.clone();
         let worker = tokio::spawn(async move {
             let _workspace = workspace_lease;
-            service
-                .execute(id, session, prepared, cancel, observer)
-                .await;
+            service.execute(id, session, plan, cancel).await;
         });
         let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
         let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
@@ -539,9 +579,8 @@ impl JobService {
         self: Arc<Self>,
         id: Uuid,
         session: Uuid,
-        prepared: PreparedTool,
+        plan: JobPlan,
         cancel: CancellationToken,
-        observer: Arc<ProcessTracker>,
     ) {
         let running = match self
             .db(move |store| store.mark_background_running(id))
@@ -578,18 +617,40 @@ impl JobService {
                 .send((stdout, bytes.to_vec()))
                 .map_err(|_| ToolError::new("output_persistence_failed", false))
         });
-        let noop: StartFn = Box::new(|| Ok(()));
-        let outcome = self
-            .tools
-            .execute_background_observed(
-                prepared,
-                cancel.clone(),
-                noop,
-                self.revoked.clone(),
-                output,
-                observer,
-            )
-            .await;
+        let outcome = match plan {
+            JobPlan::Local(prepared) => {
+                let observer = Arc::new(ProcessTracker::new());
+                {
+                    let mut observations =
+                        self.observations.lock().unwrap_or_else(|e| e.into_inner());
+                    if observations.len() >= 128 {
+                        observations.pop_front();
+                    }
+                    observations.push_back((id, observer.clone()));
+                }
+                self.tools
+                    .execute_background_observed(
+                        *prepared,
+                        cancel.clone(),
+                        Box::new(|| Ok(())),
+                        self.revoked.clone(),
+                        output,
+                        observer,
+                    )
+                    .await
+            }
+            JobPlan::Remote(prepared, backend) => {
+                match backend.execute_remote_job(*prepared, cancel.clone(), output) {
+                    Some(execution) => execution.await,
+                    None => ToolOutcome {
+                        status: "failed".into(),
+                        effect: "none".into(),
+                        result: json!({"code":"remote_job_unavailable","business_success":false,"scripts":[],"output_complete":true}),
+                        artifacts: Vec::new(),
+                    },
+                }
+            }
+        };
         let _ = self
             .finish_execution(id, session, outcome, writer, cancel, false)
             .await;
@@ -634,10 +695,18 @@ impl JobService {
         cancel: CancellationToken,
         foreground_reply: bool,
     ) -> Result<Option<ToolOutcome>, RpcError> {
-        let spawned = outcome.status == "unknown"
-            || outcome.result["scripts"]
-                .as_array()
-                .is_some_and(|scripts| !scripts.is_empty());
+        // A lost start acknowledgement cannot establish whether a remote
+        // child exists. Never infer reaping from an empty script list then.
+        let spawned = if outcome.result.get("spawned") == Some(&Value::Null) {
+            None
+        } else {
+            Some(
+                outcome.status == "unknown"
+                    || outcome.result["scripts"]
+                        .as_array()
+                        .is_some_and(|scripts| !scripts.is_empty()),
+            )
+        };
         outcome.result["spawned"] = json!(spawned);
         let writer_result = match writer.await {
             Ok(result) => result,
@@ -664,7 +733,7 @@ impl JobService {
         // An interrupted writer can leave partial changes even after every
         // child has been reaped. Use the process receipts for this fact.
         let reaped = outcome.result["scripts"].as_array().is_some_and(|scripts| {
-            (!spawned || !scripts.is_empty())
+            (spawned == Some(false) || !scripts.is_empty())
                 && scripts.iter().all(|script| script["reaped"] == true)
         });
         outcome.result["reaped"] = json!(reaped);
@@ -698,6 +767,24 @@ impl JobService {
             Some("session_stopped".to_owned())
         } else if status == "cancelled" {
             None
+        } else if status == "completed" && outcome.result["business_success"] == false {
+            // Completion describes supervision. Preserve the command failure
+            // in the small wake notice even when no job.read is requested.
+            let last = outcome.result["scripts"]
+                .as_array()
+                .and_then(|rows| rows.last());
+            Some(
+                if last.is_some_and(|row| row["signal"].is_number()) {
+                    "terminated_by_signal"
+                } else if last
+                    .is_some_and(|row| row["exit_code"].as_i64().is_some_and(|code| code != 0))
+                {
+                    "nonzero_exit"
+                } else {
+                    "command_failed"
+                }
+                .to_owned(),
+            )
         } else {
             outcome.result["code"].as_str().map(str::to_owned)
         };
@@ -1877,9 +1964,8 @@ mod tests {
             .execute(
                 id,
                 fixture.session,
-                prepared,
+                JobPlan::Local(Box::new(prepared)),
                 cancel,
-                Arc::new(ProcessTracker::new()),
             )
             .await;
         let job = fixture
@@ -1981,9 +2067,8 @@ mod tests {
             .execute(
                 id,
                 fixture.session,
-                prepared,
+                JobPlan::Local(Box::new(prepared)),
                 CancellationToken::new(),
-                Arc::new(ProcessTracker::new()),
             )
             .await;
         let job = fixture
@@ -2128,9 +2213,8 @@ mod windows_tests {
             .execute(
                 id,
                 f.session,
-                prepared,
+                JobPlan::Local(Box::new(prepared)),
                 CancellationToken::new(),
-                Arc::new(ProcessTracker::new()),
             )
             .await;
         let job = f

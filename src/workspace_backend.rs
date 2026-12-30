@@ -20,6 +20,8 @@ use std::{
 mod remote_tools;
 
 pub use remote_tools::RemoteToolPlan;
+#[cfg(all(test, unix))]
+pub(crate) use remote_tools::tests::mock_remote_backend;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_util::future::BoxFuture;
@@ -28,12 +30,12 @@ use serde_json::{Value, json};
 
 use pa_plugin_protocol::workspace::{
     BrowserBridge, FsListResult, FsMkdirResult, FsReadEncoding, FsReadParams, FsReadResult,
-    FsWriteResult, HandshakeResult, JobCancelParams, METHOD_FS_LIST, METHOD_FS_MKDIR,
-    METHOD_FS_READ, METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_REVIEW, METHOD_GIT_STATUS,
-    METHOD_GIT_WRITE, METHOD_JOB_CANCEL, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN,
-    METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, METHOD_SSH_BROWSER_BRIDGE, METHOD_SSH_CLOSE,
-    METHOD_SSH_OPEN, METHOD_SSH_STATUS, RemoteWorkspaceState, SshAuthRef, SshOpenParams,
-    SshOpenResult, SshTarget, WorkspaceCallEnvelope,
+    FsWriteResult, HandshakeResult, METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ,
+    METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_REVIEW, METHOD_GIT_STATUS, METHOD_GIT_WRITE,
+    METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT,
+    METHOD_SHELL_RESIZE, METHOD_SSH_BROWSER_BRIDGE, METHOD_SSH_CLOSE, METHOD_SSH_OPEN,
+    METHOD_SSH_STATUS, RemoteWorkspaceState, SshAuthRef, SshOpenParams, SshOpenResult, SshTarget,
+    WorkspaceCallEnvelope,
 };
 
 use crate::{
@@ -544,12 +546,15 @@ pub trait WorkspaceBackend: Send + Sync {
         None
     }
 
-    /// Cancels an active remote background job when supported by the backend.
-    fn workspace_job_cancel(&self, _job_id: &str) -> Result<Value, RpcError> {
-        Err(RpcError::new(
-            crate::wire::NOT_READY,
-            "remote job cancellation is unavailable on this workspace backend",
-        ))
+    /// Runs one already admitted job to its terminal receipt. The helper ID
+    /// stays private to this operation; Core owns the session job identity.
+    fn execute_remote_job<'a>(
+        &'a self,
+        _plan: RemoteToolPlan,
+        _cancel: tokio_util::sync::CancellationToken,
+        _output: crate::tools::OutputFn,
+    ) -> Option<BoxFuture<'a, crate::tools::ToolOutcome>> {
+        None
     }
 
     /// Queries SSH session status held by this worker's independent workspace plugin.
@@ -719,6 +724,7 @@ pub struct PluginWorkspaceBackend {
     location: WorkspaceLocation,
     plugin_id: String,
     job_default_timeout_ms: u64,
+    job_max_output_bytes: usize,
     handshake: RwLock<HandshakeResult>,
     connection_state: RwLock<RemoteConnectionState>,
     remote_diagnostic: RwLock<Option<(RemoteWorkspaceState, Option<String>)>>,
@@ -747,6 +753,7 @@ impl PluginWorkspaceBackend {
             location,
             plugin_id,
             job_default_timeout_ms: settings.timeout_ms,
+            job_max_output_bytes: settings.max_output_bytes,
             handshake: RwLock::new(handshake),
             connection_state: RwLock::new(initial_state),
             remote_diagnostic: RwLock::new(None),
@@ -1553,23 +1560,6 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
         ))?
     }
 
-    fn workspace_job_cancel(&self, job_id: &str) -> Result<Value, RpcError> {
-        self.ensure_remote_ready()?;
-        if !self.handshake_snapshot().has_capability("job") {
-            return Err(RpcError::new(
-                crate::wire::NOT_READY,
-                "remote workspace plugin does not advertise 'job' capability",
-            ));
-        }
-        self.block_on_rpc(self.call_remote_method(
-            METHOD_JOB_CANCEL,
-            json!(JobCancelParams {
-                job_id: job_id.to_string()
-            }),
-            REMOTE_FS_RPC_TIMEOUT,
-        ))?
-    }
-
     fn workspace_ssh_status(&self, params: Value) -> Result<Option<Value>, RpcError> {
         let val = self.block_on_rpc(self.supervisor.call_daemon_rpc(
             &self.plugin_id,
@@ -1744,6 +1734,17 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
     > {
         Some(Box::pin(remote_tools::execute_remote_tool(
             self, plan, cancel, start, not_after,
+        )))
+    }
+
+    fn execute_remote_job<'a>(
+        &'a self,
+        plan: RemoteToolPlan,
+        cancel: tokio_util::sync::CancellationToken,
+        output: crate::tools::OutputFn,
+    ) -> Option<BoxFuture<'a, crate::tools::ToolOutcome>> {
+        Some(Box::pin(remote_tools::execute_remote_job(
+            self, plan, cancel, output,
         )))
     }
 }

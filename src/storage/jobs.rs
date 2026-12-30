@@ -202,13 +202,26 @@ impl Storage {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         jobs.reverse();
         for job in &mut jobs {
+            let remote = job.request["source"] == "ssh";
             job.request = json!({
                 "name":job.request["name"],
                 "summary":job.request["summary"],
                 "plan_hash":job.request["plan_hash"],
             });
+            if remote {
+                job.request["source"] = json!("ssh");
+            }
             if let Some(result) = &job.result {
-                job.result = Some(result_summary(result));
+                // Keep the frozen journal projection unchanged for replay.
+                let mut summary = result_summary(result);
+                if let Some(exit) = result["scripts"]
+                    .as_array()
+                    .and_then(|rows| rows.last())
+                    .and_then(|row| row["exit_code"].as_i64())
+                {
+                    summary["exit_code"] = json!(exit);
+                }
+                job.result = Some(summary);
             }
         }
         Ok(jobs)

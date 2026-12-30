@@ -4,6 +4,7 @@
 import {el,clipped,boundedPre,codePreview,formatBytes} from './safe.mjs';
 import {browserErrors} from '../browser-errors.mjs';
 import {remoteConnectionErrors} from '../workspace-copy.mjs';
+import {jobExitCode,jobOutcome} from '../jobs.mjs';
 
 function isObject(value){
   return !!value&&typeof value==='object'&&!Array.isArray(value);
@@ -54,9 +55,22 @@ function commandBusinessFailed(payload){
 
 // A timeout describes the process. The effect describes possible changes left behind.
 export function commandOutcome(call,parsed,effect){
-  if(!['command_execute','root_command_execute','ssh_exec'].includes(toolKey(call)))return null;
+  const key=toolKey(call);
+  if(!commandTools.has(key))return null;
   const {payload:p}=unwrapResult(parsed);
   if(!p)return null;
+  if(key==='job_read'||key==='job_start'||p.code==='job_accepted'){
+    const job=p.job??p;
+    if(job.status||job.state){
+      const outcome=jobOutcome(job);
+      if(key!=='job_read'&&outcome.tone==='is-running')return {label:'已受理',tone:'is-running'};
+      if(key==='job_read'&&outcome.tone==='is-running')return {...outcome,title:'读取时的作业状态'};
+      return outcome;
+    }
+    if(key==='job_read'&&p.code==='remote_disconnected')return {label:'作业状态未知',tone:'is-warn'};
+    if(effect==='unknown')return {label:'执行结果未知',tone:'is-warn'};
+    return null;
+  }
   const last=Array.isArray(p.scripts)?p.scripts.at(-1):p;
   const code=p.code??(last?.timed_out?'timeout':last?.cancelled?'cancelled':null);
   if(code==='timeout'||code==='cancelled'){
@@ -136,11 +150,12 @@ function formatCmdParts(spec){
 }
 function renderCommand(doc,parent,key,args,env,interruption){
   const a=parseObject(args),p=env.payload;
+  const jobId=p?.job?.id??p?.job?.job_id??p?.job_id??a?.job_id;
   const reqScripts=Array.isArray(a?.scripts)?a.scripts.filter(isObject):null;
   const resScripts=Array.isArray(p?.scripts)?p.scripts.filter(isObject):null;
   if(reqScripts?.length||resScripts?.length){
     const topChips=[];
-    if(typeof (p?.job_id??a?.job_id)==='string'&&(p?.job_id??a?.job_id))topChips.push(chip(doc,'job: '+(p?.job_id??a?.job_id)));
+    if(typeof jobId==='string'&&jobId)topChips.push(chip(doc,'作业 '+jobId));
     if(typeof p?.status==='string'&&key.startsWith('job_'))topChips.push(chip(doc,p.status));
     if(Number.isFinite(a?.timeout_ms))topChips.push(chip(doc,'限时 '+Math.round(a.timeout_ms/1000)+'s'));
     else if(Number.isFinite(a?.timeout_seconds))topChips.push(chip(doc,'限时 '+a.timeout_seconds+'s'));
@@ -193,18 +208,27 @@ function renderCommand(doc,parent,key,args,env,interruption){
   if(typeof cwd==='string'&&cwd)chips.push(chip(doc,'cwd: '+cwd));
   if(typeof a?.host==='string'&&a.host)chips.push(chip(doc,'host: '+a.host));
   if(typeof a?.root_id==='string'&&a.root_id)chips.push(chip(doc,'root: '+a.root_id));
-  if(typeof (p?.job_id??a?.job_id)==='string'&&(p?.job_id??a?.job_id))chips.push(chip(doc,'job: '+(p?.job_id??a?.job_id)));
-  const exitCode=Number.isSafeInteger(p?.exit_code)?p.exit_code:Number.isSafeInteger(p?.status_code)?p.status_code:null;
+  if(typeof jobId==='string'&&jobId)chips.push(chip(doc,'作业 '+jobId));
+  const exitCode=jobExitCode(p?.job??p)??(Number.isSafeInteger(p?.status_code)?p.status_code:null);
   if(exitCode!==null)chips.push(chip(doc,'exit '+exitCode,exitCode===0?'is-ok':'is-error'));
   if(typeof p?.signal==='string'&&p.signal)chips.push(chip(doc,'signal '+p.signal,'is-warn'));
-  if(!interruption&&p?.timed_out===true)chips.push(chip(doc,'已超时','is-warn'));
+  // job.read timed_out only marks the end of this wait, not a process timeout.
+  if(key!=='job_read'&&!interruption&&p?.timed_out===true)chips.push(chip(doc,'已超时','is-warn'));
   if(typeof p?.status==='string'&&key.startsWith('job_'))chips.push(chip(doc,p.status));
   if(Number.isFinite(a?.timeout_seconds))chips.push(chip(doc,'限时 '+a.timeout_seconds+'s'));
-  if(p?.truncated===true||p?.stdout_truncated===true||p?.stderr_truncated===true)chips.push(chip(doc,'输出已截断','is-warn'));
+  if(p?.truncated===true||p?.stdout_truncated===true||p?.stderr_truncated===true||p?.job?.output_truncated===true||p?.output?.output_truncated===true)chips.push(chip(doc,'输出已截断','is-warn'));
   if(chips.length){
     const row=el(doc,'div','tool-pretty-chips');row.append(...chips);parent.append(row);
   }
   if((!interruption||env.error?.message)&&env.ok===false)appendErrorCallout(doc,parent,env.error,env.obj);
+  if(key==='job_read'&&Array.isArray(p?.output?.chunks)){
+    for(const stream of ['stdout','stderr']){
+      const text=p.output.chunks.filter(c=>c?.stream===stream&&typeof c.text==='string').map(c=>c.text).join('');
+      const label=stream==='stderr'?'标准错误':p.job?.request?.source==='ssh'?'合并输出':'标准输出';
+      appendStreamBlock(doc,parent,label,text,stream==='stderr'?'is-stderr':'');
+    }
+    return;
+  }
   const wroteOut=appendStreamBlock(doc,parent,'stdout',p?.stdout);
   const wroteErr=appendStreamBlock(doc,parent,'stderr',p?.stderr,'is-stderr');
   const wroteCombined=!wroteOut&&appendStreamBlock(doc,parent,'输出',p?.output??p?.content??p?.text);

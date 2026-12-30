@@ -1599,6 +1599,14 @@ impl Core {
     pub async fn drain_runtime(&self, timeout: std::time::Duration) {
         let start = std::time::Instant::now();
         self.begin_shutdown();
+        // SSH workers still need their helper to cancel and collect the last
+        // output and terminal receipt. Keep the plugin alive until then.
+        if let Some(runtime) = self.runtime.get()
+            && let Some(jobs) = runtime.jobs()
+            && !jobs.drain(timeout.saturating_sub(start.elapsed())).await
+        {
+            log::warn!("background job cooperative cleanup exceeded shutdown budget");
+        }
         if let Some(coordinator) = self.team_coordinator.get() {
             let remaining = timeout.saturating_sub(start.elapsed());
             if !coordinator.shutdown(remaining).await {
@@ -1626,11 +1634,6 @@ impl Core {
             log::warn!("export cooperative cleanup exceeded shutdown budget");
         }
         if let Some(runtime) = self.runtime.get() {
-            if let Some(jobs) = runtime.jobs()
-                && !jobs.drain(timeout.saturating_sub(start.elapsed())).await
-            {
-                log::warn!("background job cooperative cleanup exceeded shutdown budget");
-            }
             runtime.drain(timeout.saturating_sub(start.elapsed())).await;
         }
     }
@@ -2375,28 +2378,8 @@ impl Core {
     ) -> Result<Value, RpcError> {
         if method.starts_with("job.") {
             let runtime = self.runtime()?;
-            if method == "job.cancel" && !runtime.workspace_backend().location().is_local() {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct RemoteJobCancel {
-                    job_id: String,
-                    #[serde(default, rename = "session_id")]
-                    _session_id: Option<Uuid>,
-                }
-                let args: RemoteJobCancel = object(params)?;
-                if args.job_id.trim().is_empty() {
-                    return Err(RpcError::invalid_params("job_id is required"));
-                }
-                let gate = Arc::clone(runtime.workspace_gate());
-                let lease = gate.execute()?;
-                let backend = Arc::clone(runtime.workspace_backend());
-                return tokio::task::spawn_blocking(move || {
-                    let _lease = lease;
-                    backend.workspace_job_cancel(&args.job_id)
-                })
-                .await
-                .map_err(|_| internal())?;
-            }
+            // All job operations, including remote cancellation, resolve the
+            // durable (session_id, job_id) pair in the same service.
             let jobs = runtime
                 .jobs()
                 .ok_or_else(|| RpcError::new(wire::NOT_READY, "background jobs are unavailable"))?;

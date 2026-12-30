@@ -587,9 +587,6 @@ async fn run(arguments: Arguments) -> Result<()> {
     tool_host.protect_credentials(provider_settings.base().credential_file_paths())?;
     let mcp_token_files = config.mcp.bearer_token_file_paths();
     tool_host.protect_credentials(mcp_token_files.iter().map(std::path::PathBuf::as_path))?;
-    let mut worker_plugin_supervisor: Option<
-        std::sync::Arc<progressive_agent::plugin_supervisor::PluginSupervisor>,
-    > = None;
     let remote_backend: Option<
         std::sync::Arc<dyn progressive_agent::workspace_backend::WorkspaceBackend>,
     > = if let Some(ssh_target) = worker_ssh_target {
@@ -609,7 +606,6 @@ async fn run(arguments: Arguments) -> Result<()> {
         let plugin_supervisor =
             progressive_agent::plugin_supervisor::PluginSupervisor::new(plugin_registry);
         core.configure_plugin_supervisor(std::sync::Arc::clone(&plugin_supervisor))?;
-        worker_plugin_supervisor = Some(std::sync::Arc::clone(&plugin_supervisor));
         let (plugin_id, mut handshake) = plugin_supervisor
             .ensure_workspace_backend("ssh")
             .await
@@ -638,6 +634,7 @@ async fn run(arguments: Arguments) -> Result<()> {
     } else {
         None
     };
+    let local_worker = worker.is_some() && remote_backend.is_none();
     core.configure_catalog_runtime_with_backend(
         Arc::new(tool_host),
         remote_backend,
@@ -648,10 +645,12 @@ async fn run(arguments: Arguments) -> Result<()> {
         harness_effective.runtime.clone(),
     )
     .await?;
-    if worker.is_some() && worker_plugin_supervisor.is_none() {
-        worker_plugin_supervisor =
-            Some(core.configure_worker_plugins(provider_data.to_path_buf())?);
-    }
+    // SSH workers use Core's supervisor, which must stay alive until job drain.
+    let local_plugins = if local_worker {
+        Some(core.configure_worker_plugins(provider_data.to_path_buf())?)
+    } else {
+        None
+    };
     core.configure_exports(config.data_dir.clone(), config.exports.clone())
         .await?;
     let cancellation = CancellationToken::new();
@@ -674,10 +673,10 @@ async fn run(arguments: Arguments) -> Result<()> {
     } else {
         host::run(&config, Arc::clone(&core), cancellation).await
     };
-    if let Some(supervisor) = worker_plugin_supervisor {
+    core.shutdown();
+    if let Some(supervisor) = local_plugins {
         supervisor.shutdown().await;
     }
-    core.shutdown();
     core.drain_runtime(
         std::time::Duration::from_millis(config.ingress.shutdown_timeout_ms)
             .saturating_add(std::time::Duration::from_secs(5)),

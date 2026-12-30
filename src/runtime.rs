@@ -2635,6 +2635,8 @@ fn summarize_clipped_tool(message: &Value, item: &mut Value, operator: bool) {
         #[serde(borrow)]
         scripts: Option<Vec<Script<'a>>>,
         not_started: Option<Vec<serde::de::IgnoredAny>>,
+        job: Option<serde::de::IgnoredAny>,
+        job_id: Option<serde::de::IgnoredAny>,
     }
     #[derive(serde::Deserialize)]
     struct Script<'a> {
@@ -2657,6 +2659,12 @@ fn summarize_clipped_tool(message: &Value, item: &mut Value, operator: bool) {
             .is_some_and(|r| r.business_success == Some(false))
     {
         item["tool_failed"] = json!(true);
+    }
+    if let Some(result) = &receipt.result
+        && (result.job.is_some() || result.job_id.is_some())
+        && let Some(job) = job_tools::clipped_receipt(message)
+    {
+        item["job_receipt"] = job;
     }
     // Preserve only outcome evidence. In particular, a successful earlier
     // script cannot prove that a later interrupted process was reaped.
@@ -2720,6 +2728,7 @@ fn bounded_transcript_row(item: &Value, budget: usize, operator: bool) -> Result
         "tool_failed",
         "file_receipt",
         "command_receipt",
+        "job_receipt",
     ] {
         if let Some(value) = item.get(key) {
             row[key] = value.clone();

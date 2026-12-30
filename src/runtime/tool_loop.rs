@@ -616,8 +616,8 @@ impl RuntimeService {
         if slot.name == super::questions::TOOL_NAME {
             return super::questions::call(self, session, run, step, slot, args).await;
         }
-        if slot.name == "job.read" {
-            return super::job_tools::call(self, session, run, step, slot, args).await;
+        if slot.name == "job.read" && self.backend.location().is_local() {
+            return super::job_tools::read(self, session, run, step, slot, args, None).await;
         }
         let mut args = args;
         let is_blackboard = matches!(
@@ -826,7 +826,40 @@ impl RuntimeService {
         else {
             return Ok(());
         };
+        // Preserve the SSH plan, approval and one-shot permit, but never
+        // let a model-supplied job ID address the helper directly.
+        if slot.name == "job.read" {
+            return super::job_tools::read(
+                self,
+                session,
+                run,
+                step,
+                slot,
+                prepared.arguments,
+                Some((start, queued)),
+            )
+            .await;
+        }
         let started = Instant::now();
+        if slot.name == "job.start" {
+            let outcome = match self.jobs() {
+                Some(jobs) => super::job_tools::start_result(
+                    jobs.start_remote(session, prepared, start, self.backend.clone())
+                        .await,
+                )?,
+                None => synthetic("background_jobs_unavailable", "none"),
+            };
+            return self
+                .settle_inner(
+                    session,
+                    slot,
+                    outcome,
+                    false,
+                    false,
+                    Some(ToolTiming::finish(queued, started)),
+                )
+                .await;
+        }
         let outcome = self
             .execute_remote_plan(session, run, prepared, start)
             .await?;
@@ -1097,7 +1130,7 @@ impl RuntimeService {
         self.admit_start(session, run, step, slot, hash).await
     }
 
-    async fn admit_start(
+    pub(super) async fn admit_start(
         self: &Arc<Self>,
         session: Uuid,
         run: Uuid,
@@ -1175,21 +1208,9 @@ impl RuntimeService {
         let started = Instant::now();
         if slot.name == "job.start" {
             let outcome = match self.jobs() {
-                Some(jobs) => match jobs.start(session, prepared, start).await {
-                    Ok(job) => ToolOutcome {
-                        status: "completed".into(),
-                        effect: "confirmed".into(),
-                        result: json!({"code":"job_accepted","job":job}),
-                        artifacts: Vec::new(),
-                    },
-                    Err(error) if error.code == STORAGE_ERROR => return Err(error),
-                    Err(error) => ToolOutcome {
-                        status: "failed".into(),
-                        effect: "none".into(),
-                        result: json!({"code":"job_start_rejected","reason":error.message}),
-                        artifacts: Vec::new(),
-                    },
-                },
+                Some(jobs) => {
+                    super::job_tools::start_result(jobs.start(session, prepared, start).await)?
+                }
                 None => synthetic("background_jobs_unavailable", "none"),
             };
             return self
@@ -1531,7 +1552,7 @@ impl RuntimeService {
             .await
     }
 
-    async fn settle_inner(
+    pub(super) async fn settle_inner(
         &self,
         session: Uuid,
         slot: &CallSlot,

@@ -4,6 +4,197 @@ use super::*;
 use crate::journal::{InputOrigin, InputRecord, RunRecord};
 
 #[tokio::test]
+async fn ssh_job_completion_wakes_without_model_polling() {
+    let mut f = fixture(vec![
+        calls(&[("build","job.start",json!({"description":"Build once","scripts":[{"executor":"managed-wake","args":[]}]}))]),
+        text("Waiting for the completion notice."),text("Build finished."),
+    ],RuntimeSettings::default()).await;
+    let (backend, supervisor) = crate::workspace_backend::mock_remote_backend(&f._temp).await;
+    Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
+    let jobs = crate::jobs::JobService::new(
+        f.runtime.store.clone(),
+        f.runtime.tools.clone(),
+        f.runtime.events.clone(),
+        Arc::new(|| {}),
+    );
+    jobs.install_runtime(Arc::downgrade(&f.runtime));
+    f.runtime.install_jobs(jobs.clone());
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime
+        .lock()
+        .sessions
+        .get_mut(&f.session)
+        .unwrap()
+        .force_manual = true;
+    submit(&f).await;
+    let approval = waiting(&f, None).await;
+    f.runtime
+        .approve(f.session, approval, true, "SSH fixture".into())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while f.mock.requests.lock().unwrap().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no job wake");
+    done(&f).await;
+    let history = events(&f).await;
+    let result = history.iter().find(|e| e.kind == "tool.result").unwrap();
+    let receipt = message_from(&f.runtime.store.lock().unwrap(), result).unwrap();
+    let receipt: Value = serde_json::from_str(receipt["content"].as_str().unwrap()).unwrap();
+    let id: Uuid = serde_json::from_value(receipt["result"]["job"]["id"].clone()).unwrap();
+    assert_eq!(result.payload["call_id"], json!(id));
+    let listed = jobs
+        .handle("job.list", json!({"session_id":f.session}))
+        .await
+        .unwrap();
+    assert_eq!(listed["jobs"][0]["id"], json!(id));
+    assert_eq!(listed["jobs"][0]["request"]["source"], "ssh");
+    assert_eq!(listed["jobs"][0]["result"]["exit_code"], 0);
+    let page = jobs
+        .read(f.session, id, 0, 8, Duration::ZERO, false)
+        .await
+        .unwrap();
+    assert_eq!(page["output"]["chunks"][0]["text"], "job-done\n");
+    assert_eq!(
+        history.iter().filter(|e| e.kind == "tool.started").count(),
+        1
+    );
+    assert_eq!(
+        history.iter().filter(|e| e.kind == "job.finished").count(),
+        1
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.kind == "user.message" && e.event_id == id)
+            .count(),
+        1
+    );
+    f.runtime.notify_job_input(f.session).await.unwrap();
+    done(&f).await;
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
+    assert!(jobs.drain(Duration::from_secs(5)).await);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn ssh_job_output_cancel_and_timeout_are_session_owned() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let (backend, supervisor) = crate::workspace_backend::mock_remote_backend(&f._temp).await;
+    let jobs = crate::jobs::JobService::new(
+        f.runtime.store.clone(),
+        f.runtime.tools.clone(),
+        f.runtime.events.clone(),
+        Arc::new(|| {}),
+    );
+    let other = f
+        .runtime
+        .db(|s| Ok(s.create_session(Uuid::new_v4(), "other")?.id))
+        .await
+        .unwrap();
+    let start = |program: &str, id: Uuid| {
+        let plan = backend
+            .prepare_remote_tool(
+                id,
+                "job.start",
+                json!({"description":"Check job","scripts":[{"executor":program,"args":[]}]}),
+                crate::permission::PermissionMode::WorkspaceWrite,
+            )
+            .unwrap()
+            .unwrap();
+        jobs.start_remote(f.session, plan, Box::new(|| Ok(())), backend.clone())
+    };
+    let id = Uuid::new_v4();
+    start("managed-hang", id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let page = jobs
+                .handle("job.output", json!({"session_id":f.session,"job_id":id}))
+                .await
+                .unwrap();
+            if page["output_bytes"] == 7 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for method in ["job.status", "job.output", "job.wait", "job.cancel"] {
+        let err = jobs
+            .handle(method, json!({"session_id":other,"job_id":id}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, crate::wire::NOT_FOUND);
+    }
+    let args = json!({"session_id":f.session,"job_id":id});
+    assert_eq!(
+        jobs.handle("job.status", args.clone()).await.unwrap()["job"]["status"],
+        "running"
+    );
+    let stopped = jobs.handle("job.cancel", args).await.unwrap();
+    assert_eq!(stopped["job"]["status"], "cancelled");
+    assert_eq!(stopped["job"]["result"]["reaped"], true);
+    assert_eq!(start("managed-hang", id).await.unwrap().status, "cancelled");
+    for (program, reason, reaped) in [
+        ("managed-timeout", "timeout", true),
+        ("managed-lost", "job_not_found", false),
+    ] {
+        let id = Uuid::new_v4();
+        start(program, id).await.unwrap();
+        let page = jobs
+            .read(f.session, id, 0, 8, Duration::from_secs(5), false)
+            .await
+            .unwrap();
+        assert_eq!(page["timed_out"], false);
+        assert_eq!(page["job"]["status"], "failed");
+        assert_eq!(page["job"]["reason"], reason);
+        assert_eq!(page["job"]["effect"], "unknown");
+        assert_eq!(page["job"]["result"]["spawned"], true);
+        assert_eq!(page["job"]["result"]["reaped"], reaped);
+        if reaped {
+            assert_eq!(page["output"]["chunks"][0]["text"], "partial\n");
+        }
+    }
+    let uncertain_id = Uuid::new_v4();
+    start("managed-start-lost", uncertain_id).await.unwrap();
+    let page = jobs
+        .read(f.session, uncertain_id, 0, 8, Duration::from_secs(5), false)
+        .await
+        .unwrap();
+    assert_eq!(page["job"]["effect"], "unknown");
+    assert_eq!(page["job"]["result"].get("spawned"), Some(&Value::Null));
+    assert_eq!(page["job"]["result"]["reaped"], false);
+    let failed_id = Uuid::new_v4();
+    start("managed-lossy", failed_id).await.unwrap();
+    let page = jobs
+        .read(f.session, failed_id, 0, 8, Duration::from_secs(5), false)
+        .await
+        .unwrap();
+    assert_eq!(page["job"]["reason"], "nonzero_exit");
+    let (_, notice) = f
+        .runtime
+        .store
+        .lock()
+        .unwrap()
+        .background_job_notice(f.session, failed_id)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&notice).unwrap()["reason"],
+        "nonzero_exit"
+    );
+    assert!(jobs.drain(Duration::from_secs(5)).await);
+    supervisor.shutdown().await;
+    let history = events(&f).await;
+    for kind in ["job.started", "job.finished"] {
+        assert_eq!(history.iter().filter(|e| e.kind == kind).count(), 5);
+    }
+}
+
+#[tokio::test]
 async fn foreground_runtime_promotes_at_ten_seconds_and_wakes_without_replay() {
     let mut f = fixture(vec![
         calls(&[("long-command","command.execute",json!({"description":"Verify one long command",

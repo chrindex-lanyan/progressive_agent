@@ -1,5 +1,4 @@
-//! Model-side read-only access to existing session background jobs.
-//! No process is started, signalled or re-executed by this module.
+//! Session job receipts, recovery and read-only access. Only JobService executes jobs.
 use super::*;
 
 #[derive(Deserialize)]
@@ -33,19 +32,119 @@ fn interrupted(code: &str) -> ToolOutcome {
     }
 }
 
-pub(super) async fn call(
+/// Borrow only bounded display facts from the original receipt. Never copy
+/// the process request, logs or inspection into a clipped transcript row.
+pub(super) fn clipped_receipt(message: &Value) -> Option<Value> {
+    #[derive(Deserialize)]
+    struct Receipt<'a> {
+        #[serde(borrow)]
+        result: Payload<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Payload<'a> {
+        code: Option<&'a str>,
+        #[serde(borrow)]
+        job: Option<Job<'a>>,
+        // Legacy SSH job.read returned a flat remote process state.
+        state: Option<&'a str>,
+        reason: Option<&'a str>,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    }
+    #[derive(Deserialize)]
+    struct Job<'a> {
+        #[serde(alias = "state")]
+        status: &'a str,
+        reason: Option<&'a str>,
+        effect: Option<&'a str>,
+        output_truncated: Option<bool>,
+        #[serde(borrow)]
+        result: Option<Outcome<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct Outcome<'a> {
+        business_success: Option<bool>,
+        code: Option<&'a str>,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+        reaped: Option<bool>,
+    }
+    fn tag(value: Option<&str>) -> Option<&str> {
+        value.filter(|s| s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    }
+    let receipt: Receipt<'_> = serde_json::from_str(message["content"].as_str()?).ok()?;
+    let payload = receipt.result;
+    if let Some(job) = payload.job {
+        let result = job.result.map(|r| {
+            json!({
+                "business_success":r.business_success,"code":tag(r.code),
+                "exit_code":r.exit_code,"signal":r.signal,"reaped":r.reaped
+            })
+        });
+        Some(json!({"code":tag(payload.code),"job":{
+            "status":tag(Some(job.status))?,"effect":tag(job.effect),"reason":tag(job.reason),
+            "output_truncated":job.output_truncated,"result":result
+        }}))
+    } else {
+        Some(
+            json!({"state":tag(payload.state)?,"reason":tag(payload.reason),"exit_code":payload.exit_code,"signal":payload.signal}),
+        )
+    }
+}
+
+fn accepted(job: crate::storage::BackgroundJob) -> ToolOutcome {
+    ToolOutcome {
+        status: "completed".into(),
+        effect: "confirmed".into(),
+        result: json!({"code":"job_accepted","job":job,
+            "hint":"Job accepted, not necessarily finished. Continue other work or end this turn. Unread completion wakes this session when allowed. Avoid polling; use job_read with job.id and output.next_seq as after_seq for logs."}),
+        artifacts: Vec::new(),
+    }
+}
+
+pub(super) fn start_result(
+    result: Result<crate::storage::BackgroundJob, RpcError>,
+) -> Result<ToolOutcome, RpcError> {
+    match result {
+        Ok(job) => Ok(accepted(job)),
+        Err(error) if error.code == STORAGE_ERROR => Err(error),
+        Err(error) => Ok(ToolOutcome {
+            status: "failed".into(),
+            effect: "none".into(),
+            result: json!({"code":"job_start_rejected","reason":error.message}),
+            artifacts: Vec::new(),
+        }),
+    }
+}
+
+/// A committed job row proves acceptance even if the tool receipt was lost.
+/// Never spawn or infer process success from the durable admission alone.
+pub(super) async fn recover_start(
+    runtime: &RuntimeService,
+    session: Uuid,
+    id: Uuid,
+) -> Result<ToolOutcome, RpcError> {
+    match runtime.db(move |s| s.background_job(session, id)).await {
+        Ok(job) if job.request["name"] == "job.start" && job.request["call_id"] == json!(id) => {
+            Ok(accepted(job))
+        }
+        Ok(_) => Err(problem("background job admission does not match tool call")),
+        Err(error) if error.code == crate::wire::NOT_FOUND => {
+            Ok(synthetic("outcome_unknown", "unknown"))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) async fn read(
     runtime: &Arc<RuntimeService>,
     session: Uuid,
     run: Uuid,
     step: &Step,
     slot: &CallSlot,
     args: Value,
+    remote_permit: Option<(crate::tools::StartFn, Instant)>,
 ) -> Result<(), RpcError> {
-    if !runtime.backend.location().is_local() {
-        return runtime
-            .call_remote_tool(session, run, step, slot, args)
-            .await;
-    }
     let parsed: ReadArgs = match serde_json::from_value(args.clone()) {
         Ok(parsed) => parsed,
         Err(_) => {
@@ -67,49 +166,37 @@ pub(super) async fn call(
             .tool_rejection(session, slot, "background_jobs_unavailable", false)
             .await;
     };
-    let plan_hash = format!(
-        "{:x}",
-        Sha256::digest(
-            serde_json::to_vec(&json!({"name":slot.name,"arguments":args}))
-                .map_err(|_| problem("job read plan encoding"))?,
-        )
-    );
-    let plan = json!({
-        "call_id":slot.call_id,"name":slot.name,"arguments":args,"risk":"allow",
-        "risk_reasons":["session background job read; no process execution"],
-        "summary":"Read an existing session background job without re-execution","plan_hash":plan_hash,
-    });
-    runtime
-        .append(
-            session,
-            "tool.intent",
-            json!({"run_id":run,"step_id":step.id,
+    let (start, queued) = if let Some(admitted) = remote_permit {
+        admitted
+    } else {
+        let plan_hash = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&json!({"name":slot.name,"arguments":args}))
+                    .map_err(|_| problem("job read plan encoding"))?,
+            )
+        );
+        let plan = json!({
+            "call_id":slot.call_id,"name":slot.name,"arguments":args,"risk":"allow",
+            "risk_reasons":["session background job read; no process execution"],
+            "summary":"Read an existing session background job without re-execution","plan_hash":plan_hash,
+        });
+        runtime
+            .append(
+                session,
+                "tool.intent",
+                json!({"run_id":run,"step_id":step.id,
         "call_id":slot.call_id,"plan":plan,"plan_hash":plan_hash}),
-        )
-        .await?;
-    runtime
-        .append(
-            session,
-            "tool.started",
-            json!({"run_id":run,"step_id":step.id,
-        "call_id":slot.call_id,"generation":runtime.generation,"plan_hash":plan_hash,
-        "meaning":"read existing job evidence; never a process start"}),
-        )
-        .await?;
-    runtime.wait_control(session, run, step.id).await?;
-    {
-        let mut coordinator = runtime.lock();
-        coordinator
-            .sessions
-            .get_mut(&session)
-            .unwrap()
-            .owner
-            .as_mut()
-            .unwrap()
-            .permits
-            .insert(slot.call_id, plan_hash.clone());
-    }
-    let start = runtime.tool_start(session, run, step.id, slot.call_id, plan_hash, false);
+            )
+            .await?;
+        let Some(admitted) = runtime
+            .admit_start(session, run, step, slot, plan_hash)
+            .await?
+        else {
+            return Ok(());
+        };
+        admitted
+    };
     if let Err(error) = start() {
         return runtime
             .tool_rejection(session, slot, error.code, false)
@@ -117,6 +204,7 @@ pub(super) async fn call(
     }
     let cancel = runtime.token(session, run)?;
     let wait = Duration::from_millis(requested_timeout);
+    let started = Instant::now();
     let execute = jobs.read(
         session,
         parsed.job_id,
@@ -126,28 +214,31 @@ pub(super) async fn call(
         parsed.inspect_process,
     );
     tokio::pin!(execute);
-    let result = tokio::select! {
+    let outcome = tokio::select! {
         biased;
-        result = &mut execute => result,
-        _ = cancel.cancelled() => {
-            return runtime.settle(session, slot, interrupted("cancelled"), false, false).await;
-        }
-    };
-    match result {
-        Ok(value) => {
-            runtime.settle(session, slot, ToolOutcome {
+        result = &mut execute => match result {
+            Ok(value) => ToolOutcome {
                 status: "completed".into(), effect: "read".into(), result: value, artifacts: Vec::new(),
-            }, false, false).await
-        }
-        Err(error) if error.code == STORAGE_ERROR => Err(error),
-        Err(error) => {
-            runtime.settle(session, slot, ToolOutcome {
+            },
+            Err(error) if error.code == STORAGE_ERROR => return Err(error),
+            Err(error) => ToolOutcome {
                 status: "failed".into(), effect: "none".into(),
                 result: json!({"code":"job_read_failed","reason":error.message,"rpc_code":error.code}),
                 artifacts: Vec::new(),
-            }, false, false).await
-        }
-    }
+            }
+        },
+        _ = cancel.cancelled() => interrupted("cancelled"),
+    };
+    runtime
+        .settle_inner(
+            session,
+            slot,
+            outcome,
+            false,
+            false,
+            Some(super::tool_loop::ToolTiming::finish(queued, started)),
+        )
+        .await
 }
 
 #[cfg(test)]

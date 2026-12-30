@@ -3,18 +3,46 @@ use super::*;
 pub(crate) const CHECKPOINT_FIELD: &str = "context_checkpoint_snapshot_id";
 pub(crate) const CHECKPOINT_KIND: &str = "context.checkpoint";
 pub(crate) const CHECKPOINT_HINT_FIELD: &str = "context_checkpoint_blackboard_hint";
+pub(crate) const RETAIN_NOTE_FIELD: &str = "context_summary_retain_blackboard_note";
+pub(crate) struct CheckpointSummary {
+    pub(super) cutoff: String,
+    pub(crate) text: String,
+    pub(crate) note: Option<String>,
+}
 pub(crate) struct ContextCheckpoint {
     pub(crate) snapshot_id: Uuid,
     pub(crate) projected_len: usize,
     pub(crate) last_seq: String,
     // Frozen order through last_seq. A protected group may separate summaries.
     pub(crate) prefix: Vec<Uuid>,
-    pub(crate) summaries: HashMap<Uuid, (String, String)>,
+    pub(crate) summaries: HashMap<Uuid, CheckpointSummary>,
 }
 
 impl ContextCheckpoint {
-    /// Only the first main request after a standalone compaction inherits
-    /// its unsent reminder. Auxiliary snapshots do not consume the reminder.
+    pub(crate) fn summary_message(
+        &self,
+        id: Uuid,
+        config: &ProviderConfig,
+        include_notes: bool,
+        pending: Option<&str>,
+    ) -> Option<Value> {
+        let summary = self.summaries.get(&id)?;
+        let note = if !include_notes {
+            None
+        } else if id == self.snapshot_id {
+            summary.note.as_deref().or(pending)
+        } else {
+            summary.note.as_deref()
+        };
+        Some(crate::compaction::l2_summary_message_with_hint(
+            &summary.text,
+            note,
+            config,
+        ))
+    }
+
+    /// Legacy standalone checkpoints delivered their note on the first main
+    /// request only. Auxiliary snapshots do not consume that reminder.
     pub(crate) fn pending_blackboard_hint(
         &self,
         read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
@@ -23,7 +51,10 @@ impl ContextCheckpoint {
         let Some(source) = prior.iter().rev().find(|e| is_main_projection(e)) else {
             return Ok(None);
         };
-        if source.kind != CHECKPOINT_KIND || source.event_id != self.snapshot_id {
+        if source.kind != CHECKPOINT_KIND
+            || source.event_id != self.snapshot_id
+            || source.payload[RETAIN_NOTE_FIELD] == true
+        {
             return Ok(None);
         }
         Ok(checked_context_plan(read, source, 4)?
@@ -208,7 +239,7 @@ fn checkpoint_text(
 fn stored_summary(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     snapshot: &JournalEvent,
-) -> Result<Option<String>, RpcError> {
+) -> Result<Option<(String, Option<String>)>, RpcError> {
     let p = &snapshot.payload;
     let Some(reference) = p.get("request_body_asset") else {
         return Ok(None);
@@ -221,15 +252,20 @@ fn stored_summary(
         .map_err(|_| problem("invalid checkpoint request body"))?;
     let summary = checkpoint_text(read, p)?;
     let config = parse(p["provider_config"].clone())?;
-    // Only this known wire layout demonstrates the exact assistant summary.
-    // Other provider layouts and projection-only receipts retain their original reader.
-    if wire["messages"].get(1) != Some(&crate::compaction::l2_summary_message(&summary, &config)) {
-        return Ok(None);
-    }
     let plan = checked_context_plan(read, snapshot, 4)?;
     let Some(l2) = plan.l2 else {
         return Ok(None);
     };
+    // Only this known wire layout demonstrates the exact assistant summary.
+    // Other provider layouts and projection-only receipts retain their original reader.
+    let message = crate::compaction::l2_summary_message_with_hint(
+        &summary,
+        l2.blackboard_hint.as_deref(),
+        &config,
+    );
+    if wire["messages"].get(1) != Some(&message) {
+        return Ok(None);
+    }
     let Some(ids) = p["context_event_ids"].as_array() else {
         return Ok(None);
     };
@@ -239,7 +275,7 @@ fn stored_summary(
         .iter()
         .map(|e| json!(e.event_id))
         .eq(ids.iter().take(l2.covered.messages.len()).cloned());
-    Ok(matches.then_some(summary))
+    Ok(matches.then_some((summary, l2.blackboard_hint)))
 }
 
 /// Older snapshots reset the full projected history, including any tool tail.
@@ -332,9 +368,21 @@ pub(super) fn resolve(
         {
             return Ok(None);
         }
-        let text = match saved {
-            Some(text) => text,
-            None => checkpoint_text(read, p)?,
+        // The note belongs to the same historical interval as the summary.
+        // Old receipts still use one-shot delivery.
+        let retain_note = p[RETAIN_NOTE_FIELD] == true;
+        let (text, note) = match saved {
+            Some((text, note)) => (text, note.filter(|_| retain_note)),
+            None => {
+                let note = if retain_note {
+                    checked_context_plan(read, row, 4)?
+                        .l2
+                        .and_then(|l2| l2.blackboard_hint)
+                } else {
+                    None
+                };
+                (checkpoint_text(read, p)?, note)
+            }
         };
         let mut prefix = ids[..start]
             .iter()
@@ -347,7 +395,14 @@ pub(super) fn resolve(
         summaries.retain(|id, _| prefix.contains(id));
         prefix.push(row.event_id);
         let last_seq = history[last_pos].seq.clone();
-        summaries.insert(row.event_id, (last_seq.clone(), text));
+        summaries.insert(
+            row.event_id,
+            CheckpointSummary {
+                cutoff: last_seq.clone(),
+                text,
+                note,
+            },
+        );
         checkpoint = Some(ContextCheckpoint {
             snapshot_id: row.event_id,
             projected_len: reset_prefix(

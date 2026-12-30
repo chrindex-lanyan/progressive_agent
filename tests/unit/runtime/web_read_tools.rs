@@ -239,7 +239,8 @@ async fn web_read_preserves_old_protected_tool_sets_and_rejects_guessed_calls() 
                 .iter()
                 .any(|item| item["function"]["name"] == "web_read")
         );
-        let legacy = legacy_wire_definitions(f.runtime.main_registry(&step));
+        let (_, registry) = f.runtime.main_registry(&step);
+        let legacy = legacy_wire_definitions(registry);
         let tools = f.runtime.asset(encode(&legacy).unwrap()).await.unwrap();
         let snapshot = f.runtime.append(f.session, "request.snapshot", json!({
             "purpose":"main","provider_config":step.model.config,"run_id":run,"step_id":step.id,

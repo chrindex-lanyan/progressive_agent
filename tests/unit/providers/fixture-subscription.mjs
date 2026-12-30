@@ -15,6 +15,7 @@ const stream = [
   ['summary', 'Checked the file name.'],
 ];
 
+/** @param {readonly (string | object)[]} packet Only invoke carries a tool name and arguments. */
 function block([op, value, name, args]) {
   switch (op) {
     case 'summary': return {type:'reasoning', text:value};
@@ -44,12 +45,14 @@ for await (const line of createInterface({input:process.stdin})) {
     if (!tools.length) {
       assert.ok(line.includes('old details'));
       assert.ok(!line.includes(cursor.channel));
-      assert.ok(!line.includes('outcome_unknown'));
+      // The preceding main response observed the outcome, without verifying it.
+      assert.ok(line.includes('outcome_unknown'));
       const summary = {goal:'saved progress',constraints:[],completed:[],open:[],risks:[],next:[]};
       emit({type:'block',block:block(['say',JSON.stringify(summary)])});
       emit({type:'finish',reason:'stop'});
     } else if (!line.includes('saved progress')) {
       assert.ok(line.includes('old details'));
+      assert.ok(messages.some(m => m.role === 'tool' && JSON.stringify(m).includes('outcome_unknown')));
       const args = {path:'source.txt'};
       for (const packet of [['summary','checking'],['resume',cursor],['invoke','read-current','file_read',args]])
         emit({type:'block',block:block(packet)});

@@ -64,6 +64,9 @@ pub(super) struct Step {
     pub(super) prompt: ResolvedPrompt,
     /// Frozen at admission: a save during this step applies to the next one.
     pub(super) settings: RuntimeSettings,
+    /// Keep the prompt and inherited summaries consistent while the model
+    /// generates a new summary. File operations still check the live setting.
+    pub(super) blackboard_enabled: bool,
     pub(super) help_reminder: Option<(u32, u32)>,
     /// Instructions and observed scopes frozen for this exact model request.
     pub(super) instructions: crate::instructions::InstructionLoad,

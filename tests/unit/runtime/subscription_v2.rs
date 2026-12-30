@@ -20,7 +20,13 @@ fn install_route(f: &Fixture, plugins: Arc<crate::plugin_registry::PluginRegistr
 
 #[tokio::test]
 #[ignore = "requires Node.js for the independent subscription plugin"]
-async fn compaction_keeps_v2_tool_tail_and_skips_an_acknowledged_unknown() {
+async fn compaction_keeps_v2_tool_tail_and_stable_prefix_after_observing_unknown() {
+    for notes in ["", "private fixture notes"] {
+        check_v2_compaction_prefix(notes).await;
+    }
+}
+
+async fn check_v2_compaction_prefix(notes: &'static str) {
     let (_tmp, plugins) = crate::providers::subscription_fixture::install("v2");
     let plugins = Arc::new(plugins);
     let mut f = fixture_profile(
@@ -41,6 +47,14 @@ async fn compaction_keeps_v2_tool_tail_and_skips_an_acknowledged_unknown() {
     f.runtime.hydrate(f.session).await.unwrap();
     f.runtime.bind_session_model(f.session).await.unwrap();
     manual_segments::append_acknowledged_gap(&mut f).await;
+    let session = f.session;
+    f.runtime
+        .db(move |s| {
+            s.set_blackboard_mode(session, true)?;
+            s.write_blackboard_file(session, notes)
+        })
+        .await
+        .unwrap();
     install_route(&f, plugins.clone(), "compact");
     std::fs::write(f.workspace.join("source.txt"), "ok").unwrap();
     f.runtime
@@ -62,13 +76,10 @@ async fn compaction_keeps_v2_tool_tail_and_skips_an_acknowledged_unknown() {
         .rev()
         .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
         .unwrap();
-    assert!(
-        snapshot.payload["context_plan_summary"]["l2"]["insertion_index"]
-            .as_u64()
-            .unwrap_or(0)
-            >= 2,
-        "{}",
-        snapshot.seq
+    // The first main response already saw the unknown tool result.
+    assert_eq!(
+        snapshot.payload["context_plan_summary"]["l2"]["insertion_index"],
+        0
     );
     assert!(snapshot.payload["context_v2_reset_prefix"].is_number());
     assert_eq!(history.last().unwrap().payload["status"], "completed");
@@ -78,6 +89,26 @@ async fn compaction_keeps_v2_tool_tail_and_skips_an_acknowledged_unknown() {
     done(&f).await;
     let history = events(&f).await;
     assert_eq!(history.last().unwrap().payload["status"], "completed");
+    let resumed = history
+        .iter()
+        .rfind(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .unwrap();
+    {
+        let store = f.runtime.store.lock().unwrap();
+        let read = |r: &crate::journal::AssetRef| store.read_asset(r);
+        let before = crate::projection::project_snapshot(&read, snapshot, &history).unwrap();
+        let after = crate::projection::project_snapshot(&read, resumed, &history).unwrap();
+        let prefix = before["messages"].as_array().unwrap();
+        let following = after["messages"].as_array().unwrap();
+        assert!(before.to_string().contains("@blackboard.md"));
+        assert_eq!(
+            before.to_string().contains("Blackboard:"),
+            !notes.is_empty()
+        );
+        assert!(!before.to_string().contains("private fixture notes"));
+        assert!(following.len() > prefix.len() && following.starts_with(prefix));
+        assert_eq!(before["tools"], after["tools"]);
+    }
     assert_eq!(
         history
             .iter()

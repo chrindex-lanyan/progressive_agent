@@ -298,11 +298,11 @@ impl RuntimeService {
     /// The shared session-independent registry. Interval gating and the main
     /// prefix consult the same plan tool entry. The session-aware prefix can
     /// add tools after checking the protected history.
-    pub(super) fn main_registry(&self, step: &Step) -> Vec<Value> {
+    pub(super) fn main_registry(&self, step: &Step) -> (Value, Vec<Value>) {
         if !step.model.capabilities.tools {
-            return Vec::new();
+            return (self.backend.context_info(), Vec::new());
         }
-        let mut registry = self.backend.definitions();
+        let (environment, mut registry) = self.backend.prompt_parts();
         registry.extend(super::plan_tools::definitions());
         registry.extend(super::questions::definitions());
         if step.settings.compaction.enabled {
@@ -314,7 +314,7 @@ impl RuntimeService {
         if super::search_tools::available(self) {
             registry.extend(super::search_tools::definitions(self));
         }
-        registry
+        (environment, registry)
     }
 
     #[cfg(test)]
@@ -326,6 +326,28 @@ impl RuntimeService {
     ) -> Result<MainPrefix, RpcError> {
         let history = self.history(session).await?;
         self.main_prefix_from_history(session, step, &history).await
+    }
+
+    pub(super) async fn prepare_main_prefix(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        history: &[JournalEvent],
+    ) -> Result<MainPrefix, RpcError> {
+        // Check at the point of freezing the prefix: reconnect may start
+        // after planning. The open owns its timeout and publishes its result.
+        if step.model.capabilities.tools
+            && let Some(open) = self.backend.pending_open()
+            && !self.is_standalone_compaction(session, run)
+        {
+            let cancel = self.token(session, run)?;
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(problem("step cancelled")),
+                _ = open => self.wait_control(session, run, step.id).await?,
+            }
+        }
+        self.main_prefix_from_history(session, step, history).await
     }
 
     /// The caller already loaded and verified the main view. Reuse its creation
@@ -340,7 +362,7 @@ impl RuntimeService {
         // tool capability must not observe tools, registry entries or the help
         // reminder. Only main requests can reach this prefix.
         let read_only = self.session_team_read_only(session);
-        let mut registry = self.main_registry(step);
+        let (mut environment, mut registry) = self.main_registry(step);
         if !read_only && super::title_tools::visible_for_prefix(self, session, step).await? {
             registry.push(super::title_tools::definition());
         }
@@ -419,11 +441,7 @@ impl RuntimeService {
         let layout = legacy_prefix_fixture::apply(session, layout);
         // Stateless `subagent.run` is retired; multi-agent work runs strictly
         // through session Team mode tools.
-        let blackboard_enabled = if step.model.capabilities.tools {
-            self.db(move |store| store.blackboard_mode(session)).await?
-        } else {
-            false
-        };
+        let blackboard_enabled = step.model.capabilities.tools && step.blackboard_enabled;
         let noninteractive = self
             .lock()
             .sessions
@@ -459,7 +477,6 @@ impl RuntimeService {
         let raw_prompt = step.prompt.content.clone();
         // Preserve the selected base prompt byte-for-byte; AGENTS content is an
         // additive suffix, never a fifth PromptSource or an override.
-        let mut environment = self.backend.context_info();
         if blackboard_enabled && let Some(object) = environment.as_object_mut() {
             object.insert("blackboard".into(), json!(crate::blackboard::VIRTUAL_PATH));
         }
@@ -644,6 +661,7 @@ impl RuntimeService {
         let projection_config = boundary.map(|(_, step)| step.model.config.clone());
         let standalone =
             boundary.is_some_and(|(run, _)| self.is_standalone_compaction(session, run));
+        let blackboard_enabled = boundary.is_some_and(|(_, step)| step.blackboard_enabled);
         let boundary = boundary.map(|(run, step)| (run, step.id, step.clock.clone()));
         self.db(move |s| {
             let (history, committed_body) = if protected_prefix {
@@ -674,34 +692,31 @@ impl RuntimeService {
             if let (Some(base), Some((_, config))) = (base, &checkpoint_config) {
                 flags.checkpoint_id = Some(base.snapshot_id);
                 flags.checkpoint_history = base.projected_len;
-                let mut hint = if standalone {
+                let hint = if standalone {
                     None
                 } else {
                     base.pending_blackboard_hint(&|r| s.read_asset(r), &history)?
                 };
-                if hint.is_some() && !s.blackboard_mode(session)? {
-                    hint = None;
-                }
-                flags.checkpoint_blackboard_hint = hint.is_some();
+                flags.checkpoint_blackboard_hint = blackboard_enabled
+                    && (hint.is_some() || base.summaries.values().any(|s| s.note.is_some()));
                 let mut retained = history.iter();
                 for id in &base.prefix {
                     ids.push(*id);
-                    messages.push(if let Some((_, text)) = base.summaries.get(id) {
-                        crate::compaction::l2_summary_message_with_hint(
-                            text,
-                            if *id == base.snapshot_id {
-                                hint.as_deref()
-                            } else {
-                                None
-                            },
+                    messages.push(
+                        if let Some(summary) = base.summary_message(
+                            *id,
                             config,
-                        )
-                    } else {
-                        let event = retained
-                            .find(|e| e.event_id == *id)
-                            .ok_or_else(|| problem("missing retained history"))?;
-                        message_from(s, event)?
-                    });
+                            flags.checkpoint_blackboard_hint,
+                            hint.as_deref(),
+                        ) {
+                            summary
+                        } else {
+                            let event = retained
+                                .find(|e| e.event_id == *id)
+                                .ok_or_else(|| problem("missing retained history"))?;
+                            message_from(s, event)?
+                        },
+                    );
                 }
             }
             for event in history.iter().filter(|e| {
@@ -1394,7 +1409,7 @@ impl RuntimeService {
         let boundary = Self::checkpoint_boundary(standalone, &step.model.config, &main.messages);
         let auxiliary = boundary.as_deref().unwrap_or(auxiliary);
         let prefix = self
-            .main_prefix_from_history(session, step, &main.events)
+            .prepare_main_prefix(session, run, step, &main.events)
             .await?;
         let (ids, mut view, history) = main.with_system(&prefix);
         let checkpoint_id = flags.checkpoint_id;
@@ -2053,7 +2068,7 @@ impl RuntimeService {
         manual: bool,
         fallback_raw: bool,
         force_advance: bool,
-        blackboard_hint: Option<&str>,
+        blackboard_hint: impl Fn(Uuid) -> Option<&'static str>,
     ) -> Result<Option<L2Input>, RpcError> {
         use crate::{compaction, projection};
         let selection = json!(step.model.selection);
@@ -2170,7 +2185,7 @@ impl RuntimeService {
                         view,
                         0..count,
                         &verified.rendered,
-                        blackboard_hint,
+                        blackboard_hint(id),
                         &step.model.config,
                     );
                     let reset =
@@ -2478,27 +2493,36 @@ impl RuntimeService {
         } else {
             0
         };
-        let blackboard_hint = self
-            .db(move |store| {
-                let enabled = store.blackboard_mode(session)?;
-                if !enabled {
-                    return Ok(None);
-                }
-                let board = store.blackboard(session)?;
-                Ok(crate::blackboard::l2_compaction_hint(
-                    true,
-                    board.lines,
-                    board.bytes,
+        let board_enabled = step.blackboard_enabled;
+        let has_notes = board_enabled
+            && self
+                .db(move |store| Ok(!store.read_blackboard_file(session)?.is_empty()))
+                .await?;
+        // An unsegmented short summary may be reused directly instead of
+        // through a checkpoint. Keep its original note across board edits too.
+        let previous = history
+            .iter()
+            .rfind(|e| crate::projection::is_main_projection(e))
+            .and_then(|e| {
+                let id = e.payload["context_summary_candidate_event_id"].as_str()?;
+                Some((
+                    Uuid::parse_str(id).ok()?,
+                    e.payload[crate::projection::RETAIN_NOTE_FIELD] == true,
                 ))
-            })
-            .await?;
+            });
+        let blackboard_hint = |id| {
+            let noted = previous
+                .filter(|(candidate, _)| *candidate == id)
+                .map_or(has_notes, |(_, retained)| retained);
+            crate::blackboard::l2_compaction_hint(board_enabled, noted)
+        };
         let transport_instance_id = step.model.client.transport_instance_id();
-        let apply = |range, text: &str| {
+        let apply = |range, result: &L2SummaryRequest| {
             crate::compaction::view_with_l2_summary(
                 &l1_view,
                 range,
-                text,
-                blackboard_hint.as_deref(),
+                &result.summary,
+                blackboard_hint(result.candidate_id),
                 &step.model.config,
             )
         };
@@ -2556,7 +2580,7 @@ impl RuntimeService {
                     manual,
                     fallback_raw,
                     overflow_recovery,
-                    blackboard_hint.as_deref(),
+                    blackboard_hint,
                 )
                 .await?
             } else {
@@ -2738,7 +2762,7 @@ impl RuntimeService {
                 }
             };
             let end = start + coverage.len();
-            let mut applied_view = apply(start..end, &result.summary);
+            let mut applied_view = apply(start..end, &result);
             let reset = chat::semantic_v2::checkpoint_prefix(&applied_view, &step.model.config);
             let measured = match self
                 .measure_main_body(step, &mut applied_view, &prefix.tools, auxiliary, reset)
@@ -2848,8 +2872,7 @@ impl RuntimeService {
                     .await?
                 {
                     Ok(second) => {
-                        let mut second_view =
-                            apply(start..start + next_coverage.len(), &second.summary);
+                        let mut second_view = apply(start..start + next_coverage.len(), &second);
                         let reset =
                             chat::semantic_v2::checkpoint_prefix(&second_view, &step.model.config);
                         match self
@@ -3057,7 +3080,7 @@ impl RuntimeService {
                 after_body_bytes: gate.after_body_bytes,
                 before_estimate_tokens: gate.before_estimate_tokens,
                 after_estimate_tokens: gate.after_estimate_tokens,
-                blackboard_hint,
+                blackboard_hint: blackboard_hint(candidate_id).map(str::to_owned),
             }),
         };
         let encoded = if intermediate {
@@ -3690,7 +3713,7 @@ impl RuntimeService {
             match compaction {
                 Some(pending) => pending.prefix.clone(),
                 None => {
-                    self.main_prefix_from_history(session, step, history)
+                    self.prepare_main_prefix(session, run, step, history)
                         .await?
                 }
             }
@@ -3986,6 +4009,14 @@ impl RuntimeService {
             }
             if let Some(audit) = &pending.summary_audit {
                 payload["context_summary_candidate_event_id"] = audit["candidate_event_id"].clone();
+                if pending
+                    .plan
+                    .l2
+                    .as_ref()
+                    .is_some_and(|l2| l2.blackboard_hint.is_some())
+                {
+                    payload[crate::projection::RETAIN_NOTE_FIELD] = json!(true);
+                }
                 if audit["mode"] == "manual" {
                     payload["manual_compact"] = json!(true);
                 } else if pending.next_segment {

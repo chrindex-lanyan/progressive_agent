@@ -631,10 +631,7 @@ async fn run(arguments: Arguments) -> Result<()> {
                 plugin_supervisor,
                 &harness_effective.tools,
             )
-            .with_ssh_target(ssh_target)
-            .with_connection_state(
-                progressive_agent::workspace_backend::RemoteConnectionState::Connecting,
-            ),
+            .with_ssh_target(ssh_target),
         );
         backend.spawn_background_ssh_open(None, None);
         Some(backend)

@@ -876,7 +876,7 @@ pub struct PlanL2 {
     pub before_estimate_tokens: u64,
     pub after_estimate_tokens: u64,
     /// Optional 1-line post-compaction pointer reminder for an opt-in session
-    /// blackboard (present only when blackboard is enabled at L2 time).
+    /// blackboard. New summaries omit it when there are no notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blackboard_hint: Option<String>,
 }

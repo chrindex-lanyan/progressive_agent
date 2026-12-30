@@ -129,7 +129,10 @@ fn member_tool_definitions_for(
                 .find(|definition| definition["function"]["name"] == *allowed)
                 .cloned()
         }
-        .ok_or_else(|| problem("member tool definitions are unavailable"))?;
+        .ok_or_else(|| match runtime.backend.remote_unavailability() {
+            Some(code) => member_error(code, "tool", "remote workspace is unavailable"),
+            None => problem("member tool definitions are unavailable"),
+        })?;
         if *allowed == "help" {
             let name_count = {
                 let list = definition
@@ -1723,9 +1726,17 @@ impl RuntimeService {
         let definitions = match async {
             settings.validate()?;
             let version = self.tool_description_version(session).await?;
-            let can_send =
-                model.capabilities.tools && self.db(move |store| store.team_mode(session)).await?;
             if model.capabilities.tools {
+                if let Some(open) = self.backend.pending_open() {
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => return Err(member_error(
+                            "member_stopped", "cancelled", "member run was stopped"
+                        )),
+                        _ = open => {}
+                    }
+                }
+                let can_send = self.db(move |store| store.team_mode(session)).await?;
                 member_tool_definitions_for(self, version, can_send)
             } else {
                 Ok(Vec::new())

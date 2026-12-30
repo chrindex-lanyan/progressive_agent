@@ -2703,6 +2703,11 @@ async fn l1_pv4_reuses_tail_l1_and_l2_summary_until_soft_pressure_returns() {
             .await
             .unwrap();
     }
+    let session = f.session;
+    f.runtime
+        .db(move |s| s.set_blackboard_mode(session, true))
+        .await
+        .unwrap();
     context_turn(&f, "turn 2 enters pv3", false).await;
     context_turn(&f, "turn 3 enters pv4", false).await;
     let snap_t3 = events(&f)
@@ -2713,6 +2718,11 @@ async fn l1_pv4_reuses_tail_l1_and_l2_summary_until_soft_pressure_returns() {
         .expect("turn 3 main snapshot");
     assert_eq!(snap_t3.payload["projection_version"], 4);
 
+    // Writing the first note must not retroactively annotate a reused candidate.
+    f.runtime
+        .db(move |s| s.write_blackboard_file(session, "new note"))
+        .await
+        .unwrap();
     context_turn(&f, "list b", false).await;
     let tool_b_id = events(&f)
         .await
@@ -2744,6 +2754,16 @@ async fn l1_pv4_reuses_tail_l1_and_l2_summary_until_soft_pressure_returns() {
         .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
         .expect("turn 5 main snapshot");
     assert_eq!(snap_t5.payload["projection_version"], 4);
+    assert_eq!(
+        snap_t3.payload["context_summary_candidate_event_id"],
+        snap_t5.payload["context_summary_candidate_event_id"]
+    );
+    assert!(
+        snap_t5
+            .payload
+            .get(crate::projection::RETAIN_NOTE_FIELD)
+            .is_none()
+    );
     let plan_ref_t5: crate::journal::AssetRef =
         serde_json::from_value(snap_t5.payload["context_plan_asset"].clone()).unwrap();
     let plan_t5 = crate::compaction::decode_plan(

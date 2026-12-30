@@ -462,6 +462,11 @@ pub trait WorkspaceBackend: Send + Sync {
     fn connection_state(&self) -> &'static str {
         "connected"
     }
+    /// Wait only for an open already in progress. Never start a connection or
+    /// delay a request to an offline workspace.
+    fn pending_open(&self) -> Option<BoxFuture<'_, ()>> {
+        None
+    }
     fn remote_diagnostic(&self) -> Option<(RemoteWorkspaceState, Option<String>)> {
         None
     }
@@ -488,6 +493,10 @@ pub trait WorkspaceBackend: Send + Sync {
     }
     fn context_info(&self) -> Value;
     fn definitions(&self) -> Vec<Value>;
+    /// The environment and the offered tools describe the same workspace state.
+    fn prompt_parts(&self) -> (Value, Vec<Value>) {
+        (self.context_info(), self.definitions())
+    }
     fn executor_info(&self) -> Vec<Value>;
     fn read_image_source(&self, source: &ImageSource) -> Result<Vec<u8>, ToolError>;
     fn workspace_file_op(
@@ -836,12 +845,15 @@ impl PluginWorkspaceBackend {
         let Some(target) = self.ssh_target.clone() else {
             return;
         };
+        // Publish Connecting only after taking the same lock as reconnect.
+        // A first turn can start before the spawned task is polled.
+        let Ok(guard) = Arc::clone(&self.ssh_open_lock).try_lock_owned() else {
+            return;
+        };
+        self.set_connection_state(RemoteConnectionState::Connecting);
         let backend = Arc::clone(self);
         tokio::spawn(async move {
-            let Ok(_guard) = backend.ssh_open_lock.try_lock() else {
-                return;
-            };
-            backend.set_connection_state(RemoteConnectionState::Connecting);
+            let _guard = guard;
             let open_params = json!(SshOpenParams {
                 auth_secret: resolve_ssh_auth_secret(&target),
                 target: target.clone(),
@@ -914,6 +926,21 @@ impl PluginWorkspaceBackend {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn remote_context(&self, hs: &HandshakeResult) -> Value {
+        // Keep build metadata in the handshake. Only the workspace and its
+        // protocol/capabilities affect the model's view of a remote session.
+        serde_json::json!({
+            "workspace_root": self.location.display_path(),
+            "display": self.location.display_path(),
+            "location": self.location.wire_location(),
+            "backend": hs.backend_id,
+            "plugin_id": self.plugin_id,
+            "protocol": format!("{}.{}", hs.protocol.major, hs.protocol.minor),
+            "supported": hs.has_capability("fs"),
+            "capabilities": hs.capabilities,
+        })
     }
 
     pub fn supervisor(&self) -> &Arc<PluginSupervisor> {
@@ -1389,6 +1416,13 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
         self.current_connection_state().as_str()
     }
 
+    fn pending_open(&self) -> Option<BoxFuture<'_, ()>> {
+        if self.current_connection_state() != RemoteConnectionState::Connecting {
+            return None;
+        }
+        Some(Box::pin(async { drop(self.ssh_open_lock.lock().await) }))
+    }
+
     fn remote_diagnostic(&self) -> Option<(RemoteWorkspaceState, Option<String>)> {
         if self.current_connection_state() == RemoteConnectionState::Connected {
             return None;
@@ -1464,18 +1498,15 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
     }
 
     fn context_info(&self) -> Value {
+        self.remote_context(&self.handshake_snapshot())
+    }
+
+    fn prompt_parts(&self) -> (Value, Vec<Value>) {
         let hs = self.handshake_snapshot();
-        serde_json::json!({
-            "workspace_root": self.location.display_path(),
-            "display": self.location.display_path(),
-            "location": self.location.wire_location(),
-            "backend": hs.backend_id,
-            "plugin_id": self.plugin_id,
-            "plugin_version": hs.plugin_version,
-            "protocol": format!("{}.{}", hs.protocol.major, hs.protocol.minor),
-            "supported": hs.has_capability("fs"),
-            "capabilities": hs.capabilities,
-        })
+        (
+            self.remote_context(&hs),
+            remote_tools::remote_tool_definitions(&hs, self.job_default_timeout_ms),
+        )
     }
 
     fn definitions(&self) -> Vec<Value> {
@@ -1835,7 +1866,7 @@ impl BackendResolver {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -2566,14 +2597,11 @@ for raw in sys.stdin:
         assert!(!is_remote_disconnect_error(&not_found));
     }
 
-    #[test]
-    fn remote_diagnostic_tracks_mismatch_and_clears_on_ready() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn disconnected_backend(tmp: &tempfile::TempDir) -> PluginWorkspaceBackend {
         let registry = Arc::new(crate::plugin_registry::PluginRegistry::new(
             tmp.path().join("data"),
         ));
-        let supervisor = PluginSupervisor::new(registry);
-        let backend = PluginWorkspaceBackend::new(
+        PluginWorkspaceBackend::new(
             WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap(),
             "ssh".into(),
             HandshakeResult {
@@ -2582,9 +2610,81 @@ for raw in sys.stdin:
                 plugin_version: "0.2.9".into(),
                 capabilities: Vec::new(),
             },
-            supervisor,
+            PluginSupervisor::new(registry),
             &ToolSettings::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn initial_open_is_pending_before_first_yield_and_failed_open_unblocks_chat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(disconnected_backend(&tmp).with_ssh_target(SshTarget {
+            connection_id: "dev-box".into(),
+            host: "example.invalid".into(),
+            port: 22,
+            username: "fixture".into(),
+            remote_root: "/srv/app".into(),
+            auth: SshAuthRef::KeyFile {
+                path: "unused".into(),
+                passphrase_env: None,
+            },
+            timeout_ms: None,
+        }));
+        assert!(backend.pending_open().is_none());
+        // No SSH plugin is installed. The background open will fail locally.
+        backend.spawn_background_ssh_open(None, None);
+        let mut pending = backend.pending_open().unwrap();
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        tokio::time::timeout(Duration::from_secs(2), pending)
+            .await
+            .unwrap();
+        assert_eq!(backend.connection_state(), "disconnected");
+        assert!(backend.pending_open().is_none());
+        assert!(!backend.capabilities().fs);
+    }
+
+    pub(crate) fn pending_ssh_fixture(
+        tmp: &tempfile::TempDir,
+    ) -> (
+        Arc<PluginWorkspaceBackend>,
+        tokio::sync::OwnedMutexGuard<()>,
+    ) {
+        let backend = Arc::new(disconnected_backend(tmp));
+        let guard = Arc::clone(&backend.ssh_open_lock).try_lock_owned().unwrap();
+        backend.set_connection_state(RemoteConnectionState::Connecting);
+        (backend, guard)
+    }
+
+    #[tokio::test]
+    async fn remote_prefix_tracks_open_capabilities_but_not_plugin_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (backend, guard) = pending_ssh_fixture(&tmp);
+        let mut pending = backend.pending_open().unwrap();
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let offline = backend.context_info();
+        backend.apply_ssh_open_outcome(Some(vec!["fs".into()]));
+        drop(guard);
+        pending.await;
+        assert!(backend.pending_open().is_none());
+        let online = backend.context_info();
+        let tools = backend.definitions();
+        assert_ne!(offline, online);
+        assert!(tools.iter().any(|t| t["function"]["name"] == "file.read"));
+        assert!(
+            !tools
+                .iter()
+                .any(|t| t["function"]["name"] == "command.execute")
         );
+        backend.handshake.write().unwrap().plugin_version = "0.3.0".into();
+        assert_eq!(backend.handshake_snapshot().plugin_version, "0.3.0");
+        assert_eq!(backend.context_info(), online);
+        assert_eq!(backend.definitions(), tools);
+    }
+
+    #[test]
+    fn remote_diagnostic_tracks_mismatch_and_clears_on_ready() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = disconnected_backend(&tmp);
         assert_eq!(backend.remote_diagnostic(), None);
         let prepare = |name| {
             backend

@@ -216,7 +216,7 @@ export function createJobsView(state,{rpc,onChange,onError}) {
     text(row.badge,jobStatus(job));
     row.badge.className='badge '+(job.status==='completed'?'is-ok':active||job.status==='interrupted'?'is-warn':job.status==='failed'?'is-error':'');
     const facts=[formatTimeRange(job.created_at,job.finished_at)??'—'];
-    const size=job.output_bytes||record?.output_bytes;
+    const size=Math.max(job.output_bytes??0,record?.output_bytes??0);
     if(size)facts.push(formatBytes(size));
     if(job.output_truncated||record?.output_truncated)facts.push('已截断');
     if(job.reason)facts.push(String(job.reason));

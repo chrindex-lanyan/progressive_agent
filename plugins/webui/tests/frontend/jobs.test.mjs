@@ -141,7 +141,7 @@ test('an older output response cannot merge after a newer reconcile advances the
     lists[0]({jobs:[running]});await flush();
     assert.equal(outputs.length,1);
     const second=view.reconcile();
-    lists[1]({jobs:[running]});await flush();
+    lists[1]({jobs:[{...running,output_bytes:1}]});await flush();
     assert.equal(outputs.length,2);
     outputs[1]({job_id:'a',session_id:'s',chunks:[chunk(1,'stdout',0,'n'),chunk(2,'stdout',1,'ew')],
       next_seq:2,has_more:false,output_bytes:3,output_truncated:false});
@@ -149,7 +149,8 @@ test('an older output response cannot merge after a newer reconcile advances the
     outputs[0]({job_id:'a',session_id:'s',chunks:[chunk(1,'stdout',0,'n')],
       next_seq:1,has_more:true,output_bytes:1,output_truncated:false});
     assert.equal(await first,false);
-    const details=nodes.get('jobs-list').children[0].children.at(-1);
+    const row=nodes.get('jobs-list').children[0],details=row.children.at(-1);
+    assert.match(row.children[1].textContent,/ · 3 B$/,'output page advances beyond the job list');
     assert.equal(details.children[2].textContent,'','closed output stays unrendered');
     details.open=true;view.render();
     assert.equal(details.children[0].title,'输出序号 2');
@@ -157,10 +158,13 @@ test('an older output response cannot merge after a newer reconcile advances the
     assert.equal(details.children[2].textContent,'标准输出\nnew');
     const refresh=view.refresh();
     assert.equal(nodes.get('jobs-refresh-btn').ariaBusy,'true');
-    lists[2]({jobs:[running]});await flush();
+    lists[2]({jobs:[{...running,output_bytes:4}]});await flush();
+    view.render();
+    assert.match(row.children[1].textContent,/ · 4 B$/,'newer list wins while output is pending');
     outputs[2]({job_id:'a',session_id:'s',chunks:[chunk(3,'stdout',3,'er')],
       next_seq:3,has_more:true,output_bytes:5,output_truncated:false});
     await refresh;
+    assert.match(row.children[1].textContent,/ · 5 B$/);
     assert.equal(nodes.get('jobs-refresh-btn').ariaBusy,'false');
     assert.equal(details.children[1].hidden,false);
     assert.equal(details.children[2].textContent,'标准输出\nnewer');

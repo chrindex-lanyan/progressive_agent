@@ -997,53 +997,46 @@ impl Engine {
                 .denied(step_index, slot, "invalid_tool_description", true)
                 .await;
         }
-        let arguments = match decode_wire_arguments(&slot.name, arguments) {
-            Ok(arguments) => arguments,
-            Err(_) => {
-                return self
-                    .denied(step_index, slot, "invalid_arguments", true)
-                    .await;
-            }
-        };
         if encode(&arguments)?.len() > MAX_MEMBER_TOOL_ARGUMENT_BYTES {
             return self
                 .denied(step_index, slot, "member_tool_arguments_too_large", false)
                 .await;
         }
-        if slot.name == "help"
-            && arguments
-                .get("names")
-                .and_then(Value::as_array)
-                .is_some_and(|names| {
-                    names
-                        .iter()
-                        .any(|name| name.as_str().is_none_or(|name| !tool_names.contains(&name)))
-                })
-        {
-            return self
-                .denied(step_index, slot, "member_tool_unsupported", true)
-                .await;
-        }
-
         if slot.name == super::team_messaging::SEND {
             return self.execute_message(step_index, slot, arguments).await;
         }
         let mode = self.runtime.session_permission_mode(self.session);
         let force_manual = self.runtime.session_force_manual(self.session);
         let mutating = MEMBER_MUTATING_TOOL_NAMES.contains(&slot.name.as_str());
-        let help_names = if slot.name == "help" {
-            arguments
-                .get("names")
-                .and_then(Value::as_array)
-                .map(|names| {
-                    names
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(|name| wire_tool_name(name).to_owned())
-                        .collect::<Vec<_>>()
-                })
+        let (arguments, help) = if slot.name == "help" {
+            // Members can query exactly the wire names in their own request.
+            // Runtime tools such as team_message are not ToolHost entries.
+            let mapping = RuntimeService::tool_name_mapping(&self.definitions);
+            if arguments["names"].as_array().is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|name| name.as_str().is_none_or(|n| mapping.get(n).is_none()))
+            }) {
+                return self
+                    .denied(step_index, slot, "member_tool_unsupported", true)
+                    .await;
+            }
+            let selected = match super::plan_tools::select_frozen_help(
+                self.definitions.clone(),
+                &mapping,
+                &arguments,
+                &self.runtime.backend.definitions(),
+            ) {
+                Ok(help) => help,
+                Err(code) => return self.denied(step_index, slot, code, true).await,
+            };
+            // Retain normal help admission for runtime-owned lookups too.
+            (
+                selected.host_args.unwrap_or_else(|| json!({})),
+                Some(selected.outcome),
+            )
         } else {
-            None
+            (arguments, None)
         };
         if !self.runtime.backend.location().is_local() && slot.name != "help" {
             let prepared = match self.runtime.backend.prepare_remote_tool(
@@ -1225,24 +1218,9 @@ impl Engine {
         let start = self.start_fn(step_index, slot, plan_hash);
         let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
         let started = Instant::now();
-        let outcome = if slot.name == "help" {
+        let outcome = if let Some(help) = help {
             match start() {
-                Ok(()) => ToolOutcome {
-                    status: "completed".into(),
-                    effect: "none".into(),
-                    result: if help_names.is_none() {
-                        crate::tools::help_index(&self.definitions)
-                    } else {
-                        json!({"tools":self.definitions.iter().filter(|definition| {
-                            help_names.as_ref().is_none_or(|names| {
-                                names.iter().any(|name| {
-                                    definition["function"]["name"].as_str() == Some(name.as_str())
-                                })
-                            })
-                        }).collect::<Vec<_>>()})
-                    },
-                    artifacts: Vec::new(),
-                },
+                Ok(()) => help,
                 Err(error) => ToolOutcome {
                     status: "failed".into(),
                     effect: "none".into(),

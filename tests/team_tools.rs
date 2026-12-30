@@ -1398,6 +1398,46 @@ async fn member_generic_help_is_a_bounded_index() {
 }
 
 #[tokio::test]
+async fn member_help_resolves_runtime_and_file_tools_from_its_own_request() {
+    let f = fixture_with_large_context().await;
+    f.start_team().await;
+    let session = f.session().await;
+    let member = f.member(session, "alpha", "tools", "alpha").await;
+    Connection::open(f.data.join("storage.sqlite3"))
+        .unwrap()
+        .execute(
+            "INSERT INTO session_team_modes(session_id,enabled) VALUES (?1,1)",
+            [session.to_string()],
+        )
+        .unwrap();
+    f.mock.push(calls_message(vec![
+        call(
+            "visible",
+            "help",
+            json!({"names":["file_read","team_message"]}),
+        ),
+        call("hidden", "help", json!({"names":["team_spawn"]})),
+    ]));
+    f.mock.push(text_message("done"));
+    f.call(
+        "team.member.invoke",
+        json!({"session_id":session,"member_id":member,"input":"help","tools":true}),
+    )
+    .await
+    .unwrap();
+    let request = f.mock.request(1);
+    let visible = chat_tool_result(&request, "visible");
+    assert_eq!(
+        tool_names(&visible["result"]["tools"]),
+        vec!["file_read", "team_message"]
+    );
+    assert_eq!(
+        chat_tool_result(&request, "hidden")["result"]["code"],
+        "member_tool_unsupported"
+    );
+}
+
+#[tokio::test]
 async fn help_and_file_list_keep_allowlist_order_and_filter_help() {
     let fixture = fixture().await;
     fixture.start_team().await;

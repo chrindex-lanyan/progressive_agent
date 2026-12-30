@@ -15,6 +15,13 @@ pub(super) fn has_format_hint(code: &str) -> bool {
             | "invalid_batch"
             | "invalid_executor"
             | "unknown_executor"
+            | "invalid_item_timeout"
+            | "expected_sha256_required"
+            | "missing_expected_sha256"
+            | "invalid_sha256"
+            | "create_with_version"
+            | "invalid_edits"
+            | "invalid_tool_description"
     )
 }
 
@@ -55,10 +62,16 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
     } else {
         return None;
     };
+    if code == "invalid_tool_description" {
+        return Some(format!(
+            "Include a brief description in the user's language for {wire}."
+        ));
+    }
     let mut example = match wire {
         "help" => return Some("Omit names to list available tools, then copy exact function names into the names array.".into()),
         "command_execute" | "job_start" => {
             let shape = match code {
+                "invalid_item_timeout" => return Some(format!("Use a positive timeout_ms within the {wire} schema limit, or omit it.")),
                 "invalid_batch" => "Check scripts count and timeout_ms against the schema.",
                 "unknown_executor" | "invalid_executor" => {
                     "Use an available executor name, with its arguments in args."
@@ -75,6 +88,9 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
             return Some(hint);
         }
         "file_read" => json!({"path":"README.md"}),
+        "file_write" if matches!(code, "expected_sha256_required" | "missing_expected_sha256" | "invalid_sha256" | "create_with_version") => {
+            return Some("For file_write, use expected_sha256 from the latest read to update, or create_new=true alone to create.".into());
+        }
         "file_write" => json!({"path":"new.txt","content":"...","create_new":true}),
         "file_edit" => {
             return Some(format!(
@@ -573,7 +589,8 @@ impl RuntimeService {
                 .policy_rejection(session, slot, "team_message_read_only")
                 .await;
         }
-        let (business, description) = tool_description::split(&slot.raw_arguments);
+        let (business, description) =
+            tool_description::split_call(&slot.name, &slot.raw_arguments, description_required);
         if description_required
             && description.is_none()
             // Check syntax without interpreting numeric values. An out-of-range
@@ -581,18 +598,18 @@ impl RuntimeService {
             && serde_json::from_str::<&serde_json::value::RawValue>(&slot.raw_arguments).is_ok()
         {
             return self
-                .tool_rejection(session, slot, "invalid_tool_description", true)
+                .reject_preparation(
+                    session,
+                    slot,
+                    snapshot,
+                    ToolError::new("invalid_tool_description", true),
+                )
                 .await;
         }
         if slot.name == super::web_read_tools::NAME {
             return super::web_read_tools::call(self, session, run, step, slot).await;
         }
-        let raw_args: &str = if super::mcp_tools::is_mcp_tool(&slot.name) && !description_required {
-            slot.raw_arguments.as_str()
-        } else {
-            business.as_ref()
-        };
-        let args = match serde_json::from_str::<Value>(raw_args) {
+        let args = match serde_json::from_str::<Value>(&business) {
             Ok(v) => v,
             Err(_) => {
                 return self
@@ -1875,7 +1892,10 @@ impl RuntimeService {
             && !slot.name.is_empty()
             && slot.name.len() <= REPEAT_REMINDER_MAX_TOOL_BYTES;
         let arguments = trackable.then(|| {
-            normalized_tool_arguments(&slot.name, &tool_description::split(&slot.raw_arguments).0)
+            normalized_tool_arguments(
+                &slot.name,
+                &tool_description::split_call(&slot.name, &slot.raw_arguments, false).0,
+            )
         });
         let mut c = self.lock();
         let Some(state) = c.sessions.get_mut(&session) else {

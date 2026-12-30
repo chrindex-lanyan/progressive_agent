@@ -399,7 +399,7 @@ async fn recall_disabled_member_and_stop_deny_before_history_access() {
 async fn recall_registry_is_opt_in_and_matches_named_and_generic_help() {
     use tool_description::Version::{OptionalV2, RequiredV1};
     for (version, expected_delta) in [
-        (OptionalV2, 2_683),
+        (OptionalV2, 2_644),
         (RequiredV1, super::R02_MAIN_SCHEMA_BUDGET_DELTA),
     ] {
         let mut f = fixture(Vec::new(), settings()).await;

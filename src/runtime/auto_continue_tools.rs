@@ -36,7 +36,7 @@ pub(super) fn definition() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_NAME,
-            "description": "Start or stop automatic multi-round continuation for long tasks that need iterative execution and verification. Call with action=\"start\" (default max_rounds=32, max 256) when you judge the task needs autonomous continuation across rounds; call with action=\"stop\" and status=\"completed\" or \"blocked\" once verified complete or genuinely stuck. Keep durable goals, constraints, and key paths in @blackboard.md (if enabled) or workspace docs.",
+            "description": "Start multi-round work (default 32 rounds). Stop with status completed or blocked after verification.",
             "parameters": {
                 "type": "object",
                 "additionalProperties": false,

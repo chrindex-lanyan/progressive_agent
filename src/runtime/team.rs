@@ -724,22 +724,20 @@ impl RuntimeService {
     pub(super) async fn team_prefix(
         &self,
         session: Uuid,
-        config: &ProviderConfig,
         read_only: bool,
-    ) -> Result<(bool, bool, bool), RpcError> {
+    ) -> Result<(bool, bool), RpcError> {
         let dispatch = self
             .team_coordinator
             .get()
             .and_then(std::sync::Weak::upgrade)
             .is_some_and(|coordinator| coordinator.is_dispatch_ready());
         if read_only && !dispatch {
-            return Ok((false, false, false));
+            return Ok((false, false));
         }
 
-        let _ = config;
         let mode = self.db(move |store| store.team_mode(session)).await?;
         let spawn = mode && !read_only;
-        Ok((spawn, spawn, dispatch && mode))
+        Ok((spawn, dispatch && mode))
     }
 
     /// Gate concurrent in-flight member provider HTTP requests and add a short

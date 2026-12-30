@@ -25,6 +25,22 @@ fn feedback_only_names_visible_tools_and_leaves_ambiguous_choices_open() {
     }
 }
 
+#[test]
+fn local_and_remote_file_version_errors_suggest_the_same_fix() {
+    let tools = [json!({"function":{"name":"file_write","parameters":{}}})];
+    for code in [
+        "expected_sha256_required",
+        "missing_expected_sha256",
+        "create_with_version",
+        "invalid_sha256",
+    ] {
+        assert!(tool_loop::has_format_hint(code));
+        let hint = tool_loop::format_hint("file.write", code, &tools).unwrap();
+        assert!(hint.contains("expected_sha256") && hint.contains("create_new=true"));
+        assert_eq!(tool_loop::format_hint("file.write", code, &[]), None);
+    }
+}
+
 #[tokio::test]
 async fn malformed_commands_receive_feedback_without_dispatch_locally_and_over_ssh() {
     for remote in [false, true] {

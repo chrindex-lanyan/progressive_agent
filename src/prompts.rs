@@ -25,11 +25,14 @@ const TOOL_DESCRIPTION_GUIDANCE: &str =
 
 const OPTIONAL_ACTION_LABEL_GUIDANCE: &str = "Only include a short action label in the user's language when the schema offers it and it adds useful context. Do not give a rationale.\n";
 
+const CONCISE_GUIDANCE: &str = "Use exact tool names and JSON arguments.\n";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToolExampleLayout {
     Legacy,
     SchemaAligned,
     OptionalActionLabel,
+    Concise,
 }
 
 impl ToolExampleLayout {
@@ -37,7 +40,9 @@ impl ToolExampleLayout {
         let base = base
             .strip_suffix(RESPONSE_LANGUAGE_GUIDANCE.as_bytes())
             .unwrap_or(base);
-        if base.ends_with(OPTIONAL_ACTION_LABEL_GUIDANCE.as_bytes()) {
+        if base.ends_with(CONCISE_GUIDANCE.as_bytes()) {
+            Self::Concise
+        } else if base.ends_with(OPTIONAL_ACTION_LABEL_GUIDANCE.as_bytes()) {
             Self::OptionalActionLabel
         } else if base.ends_with(TOOL_DESCRIPTION_GUIDANCE.as_bytes()) {
             Self::SchemaAligned
@@ -120,6 +125,79 @@ pub(crate) fn compose_system_with_options(
         );
         return text;
     }
+    if layout == ToolExampleLayout::Concise {
+        append_tool_examples(&mut text, tools);
+    } else {
+        append_legacy_guidance(&mut text, tools, layout, command_example);
+    }
+    if environment.get("blackboard").and_then(|v| v.as_str())
+        == Some(crate::blackboard::VIRTUAL_PATH)
+    {
+        text.push_str(if legacy_blackboard_guidance {
+            crate::blackboard::LEGACY_PROMPT_GUIDANCE
+        } else {
+            crate::blackboard::prompt_guidance()
+        });
+        text.push('\n');
+    }
+    match layout {
+        ToolExampleLayout::Legacy => {}
+        ToolExampleLayout::SchemaAligned => text.push_str(TOOL_DESCRIPTION_GUIDANCE),
+        ToolExampleLayout::OptionalActionLabel => text.push_str(OPTIONAL_ACTION_LABEL_GUIDANCE),
+        ToolExampleLayout::Concise => text.push_str(CONCISE_GUIDANCE),
+    }
+    text
+}
+
+// The request already carries the complete tool catalog. Keep only examples
+// that clarify invocation and guidance that crosses tool boundaries.
+fn append_tool_examples(text: &mut String, tools: &[serde_json::Value]) {
+    let mut labels = false;
+    for tool in tools {
+        let function = &tool["function"];
+        let params = &function["parameters"];
+        let required = params["required"]
+            .as_array()
+            .is_some_and(|keys| keys.iter().any(|k| k == "description"));
+        match function["name"].as_str() {
+            Some("file_read") => {
+                let args =
+                    example_arguments(r#"{"path":"README.md"}"#, "Read the README", required);
+                text.push_str(&format!("First-call example: file_read {args}\n"));
+            }
+            Some("command_execute") => {
+                text.push_str(
+                    "Prefer file tools for inspection. Run one command with executor and args",
+                );
+                if let Some(sample) = command_example(params) {
+                    text.push_str(&format!(": command_execute {sample}"));
+                }
+                text.push_str(".\n");
+            }
+            Some("help") => text.push_str(
+                "Help usage: omit names for the index, or pass exact names for schemas.\n",
+            ),
+            Some("job_read") => text.push_str(
+                "On job_accepted, use job_read with job_id set to job.id. Do not rerun.\n",
+            ),
+            Some("team_spawn") => text
+                .push_str("Delegate independent tasks. Verify member reports before using them.\n"),
+            _ => continue,
+        }
+        labels |= required;
+    }
+    if labels {
+        text.push_str(TOOL_DESCRIPTION_GUIDANCE);
+    }
+}
+
+// Protected continuations from earlier releases must reproduce their prefix.
+fn append_legacy_guidance(
+    text: &mut String,
+    tools: &[serde_json::Value],
+    layout: ToolExampleLayout,
+    command_example: CommandExample,
+) {
     text.push_str("Call only the following visible function names using a JSON arguments object matching its schema (the provider encodes arguments as JSON text). Never repair malformed arguments or infer permission from metadata.\n");
     let visible = |name: &str| tools.iter().any(|tool| tool["function"]["name"] == name);
     let proactive_title_guidance = tools.iter().any(|tool| {
@@ -229,22 +307,6 @@ pub(crate) fn compose_system_with_options(
         }
         text.push('\n');
     }
-    if environment.get("blackboard").and_then(|v| v.as_str())
-        == Some(crate::blackboard::VIRTUAL_PATH)
-    {
-        text.push_str(if legacy_blackboard_guidance {
-            crate::blackboard::LEGACY_PROMPT_GUIDANCE
-        } else {
-            crate::blackboard::prompt_guidance()
-        });
-        text.push('\n');
-    }
-    match layout {
-        ToolExampleLayout::Legacy => {}
-        ToolExampleLayout::SchemaAligned => text.push_str(TOOL_DESCRIPTION_GUIDANCE),
-        ToolExampleLayout::OptionalActionLabel => text.push_str(OPTIONAL_ACTION_LABEL_GUIDANCE),
-    }
-    text
 }
 
 /// Prompt examples and rejection hints use the same visible executor list.

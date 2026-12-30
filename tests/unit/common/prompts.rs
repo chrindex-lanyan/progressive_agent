@@ -15,6 +15,7 @@ fn tool_label_layouts_round_trip_without_changing_prior_instructions() {
         ToolExampleLayout::Legacy,
         ToolExampleLayout::SchemaAligned,
         ToolExampleLayout::OptionalActionLabel,
+        ToolExampleLayout::Concise,
     ] {
         let system = compose_system_with_examples("fixture", &json!({}), &tools, layout);
         assert_eq!(
@@ -33,11 +34,53 @@ fn tool_label_layouts_round_trip_without_changing_prior_instructions() {
         );
         assert_eq!(
             system.contains("Use brief call descriptions"),
-            layout == ToolExampleLayout::SchemaAligned
+            matches!(
+                layout,
+                ToolExampleLayout::SchemaAligned | ToolExampleLayout::Concise
+            )
         );
         assert_eq!(
             system.contains("Do not give a rationale."),
             layout == ToolExampleLayout::OptionalActionLabel
+        );
+    }
+}
+
+#[test]
+fn concise_guidance_has_parseable_examples_without_repeating_the_catalog() {
+    use crate::runtime::{tool_description::Version, wire_definitions_with_version};
+    let mut tools = wire_definitions_with_version(
+        crate::tools::definitions_for(&crate::tools::ToolSettings::default()),
+        Version::OptionalV2,
+    );
+    let command = tools
+        .iter_mut()
+        .find(|t| t["function"]["name"] == "command_execute")
+        .unwrap();
+    command["function"]["parameters"]["properties"]["executor"]["enum"] = json!(["bash"]);
+    tools.push(json!({"function":{"name":"auto_continue"}}));
+    let render = |layout| compose_system_with_examples("", &json!({}), &tools, layout);
+    let old = render(ToolExampleLayout::OptionalActionLabel);
+    let new = render(ToolExampleLayout::Concise);
+    assert!(new.len() < old.len() / 2);
+    assert!(!new.contains("auto_continue") && !new.contains("- file_read"));
+    for (name, expected) in [
+        ("file_read", json!({"path":"README.md"})),
+        (
+            "command_execute",
+            json!({"executor":"bash","args":["-c","pwd"]}),
+        ),
+    ] {
+        let args = new
+            .split_once(&format!("{name} "))
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(args.trim_end_matches('.')).unwrap(),
+            expected
         );
     }
 }

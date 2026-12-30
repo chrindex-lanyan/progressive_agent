@@ -269,6 +269,19 @@ impl<'de> serde::Deserialize<'de> for Arguments<'de> {
     }
 }
 
+/// External tools own all fields unless the frozen schema requires PA's
+/// legacy title. In particular, description can be a required business input.
+pub(super) fn split_call<'a>(
+    name: &str,
+    raw: &'a str,
+    legacy_title: bool,
+) -> (Cow<'a, str>, Option<String>) {
+    if !legacy_title && super::approval::is_external_tool_name(name) {
+        return (Cow::Borrowed(raw), None);
+    }
+    split(raw)
+}
+
 pub(crate) fn split(raw: &str) -> (Cow<'_, str>, Option<String>) {
     let Ok(Arguments(entries)) = serde_json::from_str(raw) else {
         return (Cow::Borrowed(raw), None);
@@ -442,6 +455,33 @@ mod tests {
                 .1
                 .is_none()
         );
+    }
+
+    #[test]
+    fn external_schema_and_preview_keep_business_fields() {
+        for name in ["plugin_demo__ping", "mcp__demo__ping"] {
+            let def = json!({"function":{"name":name,"parameters":{
+                "properties":{"description":{"type":"string"},"names":{"items":{"enum":["file.read"]}}},
+                "required":["description"]
+            }}});
+            let wire =
+                super::super::wire_definitions_with_version(vec![def.clone()], Version::OptionalV2);
+            assert_eq!(wire, vec![def]);
+            let raw = r#"{"description":"business input"}"#;
+            let original = json!({"tool_calls":[{"function":{"name":name,"arguments":raw}}]});
+            for version in [Version::RequiredV1, Version::OptionalV2] {
+                let (preview, _, _) =
+                    super::super::presentation_message_sections(&original, true, Some(version));
+                let call = &preview["tool_calls"][0];
+                if version == Version::OptionalV2 {
+                    assert_eq!(call["function"]["arguments"], raw);
+                    assert!(call.get("display_description").is_none());
+                } else {
+                    assert_eq!(call["function"]["arguments"], "{}");
+                    assert_eq!(call["display_description"], "business input");
+                }
+            }
+        }
     }
 
     #[test]

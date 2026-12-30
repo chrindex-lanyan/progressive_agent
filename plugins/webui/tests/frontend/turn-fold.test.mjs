@@ -992,6 +992,48 @@ test('turn ruler keeps ten real positions with only the newest turn loaded and r
   assert.deepEqual(reads,[[32,true],[31,false]]);
 });
 
+test('turn ruler rolls through unloaded turns, stays centered and stops at either end',async t=>{
+  const markers=Array.from({length:40},(_,i)=>({event_id:'u'+(i+1),seq:String(i+1),turn_index:i+1}));
+  const reads=[];
+  const f=fixture(t,{readTurn:async marker=>{
+    const number=marker.turn_index;
+    reads.push(number);
+    const item={...marker,type:'user.message',message:{role:'user',content:'轮次'+number}};
+    f.state.timeline.archive={messages:new Map([[item.event_id,item]]),before:item.seq,after:item.seq};
+    for(const m of markers.slice(Math.max(0,number-10),number+9))f.state.timeline.turnNeighbors.set(m.turn_index,m);
+    return item;
+  }});
+  f.state.capabilities.add(TRANSCRIPT_WINDOW);
+  f.state.timeline.liveBefore='40';
+  f.state.timeline.recentTurns=markers.slice(-10);
+  f.set('u40','user.message',40,{turn_index:40,message:{role:'user',content:'最新'}});
+  f.render();
+  const ruler=f.node('turn-ruler');
+  const check=(start,selected)=>{
+    assert.deepEqual(ruler.children.map(btn=>Number(btn.dataset.turnNumber)),Array.from({length:10},(_,i)=>start+i));
+    assert.equal(ruler.children[selected-start].getAttribute('aria-current'),'location');
+  };
+  check(31,40);
+  await ruler.children[0].onclick();
+  check(26,31);
+  assert.equal(ruler.dataset.fadeBottom,'true');
+  assert.equal(ruler.dataset.fadeTop,'true');
+  await ruler.children[0].onclick();
+  check(21,26);
+  assert.deepEqual(reads,[31,26]);
+  for(let n=21;n>=1;n-=5)await ruler.children[0].onclick();
+  check(1,1);
+  assert.equal(ruler.dataset.fadeTop,'false');
+  await ruler.children[9].onclick();
+  check(5,10);
+  for(let n=14;n<=38;n+=4)await ruler.children[9].onclick();
+  check(31,38);
+  await ruler.children[9].onclick();
+  check(31,40);
+  assert.equal(ruler.dataset.fadeBottom,'false');
+  assert.equal(reads.at(-1),38);
+});
+
 test('turn ruler shows at most the latest ten turns with tooltips, top fade, and click-to-jump', t => {
   const f = fixture(t);
   const scroller = f.node('conversation-scroll');
@@ -1036,6 +1078,8 @@ test('turn ruler shows at most the latest ten turns with tooltips, top fade, and
   turn7Btn.onclick();
   // 900 + (260 - 100) - 12 = 1048
   assert.equal(scroller.scrollTop, 1048);
+  assert.equal(ruler.children[5],turn7Btn);
+  assert.equal(ruler.children[0].dataset.turnNumber,'2');
   assert.match(turn7Btn.className, /\bis-active\b/);
   assert.equal(turn7Btn.getAttribute('aria-current'), 'location');
   assert.doesNotMatch(ruler.children.at(-1).className, /\bis-active\b/);

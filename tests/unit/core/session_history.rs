@@ -70,6 +70,8 @@ async fn transcript_tail_indexes_recent_user_turns_outside_the_message_window() 
         json!({"turn_index":31,"seq":"32","event_id":ids[30]})
     );
     assert_eq!(turns[9]["turn_index"], 40);
+    assert_eq!(tail["turn_neighbors"][0]["turn_index"], 22);
+    assert_eq!(tail["turn_neighbors"][8]["event_id"], json!(ids[29]));
     let preview = core
         .business(
             "session.transcript",
@@ -79,6 +81,20 @@ async fn transcript_tail_indexes_recent_user_turns_outside_the_message_window() 
         .unwrap();
     assert_eq!(preview["messages"][0]["event_id"], turns[0]["event_id"]);
     assert_eq!(preview["messages"][0]["display_content"], "prompt 31");
+    let neighbors = preview["turn_neighbors"].as_array().unwrap();
+    assert_eq!(neighbors.len(), 18);
+    assert_eq!(neighbors[0]["turn_index"], 22);
+    assert_eq!(neighbors[8]["turn_index"], 30);
+    assert_eq!(neighbors[9]["turn_index"], 32);
+    assert_eq!(neighbors[17]["turn_index"], 40);
+    let earlier = core
+        .business(
+            "session.transcript",
+            json!({"session_id":session,"before_seq":"33","limit":1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(earlier["turn_neighbors"], preview["turn_neighbors"]);
     let last = user(&core, session, "next");
     let next = core
         .business(

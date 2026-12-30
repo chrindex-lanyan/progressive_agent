@@ -24,6 +24,16 @@ function pageRecords(result,field,low,high,limit=TRANSCRIPT_PAGE_LIMIT){
   }
   return records;
 }
+// Retain only positions near visited pages, never their message contents.
+function rememberTurnNeighbors(timeline,page){
+  if(!Array.isArray(page.turn_neighbors))return;
+  const markers=timeline.turnNeighbors;
+  for(const marker of page.turn_neighbors){
+    markers.delete(marker.turn_index);
+    markers.set(marker.turn_index,marker);
+  }
+  while(markers.size>TRANSCRIPT_PAGE_LIMIT)markers.delete(markers.keys().next().value);
+}
 function olderCursor(result,max){
   if(typeof result.has_older!=='boolean')throw new Error('分页响应缺少历史分页状态');
   const more=result.has_older===true;
@@ -64,6 +74,7 @@ export async function readPages({rpc,state,ctx,method,field,map,cursor,maxPages=
     if(transcript){
       if(windowed&&result.late_messages_truncated===true)timeline.lateLimited=true;
       if(tail)timeline.liveBefore=before;
+      if(windowed)rememberTurnNeighbors(timeline,result);
       if(windowed&&Array.isArray(result.recent_turns))timeline.recentTurns=result.recent_turns;
       if(retained.dropped){
         const nextBoundary=retained.firstSeq??String(high+1n);
@@ -251,6 +262,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       if(!preview){
         const archive=applyNewerArchive({before:marker.seq},records,page,timeline.liveBefore,String(low));
         timeline.archive=archive;
+        rememberTurnNeighbors(timeline,page);
         timeline.request=null;timeline.requestDirection=null;timeline.error='';timeline.errorDirection=null;
       }
       return item;
@@ -274,6 +286,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       const records=pageRecords(result,'messages',0n,boundary-1n);
       const next=olderCursor(result,boundary-1n);
       timeline.archive=applyOlderArchive(timeline.archive,records,next);
+      rememberTurnNeighbors(timeline,result);
       // Live retention may trim the oldest live rows while this first archive
       // page is in flight. Open the refill gap once the archive now exists so
       // the dropped rows are never silently skipped between archive and live.
@@ -300,6 +313,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       if(high<low||(Array.isArray(result.messages)&&result.messages.length&&high===low))throw new Error('分页游标未推进');
       const records=pageRecords(result,'messages',low,high);
       timeline.archive=applyNewerArchive(timeline.archive,records,result,timeline.liveBefore,after);
+      rememberTurnNeighbors(timeline,result);
     }catch(error){
       if(observing(ctx)&&timeline.request===request){
         timeline.error='无法加载较新的消息，请重试。';timeline.errorDirection='newer';
@@ -335,6 +349,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
           continue;
         }
         applied=true;
+        rememberTurnNeighbors(timeline,result);
         if(reachedLive&&!incoming.length&&!timeline.archive){
           timeline.liveBefore=null;
           break;

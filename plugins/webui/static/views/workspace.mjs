@@ -1279,6 +1279,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     return dividersByKey.get('div:'+key)??rowsByKey.get(key)?.node??null;
   }
   function paintTurnRulerActive(){
+    renderRulerWindow();
     for(const [key,btn] of rulerButtons){
       const active=key===activeRulerKey;
       const nextClass='turn-ruler-item'+(active?' is-active':'');
@@ -1287,7 +1288,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       else btn.removeAttribute?.('aria-current');
     }
   }
-  function syncTurnRulerActive(){
+  function syncTurnRulerActive(redraw=false){
     if(!rulerTurns.length){activeRulerKey=null;pinnedRuler=null;return;}
     let nextKey=null;
     const pane=scroller.getBoundingClientRect?.();
@@ -1301,19 +1302,19 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       }else if(pane&&(pane.height>0||pane.bottom>pane.top)){
         const cutoff=pane.top+Math.min(120,Math.max(48,(pane.bottom-pane.top)*0.3));
         let firstVisible=null;
-        for(const turn of rulerTurns){
-          const node=turnTargetNode(turn.key);
+        for(const [divider,node] of dividersByKey){
+          const key=divider.slice(4);
           const rect=node?.getBoundingClientRect?.();
           if(!rect||typeof rect.top!=='number')continue;
-          if(firstVisible===null&&rect.bottom>pane.top&&rect.top<pane.bottom)firstVisible=turn.key;
-          if(rect.top<=cutoff)nextKey=turn.key;
+          if(firstVisible===null&&rect.bottom>pane.top&&rect.top<pane.bottom)firstVisible=key;
+          if(rect.top<=cutoff)nextKey=key;
         }
         if(nextKey===null)nextKey=firstVisible??(atBottom()&&atDataTail()?rulerTurns.at(-1).key:null);
       }else{
         nextKey=activeRulerKey&&rulerButtons.has(activeRulerKey)?activeRulerKey:rulerTurns.at(-1).key;
       }
     }
-    if(nextKey!==activeRulerKey){
+    if(redraw||nextKey!==activeRulerKey){
       activeRulerKey=nextKey;
       paintTurnRulerActive();
     }
@@ -1330,7 +1331,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     }
     pinnedRuler={key,scrollTop:scroller.scrollTop??0};
     activeRulerKey=key;
-    paintTurnRulerActive();
     return true;
   }
   function jumpToTurn(key){
@@ -1340,6 +1340,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const target=turnTargetNode(key);
     if(target&&(scroller.contains?.(target)||$('transcript-list')?.contains?.(target))){
       scrollToTurnKey(key);
+      paintTurnRulerActive();
       syncHistoryControls();
       rememberScroll();
       return;
@@ -1399,31 +1400,60 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         ?entry.turnMeta.turnIndex:(allowFallbackNumber?allTurns.length+1:null);
       allTurns.push({key:entry.key,number,snippet:turnPromptSnippet(entry.row?.item)});
     }
-    const markers=readTurn&&windowedHistory()?state.timeline.recentTurns:[];
-    const loaded=new Map(allTurns.map(turn=>[turn.key,turn]));
-    const visible=markers?.length?markers.slice(-TURN_RULER_LIMIT).map(marker=>{
-      const key=transcriptRowKey({item:marker});
-      return loaded.get(key)??{key,number:marker.turn_index,marker};
-    }):allTurns.slice(-TURN_RULER_LIMIT);
-    const hasEarlier=visible[0]?.number>1||allTurns.length>TURN_RULER_LIMIT||olderAvailable();
-    const fadeTop=visible.length>=4;
-    rulerTurns=visible;
-    if(visible.length<2){
+    rulerTurns=allTurns;
+    if(readTurn&&windowedHistory()&&state.timeline.recentTurns.length){
+      const indexed=new Map();
+      for(const marker of [...state.timeline.turnNeighbors.values(),...state.timeline.recentTurns]){
+        const key=transcriptRowKey({item:marker});
+        indexed.set(marker.turn_index,{key,number:marker.turn_index,marker});
+      }
+      for(const turn of allTurns)if(turn.number!==null)indexed.set(turn.number,turn);
+      rulerTurns=[...indexed.values()].sort((a,b)=>a.number-b.number);
+    }
+    if(rulerTurns.length<2){
       rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;
       ruler.hidden=true;ruler.replaceChildren();
       return;
     }
     ruler.hidden=false;
-    ruler.dataset.fadeTop=String(fadeTop);
-    ruler.dataset.hasEarlier=String(hasEarlier);
+    syncTurnRulerActive(true);
+  }
+  function renderRulerWindow(){
+    const ruler=$('turn-ruler');
+    if(!ruler||ruler.hidden)return;
+    // A long run can fill the viewport without a single turn divider.
+    // Keep the current range while the active highlight is temporarily absent.
+    const middle=Math.floor(TURN_RULER_LIMIT/2);
+    const anchor=activeRulerKey??ruler.children[middle]?.dataset.turnKey;
+    const focus=rulerTurns.findIndex(turn=>turn.key===anchor);
+    const center=focus<0?rulerTurns.length-1:focus;
+    // Keep the selection in the middle until a real end of the session
+    // comes into view. Never join disjoint archive and live ranges.
+    const consecutive=(a,b)=>a.number===null||b.number===null||b.number===a.number+1;
+    let lo=center,hi=center+1;
+    while(lo>0&&center-lo<TURN_RULER_LIMIT-1&&consecutive(rulerTurns[lo-1],rulerTurns[lo]))lo--;
+    while(hi<rulerTurns.length&&hi-center<TURN_RULER_LIMIT&&consecutive(rulerTurns[hi-1],rulerTurns[hi]))hi++;
+    const start=Math.max(lo,Math.min(center-middle,hi-TURN_RULER_LIMIT));
+    const visible=rulerTurns.slice(start,Math.min(hi,start+TURN_RULER_LIMIT));
+    ruler.dataset.hasEarlier=String(visible[0].number>1||start>0||olderAvailable());
+    ruler.dataset.fadeTop=String(visible.length>=4&&(start>0||hi===rulerTurns.length));
+    ruler.dataset.fadeBottom=String(visible.length>=4&&start+visible.length<rulerTurns.length);
     const sig=JSON.stringify(visible.map(t=>[t.key,t.number,t.snippet]));
     if(sig!==rulerSignature){
       rulerSignature=sig;
       const nextButtons=new Map(),nodes=[];
+      const previous=[...rulerButtons.keys()];
       for(const turn of visible){
+        const retained=rulerButtons.get(turn.key);
+        if(retained&&retained.dataset.turnNumber===(turn.number===null?'':String(turn.number))&&retained.dataset.snippet===turn.snippet){
+          nextButtons.set(turn.key,retained);
+          nodes.push(retained);
+          continue;
+        }
         const btn=el(document,'button','turn-ruler-item');
         btn.type='button';
         btn.dataset.turnKey=turn.key;
+        if(!turn.marker)btn.dataset.snippet=turn.snippet;
         btn.dataset.turnNumber=turn.number===null?'':String(turn.number);
         const heading=turn.number===null?'对话轮次':`第 ${turn.number} 轮`;
         const fullTitle=turn.snippet?`${heading} · ${turn.snippet}`:heading;
@@ -1440,10 +1470,20 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         nextButtons.set(turn.key,btn);
         nodes.push(btn);
       }
+      const focused=ruler.contains(document.activeElement)?document.activeElement:null;
       rulerButtons=nextButtons;
       patchChildren(ruler,nodes);
-      if(!activeRulerKey||!rulerButtons.has(activeRulerKey))activeRulerKey=visible.at(-1).key;
-      paintTurnRulerActive();
+      if(focused&&!ruler.contains(focused))nextButtons.get(focused.dataset.turnKey)?.focus({preventScroll:true});
+      const shared=visible.findIndex(turn=>previous.includes(turn.key));
+      if(shared<0||!ruler.animate||globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches)return;
+      const shift=previous.indexOf(visible[shared].key)-shared;
+      if(!shift||nodes.length<2)return;
+      const offset=shift*(nodes[1].offsetTop-nodes[0].offsetTop);
+      for(const node of nodes){
+        const entering=!previous.includes(node.dataset.turnKey);
+        node.animate([{transform:'translateY('+offset+'px)',opacity:entering?0:1},{transform:'translateY(0)',opacity:1}],
+          {duration:185,easing:'cubic-bezier(.2,.7,.3,1)'});
+      }
     }
   }
   // The host verifies the selection before selectSession starts the first
@@ -1688,11 +1728,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       const nav=el(document,'nav','transcript-navigation');nav.setAttribute('aria-label','聊天历史导航');
       const earliest=el(document,'button','history-nav-button history-earliest');
       const latest=el(document,'button','history-nav-button history-latest');
-      earliest.append(navIcon('earliest'),el(document,'span','history-nav-label','回到最早'));
-      latest.append(navIcon('latest'),el(document,'span','history-nav-label','回到最新'));
+      earliest.append(navIcon('earliest'));
+      latest.append(navIcon('latest'));
       earliest.type=latest.type='button';
       earliest.setAttribute('aria-controls',transcript.id);latest.setAttribute('aria-controls',transcript.id);
-      earliest.setAttribute('aria-label','回到最早');earliest.setAttribute('title','回到最早');
       latest.setAttribute('aria-label','回到最新');latest.setAttribute('title','回到最新');
       earliest.onclick=()=>{
         if(earliest.getAttribute('aria-disabled')==='true')return;
@@ -1742,9 +1781,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     earliest.setAttribute('aria-disabled',String(loading||(!canFetchOlder&&atEarliestTop)));
     latest.setAttribute('aria-disabled','false');
     const earliestLabel=direction==='earliest'?'正在回到最早…':'回到最早';
-    const latestLabel='回到最新';
     earliest.setAttribute('aria-label',earliestLabel);earliest.setAttribute('title',earliestLabel);
-    latest.setAttribute('aria-label',latestLabel);latest.setAttribute('title',latestLabel);
     const loadingLabel=direction==='earliest'?'正在回到最早…':direction==='newer'?'正在加载较新的消息…':'';
     const text=timeline.error||loadingLabel;
     if(notice.textContent!==text)notice.textContent=text;

@@ -3,7 +3,7 @@ export const LIVE_MESSAGES=Object.freeze({count:1200,bytes:12*1024*1024});
 export const HISTORY_MESSAGES=Object.freeze({count:1600,bytes:16*1024*1024});
 export const LIVE_EVENTS=Object.freeze({count:1000,bytes:4*1024*1024});
 const RECENT_TRANSCRIPTS=3; // Includes the selected session.
-const timeline=(workspaceId=null)=>({workspaceId,resumed:false,eventReady:false,messageReady:false,legacyLimited:false,legacyNextRead:{},lateLimited:false,liveBefore:null,recentTurns:[],
+const timeline=(workspaceId=null)=>({workspaceId,resumed:false,eventReady:false,messageReady:false,legacyLimited:false,legacyNextRead:{},lateLimited:false,liveBefore:null,recentTurns:[],turnNeighbors:new Map(),
   initialRequest:null,initialError:false,archive:null,request:null,requestDirection:null,error:'',errorDirection:null});
 
 // The sole owner of the selected session and its generation.
@@ -170,8 +170,8 @@ function switchTranscript(s,session){
   const cached=recent.get(session.id);
   recent.delete(session.id);
   if(s.session&&s.session.id!==session.id&&previous.messageReady){
-    const {archive,liveBefore,lateLimited,recentTurns}=previous;
-    recent.set(s.session.id,{messages:s.messages,cursor:s.transcriptCursor,archive,liveBefore,lateLimited,recentTurns});
+    const {archive,liveBefore,lateLimited,recentTurns,turnNeighbors}=previous;
+    recent.set(s.session.id,{messages:s.messages,cursor:s.transcriptCursor,archive,liveBefore,lateLimited,recentTurns,turnNeighbors});
     if(recent.size>=RECENT_TRANSCRIPTS)recent.delete(recent.keys().next().value);
   }
   return cached;
@@ -182,8 +182,8 @@ export function selectSession(s,session) {
   s.epoch++; s.session=session; s.data=null; s.sessionStateStale=false; s.events=new Map(); s.messages=cached?.messages??new Map();
   s.eventCursor='0'; s.transcriptCursor=cached?.cursor??'0'; s.timeline=timeline(s.workspaceId); s.preview=null; s.retiredPreviewKeys=new Set();
   if(cached){
-    const {archive,liveBefore,lateLimited,recentTurns}=cached;
-    Object.assign(s.timeline,{archive,liveBefore,lateLimited,recentTurns,messageReady:true,resumed:true});
+    const {archive,liveBefore,lateLimited,recentTurns,turnNeighbors}=cached;
+    Object.assign(s.timeline,{archive,liveBefore,lateLimited,recentTurns,turnNeighbors,messageReady:true,resumed:true});
   }
   s.promptDirty=false; s.modelDirty=false; s.modelOptimistic=null; s.approvals=[]; s.approvalMutation=0; s.questions=[];
   s.exportContext=null; s.busy=new Set();

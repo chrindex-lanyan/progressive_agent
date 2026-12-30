@@ -2416,28 +2416,39 @@ impl RuntimeService {
             // only effective direct user messages so injections and legacy
             // operator/team inputs do not consume a round number.
             let mut turn_indexes: HashMap<Uuid, u64> = HashMap::new();
-            let mut turn_count = 0u64;
-            // Navigation needs positions even when the latest page contains only tool steps.
-            // Keep references here, never read the older message assets for the ruler.
-            let mut recent_turns = std::collections::VecDeque::with_capacity(10);
-            for event in journal.iter() {
+            // The ruler can move past a page in either direction. Keep positions
+            // from this pass, without reading message assets outside the page.
+            let mut turns = Vec::new();
+            for (index, event) in journal.iter().enumerate() {
                 if event.kind == "user.message"
                     && is_effective_history(event, &bound)
                     && event.payload.get("origin").and_then(Value::as_str).is_none_or(|origin| origin == "user")
                 {
-                    turn_count += 1;
-                    turn_indexes.insert(event.event_id, turn_count);
-                    if recent_turns.len() == 10 {
-                        recent_turns.pop_front();
-                    }
-                    recent_turns.push_back((event,turn_count));
+                    turns.push((index as u64 + 1, event));
+                    turn_indexes.insert(event.event_id, turns.len() as u64);
                 }
             }
-            let with_turns = |mut page: Value| {
-                if !recent_turns.is_empty() {
-                    page["recent_turns"] = Value::Array(recent_turns.iter().map(|(event, number)|
-                        json!({"event_id":event.event_id,"seq":event.seq,"turn_index":number})
-                    ).collect());
+            let with_turns = |mut page: Value, first: u64, last: u64| {
+                const LIMIT: usize = 10;
+                let marker = |(_, event): &(u64, &JournalEvent)| {
+                    json!({"event_id":event.event_id,"seq":event.seq,"turn_index":turn_indexes[&event.event_id]})
+                };
+                let recent = if last == size && !turns.is_empty() {
+                    let start = turns.len().saturating_sub(LIMIT);
+                    page["recent_turns"] = Value::Array(turns[start..].iter().map(marker).collect());
+                    start
+                } else {
+                    turns.len()
+                };
+                // Loaded rows already carry their own ordinals. Only send
+                // adjacent positions that aren't included in the tail index.
+                let left = turns.partition_point(|(seq, _)| *seq < first).min(recent);
+                let right = turns.partition_point(|(seq, _)| *seq <= last).min(recent);
+                let neighbors: Vec<_> = turns[left.saturating_sub(LIMIT - 1)..left].iter()
+                    .chain(&turns[right..(right + LIMIT - 1).min(recent)])
+                    .map(marker).collect();
+                if !neighbors.is_empty() {
+                    page["turn_neighbors"] = Value::Array(neighbors);
                 }
                 page
             };
@@ -2556,6 +2567,7 @@ impl RuntimeService {
                 Ok(true)
             };
             if backwards {
+                let last = scanned - 1;
                 for event in events.iter().rev() {
                     if !append(event)? { break; }
                     scanned -= 1;
@@ -2563,7 +2575,7 @@ impl RuntimeService {
                 messages.reverse();
                 let page = json!({"session_id":session,"messages":messages,"next_seq":size.to_string(),
                     "prev_seq":scanned.to_string(),"has_older":scanned>1});
-                return Ok(if matches!(cursor, TranscriptCursor::Earlier(None)) { with_turns(page) } else { page });
+                return Ok(with_turns(page, scanned, last));
             }
             let mut scanned_count = 0;
             for event in &events {
@@ -2595,7 +2607,7 @@ impl RuntimeService {
             }
             let page = json!({"session_id":session,"messages":messages,"next_seq":after.max(scanned).to_string(),"has_more":scanned<size,
                 "late_messages":late_messages,"late_messages_truncated":late_truncated});
-            Ok(if scanned == size { with_turns(page) } else { page })
+            Ok(with_turns(page, after.saturating_add(1), scanned))
             }),
         }).await
     }

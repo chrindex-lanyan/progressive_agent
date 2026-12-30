@@ -37,6 +37,7 @@ test('indexed turn navigation reads a single preview or a bounded page without a
   state.capabilities.add(TRANSCRIPT_WINDOW);
   selectSession(state,{id:'s1'});
   const marker={seq:seq(45),event_id:'turn',turn_index:31};
+  const previous={seq:seq(39),event_id:'earlier',turn_index:30};
   const row={...marker,type:'user.message',message:{role:'user',content:'问候'}};
   const delayed=deferred();
   const rpc={call:async(method,args)=>{
@@ -45,7 +46,7 @@ test('indexed turn navigation reads a single preview or a bounded page without a
     calls.push(args);
     if(args.tail)return {messages:[],has_older:true,prev_seq:seq(400),next_seq:seq(412),recent_turns:[marker]};
     if(calls.length>3)return delayed.promise;
-    return {session_id:'s1',messages:[row],next_seq:marker.seq,has_more:true};
+    return {session_id:'s1',messages:[row],next_seq:marker.seq,has_more:true,turn_neighbors:[previous]};
   }};
   const controller=createEvents({state,rpc,onChange(){},onError:e=>errors.push(e)});
   await controller.reconcile();
@@ -53,10 +54,12 @@ test('indexed turn navigation reads a single preview or a bounded page without a
   assert.equal(calls.length,1);
   assert.equal(await controller.readTurn(marker,{preview:true}),row);
   assert.equal(state.timeline.archive,null);
+  assert.equal(state.timeline.turnNeighbors.size,0);
   assert.equal(calls[1].limit,1);
   assert.equal(calls[1].after_seq,seq(44));
   assert.equal(await controller.readTurn(marker),row);
   assert.equal(calls[2].after_seq,seq(44));
+  assert.deepEqual(state.timeline.turnNeighbors.get(30),previous);
   assert.equal(calls[2].limit,128);
   assert.equal(state.timeline.archive.messages.get('turn'),row);
   assert.equal(state.timeline.archive.before,marker.seq);
@@ -68,7 +71,9 @@ test('indexed turn navigation reads a single preview or a bounded page without a
   assert.equal(await stale,undefined);
   assert.equal(state.timeline.archive,null);
   assert.deepEqual(state.timeline.recentTurns,[]);
+  assert.equal(state.timeline.turnNeighbors.size,0);
   selectSession(state,{id:'s1'});
+  assert.deepEqual(state.timeline.turnNeighbors.get(30),previous);
   assert.deepEqual(state.timeline.recentTurns,[marker]);
   assert.deepEqual(errors,[]);
 });
@@ -186,8 +191,11 @@ test('history navigation jumps to earliest and back to latest without page butto
   assert.equal(latest.getAttribute('aria-label'),'回到最新');
   assert.equal(earliest.children[0].tagName,'SVG');
   assert.equal(latest.children[0].tagName,'SVG');
-  assert.equal(earliest.children[1].textContent,'回到最早');
-  assert.equal(latest.children[1].textContent,'回到最新');
+  for(const button of [earliest,latest]){
+    assert.equal(button.children.length,1);
+    assert.equal(button.textContent,'');
+    assert.equal(button.getAttribute('title'),button.getAttribute('aria-label'));
+  }
   assert.equal(earliest.hidden,false);
   assert.equal(latest.hidden,true);
   assert.equal(earliest.getAttribute('aria-disabled'),'false');

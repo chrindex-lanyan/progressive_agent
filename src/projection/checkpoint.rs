@@ -371,7 +371,7 @@ pub(super) fn resolve(
         // The note belongs to the same historical interval as the summary.
         // Old receipts still use one-shot delivery.
         let retain_note = p[RETAIN_NOTE_FIELD] == true;
-        let (text, note) = match saved {
+        let (text, mut note) = match saved {
             Some((text, note)) => (text, note.filter(|_| retain_note)),
             None => {
                 let note = if retain_note {
@@ -384,6 +384,20 @@ pub(super) fn resolve(
                 (checkpoint_text(read, p)?, note)
             }
         };
+        // A direct reuse can be promoted while the board is disabled. Its
+        // plan then has no visible hint. Recover the exact frozen wording.
+        if retain_note
+            && note.is_none()
+            && let Some(source) = history[..index].iter().find(|e| {
+                is_main_projection(e)
+                    && e.payload["context_summary_candidate_event_id"]
+                        == p["context_summary_candidate_event_id"]
+            })
+        {
+            note = checked_context_plan(read, source, 4)?
+                .l2
+                .and_then(|l2| l2.blackboard_hint);
+        }
         let mut prefix = ids[..start]
             .iter()
             .map(|id| parse(id.clone()))

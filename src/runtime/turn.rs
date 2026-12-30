@@ -166,6 +166,8 @@ pub(super) struct PendingCompaction {
     pub(super) summary: Option<Vec<u8>>,
     /// Asset-only application audit appended only after the v4 main snapshot exists.
     pub(super) summary_audit: Option<Value>,
+    /// Belongs to the summary even when this request hides the hint.
+    retain_blackboard_note: bool,
     next_segment: bool,
     manual_l1_reuse: bool,
     pub(super) prefix: MainPrefix,
@@ -2498,24 +2500,25 @@ impl RuntimeService {
             && self
                 .db(move |store| Ok(!store.read_blackboard_file(session)?.is_empty()))
                 .await?;
-        // An unsegmented short summary may be reused directly instead of
-        // through a checkpoint. Keep its original note across board edits too.
-        let previous = history
+        // A short summary can be reused without a checkpoint. Only its first
+        // application decides whether it carries a note, even across board edits.
+        let mut original_notes = HashMap::new();
+        for event in history
             .iter()
-            .rfind(|e| crate::projection::is_main_projection(e))
-            .and_then(|e| {
-                let id = e.payload["context_summary_candidate_event_id"].as_str()?;
-                Some((
-                    Uuid::parse_str(id).ok()?,
-                    e.payload[crate::projection::RETAIN_NOTE_FIELD] == true,
-                ))
-            });
-        let blackboard_hint = |id| {
-            let noted = previous
-                .filter(|(candidate, _)| *candidate == id)
-                .map_or(has_notes, |(_, retained)| retained);
-            crate::blackboard::l2_compaction_hint(board_enabled, noted)
-        };
+            .filter(|e| crate::projection::is_main_projection(e))
+        {
+            if let Some(id) = event.payload["context_summary_candidate_event_id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+            {
+                original_notes
+                    .entry(id)
+                    .or_insert(event.payload[crate::projection::RETAIN_NOTE_FIELD] == true);
+            }
+        }
+        let retain_note = |id| original_notes.get(&id).copied().unwrap_or(has_notes);
+        let blackboard_hint =
+            |id| crate::blackboard::l2_compaction_hint(board_enabled, retain_note(id));
         let transport_instance_id = step.model.client.transport_instance_id();
         let apply = |range, result: &L2SummaryRequest| {
             crate::compaction::view_with_l2_summary(
@@ -3139,6 +3142,7 @@ impl RuntimeService {
             replacements: l1.replacements.clone(),
             summary: Some(summary_bytes),
             summary_audit: Some(summary_event),
+            retain_blackboard_note: retain_note(candidate_id),
             next_segment,
             manual_l1_reuse: false,
             prefix: prefix.clone(),
@@ -3301,6 +3305,7 @@ impl RuntimeService {
             replacements,
             summary: None,
             summary_audit: None,
+            retain_blackboard_note: false,
             next_segment: false,
             manual_l1_reuse: false,
             prefix,
@@ -4009,12 +4014,7 @@ impl RuntimeService {
             }
             if let Some(audit) = &pending.summary_audit {
                 payload["context_summary_candidate_event_id"] = audit["candidate_event_id"].clone();
-                if pending
-                    .plan
-                    .l2
-                    .as_ref()
-                    .is_some_and(|l2| l2.blackboard_hint.is_some())
-                {
+                if pending.retain_blackboard_note {
                     payload[crate::projection::RETAIN_NOTE_FIELD] = json!(true);
                 }
                 if audit["mode"] == "manual" {

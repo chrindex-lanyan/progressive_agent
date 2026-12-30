@@ -7,7 +7,7 @@ import {createRpc,humanizeError,errorDiagnostic,loginFailureText,isTransientErro
 import {createWorkbenchClient,createWorkbenchView,parseWorkspaceHash,workspaceHash,browserTabWorkspaceDrafts,isArchivedWorkspace} from './workbench.mjs';
 import {createEvents} from './events.mjs';
 import {createActions,confirmLogout} from './actions.mjs';
-import {createExports} from './exports.mjs';
+import {createExports,finishDownload} from './exports.mjs';
 import {createImageViews,imageSources} from './images.mjs';
 import {createImageUploads,canUploadImages,imageUploadSupported,imageInputProblem} from './image-uploads.mjs';
 import {bindComposerAttachments,bindComposerFiles} from './composer-attachments.mjs';
@@ -236,6 +236,7 @@ const reviews=createReviewsView(state,{
   onApprovalReadError:onError,
 });
 const exports=createExports({state,rpc,render,onError});
+window.addEventListener('pa-download-result',finishDownload);
 const auditExport=createAuditExport({state,rpc,button:$('audit-export-btn'),status:$('audit-export-status')}).bind();
 function replaceHash(hash){
   if(location.hash!==hash)history.replaceState(null,'',location.pathname+location.search+hash);

@@ -1,5 +1,6 @@
 import {context, current, decimal} from './state.mjs';
-import {cancelStatusAutoClear, scheduleStatusAutoClear, STATUS_AUTO_CLEAR_MS} from './views/dom.mjs';
+import {cancelStatusAutoClear} from './views/dom.mjs';
+import {downloadFile,showDownload} from './exports.mjs';
 
 const PAGE_SIZE = 100;
 const MAX_PAGES = 50;
@@ -69,20 +70,8 @@ function auditRow(event) {
 }
 
 function downloadJson(report, filename, isCurrent) {
-  if (!isCurrent()) return false;
-  const anchor = document.createElement('a');
-  const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)+'\n'], {type:'application/json'}));
-  try {
-    if (!isCurrent()) return false;
-    anchor.href = url;
-    anchor.download = filename;
-    document.body.append(anchor);
-    anchor.click();
-    return true;
-  } finally {
-    anchor.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
+  const blob = new Blob([JSON.stringify(report, null, 2)+'\n'], {type:'application/json'});
+  return downloadFile(blob,filename,isCurrent);
 }
 
 export function createAuditExport({state, rpc, button, status, download=downloadJson}) {
@@ -112,7 +101,8 @@ export function createAuditExport({state, rpc, button, status, download=download
     pending = ticket;
     render();
     cancelStatusAutoClear(status);
-    status.textContent = '正在读取当前会话的审计元数据…';
+    status.className = 'status';
+    status.textContent = '正在导出审计日志…';
     try {
       const events = [];
       let after = '0', full = false;
@@ -140,13 +130,13 @@ export function createAuditExport({state, rpc, button, status, download=download
       if (metadata?.session_id !== ctx.session_id || metadata.lifecycle !== lifecycle) throw Error('Session lifecycle changed');
       const report = {format:'progressive-agent-audit-metadata',schema_version:1,session_id:ctx.session_id,
         workspace_id:workspaceId,scan_through_seq:after,scan_limit_reached:full,events};
-      if (!download(report,'session-audit-'+ctx.session_id+'.json',valid) || !valid()) return false;
-      const doneText = '已导出 '+events.length+' 条'+(full?'（达 '+SCAN_LIMIT+' 条上限）':'');
-      status.textContent = doneText;
-      scheduleStatusAutoClear(status, doneText, undefined, STATUS_AUTO_CLEAR_MS);
+      const filename = 'session-audit-'+ctx.session_id+'.json';
+      const url = download(report,filename,valid);
+      if (!url || !valid()) return false;
+      showDownload(status,url,filename,' · '+events.length+' 条'+(full?'（达 '+SCAN_LIMIT+' 条上限）':''));
       return true;
     } catch {
-      if (valid()) { cancelStatusAutoClear(status); status.textContent = '导出失败，请重试'; }
+      if (valid()) { cancelStatusAutoClear(status); status.className='status is-error'; status.textContent = '导出失败，请重试'; }
       return false;
     } finally {
       if (pending === ticket) { pending = null; render(); }

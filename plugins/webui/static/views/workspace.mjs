@@ -2692,6 +2692,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     $('delete-btn').disabled=!state.capabilities.has('session.delete')||!e.manage||e.life==='deleted'||blocked;
     $('restore-btn').disabled=!state.capabilities.has('session.restore')||!e.manage||e.active||blocked;
     $('export-btn').disabled=$('export-btn').disabled||!session||state.busy.has('export');
+    $('export-format').disabled=state.busy.has('export');
     $('model-probe-btn').disabled=!state.capabilities.has('provider.test')||!binding
       ||bindingProvider?.provider_version===2||state.busy.has('probe');
     sessions(header);

@@ -6,7 +6,7 @@ import {markdown,highlight,safeUrl,clipped,MAX_CHARS,MAX_NODES,HIGHLIGHT_MAX_TOK
 import {messageNode} from '../../static/renderers/messages.mjs';
 import {readPages} from '../../static/events.mjs';
 import {createRpc} from '../../static/rpc.mjs';
-import {collectArchive,createExports} from '../../static/exports.mjs';
+import {collectArchive,createExports,showDownload,finishDownload} from '../../static/exports.mjs';
 import {doc,descendants} from './fake-dom.mjs';
 function selected(id='a'){const s=createState();s.authenticated=true;selectSession(s,{id,title:id});return s;}
 const hostile='<img src="https://evil.test/pixel" onerror="evil()"><script>evil()</script><iframe src="https://evil.test"></iframe>';
@@ -238,6 +238,36 @@ test('operation UUID has a cryptographic fallback where randomUUID is unavailabl
   assert.throws(()=>operationId({}),/安全随机数/);
 });
 
+test('desktop exports bind save, cancel and failure to the visible download only',t=>{
+  const oldDoc=globalThis.document;
+  const makeStatus=()=>({
+    set textContent(text){this.firstChild=text?{text}:null;},
+    get textContent(){return this.firstChild?.text??'';}
+  });
+  const session=makeStatus(),audit=makeStatus();
+  globalThis.document={documentElement:{dataset:{desktopShell:'true'}},
+    getElementById:id=>id==='export-status'?session:audit};
+  t.after(()=>{globalThis.document=oldDoc;});
+  const finish=(url,status,path)=>finishDownload({detail:{url,result:{status,path}}});
+  showDownload(session,'blob:1','session.json');
+  showDownload(audit,'blob:2','audit.json',' · 18 条');
+  assert.doesNotMatch(session.textContent,/已保存|已导出/);
+  finish('blob:2','saved','/home/测试 1/<日志>.json');
+  assert.equal(audit.textContent,'已保存到 /home/测试 1/<日志>.json · 18 条');
+  finish('blob:1','cancelled');
+  assert.equal(session.textContent,'已取消保存');
+  showDownload(session,'blob:3','session.json');
+  finish('blob:1','saved','old.json');
+  assert.doesNotMatch(session.textContent,/old/);
+  finish('blob:3','failed');
+  assert.match(session.textContent,/未能保存/);
+  assert.equal(session.className,'status is-error');
+  showDownload(session,'blob:4','session.json');
+  session.textContent='';
+  finish('blob:4','saved','other-session.json');
+  assert.equal(session.textContent,'');
+});
+
 test('lightweight session export downloads verified json or markdown archive',async t=>{
   const nodes=new Map();
   const oldDoc=globalThis.document;
@@ -267,7 +297,7 @@ test('lightweight session export downloads verified json or markdown archive',as
   assert.deepEqual(formats,['markdown']);
   assert.equal(created.length,1);
   assert.equal(created[0].download,'session-1.md');
-  assert.match(document.getElementById('export-status').textContent,/已导出 session-1\.md/);
+  assert.match(document.getElementById('export-status').textContent,/已发起下载 · session-1\.md，.*浏览器下载记录/);
 });
 
 test('markdown renders thematic breaks as hr without affecting fences, tables, or indented text',()=>{

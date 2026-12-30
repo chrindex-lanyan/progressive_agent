@@ -321,7 +321,19 @@
 <p id="history-read-status" class="status" role="status"></p>
 </div>
 </section>
-<details id="export-panel"><summary>导出</summary><div class="export-format-row"><label for="export-format">会话导出格式</label><select id="export-format" aria-label="会话导出格式"><option value="json">JSON</option><option value="markdown">Markdown</option></select></div><p class="hint export-format-hint">审计日志固定导出 JSON；格式仅影响会话。</p><div class="export-actions"><button id="audit-export-btn" type="button" disabled title="审计日志固定导出 JSON">导出审计日志</button><button id="export-btn" data-cap="session.export">导出会话</button></div><p id="audit-export-status" class="status" role="status" aria-live="polite"></p><p id="export-status" class="status" role="status"></p></details>
+<details id="export-panel"><summary>导出</summary>
+<div class="export-format-row">
+  <label for="export-format">会话记录</label>
+  <select id="export-format" aria-label="会话导出格式"><option value="json">JSON</option><option value="markdown">Markdown</option></select>
+  <button id="export-btn" type="button" data-cap="session.export" aria-label="导出会话记录">导出</button>
+</div>
+<p id="export-status" class="status" role="status"></p>
+<div class="export-format-row">
+  <span>审计日志</span><span class="hint" title="审计日志固定导出 JSON">JSON</span>
+  <button id="audit-export-btn" type="button" disabled aria-label="导出审计日志">导出</button>
+</div>
+<p id="audit-export-status" class="status" role="status"></p>
+</details>
 </div><section id="inspector-files-space" class="inspector-space wf-space" role="tabpanel" aria-labelledby="inspector-space-files" hidden><p id="wf-unavailable" class="hint">请先选择工作区。</p><div id="wf-shell" class="wf-space is-viewer-collapsed" hidden>
 <div class="inspector-nav-shell">
   <button id="changes-scroll-prev" type="button" class="inspector-nav-scroll is-prev" aria-label="向左滚动文件标签" title="向左滚动文件标签" aria-controls="changes-switch" hidden></button>

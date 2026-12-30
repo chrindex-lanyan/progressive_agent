@@ -956,6 +956,39 @@ fn attach_windows_window_controls(window: &tauri::WebviewWindow, state: Arc<Shel
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
+#[derive(serde::Serialize)]
+#[serde(tag = "status", content = "path", rename_all = "snake_case")]
+enum DownloadResult<'a> {
+    Saved(&'a str),
+    Cancelled,
+    Failed,
+}
+
+// The blob URL ties the native completion to a single export. A later session
+// or another document must never inherit the previous user's save location.
+#[cfg(any(target_os = "linux", windows))]
+fn download_result_script(origin: &str, url: &Url, result: DownloadResult<'_>) -> Option<String> {
+    if url.scheme() != "blob" || !shell::download_allowed(url, origin) {
+        return None;
+    }
+    let detail = serde_json::json!({"url": url.as_str(), "result": result});
+    let origin = serde_json::json!(origin);
+    Some(format!(
+        r#"if (location.origin === {origin}) window.dispatchEvent(new CustomEvent("pa-download-result", {{detail:{detail}}}));"#
+    ))
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn report_download(handle: &AppHandle, state: &ShellState, url: &Url, result: DownloadResult<'_>) {
+    if let Some(origin) = state.origin()
+        && let Some(script) = download_result_script(&origin, url, result)
+        && let Some(window) = handle.get_webview_window("main")
+    {
+        let _ = window.eval(&script);
+    }
+}
+
 /// Deferred WebView2 download handler on Windows.
 ///
 /// Uses `ICoreWebView2_4::add_DownloadStarting` with `args.GetDeferral()` so
@@ -1039,6 +1072,7 @@ fn attach_windows_download_handler(
             if dialog_active.swap(true, Ordering::AcqRel) {
                 state.log("warn", &format!("ignored concurrent download while save dialog is open: {url}"));
                 let _ = unsafe { args.SetCancel(true) };
+                report_download(&handle, &state, &url, DownloadResult::Failed);
                 return Ok(());
             }
 
@@ -1069,6 +1103,7 @@ fn attach_windows_download_handler(
                 Err(_) => {
                     dialog_active.store(false, Ordering::Release);
                     let _ = unsafe { args.SetCancel(true) };
+                    report_download(&handle, &state, &url, DownloadResult::Failed);
                     return Ok(());
                 }
             };
@@ -1107,13 +1142,16 @@ fn attach_windows_download_handler(
                             Some(chosen_path) => {
                                 let chosen_h = HSTRING::from(chosen_path.as_os_str());
                                 // SAFETY: `pending.args` is a live STA COM object on the UI thread.
-                                let _ = unsafe { pending.args.SetResultFilePath(&chosen_h) };
-                                let _ = unsafe { pending.args.SetHandled(true) };
-                                if let Ok(op) = unsafe { pending.args.DownloadOperation() } {
+                                let prepared = unsafe {
+                                    pending.args.SetResultFilePath(&chosen_h)
+                                        .and_then(|_| pending.args.SetHandled(true))
+                                        .and_then(|_| pending.args.DownloadOperation())
+                                };
+                                if let Ok(op) = prepared {
                                     let done_state = run_state.clone();
                                     let done_handle = ui_handle.clone();
                                     let target_display = chosen_path.display().to_string();
-                                    let url_display = pending.url.to_string();
+                                    let url = pending.url.clone();
                                     let mut state_token = 0i64;
                                     let state_handler =
                                         StateChangedEventHandler::create(Box::new(
@@ -1127,7 +1165,9 @@ fn attach_windows_download_handler(
                                                 if unsafe { op.State(&mut dl_state) }.is_err() {
                                                     return Ok(());
                                                 }
-                                                if dl_state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
+                                                if dl_state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                                                    report_download(&done_handle, &done_state, &url, DownloadResult::Saved(&target_display));
+                                                } else if dl_state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
                                                 {
                                                     let mut reason =
                                                         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
@@ -1137,21 +1177,19 @@ fn attach_windows_download_handler(
                                                     .is_ok()
                                                         && reason
                                                             == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
-                                                    if !is_user_cancel {
-                                                        let target = if target_display.is_empty() {
-                                                            url_display.clone()
-                                                        } else {
-                                                            target_display.clone()
-                                                        };
+                                                    if is_user_cancel {
+                                                        report_download(&done_handle, &done_state, &url, DownloadResult::Cancelled);
+                                                    } else {
+                                                        report_download(&done_handle, &done_state, &url, DownloadResult::Failed);
                                                         let message =
-                                                            format!("文件下载未完成：{target}");
+                                                            format!("文件下载未完成：{target_display}");
                                                         show_native_error_deferred(
                                                             &done_handle,
                                                             &done_state,
                                                             "下载失败",
                                                             &message,
                                                             Some("复制路径"),
-                                                            Some(&target),
+                                                            Some(&target_display),
                                                         );
                                                     }
                                                 }
@@ -1162,11 +1200,16 @@ fn attach_windows_download_handler(
                                     let _ = unsafe {
                                         op.add_StateChanged(&state_handler, &mut state_token)
                                     };
+                                } else {
+                                    // SAFETY: Never let a rejected path fall back to a different destination.
+                                    let _ = unsafe { pending.args.SetCancel(true) };
+                                    report_download(&ui_handle, &run_state, &pending.url, DownloadResult::Failed);
                                 }
                             }
                             None => {
                                 // SAFETY: Cancel the deferred download when the user dismisses the dialog.
                                 let _ = unsafe { pending.args.SetCancel(true) };
+                                report_download(&ui_handle, &run_state, &pending.url, DownloadResult::Cancelled);
                             }
                         }
                         run_active.store(false, Ordering::Release);
@@ -1452,6 +1495,7 @@ fn attach_linux_download_handler(
                         "warn",
                         "ignored concurrent download while save dialog is already open",
                     );
+                    report_download(&handle_decide, &state_decide, &url, DownloadResult::Failed);
                     state_decide.mark_download_cancelled(&url);
                     dl.cancel();
                     return true;
@@ -1477,6 +1521,12 @@ fn attach_linux_download_handler(
                     &suggested,
                     default_dir.as_deref(),
                 ) else {
+                    report_download(
+                        &handle_decide,
+                        &state_decide,
+                        &url,
+                        DownloadResult::Cancelled,
+                    );
                     state_decide.mark_download_cancelled(&url);
                     dl.cancel();
                     return true;
@@ -1494,9 +1544,6 @@ fn attach_linux_download_handler(
             let state_done = dl_state.clone();
             let handle_done = dl_handle.clone();
             download.connect_finished(move |dl| {
-                if !failed.get() {
-                    return;
-                }
                 let Some(raw_uri) = dl.request().and_then(|req| req.uri()) else {
                     return;
                 };
@@ -1506,6 +1553,18 @@ fn attach_linux_download_handler(
                 if state_done.take_download_cancelled(&url) {
                     return;
                 }
+                if !failed.get()
+                    && let Some(path) = dl.destination()
+                {
+                    report_download(
+                        &handle_done,
+                        &state_done,
+                        &url,
+                        DownloadResult::Saved(path.as_str()),
+                    );
+                    return;
+                }
+                report_download(&handle_done, &state_done, &url, DownloadResult::Failed);
                 let target = dl
                     .destination()
                     .map(|s| s.to_string())
@@ -2355,4 +2414,27 @@ fn eval_splash_error(window: &tauri::WebviewWindow, message: &str) -> tauri::Res
     let script =
         format!("window.__desktopStartupError && window.__desktopStartupError({literal});");
     window.eval(&script)
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod download_tests {
+    use super::*;
+
+    #[test]
+    fn only_current_app_blobs_receive_json_encoded_download_results() {
+        let origin = "http://127.0.0.1:18100";
+        let url = Url::parse(&format!("blob:{origin}/export-id")).unwrap();
+        let path = "D:\\日志 \"report\"\n#1.json";
+        let script = download_result_script(origin, &url, DownloadResult::Saved(path)).unwrap();
+        assert!(script.contains(&format!("location.origin === \"{origin}\"")));
+        assert!(script.contains(url.as_str()));
+        assert!(script.contains(&serde_json::to_string(path).unwrap()));
+        for other in [
+            "http://127.0.0.1:18100/file",
+            "blob:http://127.0.0.1:18200/id",
+        ] {
+            let url = Url::parse(other).unwrap();
+            assert!(download_result_script(origin, &url, DownloadResult::Cancelled).is_none());
+        }
+    }
 }

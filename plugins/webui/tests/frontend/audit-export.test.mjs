@@ -57,6 +57,7 @@ test('caps the scan, explicitly marks the possible partial result, and supports 
   assert.equal(f.downloads[0].report.events.length,5000);
   assert.equal(f.downloads[0].report.scan_limit_reached,true);
   assert.match(f.status.textContent,/达 5000 条上限/);
+  assert.match(f.status.textContent,/session-audit-.*\.json.*浏览器下载记录/);
 });
 
 test('rejects absent authority, deleted session and inconsistent selected state without RPC',async()=>{

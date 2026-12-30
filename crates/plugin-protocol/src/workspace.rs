@@ -19,7 +19,7 @@ pub const WORKSPACE_PROTOCOL_MAJOR: u16 = 1;
 pub const WORKSPACE_PROTOCOL_MINOR: u16 = 0;
 
 pub const HELPER_PROTOCOL_MAJOR: u16 = 1;
-pub const HELPER_PROTOCOL_MINOR: u16 = 2;
+pub const HELPER_PROTOCOL_MINOR: u16 = 3;
 
 pub const DEFAULT_JOB_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_JOB_TIMEOUT_MS: u64 = 1_800_000;
@@ -86,6 +86,7 @@ pub const HELPER_METHOD_PING: &str = "helper.ping";
 pub const METHOD_FS_LIST: &str = "fs.list";
 pub const METHOD_FS_STAT: &str = "fs.stat";
 pub const METHOD_FS_READ: &str = "fs.read";
+pub const METHOD_FS_READ_TEXT: &str = "fs.read_text";
 pub const METHOD_FS_WRITE: &str = "fs.write";
 pub const METHOD_FS_MKDIR: &str = "fs.mkdir";
 pub const METHOD_FS_REMOVE: &str = "fs.remove";
@@ -634,7 +635,7 @@ impl HelperHandshakeResult {
             return Err("unsupported_helper_protocol");
         }
         // Same-version development builds may predate paged fs.search (1.1)
-        // or reject job.start's execution timeout (1.2).
+        // job.start's execution timeout (1.2), or bounded fs.read_text (1.3).
         if self.helper_version != expected_version || self.protocol.minor < HELPER_PROTOCOL_MINOR {
             return Err("helper_version_mismatch");
         }
@@ -750,6 +751,59 @@ pub struct FsStatResult {
     pub mtime_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+}
+
+pub const MAX_TEXT_FILE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_TEXT_SLICE_BYTES: usize = 128 * 1024;
+pub const MAX_EDIT_FILE_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsTextParams {
+    pub path: String,
+    pub selection: FsTextSelection,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FsTextSelection {
+    Metadata,
+    Bytes { offset: usize, limit: usize },
+    Lines { start: usize, end: usize },
+    Edit,
+}
+
+/// The digest and the selected bytes always describe the same buffer.
+/// Line numbers are 1-based inclusive, byte offsets are half-open.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsTextResult {
+    pub bytes: usize,
+    pub lines: usize,
+    pub sha256: String,
+    pub slice: FsTextSlice,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FsTextSlice {
+    Metadata,
+    Bytes {
+        offset: usize,
+        next_offset: usize,
+        truncated: bool,
+        content: String,
+    },
+    Lines {
+        start_line: usize,
+        end_line: usize,
+        truncated: bool,
+        content: String,
+    },
+    // Base64 keeps even a 512 KiB file of control characters within a 1 MiB frame.
+    Edit {
+        base64: String,
+    },
 }
 
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1307,7 +1361,7 @@ mod tests {
         assert!(ok_bwrap.validate("0.1.0").is_ok());
         assert_eq!(ok_bwrap.validate("0.2.0"), Err("helper_version_mismatch"));
         let mut old_helper = ok_bwrap.clone();
-        for minor in [0, 1] {
+        for minor in 0..HELPER_PROTOCOL_MINOR {
             old_helper.protocol.minor = minor;
             assert_eq!(old_helper.validate("0.1.0"), Err("helper_version_mismatch"));
         }

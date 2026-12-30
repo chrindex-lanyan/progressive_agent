@@ -806,8 +806,17 @@ pub async fn open_helper_session(
         Ok(val) => val,
         Err(err) => {
             channel.close().await;
+            let state = if err
+                .data
+                .as_ref()
+                .is_some_and(|data| data["code"] == "helper_version_mismatch")
+            {
+                RemoteWorkspaceState::HelperVersionMismatch
+            } else {
+                RemoteWorkspaceState::Unavailable
+            };
             return Ok(Err(SshOpenResult {
-                state: RemoteWorkspaceState::Unavailable,
+                state,
                 connection_id: conn_id,
                 canonical_root: env_probe.canonical_root,
                 helper_version: None,

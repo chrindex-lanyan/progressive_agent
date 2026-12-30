@@ -21,16 +21,16 @@ use pa_plugin_protocol::{
     validate_request,
     workspace::{
         BoundedOutput, FsGlobParams, FsListParams, FsMkdirParams, FsReadParams, FsRemoveParams,
-        FsRenameParams, FsSearchParams, FsStatParams, FsWriteParams, HELPER_METHOD_HANDSHAKE,
-        HELPER_METHOD_PING, HELPER_PROTOCOL_MAJOR, HelperHandshakeParams, HelperHandshakeResult,
-        JobCancelParams, JobReadParams, JobStartParams, METHOD_FS_GLOB, METHOD_FS_LIST,
-        METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_REMOVE, METHOD_FS_RENAME, METHOD_FS_SEARCH,
-        METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_REVIEW, METHOD_GIT_STATUS,
-        METHOD_GIT_WRITE, METHOD_JOB_CANCEL, METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL,
-        METHOD_PROC_EXEC, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN,
-        METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, ProcCancelParams, ProcExecParams,
-        ShellCloseParams, ShellInputParams, ShellOpenParams, ShellOutputParams, ShellResizeParams,
-        helper_protocol_version, normalize_linux_arch,
+        FsRenameParams, FsSearchParams, FsStatParams, FsTextParams, FsWriteParams,
+        HELPER_METHOD_HANDSHAKE, HELPER_METHOD_PING, HELPER_PROTOCOL_MAJOR, HelperHandshakeParams,
+        HelperHandshakeResult, JobCancelParams, JobReadParams, JobStartParams, METHOD_FS_GLOB,
+        METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_READ_TEXT, METHOD_FS_REMOVE,
+        METHOD_FS_RENAME, METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_GIT_DIFF,
+        METHOD_GIT_REVIEW, METHOD_GIT_STATUS, METHOD_GIT_WRITE, METHOD_JOB_CANCEL, METHOD_JOB_READ,
+        METHOD_JOB_START, METHOD_PROC_CANCEL, METHOD_PROC_EXEC, METHOD_SHELL_CLOSE,
+        METHOD_SHELL_INPUT, METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE,
+        ProcCancelParams, ProcExecParams, ShellCloseParams, ShellInputParams, ShellOpenParams,
+        ShellOutputParams, ShellResizeParams, helper_protocol_version, normalize_linux_arch,
     },
 };
 use serde_json::{Value, json};
@@ -196,6 +196,9 @@ impl HelperState {
             }),
             METHOD_FS_STAT => dispatch_typed(id, params, |p: FsStatParams| {
                 fs_ops::stat(&self.canonical_root, p)
+            }),
+            METHOD_FS_READ_TEXT => dispatch_typed(id, params, |p: FsTextParams| {
+                fs_ops::read_text(&self.canonical_root, p)
             }),
             METHOD_FS_READ => dispatch_typed(id, params, |p: FsReadParams| {
                 fs_ops::read(&self.canonical_root, p)
@@ -405,6 +408,7 @@ fn is_blocking_worker_request(line: &str) -> bool {
                 matches!(
                     m,
                     METHOD_PROC_EXEC
+                        | METHOD_FS_READ_TEXT
                         | METHOD_FS_SEARCH
                         | METHOD_FS_GLOB
                         | METHOD_GIT_STATUS
@@ -567,7 +571,7 @@ pub(crate) fn run() {
         if line.trim().is_empty() {
             continue;
         }
-        // Run blocking proc.exec / fs.search / fs.glob on a bounded worker
+        // Run blocking commands and filesystem operations on a bounded worker
         // thread so proc.cancel, job.*, shell.*, helper.ping, and stdin EOF
         // stay responsive in real time.
         if is_blocking_worker_request(&line) {
@@ -618,6 +622,12 @@ pub(crate) fn run() {
 mod tests {
     use super::*;
     use pa_plugin_protocol::ProtocolVersion;
+
+    #[test]
+    fn text_read_is_dispatched_off_the_control_loop() {
+        let line = pa_plugin_protocol::request(7, METHOD_FS_READ_TEXT, json!({})).to_string();
+        assert!(is_blocking_worker_request(&line));
+    }
 
     #[test]
     fn git_rpc_binds_the_helper_root_and_rejects_path_escape() {

@@ -19,7 +19,9 @@ use pa_plugin_protocol::{
     workspace::{
         FsEntry, FsListParams, FsListResult, FsMkdirParams, FsMkdirResult, FsReadEncoding,
         FsReadParams, FsReadResult, FsRemoveParams, FsRemoveResult, FsRenameParams, FsRenameResult,
-        FsStatParams, FsStatResult, FsWriteEncoding, FsWriteParams, FsWriteResult, RemoteEffect,
+        FsStatParams, FsStatResult, FsTextParams, FsTextResult, FsTextSelection, FsTextSlice,
+        FsWriteEncoding, FsWriteParams, FsWriteResult, MAX_EDIT_FILE_BYTES, MAX_TEXT_FILE_BYTES,
+        MAX_TEXT_SLICE_BYTES, RemoteEffect,
     },
 };
 use serde_json::json;
@@ -31,7 +33,7 @@ const MAX_LIST_LIMIT: usize = 500;
 const MAX_TEXT_READ_BYTES: usize = 256 * 1024;
 const MAX_BINARY_CHUNK_BYTES: usize = 384 * 1024;
 const MAX_WRITE_BYTES: usize = 512 * 1024;
-const MAX_HASH_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_HASH_BYTES: u64 = MAX_TEXT_FILE_BYTES as u64;
 
 struct TempFileGuard {
     path: Option<PathBuf>,
@@ -491,6 +493,107 @@ pub fn stat(root_canon: &Path, params: FsStatParams) -> Result<FsStatResult, Rpc
         symlink: is_symlink,
         mtime_unix_ms,
         sha256,
+    })
+}
+
+/// Model reads need the whole-file digest and line count, but only the
+/// selected text should cross SSH. Bound a growing file as well as its stat.
+pub fn read_text(root_canon: &Path, params: FsTextParams) -> Result<FsTextResult, RpcError> {
+    let (rel, _) = normalize_rel_path(&params.path, false)?;
+    let path = resolve_existing_confined(root_canon, &rel)?;
+    let limit = if matches!(params.selection, FsTextSelection::Edit) {
+        MAX_EDIT_FILE_BYTES
+    } else {
+        MAX_TEXT_FILE_BYTES
+    };
+    let io_error = |_| coded_error(NOT_READY, "fs_io_error", "unable to read workspace file");
+    let meta = fs::metadata(&path).map_err(io_error)?;
+    if !meta.is_file() {
+        return Err(RpcError::invalid_params(
+            "target path is not a regular file",
+        ));
+    }
+    let too_large = |bytes: u64| {
+        RpcError::new(-32602, "file exceeds read limit")
+            .with_data(json!({"code":"file_too_large","bytes":bytes,"effect":"read"}))
+    };
+    if meta.len() > limit as u64 {
+        return Err(too_large(meta.len()));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    File::open(path)
+        .map_err(io_error)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(io_error)?;
+    if buf.len() > limit {
+        return Err(too_large(buf.len() as u64));
+    }
+    let read_error = |code, message| {
+        RpcError::new(-32602, message).with_data(json!({"code":code,"effect":"read"}))
+    };
+    let text = std::str::from_utf8(&buf)
+        .ok()
+        .filter(|s| !s.contains('\0'))
+        .ok_or_else(|| read_error("binary_file", "file is binary or not UTF-8"))?;
+    let slice = match params.selection {
+        FsTextSelection::Metadata => FsTextSlice::Metadata,
+        FsTextSelection::Edit => FsTextSlice::Edit {
+            base64: BASE64.encode(&buf),
+        },
+        FsTextSelection::Bytes { offset, limit } => {
+            let offset = offset.min(text.len());
+            if !text.is_char_boundary(offset) {
+                return Err(read_error(
+                    "invalid_utf8_boundary",
+                    "offset splits a character",
+                ));
+            }
+            let end = text
+                .floor_char_boundary((offset + limit.min(MAX_TEXT_SLICE_BYTES)).min(text.len()));
+            FsTextSlice::Bytes {
+                offset,
+                next_offset: end,
+                truncated: end < text.len(),
+                content: text[offset..end].to_owned(),
+            }
+        }
+        FsTextSelection::Lines { start, end } => {
+            if start == 0 || end < start {
+                return Err(RpcError::invalid_params("invalid line range"));
+            }
+            let mut content = String::new();
+            let mut end_line = start - 1;
+            let mut truncated = false;
+            for line in text
+                .split_inclusive('\n')
+                .skip(start - 1)
+                .take(end - start + 1)
+            {
+                if content.len() + line.len() > MAX_TEXT_SLICE_BYTES {
+                    if content.is_empty() {
+                        content.push_str(&line[..line.floor_char_boundary(MAX_TEXT_SLICE_BYTES)]);
+                        end_line += 1;
+                    }
+                    truncated = true;
+                    break;
+                }
+                content.push_str(line);
+                end_line += 1;
+            }
+            FsTextSlice::Lines {
+                start_line: start,
+                end_line,
+                truncated,
+                content,
+            }
+        }
+    };
+    Ok(FsTextResult {
+        bytes: buf.len(),
+        lines: text.lines().count(),
+        sha256: sha256_hex(&buf),
+        slice,
     })
 }
 
@@ -1045,6 +1148,85 @@ pub fn rename(root_canon: &Path, params: FsRenameParams) -> Result<FsRenameResul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_text_uses_one_file_digest_and_obeys_utf8_and_size_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let path = root.join("data");
+        let select = |selection| {
+            read_text(
+                &root,
+                FsTextParams {
+                    path: "data".into(),
+                    selection,
+                },
+            )
+        };
+        let data = "ab\r\n第2行\n".to_owned() + &"x".repeat(1024 * 1024);
+        fs::write(&path, &data).unwrap();
+        let meta = select(FsTextSelection::Metadata).unwrap();
+        assert_eq!(meta.lines, 3);
+        assert_eq!(meta.sha256, sha256_hex(data.as_bytes()));
+        assert!(serde_json::to_vec(&meta).unwrap().len() < 256);
+        let lines = select(FsTextSelection::Lines { start: 1, end: 2 }).unwrap();
+        assert!(serde_json::to_vec(&lines).unwrap().len() < 256);
+        assert_eq!(lines.sha256, meta.sha256);
+        assert!(
+            matches!(lines.slice,FsTextSlice::Lines {content,truncated:false,end_line:2,..} if content=="ab\r\n第2行\n")
+        );
+        let long = select(FsTextSelection::Lines { start: 3, end: 3 }).unwrap();
+        assert!(
+            matches!(long.slice,FsTextSlice::Lines{content,truncated:true,..} if content.len()==MAX_TEXT_SLICE_BYTES)
+        );
+        let bytes = select(FsTextSelection::Bytes {
+            offset: 0,
+            limit: 5,
+        })
+        .unwrap();
+        assert!(matches!(
+            bytes.slice,
+            FsTextSlice::Bytes {
+                next_offset: 4,
+                truncated: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            select(FsTextSelection::Bytes {
+                offset: 5,
+                limit: 2
+            })
+            .unwrap_err()
+            .data
+            .unwrap()["code"],
+            "invalid_utf8_boundary"
+        );
+        assert_eq!(
+            select(FsTextSelection::Edit).unwrap_err().data.unwrap()["code"],
+            "file_too_large"
+        );
+        fs::write(&path, b"text\n\0").unwrap();
+        assert_eq!(
+            select(FsTextSelection::Lines { start: 1, end: 1 })
+                .unwrap_err()
+                .data
+                .unwrap()["code"],
+            "binary_file"
+        );
+        fs::write(&path, vec![1; MAX_EDIT_FILE_BYTES]).unwrap();
+        let edit = select(FsTextSelection::Edit).unwrap();
+        assert!(serde_json::to_vec(&edit).unwrap().len() < pa_plugin_protocol::MAX_FRAME_BYTES);
+        assert!(
+            matches!(edit.slice,FsTextSlice::Edit{base64} if BASE64.decode(&base64).unwrap().len()==MAX_EDIT_FILE_BYTES)
+        );
+        fs::write(&path, "").unwrap();
+        let empty = select(FsTextSelection::Lines { start: 1, end: 2 }).unwrap();
+        assert_eq!(empty.lines, 0);
+        assert!(
+            matches!(empty.slice,FsTextSlice::Lines{end_line:0,content,..} if content.is_empty())
+        );
+    }
 
     #[test]
     fn fs_crud_cas_pagination_symlink_escape_and_git_protection() {

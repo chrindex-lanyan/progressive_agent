@@ -225,13 +225,15 @@
 <details id="session-team-panel" hidden><summary>团队</summary>
 <p id="settings-team-session" class="hint" hidden></p>
 <p id="settings-team-status" class="status" role="status" aria-live="polite"></p>
+<div class="team-toolbar">
 <label class="check" id="settings-team-mode-field" hidden><input id="settings-team-mode" class="settings-toggle-input" type="checkbox" role="switch" aria-describedby="settings-team-mode-note" disabled> 启用团队</label>
-<p id="settings-team-mode-note" class="hint" hidden></p>
 <p id="session-team-metrics" class="hint" aria-live="polite"></p>
-<div class="actions"><button id="settings-team-refresh" type="button">刷新</button></div>
-<details id="settings-team-members-details" class="settings-advanced" open><summary>成员 <span id="settings-team-members-count" class="badge" hidden></span></summary>
-<p id="settings-team-leader" class="hint">负责人：—</p>
-<ul id="settings-team-members" class="cards"></ul>
+<button id="settings-team-refresh" type="button" class="icon-button" aria-label="刷新团队" title="刷新团队"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 6A5.75 5.75 0 1 0 13.5 10M13.5 2.5V6H10"/></svg></button>
+</div>
+<p id="settings-team-mode-note" class="hint" hidden></p>
+<details id="settings-team-members-details" open><summary>成员 <span id="settings-team-members-count" class="badge" hidden></span></summary>
+<p id="settings-team-leader" class="hint" hidden></p>
+<ul id="settings-team-members"></ul>
 <button id="settings-team-members-toggle" type="button" class="list-fold-toggle" aria-controls="settings-team-members" aria-expanded="false" hidden></button>
 </details>
 <div id="team-internal-backing" hidden aria-hidden="true">

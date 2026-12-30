@@ -45,7 +45,8 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
   `org.freedesktop.StatusNotifierWatcher` 的 `IsStatusNotifierHostRegistered` 属性，
   并以 `StatusNotifierHost-*` 名称作为回退。Windows 使用系统托盘图标。菜单提供显示主窗口、
   打开日志目录、版本信息和「退出应用（停止运行中的任务）」。Linux AppIndicator 点击通常展开菜单，菜单首项可唤起主窗口。
-  桌面端启动时自动登录，工作台菜单不单独提供注销。浏览器仍可退出登录。
+  桌面端启动时自动登录，工作台菜单不单独提供注销。桌面和浏览器登录在本次 WebUI 服务运行期间有效。
+  空闲只回收 Core 连接，再次访问时自动建立连接。浏览器仍可主动退出。
   仅在检测到托盘宿主且 Core 未陷入致命错误时关闭窗口隐藏到托盘；若启动或恢复已彻底失败且无活动 Core，
   关闭窗口会直接退出进程，避免残留空壳阻塞后续单实例启动；无托盘宿主时弹出原生退出确认对话框。
   GNOME X11 上的 [Status Icons](https://extensions.gnome.org/extension/7332/status-icons/) 可接收传统托盘图标，无需额外安装 [AppIndicator](https://extensions.gnome.org/extension/615/appindicator-support/)。

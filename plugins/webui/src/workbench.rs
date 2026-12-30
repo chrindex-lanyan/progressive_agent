@@ -20,20 +20,17 @@ struct BrowserSession {
 }
 
 impl BrowserSession {
-    fn alive(&self, ttl: Duration, touch: bool) -> bool {
-        let mut seen = self.last_seen.lock().unwrap();
-        if self.closed.is_cancelled() || seen.elapsed() >= ttl {
+    fn touch(&self) -> bool {
+        if self.closed.is_cancelled() {
             return false;
         }
-        if touch {
-            *seen = Instant::now();
-        }
+        *self.last_seen.lock().unwrap() = Instant::now();
         true
     }
 
     async fn connection(&self, host: &Host) -> Result<Arc<Connection>, RpcError> {
         let mut connected = self.connection.lock().await;
-        if !self.alive(host.ttl, false) {
+        if self.closed.is_cancelled() {
             return Err(offline());
         }
         if let Some(connection) = connected.as_ref()
@@ -67,7 +64,9 @@ struct Host {
     ttl: Duration,
     max_clients: usize,
     sessions: Mutex<HashMap<String, Arc<BrowserSession>>>,
-    login_lock: tokio::sync::Mutex<()>,
+    // Login survives idle socket reclamation. Serialize opening, reaping and
+    // revocation so concurrent RPC and WS reconnects share one Core client.
+    logins: tokio::sync::Mutex<HashSet<String>>,
     login_limiter: Mutex<LoginLimiter>,
     trusted_proxies: Vec<IpAddr>,
     operations: Arc<Semaphore>,
@@ -75,10 +74,51 @@ struct Host {
 }
 
 impl Host {
-    fn authenticated(&self, headers: &HeaderMap) -> Option<Arc<BrowserSession>> {
-        let cookie = named_session_cookie(headers, HOST_COOKIE).ok()??;
-        let session = self.sessions.lock().unwrap().get(&cookie)?.clone();
-        session.alive(self.ttl, true).then_some(session)
+    fn active(&self, cookie: &str) -> Option<Arc<BrowserSession>> {
+        let sessions = self.sessions.lock().unwrap();
+        let session = sessions.get(cookie)?;
+        session.touch().then(|| session.clone())
+    }
+
+    async fn authenticated(&self, headers: &HeaderMap) -> Result<Arc<BrowserSession>, Response> {
+        let Some(cookie) = named_session_cookie(headers, HOST_COOKIE).ok().flatten() else {
+            return Err(authentication_required());
+        };
+        if let Some(session) = self.active(&cookie) {
+            return Ok(session);
+        }
+        let logins = self.logins.lock().await;
+        if !logins.contains(&cookie) {
+            return Err(authentication_required());
+        }
+        self.activate(&cookie).await.map_err(bridge_error)
+    }
+
+    async fn activate(&self, cookie: &str) -> Result<Arc<BrowserSession>, RpcError> {
+        if let Some(session) = self.active(cookie) {
+            return Ok(session);
+        }
+        self.reap().await;
+        if self.stop.is_cancelled() {
+            return Err(offline());
+        }
+        if self.sessions.lock().unwrap().len() >= self.max_clients {
+            return Err(RpcError::new(wire::CAPACITY_FULL, "client capacity full"));
+        }
+        let closed = self.stop.child_token();
+        let connection = Arc::new(self.endpoint.connect(&closed).await?);
+        let session = Arc::new(BrowserSession {
+            last_seen: Mutex::new(Instant::now()),
+            closed,
+            connection: tokio::sync::Mutex::new(Some(connection)),
+        });
+        let mut sessions = self.sessions.lock().unwrap();
+        if self.stop.is_cancelled() {
+            session.closed.cancel();
+            return Err(offline());
+        }
+        sessions.insert(cookie.to_owned(), session.clone());
+        Ok(session)
     }
 
     async fn reap(&self) {
@@ -86,7 +126,8 @@ impl Host {
             let mut sessions = self.sessions.lock().unwrap();
             let keys: Vec<_> = sessions
                 .iter()
-                .filter_map(|(key, s)| (!s.alive(self.ttl, false)).then_some(key.clone()))
+                .filter(|(_, s)| s.last_seen.lock().unwrap().elapsed() >= self.ttl)
+                .map(|(key, _)| key.clone())
                 .collect();
             keys.into_iter()
                 .filter_map(|key| sessions.remove(&key))
@@ -130,21 +171,19 @@ fn rpc_reply(value: Value) -> Response {
 async fn dispatch(
     connection: Arc<Connection>,
     session: Arc<BrowserSession>,
-    ttl: Duration,
     workspace: Option<Uuid>,
     request: Value,
 ) -> Result<Value, RpcError> {
-    forward(connection, session, ttl, workspace, request).await
+    forward(connection, session, workspace, request).await
 }
 
 async fn forward(
     connection: Arc<Connection>,
     session: Arc<BrowserSession>,
-    ttl: Duration,
     workspace: Option<Uuid>,
     request: Value,
 ) -> Result<Value, RpcError> {
-    if !session.alive(ttl, false) {
+    if session.closed.is_cancelled() {
         return Err(offline());
     }
     let request_id = request
@@ -153,7 +192,7 @@ async fn forward(
         .cloned()
         .unwrap_or(Value::Null);
     let result = connection.request(workspace, request).await;
-    if !session.alive(ttl, false) {
+    if session.closed.is_cancelled() {
         return Err(offline());
     }
     match result {
@@ -207,36 +246,12 @@ async fn login(
     }
     host.login_limiter.lock().unwrap().success(source);
     let secure = browser_https(&headers);
-    let _login = host.login_lock.lock().await;
-    host.reap().await;
-    if host.stop.is_cancelled() {
-        return bridge_error(offline());
+    let mut logins = host.logins.lock().await;
+    let cookie = login_id(&logins, named_session_cookie(&headers, HOST_COOKIE));
+    if let Err(error) = host.activate(&cookie).await {
+        return bridge_error(error);
     }
-    if let Ok(Some(cookie)) = named_session_cookie(&headers, HOST_COOKIE)
-        && host.authenticated(&headers).is_some()
-    {
-        return named_login_cookie(HOST_COOKIE, &cookie, secure);
-    }
-    if host.sessions.lock().unwrap().len() >= host.max_clients {
-        return bridge_error(RpcError::new(wire::CAPACITY_FULL, "client capacity full"));
-    }
-    let cookie = Uuid::new_v4().to_string();
-    let closed = host.stop.child_token();
-    let connection = match host.endpoint.connect(&closed).await {
-        Ok(connection) => Arc::new(connection),
-        Err(error) => return bridge_error(error),
-    };
-    let session = Arc::new(BrowserSession {
-        last_seen: Mutex::new(Instant::now()),
-        closed,
-        connection: tokio::sync::Mutex::new(Some(connection)),
-    });
-    let mut sessions = host.sessions.lock().unwrap();
-    if host.stop.is_cancelled() {
-        session.closed.cancel();
-        return bridge_error(offline());
-    }
-    sessions.insert(cookie.clone(), session);
+    logins.insert(cookie.clone());
     named_login_cookie(HOST_COOKIE, &cookie, secure)
 }
 async fn logout(State(host): State<Arc<Host>>, headers: HeaderMap) -> Response {
@@ -246,12 +261,13 @@ async fn logout(State(host): State<Arc<Host>>, headers: HeaderMap) -> Response {
     // Signing out never depends on a well-formed cookie: the HttpOnly value may
     // be malformed or already released, and the page still needs the clear
     // header to escape a login deadlock (WEBUI-003).
-    let session = named_session_cookie(&headers, HOST_COOKIE)
-        .ok()
-        .flatten()
-        .and_then(|cookie| host.sessions.lock().unwrap().remove(&cookie));
-    if let Some(session) = session {
-        session.close().await;
+    if let Ok(Some(cookie)) = named_session_cookie(&headers, HOST_COOKIE) {
+        let mut logins = host.logins.lock().await;
+        logins.remove(&cookie);
+        let session = host.sessions.lock().unwrap().remove(&cookie);
+        if let Some(session) = session {
+            session.close().await;
+        }
     }
     named_logout_cookie(StatusCode::NO_CONTENT, HOST_COOKIE, browser_https(&headers))
 }
@@ -259,8 +275,9 @@ async fn rpc(State(host): State<Arc<Host>>, headers: HeaderMap, body: Bytes) -> 
     if let Some(error) = check_origin(&headers) {
         return error;
     }
-    let Some(session) = host.authenticated(&headers) else {
-        return http_error(StatusCode::UNAUTHORIZED, "authentication required");
+    let session = match host.authenticated(&headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     let scope = match workspace_header(&headers) {
         Ok(scope) => scope,
@@ -287,7 +304,7 @@ async fn rpc(State(host): State<Arc<Host>>, headers: HeaderMap, body: Bytes) -> 
         Ok(connection) => connection,
         Err(error) => return bridge_error(error),
     };
-    match dispatch(connection, session, host.ttl, scope, request).await {
+    match dispatch(connection, session, scope, request).await {
         Ok(value) => rpc_reply(value),
         Err(error) => bridge_error(error),
     }
@@ -301,8 +318,9 @@ async fn ws(
     if let Some(error) = check_origin(&headers) {
         return error;
     }
-    let Some(session) = host.authenticated(&headers) else {
-        return http_error(StatusCode::UNAUTHORIZED, "authentication required");
+    let session = match host.authenticated(&headers).await {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     let Some(id) = query
         .as_deref()
@@ -331,9 +349,9 @@ async fn ws(
                 stop: connection.stop().clone(),
                 closed: session.closed.clone(),
                 ttl,
-                touch: || session.alive(ttl, true),
+                touch: || session.touch(),
                 dispatch: |request| {
-                    dispatch(connection.clone(), session.clone(), ttl, Some(id), request)
+                    dispatch(connection.clone(), session.clone(), Some(id), request)
                 },
             };
             websocket_scoped(socket, events.receiver(), context).await;
@@ -367,7 +385,7 @@ pub(super) async fn serve(
         ttl: Duration::from_secs(config.idle_timeout_seconds),
         max_clients: max_clients.min(MAX_BROWSER_SESSIONS),
         sessions: Mutex::new(HashMap::new()),
-        login_lock: tokio::sync::Mutex::new(()),
+        logins: tokio::sync::Mutex::new(HashSet::new()),
         login_limiter: Mutex::new(LoginLimiter::standard()),
         trusted_proxies: config.trusted_proxies,
         operations: Arc::new(Semaphore::new(64)),
@@ -393,6 +411,7 @@ pub(super) async fn serve(
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {biased; _=reap_host.stop.cancelled()=>break,_=interval.tick()=>{}}
+            let _logins = reap_host.logins.lock().await;
             reap_host.reap().await;
         }
     });

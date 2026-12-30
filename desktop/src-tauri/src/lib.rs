@@ -1823,7 +1823,7 @@ fn start_once(
     state.log(
         "info",
         &format!(
-            "starting Core on 127.0.0.1:{port} (ingress access, idle timeout {DEFAULT_IDLE_TIMEOUT_SECONDS}s)"
+            "starting Core on 127.0.0.1:{port} (ingress access, idle client release after {DEFAULT_IDLE_TIMEOUT_SECONDS}s)"
         ),
     );
     #[cfg(windows)]

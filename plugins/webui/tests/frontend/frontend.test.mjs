@@ -254,7 +254,8 @@ test('desktop exports bind save, copy, cancel and failure to the visible downloa
   const finish=(url,status,path)=>finishDownload({detail:{url,result:{status,path}}});
   showDownload(session,'blob:1','session.json');
   showDownload(audit,'blob:2','audit.json',' · 18 条');
-  assert.doesNotMatch(session.textContent,/已保存|已导出/);
+  assert.match(session.textContent,/已发起下载.*session\.json/);
+  assert.doesNotMatch(session.textContent,/请选择保存位置|已保存|已导出/);
   finish('blob:2','saved','/home/测试 1/<日志>.json');
   assert.equal(audit.textContent,'已保存到 /home/测试 1/<日志>.json · 18 条');
   assert.equal(audit.action.getAttribute('aria-label'),'复制文件路径');
@@ -262,6 +263,11 @@ test('desktop exports bind save, copy, cancel and failure to the visible downloa
   assert.deepEqual(copied,['/home/测试 1/<日志>.json']);
   showDownload(audit,'blob:5','next.json');
   assert.equal(audit.action,null);
+  finish('blob:5','unconfirmed','D:\\logs\\next.json');
+  assert.match(audit.textContent,/未确认.*D:\\logs\\next\.json/);
+  assert.doesNotMatch(audit.textContent,/已保存|未能保存/);
+  await audit.action.onclick();
+  assert.equal(copied.at(-1),'D:\\logs\\next.json');
   finish('blob:1','cancelled');
   assert.equal(session.textContent,'已取消保存');
   showDownload(session,'blob:3','session.json');

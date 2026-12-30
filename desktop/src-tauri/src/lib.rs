@@ -961,6 +961,8 @@ fn attach_windows_window_controls(window: &tauri::WebviewWindow, state: Arc<Shel
 #[serde(tag = "status", content = "path", rename_all = "snake_case")]
 enum DownloadResult<'a> {
     Saved(&'a str),
+    #[cfg(windows)]
+    Unconfirmed(&'a str),
     Cancelled,
     Failed,
 }
@@ -1197,9 +1199,18 @@ fn attach_windows_download_handler(
                                             },
                                         ));
                                     // SAFETY: `op` is a live download operation on the UI thread.
-                                    let _ = unsafe {
+                                    if let Err(err) = unsafe {
                                         op.add_StateChanged(&state_handler, &mut state_token)
-                                    };
+                                    } {
+                                        // The destination was accepted. Only completion tracking failed.
+                                        run_state.log("warn", &format!("cannot track WebView2 download: {err}"));
+                                        report_download(
+                                            &ui_handle,
+                                            &run_state,
+                                            &pending.url,
+                                            DownloadResult::Unconfirmed(&chosen_path.to_string_lossy()),
+                                        );
+                                    }
                                 } else {
                                     // SAFETY: Never let a rejected path fall back to a different destination.
                                     let _ = unsafe { pending.args.SetCancel(true) };
@@ -2429,6 +2440,13 @@ mod download_tests {
         assert!(script.contains(&format!("location.origin === \"{origin}\"")));
         assert!(script.contains(url.as_str()));
         assert!(script.contains(&serde_json::to_string(path).unwrap()));
+        #[cfg(windows)]
+        {
+            let script =
+                download_result_script(origin, &url, DownloadResult::Unconfirmed(path)).unwrap();
+            assert!(script.contains(r#""status":"unconfirmed""#));
+            assert!(script.contains(&serde_json::to_string(path).unwrap()));
+        }
         for other in [
             "http://127.0.0.1:18100/file",
             "blob:http://127.0.0.1:18200/id",

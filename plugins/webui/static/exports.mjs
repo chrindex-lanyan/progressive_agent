@@ -26,11 +26,13 @@ export function showDownload(node, url, filename, summary='') {
   cancelStatusAutoClear(node);
   node.title='';
   node.className='status';
+  const started='已发起下载 · '+filename+summary;
   if(globalThis.document?.documentElement?.dataset?.desktopShell==='true') {
-    node.textContent='请选择保存位置 · '+filename;
+    // The shell can fall back to the system download handler without a callback.
+    node.textContent=started+'，请检查保存位置或下载目录';
     downloads.set(node.firstChild,{url,summary});
   } else {
-    node.textContent='已发起下载 · '+filename+summary+'，请在浏览器下载记录中查看';
+    node.textContent=started+'，请在浏览器下载记录中查看';
   }
 }
 
@@ -41,9 +43,10 @@ export function finishDownload(event) {
     const pending=downloads.get(node?.firstChild);
     if(!pending||pending.url!==detail?.url)continue;
     const result=detail.result;
-    if(result?.status==='saved'&&typeof result.path==='string'&&result.path){
-      node.className='status is-ok';
-      node.textContent='已保存到 '+result.path+pending.summary;
+    if((result?.status==='saved'||result?.status==='unconfirmed')&&typeof result.path==='string'&&result.path){
+      const saved=result.status==='saved';
+      node.className=saved?'status is-ok':'status is-warn';
+      node.textContent=(saved?'已保存到 ':'未确认保存结果，请检查 ')+result.path+pending.summary;
       node.append(copyTextButton(document,result.path,'复制文件路径'));
     }else if(result?.status==='cancelled'){
       node.textContent='已取消保存';

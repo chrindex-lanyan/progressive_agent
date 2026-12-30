@@ -462,13 +462,16 @@ function contextBlockMessage(run, events, block) {
   return `Core 未发送本次主请求。${explanation}。${detail}${next}`;
 }
 export function explainRunFailure(run, events, block=null) {
-  if (block || ['context_window_exceeded', 'context_input_budget_exceeded', 'l2_summary_insufficient'].includes(run?.reason)) {
+  const reason=run?.reason??latestRunFinished(events,run?.id)?.reason;
+  if (block || ['context_window_exceeded', 'context_input_budget_exceeded', 'l2_summary_insufficient'].includes(reason)) {
     const message = contextBlockMessage(run, events, block);
     if (message) return message;
   }
   const reasons = {
     budget_exhausted: '运行已达到会话限制。请查看用量和运行设置，再决定是否恢复。',
     turn_tool_call_limit: '本轮已达到「最大工具调用数」。可在高级运行参数中调高上限，然后在活动面板勾选「重置预算」并恢复运行。',
+    tool_call_batch_limit: '模型一次返回的工具调用过多，本批次未执行。请让模型分批操作后重试。',
+    skill_selection_changed: '发送请求前，所选技能已变更。请确认当前技能后重试。',
     turn_step_limit: '本轮已达到「最大步数」。可在高级运行参数中调高上限，然后在活动面板勾选「重置预算」并恢复运行。',
     turn_request_limit: '本轮已达到「最大模型请求数」。可在高级运行参数中调高上限，然后在活动面板勾选「重置预算」并恢复运行。',
     context_window_exceeded: 'Core 在发送前估算主请求超出本地发送限制，服务商未收到主请求。请查看压缩记录，缩短输入或改用更大的上下文窗口后恢复。',
@@ -481,9 +484,9 @@ export function explainRunFailure(run, events, block=null) {
     invalid_model_request: '当前模型无法构建这次请求。请核对模型是否支持本次输入或工具。',
     transport_admission_refused: '模型请求未获准发出。请检查当前会话和服务商配置。',
   };
-  if (Object.hasOwn(reasons,run?.reason)) {
-    const message = reasons[run.reason];
-    if (run.reason === 'invalid_model_request' || run.reason === 'provider_continuation_incompatible') {
+  if (Object.hasOwn(reasons,reason)) {
+    const message = reasons[reason];
+    if (reason === 'invalid_model_request' || reason === 'provider_continuation_incompatible') {
       const tags = runFinishedProviderTags(events, run?.id);
       return tags ? message + '（' + tags + '）' : message;
     }
@@ -538,7 +541,7 @@ export function explainRunFailure(run, events, block=null) {
     else message='模型请求失败。服务商未提供更具体的可安全展示的原因。';
     return tags ? message+'（'+tags+'）' : message;
   }
-  const tags=runFinishedProviderTags(events,run?.id);
+  const tags=runFinishedProviderTags(events,run?.id)||modelFailureTags({code:reason});
   const message=run?.requests===0 ? '运行在发出模型请求前失败。' : '运行未完成。';
   return tags ? message+'（'+tags+'）' : message+'Core 没有记录更具体的原因。';
 }

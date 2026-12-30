@@ -209,16 +209,42 @@ test('run failure stays at its original turn with only the linked error tags',t=
   assert.deepEqual(f.notices(),[]);
 });
 
+for(const {reason,requests,pattern} of [
+  {reason:'tool_call_batch_limit',requests:1,pattern:/工具调用过多.*未执行.*分批/},
+  {reason:'skill_selection_changed',requests:0,pattern:/技能.*变更.*重试/},
+  {reason:'future_core_failure',requests:1,pattern:/future_core_failure/},
+]){
+  test('current failure explains '+reason+' before it moves to history',t=>{
+    const f=noticeFixture(t);
+    f.state.data.metadata={lifecycle:'active'};
+    f.state.data.active_run_id=null;
+    f.state.data.runs=[{id:'r',status:'failed',reason,requests}];
+    f.emit(2,'run.finished',{status:'failed',reason,model_failure_attempt_id:null});
+    assert.deepEqual(f.notices(),[]);
+    const message=f.node('run-failure-notice').textContent;
+    assert.match(message,pattern);
+    assert.doesNotMatch(message,/没有记录/);
+    f.state.data.runs=[{id:'r',status:'failed',requests}];
+    f.render();
+    assert.equal(f.node('run-failure-notice').textContent,message,'terminal event alone retains the reason');
+    f.state.data.active_run_id='next';
+    assert.deepEqual(f.notices(),['本轮运行失败 · '+reason]);
+  });
+}
+
 test('current failures retain terminal provider tags when no model.failed event exists',t=>{
   const f=noticeFixture(t);
   f.state.data.metadata={lifecycle:'active'};
   f.state.data.active_run_id=null;
   f.state.data.runs=[{id:'r',status:'failed',requests:0}];
-  f.emit(2,'run.finished',{status:'failed',provider_kind:'protocol',provider_code:'invalid_request',body:'private'});
+  f.emit(2,'run.finished',{status:'failed',reason:'runtime_step_failed',provider_kind:'protocol',provider_code:'invalid_request',body:'private'});
   assert.deepEqual(f.notices(),[]);
   const message=f.node('run-failure-notice').textContent;
   assert.match(message,/发出模型请求前.*protocol · invalid_request/);
-  assert.doesNotMatch(message,/private/);
+  assert.doesNotMatch(message,/private|runtime_step_failed/);
+  f.emit(3,'run.finished',{status:'failed',reason:'private error details'});
+  f.render();
+  assert.doesNotMatch(f.node('run-failure-notice').textContent,/private|invalid_request/);
 });
 
 test('a current summary block keeps its diagnostic and recovery action together across pages',t=>{

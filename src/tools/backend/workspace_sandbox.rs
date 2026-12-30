@@ -16,10 +16,20 @@ pub(super) const CWD_ONLY_HINT: &str = concat!(
     "one-time human approval with escalate=\"host\" and justification. Check prior effects first."
 );
 
-pub(super) fn bash_writable_rejection_hint(code: &str) -> Option<&'static str> {
+pub(super) fn preflight_error(error: ToolError, ordinal: usize) -> ToolError {
+    match rejection_hint(error.code) {
+        Some(hint) => error.with_command_preflight(ordinal, hint),
+        None => error,
+    }
+}
+
+fn rejection_hint(code: &str) -> Option<&'static str> {
     match code {
         BASH_GIT_METADATA_UNSUPPORTED => Some(
-            "Git metadata is unavailable in this mount. Use the workspace root in workspace-write mode for repository commands. File tools cannot read .git.",
+            "This mount cannot include Git metadata. The root may have failed a separate check. File tools cannot read .git. No approval is pending.",
+        ),
+        "workspace_sandbox_protected_path_unavailable" => Some(
+            "PA could not verify a protected host path. This is independent of Git permissions. No command ran for this item. Do not retry by requesting host access.",
         ),
         "workspace_sandbox_protected_workspace_overlap"
         | "workspace_sandbox_sensitive_workspace_path"
@@ -110,11 +120,15 @@ pub(super) enum Scope {
     RuntimeOnly,
     ReadOnlyWorkspace,
     ReadOnlyView,
+    // Without explicit workspace-write permission, preserve the original
+    // all-or-nothing check both at planning and immediately before spawn.
+    StrictWorkspace,
     Workspace,
     WorkingDirectory,
     BashWorkspace,
     WorkspaceRepositories,
     BashWorkspaceRepositories,
+    ProjectFiles { bash: bool, nested_git: bool },
     BashWorkingDirectory,
     MaskedHost,
     BashMaskedHost,
@@ -130,13 +144,24 @@ impl Scope {
     }
 
     pub(super) fn whole_workspace_writable(self) -> bool {
-        matches!(self, Self::Workspace | Self::BashWorkspace) || self.includes_nested_git()
+        matches!(
+            self,
+            Self::StrictWorkspace
+                | Self::Workspace
+                | Self::BashWorkspace
+                | Self::ProjectFiles { .. }
+        ) || self.includes_nested_git()
     }
 
     pub(super) fn includes_nested_git(self) -> bool {
         matches!(
             self,
-            Self::WorkspaceRepositories | Self::BashWorkspaceRepositories
+            Self::WorkspaceRepositories
+                | Self::BashWorkspaceRepositories
+                | Self::ProjectFiles {
+                    nested_git: true,
+                    ..
+                }
         )
     }
 
@@ -150,6 +175,7 @@ impl Scope {
             Self::ReadOnlyView
                 | Self::BashWorkspace
                 | Self::BashWorkspaceRepositories
+                | Self::ProjectFiles { bash: true, .. }
                 | Self::BashWorkingDirectory
                 | Self::BashMaskedHost
         )
@@ -165,10 +191,16 @@ impl Scope {
             Self::ReadOnlyWorkspace | Self::ReadOnlyView => {
                 "os_sandboxed_read_only_workspace_command"
             }
-            Self::Workspace | Self::BashWorkspace => "os_sandboxed_workspace_command",
+            Self::StrictWorkspace | Self::Workspace | Self::BashWorkspace => {
+                "os_sandboxed_workspace_command"
+            }
             Self::WorkspaceRepositories | Self::BashWorkspaceRepositories => {
                 "workspace_sandbox_git_metadata_requires_approval"
             }
+            Self::ProjectFiles {
+                nested_git: true, ..
+            } => "workspace_project_files_and_git",
+            Self::ProjectFiles { .. } => "workspace_project_files",
             Self::WorkingDirectory | Self::BashWorkingDirectory => {
                 "os_sandboxed_working_directory_command"
             }
@@ -207,61 +239,37 @@ impl BatchPreflight {
         inner: &Inner,
         candidate: Scope,
         cwd: &DirectoryTarget,
-        legacy: bool,
+        mode: Option<PermissionMode>,
         allow_network: bool,
         cancel: &CancellationToken,
         deadline: std::time::Instant,
     ) -> Result<Scope, ToolError> {
-        let _ = inner;
-        let scope = if legacy && candidate == Scope::ReadOnlyWorkspace {
-            Scope::Workspace
-        } else {
-            candidate
+        let scope = match (mode, candidate) {
+            (None, Scope::ReadOnlyWorkspace | Scope::Workspace)
+            | (Some(PermissionMode::ReadOnly), Scope::Workspace) => Scope::StrictWorkspace,
+            _ => candidate,
         };
         let ready = match scope {
             Scope::ReadOnlyView => {
                 // An earlier item may have a different cwd in the filtered view.
-                prepare_scope(inner, scope, cwd, allow_network, cancel, deadline)?;
-                return Ok(scope);
+                return prepare_scope(inner, scope, cwd, allow_network, cancel, deadline);
             }
             Scope::RuntimeOnly => &mut self.runtime,
             Scope::ReadOnlyWorkspace => &mut self.read_only_workspace,
-            Scope::Workspace => &mut self.workspace,
+            Scope::StrictWorkspace | Scope::Workspace => &mut self.workspace,
             Scope::BashWorkspace => &mut self.bash_workspace,
             Scope::MaskedHost => &mut self.masked_host,
             Scope::BashMaskedHost => &mut self.bash_masked_host,
             Scope::WorkspaceRepositories
             | Scope::BashWorkspaceRepositories
+            | Scope::ProjectFiles { .. }
             | Scope::WorkingDirectory
             | Scope::BashWorkingDirectory => {
                 unreachable!("only selected during workspace preflight")
             }
         };
         let prepared = ready.get_or_insert_with(|| {
-            let verify = |scope| {
-                prepare_scope(inner, scope, cwd, allow_network, cancel, deadline).map(|()| scope)
-            };
-            match verify(scope) {
-                // Only a confined workspace-write plan can request this grant.
-                // Recheck the entire tree, including the repository contents.
-                Err(error)
-                    if !legacy
-                        && !allow_network
-                        && scope.whole_workspace_writable()
-                        && matches!(
-                            error.code,
-                            BASH_GIT_METADATA_UNSUPPORTED
-                                | "workspace_sandbox_git_metadata_requires_approval"
-                        ) =>
-                {
-                    verify(if scope.bash() {
-                        Scope::BashWorkspaceRepositories
-                    } else {
-                        Scope::WorkspaceRepositories
-                    })
-                }
-                other => other,
-            }
+            prepare_scope(inner, scope, cwd, allow_network, cancel, deadline)
         });
         match prepared {
             Ok(scope) => Ok(*scope),
@@ -288,7 +296,22 @@ impl BatchPreflight {
                 } else {
                     Scope::WorkingDirectory
                 };
-                prepare_scope(inner, narrower, cwd, allow_network, cancel, deadline)?;
+                // A second failure at a nested .git must not hide the reason
+                // the requested repository root couldn't be mounted.
+                if let Err(child) =
+                    prepare_scope(inner, narrower, cwd, allow_network, cancel, deadline)
+                {
+                    if mode == Some(PermissionMode::WorkspaceWrite)
+                        && matches!(
+                            child.code,
+                            BASH_GIT_METADATA_UNSUPPORTED
+                                | "workspace_sandbox_git_metadata_requires_approval"
+                        )
+                    {
+                        return Err(ToolError::new(error.code, error.format_error));
+                    }
+                    return Err(child);
+                }
                 Ok(narrower)
             }
             Err(error) => Err(ToolError::new(error.code, error.format_error)),

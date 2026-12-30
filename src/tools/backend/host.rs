@@ -744,15 +744,17 @@ impl ToolHost {
                         } else {
                             workspace_sandbox::Scope::MaskedHost
                         };
-                        let scope = preflight.verify(
-                            &self.inner,
-                            host_scope,
-                            &cwd,
-                            false,
-                            true,
-                            cancel,
-                            end,
-                        )?;
+                        let scope = preflight
+                            .verify(
+                                &self.inner,
+                                host_scope,
+                                &cwd,
+                                effective_sandbox_mode,
+                                true,
+                                cancel,
+                                end,
+                            )
+                            .map_err(|error| workspace_sandbox::preflight_error(error, ordinal))?;
                         (Vec::new(), Some(scope), true)
                     } else {
                         let ctx_risks = command_context_risks(&program_path, &env, root);
@@ -824,7 +826,7 @@ impl ToolHost {
                                 &self.inner,
                                 scope,
                                 &cwd,
-                                effective_sandbox_mode.is_none(),
+                                effective_sandbox_mode,
                                 network_escalation,
                                 cancel,
                                 end,
@@ -836,14 +838,10 @@ impl ToolHost {
                                         || network_escalation
                                         || matches!(error.code, "cancelled" | "timeout") =>
                                 {
-                                    if bash
-                                        && !read_only
-                                        && let Some(hint) =
-                                            workspace_sandbox::bash_writable_rejection_hint(
-                                                error.code,
-                                            )
-                                    {
-                                        return Err(error.with_command_preflight(ordinal, hint));
+                                    if bash && !read_only {
+                                        return Err(workspace_sandbox::preflight_error(
+                                            error, ordinal,
+                                        ));
                                     }
                                     return Err(error);
                                 }

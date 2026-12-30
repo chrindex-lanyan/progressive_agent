@@ -916,17 +916,22 @@ test('escalated command approval renders scope badge, masked-host boundary, netw
   assert.equal(row.querySelector('[data-decision="allow_session"]'), null, 'escalated approval must never offer remember_session');
 });
 
-test('nested Git approval describes the session mount rather than a generic tool grant', async t => {
+for(const [boundary, label] of [
+  ['bubblewrap_bash_workspace_repositories','子仓库'],
+  ['bubblewrap_project_files','项目敏感文件'],
+  ['bubblewrap_project_files_and_git','项目敏感文件和子仓库'],
+]) test('session approval names the granted workspace access '+boundary, async t => {
   const f = fixture(t, {inspectApproval: async approval_id => ({
     session_id:'session-1',approval_id,can_allow:true,can_remember_session:true,
     display:{commands:[{executor:'bash',argv:['-c','git status'],cwd:'/repo',
-      execution_boundary:'bubblewrap_bash_workspace_repositories',network_access:false}]},
+      execution_boundary:boundary,network_access:false}]},
   })});
   f.state.capabilities.add('approval.inspect');
   f.state.capabilities.add('approval.session_grant');
   f.view();
   for (let n=0;n<4;n++) await Promise.resolve();
   const row = firstApproval(f);
-  assert.ok(descendants(row).some(node => node.textContent === '本会话允许读写子仓库'));
+  assert.ok(descendants(row).some(node => node.textContent === '本会话允许读写'+label));
+  if(label.includes('敏感文件'))assert.match(descendants(row).map(n=>n.textContent).join(' '),/敏感文件和目录.*\.env.*\.npmrc.*输出可能发送给模型/);
 });
 

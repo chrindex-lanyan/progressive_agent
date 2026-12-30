@@ -138,14 +138,22 @@ fn session_grant_key_for_plan(plan: &Value) -> Option<super::state::SessionGrant
                 && source["location"] == "local"
                 && plan["permission_mode"] == "workspace-write"
                 && plan["risk"] == "ask"
-                && plan["command_escalation"].is_null()
-                && plan["workspace_git_grant"] == true =>
+                && plan["command_escalation"].is_null() =>
         {
             // Only the local planner may mark a fully sandboxed, offline batch.
+            let key = match (
+                plan["workspace_git_grant"] == true,
+                plan["workspace_files_grant"] == true,
+            ) {
+                (true, false) => "workspace.nested_git",
+                (false, true) => "workspace.project_files",
+                (true, true) => "workspace.project_files_and_git",
+                (false, false) => return None,
+            };
             Some(super::state::SessionGrantKey {
                 source_kind: source_kind.to_owned(),
                 source_id: source_id.to_owned(),
-                tool_name: "workspace.nested_git".into(),
+                tool_name: key.into(),
             })
         }
         "plugin_browser__browser" if source_kind == "plugin" && source_id == "browser" => {
@@ -353,6 +361,8 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
                             | "bubblewrap_writable_bash_workspace"
                             | "bubblewrap_workspace_repositories"
                             | "bubblewrap_bash_workspace_repositories"
+                            | "bubblewrap_project_files"
+                            | "bubblewrap_project_files_and_git"
                             | "bubblewrap_writable_bash_cwd_only"
                             | "bubblewrap_masked_host"
                     )
@@ -693,6 +703,8 @@ fn public_risks(value: &Value) -> Vec<&str> {
                         | "read_only_workspace_write_requires_approval"
                         | "danger_full_access_host_execution"
                         | "workspace_sandbox_git_metadata_requires_approval"
+                        | "workspace_project_files"
+                        | "workspace_project_files_and_git"
                         | "workspace_sandbox_sensitive_workspace_path"
                         | "workspace_sandbox_protected_workspace_overlap"
                         | "workspace_sandbox_scope_unsupported"
@@ -1399,6 +1411,38 @@ mod escalation_inspection_tests {
         assert!(session_grant_key_for_plan(&job).unwrap() == key);
         for (field, value) in [
             ("workspace_git_grant", Value::Null),
+            (
+                "tool_source",
+                tool_source_value("workspace", "remote", "remote"),
+            ),
+            ("permission_mode", json!("read-only")),
+            ("risk", json!("manual")),
+            ("command_escalation", json!({"scope":"network"})),
+            ("command_escalation", json!({"scope":"host"})),
+        ] {
+            let mut changed = plan.clone();
+            changed[field] = value;
+            assert!(session_grant_key_for_plan(&changed).is_none());
+        }
+    }
+
+    #[test]
+    fn project_file_grants_are_separate_from_git_and_never_cover_escalations() {
+        let mut plan = json!({
+            "name":"command.execute", "risk":"ask", "permission_mode":"workspace-write",
+            "workspace_files_grant":true, "tool_source":tool_source_value("workspace","local","local")
+        });
+        let files = session_grant_key_for_plan(&plan).unwrap();
+        plan["name"] = json!("job.start");
+        assert!(session_grant_key_for_plan(&plan).unwrap() == files);
+        plan["workspace_git_grant"] = json!(true);
+        let both = session_grant_key_for_plan(&plan).unwrap();
+        assert!(files != both);
+        plan["workspace_files_grant"] = json!(false);
+        let git = session_grant_key_for_plan(&plan).unwrap();
+        assert!(git != files && git != both);
+        plan["workspace_files_grant"] = json!(true);
+        for (field, value) in [
             (
                 "tool_source",
                 tool_source_value("workspace", "remote", "remote"),

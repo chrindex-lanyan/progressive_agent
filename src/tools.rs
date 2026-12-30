@@ -867,11 +867,44 @@ struct HelpArgs {
 fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, ToolError> {
     serde_json::from_value(v.clone()).map_err(|_| format_err("invalid_arguments"))
 }
+const SINGLE_COMMAND_FIELDS: [&str; 4] = ["executor", "args", "cwd", "env"];
+
+/// Lower only the single-command shorthand. Existing strict decoders reject
+/// mixed forms and validate every script before policy evaluation and sealing.
+pub(crate) fn normalize_command_args(arguments: &mut Value) {
+    let Some(args) = arguments.as_object_mut() else {
+        return;
+    };
+    if args.contains_key("scripts") {
+        return;
+    }
+    let script = SINGLE_COMMAND_FIELDS
+        .into_iter()
+        .filter_map(|key| args.remove(key).map(|value| (key.to_owned(), value)))
+        .collect();
+    args.insert("scripts".into(), Value::Array(vec![Value::Object(script)]));
+}
+
+/// Keep platform limits and the registered executor list identical in both
+/// forms. Do not inject optional cwd/env defaults alongside a scripts batch.
+pub(crate) fn add_single_command_fields(command: &mut Value) {
+    let parameters = &mut command["function"]["parameters"];
+    parameters["required"] = json!(["description"]);
+    let props = &mut parameters["properties"];
+    for field in SINGLE_COMMAND_FIELDS {
+        let mut schema = props["scripts"]["items"]["properties"][field].clone();
+        if let Some(object) = schema.as_object_mut() {
+            object.remove("default");
+        }
+        props[field] = schema;
+    }
+}
+
 pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
     let command_description = if cfg!(windows) {
-        "Run registered executors sequentially on the Windows host. Commands execute directly under the Windows user account with no OS sandbox; the spawned process tree is supervised by a Windows Job Object. Mode and frozen isolation determine approval. Set cwd to a workspace-relative directory and use paths relative to that cwd; native file tools take workspace-relative paths. Prefer file.read/list/glob/search for inspection. After the 10-second foreground wait, main-workspace commands return job_accepted if capacity permits, else stay foreground. Track job.id via job_read, do not rerun. Handoff does not imply success or extend the deadline. A timeout after start does not rule out side effects. Stops on first failure."
+        "Use executor + args for one command, or scripts for a batch. Never mix forms. Windows host, no OS sandbox. A Job Object supervises the process tree. Use a workspace-relative cwd and paths relative to it. Batches stop on failure. After the 10-second foreground wait, track job_accepted via job_read. A timeout may leave side effects."
     } else {
-        "Run registered executors sequentially. Mode and frozen isolation determine approval. For system Bash with -c SCRIPT or -lc SCRIPT in the main local Linux workspace, read-only uses a filtered project view. Workspace-write provides a writable project mount for builds and edits. Use cwd=. for Git branches and commits. If root checks fail, a clean explicit child cwd may be mounted alone without the root .git. Access to sensitive project files requires approval. Keep secrets out of output. Unverified Bash fails without host fallback. The selected root or cwd is mounted at /workspace, with private /tmp and no network. For required network or external host access, set escalate (\"network\" or \"host\") with justification for one-shot human approval (sensitive directory masks stay active). Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths, not /workspace paths. Unknown shell shapes are not auto-approved by workspace rules. Prefer file.read/list/glob/search for inspection. After the 10-second foreground wait, main-workspace commands return job_accepted if capacity permits, else stay foreground. Track job.id via job_read, do not rerun. Handoff does not imply success or extend the deadline. A timeout after start does not rule out side effects. Stops on first failure."
+        "Use executor + args for one command, or scripts for a batch. Never mix forms. Batches stop on failure. System Bash (-c/-lc): read-only uses a filtered project view. Workspace-write provides a writable project mount. Use cwd=. for Git branches and commits. If root checks fail, a clean explicit child cwd may be mounted alone without the root .git. Sensitive files require approval. Unverified Bash fails without host fallback. Root or cwd is mounted at /workspace, with private /tmp and no network. Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths. Unknown shell shapes are not auto-approved by workspace rules. After the 10-second foreground wait, track job_accepted via job_read. A timeout may leave side effects."
     };
     let job_description = if cfg!(windows) {
         "Background job on the Windows host with no OS sandbox (command_execute policy, 30m max, no PTY/stdin). A Windows Job Object supervises the process tree. Use workspace-relative paths. For browser preview bind 127.0.0.1. Track the ID via job_read. Core requests a wake for unread terminal results."
@@ -959,7 +992,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
                 "query":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_QUERY_BYTES,"description":"Literal text or regex source; no CR, LF or NUL."},
                 "mode":{"type":"string","enum":["literal","regex"],"default":"literal"},
                 "path":directory_path,
-                "glob":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_PATTERN_BYTES,"description":"File filter relative to path. See file.glob syntax."},
+                "glob":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_PATTERN_BYTES,"description":"File filter relative to path. See file_glob syntax."},
                 "context_lines":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_CONTEXT,"default":SEARCH_DEFAULT_CONTEXT},
                 "case_mode":{"type":"string","enum":["sensitive","insensitive"],"default":"sensitive"},
                 "exclude_globs":{"type":"array","maxItems":MAX_SEARCH_EXCLUDES,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_PATTERN_BYTES}},
@@ -967,7 +1000,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
                 "offset":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_OFFSET,"default":0},
                 "limit":{"type":"integer","minimum":1,"maximum":SEARCH_LIMIT,"default":SEARCH_DEFAULT_LIMIT}}}}}),
         json!({"type":"function","function":{"name":"file.edit",
-            "description":"Edit UTF-8 text (Ask) using the current SHA-256. Each old must match once in the intermediate text. Publish once under file.write policy.",
+            "description":"Edit UTF-8 text (Ask) using the current SHA-256. Each old must match once in the intermediate text. Publish once under file_write policy.",
             "parameters":{"type":"object","additionalProperties":false,"required":["path","expected_sha256","edits"],"properties":{
                 "path":path,"expected_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},
                 "edits":{"type":"array","minItems":1,"maxItems":MAX_EDITS,"items":{"type":"object","additionalProperties":false,"required":["old","new"],"properties":{
@@ -980,11 +1013,12 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
             "parameters":{"type":"object","additionalProperties":false,"properties":{
                 "names":{"type":"array","maxItems":NAMES.len(),"items":{"type":"string","enum":NAMES}}}}}}),
     ];
-    let mut background = definitions
-        .iter()
+    let command = definitions
+        .iter_mut()
         .find(|definition| definition["function"]["name"] == "command.execute")
-        .cloned()
         .expect("command definition");
+    let mut background = command.clone();
+    add_single_command_fields(command);
     let job_max_timeout = s.timeout_ms.max(MAX_JOB_TIMEOUT_MS);
     background["function"]["name"] = json!("job.start");
     background["function"]["description"] = json!(job_description);

@@ -151,7 +151,8 @@ function formatCmdParts(spec){
 function renderCommand(doc,parent,key,args,env,interruption){
   const a=parseObject(args),p=env.payload;
   const jobId=p?.job?.id??p?.job?.job_id??p?.job_id??a?.job_id;
-  const reqScripts=Array.isArray(a?.scripts)?a.scripts.filter(isObject):null;
+  const reqScripts=Array.isArray(a?.scripts)?a.scripts.filter(isObject):
+    key==='command_execute'&&typeof a?.executor==='string'&&Array.isArray(a.args)?[a]:null;
   const resScripts=Array.isArray(p?.scripts)?p.scripts.filter(isObject):null;
   if(reqScripts?.length||resScripts?.length){
     const topChips=[];

@@ -1,0 +1,95 @@
+use super::*;
+
+#[test]
+fn feedback_only_names_visible_tools_and_leaves_ambiguous_choices_open() {
+    let tool = |name: &str, fields: &[&str]| json!({"function":{"name":name,"parameters":{"required":fields}}});
+    let read = tool("file_read", &["path"]);
+    let web = tool("web_read", &["url"]);
+    for code in ["unknown_tool", "member_tool_unsupported"] {
+        let hidden = tool_loop::format_hint("execute", code, &[]).unwrap();
+        assert!(!hidden.contains("command_execute"));
+        let single = tool_loop::format_hint("read", code, std::slice::from_ref(&read)).unwrap();
+        assert!(single.contains("file_read") && single.contains("path"));
+        assert!(!single.contains("web_read"));
+        let many = tool_loop::format_hint("read", code, &[read.clone(), web.clone()]).unwrap();
+        assert!(many.contains("file_read(path)") && many.contains("web_read(url)"));
+        assert!(!many.contains("Example"));
+        for (name, wire) in [
+            ("write_content", "file_write"),
+            ("edit", "file_edit"),
+            ("list", "file_list"),
+        ] {
+            let hint = tool_loop::format_hint(name, code, &[tool(wire, &["path"])]).unwrap();
+            assert!(hint.contains(wire) && hint.contains("path"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_commands_receive_feedback_without_dispatch_locally_and_over_ssh() {
+    for remote in [false, true] {
+        let mut f = fixture(
+            vec![
+                calls(&[
+                    ("short", "execute", json!({"scripts":["-lc"]})),
+                    ("bad", "command.execute", json!({"scripts":["-lc"]})),
+                    (
+                        "alias",
+                        "exec_command",
+                        json!({"executor":"sh","args":["-c","echo sentinel"]}),
+                    ),
+                ]),
+                text("Done"),
+            ],
+            RuntimeSettings::default(),
+        )
+        .await;
+        let supervisor = if remote {
+            let (backend, supervisor) =
+                crate::workspace_backend::mock_remote_backend(&f._temp).await;
+            Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
+            Some(supervisor)
+        } else {
+            None
+        };
+        submit(&f).await;
+        done(&f).await;
+        let history = events(&f).await;
+        assert!(!history.iter().any(|e| matches!(
+            e.kind.as_str(),
+            "tool.intent" | "tool.started" | "approval.requested"
+        )));
+        let receipts = history
+            .iter()
+            .filter(|e| e.kind == "tool.result")
+            .collect::<Vec<_>>();
+        assert_eq!(receipts.len(), 3);
+        for event in receipts {
+            let message = message_from(&f.runtime.store.lock().unwrap(), event).unwrap();
+            let body: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+            assert_eq!(body["status"], "failed");
+            assert_eq!(body["effect"], "none");
+            assert_eq!(body["result"]["format_error"], true);
+            let expected = if event.payload["provider_tool_id"] == "bad" {
+                "invalid_arguments"
+            } else {
+                "unknown_tool"
+            };
+            assert_eq!(body["result"]["code"], expected);
+            let hint = body["result"]["hint"].as_str().unwrap();
+            assert!(
+                hint.contains("command_execute")
+                    && hint.contains("executor")
+                    && hint.contains("args"),
+                "{hint}"
+            );
+            assert!(!hint.contains("sentinel"));
+            if remote {
+                assert!(hint.contains(r#""executor":"sh""#), "{hint}");
+            }
+        }
+        if let Some(supervisor) = supervisor {
+            supervisor.shutdown().await;
+        }
+    }
+}

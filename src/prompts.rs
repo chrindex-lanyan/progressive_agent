@@ -167,6 +167,15 @@ pub(crate) fn compose_system_with_options(
                 args(r#"{"path":"new.txt","content":"hello","create_new":true}"#, "Create the example file")
             ),
             "file_edit" => "file_edit applies exact replacements with expected_sha256; inspect its schema and read the current file before editing.".into(),
+            // The old prefix must replay verbatim when the frozen schema
+            // only offers batches.
+            "command_execute" if function["parameters"]["properties"]["executor"].is_object() => {
+                let mut guide = String::from("Use exact tool names. Prefer file tools for inspection. Run one command with executor and literal args, or a batch with scripts. A nonzero exit is a command result.");
+                if let Some(sample) = self::command_example(&function["parameters"]) {
+                    guide.push_str(&format!(" Example: command_execute {sample}"));
+                }
+                guide
+            }
             "command_execute" => match command_example {
                 CommandExample::Legacy => LEGACY_COMMAND_EXAMPLE,
                 CommandExample::Policy => POLICY_COMMAND_EXAMPLE,
@@ -236,6 +245,56 @@ pub(crate) fn compose_system_with_options(
         ToolExampleLayout::OptionalActionLabel => text.push_str(OPTIONAL_ACTION_LABEL_GUIDANCE),
     }
     text
+}
+
+/// Prompt examples and rejection hints use the same visible executor list.
+/// SSH accepts program names without a local executor registry.
+pub(crate) fn command_example(parameters: &serde_json::Value) -> Option<String> {
+    let props = &parameters["properties"];
+    let single = props["executor"].is_object();
+    let spec = if single {
+        props
+    } else {
+        &props["scripts"]["items"]["properties"]
+    };
+    let executor = spec.get("executor")?;
+    let available = |name: &str| {
+        executor["enum"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|v| v == name))
+    };
+    let (name, args) = if executor.get("enum").is_none() {
+        ("sh", vec!["-c", "pwd"])
+    } else if let Some(name) = ["bash", "sh", "zsh"]
+        .into_iter()
+        .find(|name| available(name))
+    {
+        (name, vec!["-c", "pwd"])
+    } else if let Some(name) = ["pwsh", "powershell"]
+        .into_iter()
+        .find(|name| available(name))
+    {
+        (name, vec!["-NoProfile", "-Command", "Get-Location"])
+    } else if available("cmd") {
+        ("cmd", vec!["/c", "cd"])
+    } else if available("python3") {
+        ("python3", vec!["-c", "import os; print(os.getcwd())"])
+    } else {
+        return None;
+    };
+    let script = serde_json::json!({"executor":name,"args":args});
+    let mut example = if single {
+        script
+    } else {
+        serde_json::json!({"scripts":[script]})
+    };
+    if parameters["required"]
+        .as_array()
+        .is_some_and(|keys| keys.iter().any(|key| key == "description"))
+    {
+        example["description"] = serde_json::json!("Show working directory");
+    }
+    Some(example.to_string())
 }
 
 fn example_arguments<'a>(

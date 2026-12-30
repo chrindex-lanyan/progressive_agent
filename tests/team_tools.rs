@@ -1108,7 +1108,7 @@ async fn member_workspace_write_and_sandboxed_command_are_confirmed() {
         call(
             "command-1",
             "command_execute",
-            json!({"scripts":[{"executor":"printf","args":["member-command"]}]}),
+            json!({"executor":"printf","args":["member-command"]}),
         ),
     ]));
     fixture.mock.push(text_message("mutations done"));
@@ -2633,6 +2633,40 @@ async fn help_names_return_only_the_requested_member_schema() {
     let tools = result["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["function"]["name"], "file_read");
+}
+
+#[tokio::test]
+async fn member_short_name_gets_visible_tool_hint_without_dispatch() {
+    let fixture = fixture().await;
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let member = fixture.member(session, "alpha", "tools", "alpha").await;
+    fixture.mock.push(calls_message(vec![call(
+        "short",
+        "read",
+        json!({"path":"sample.txt"}),
+    )]));
+    fixture.mock.push(text_message("done"));
+    fixture
+        .call(
+            "team.member.invoke",
+            json!({"session_id":session,"member_id":member,"input":"inspect","tools":true}),
+        )
+        .await
+        .unwrap();
+    let sent = fixture.mock.request(1);
+    let message = sent["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    let receipt: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["effect"], "none");
+    assert_eq!(receipt["result"]["not_executed"], true);
+    let hint = receipt["result"]["hint"].as_str().unwrap();
+    assert!(hint.contains("file_read"), "{hint}");
+    assert!(!hint.contains("web_read") && !hint.contains("job_read"));
 }
 
 #[tokio::test]

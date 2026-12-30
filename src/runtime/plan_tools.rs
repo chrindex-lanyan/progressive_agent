@@ -87,7 +87,7 @@ fn add_file_help_tips(tools: &mut [Value]) {
     for tool in tools {
         let tip = match tool["function"]["name"].as_str().map(super::core_tool_name) {
             Some("file.read") => {
-                " The main session can read one ordinary file by its full local path, including a file outside this workspace. For source, request a small start_line/end_line window. If the preview is clipped and next_offset is present, resume with offset=next_offset and limit=end minus next_offset, without line parameters."
+                " Use workspace-relative paths. For source, request a small start_line/end_line window. If the preview is clipped and next_offset is present, resume with offset=next_offset and limit=end minus next_offset, without line parameters."
             }
             Some("file.list") => " Use this instead of ls to inspect one directory.",
             Some("file.glob") => " Use **/*.rs (not *.rs) to find Rust files recursively.",
@@ -638,7 +638,7 @@ pub(super) fn definitions() -> Vec<Value> {
             "type":"function",
             "function":{
                 "name":"task.plan.set",
-                "description":"Use proactively for multi-step (3+) work: create a plan up front and update statuses as steps start, finish, or block. Replaces the leader's personal plan in full after a CAS check (expected_revision from task.plan.get; omitted items are deleted). Preserve id to update, omit id to add. status: pending|in_progress|done|blocked; depends_on must stay acyclic within this plan. blocked requires nonempty blocked_reason, waiting_for (alias waiting_on), and unblock_condition. Does not edit team tasks. Example: {\"expected_revision\":0,\"items\":[{\"title\":\"Inspect workspace\",\"status\":\"pending\"}]}",
+                "description":"Use proactively for multi-step (3+) work: create a plan up front and update statuses as steps start, finish, or block. Replaces the leader's personal plan in full after a CAS check (expected_revision from task_plan_get; omitted items are deleted). Preserve id to update, omit id to add. status: pending|in_progress|done|blocked; depends_on must stay acyclic within this plan. blocked requires nonempty blocked_reason, waiting_for (alias waiting_on), and unblock_condition. Does not edit team tasks. Example: {\"expected_revision\":0,\"items\":[{\"title\":\"Inspect workspace\",\"status\":\"pending\"}]}",
                 "parameters":{
                     "type":"object",
                     "additionalProperties":false,

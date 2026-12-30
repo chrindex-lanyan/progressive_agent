@@ -78,6 +78,36 @@ fn foreground_guidance_is_capability_gated_and_only_names_visible_jobs() {
 }
 
 #[test]
+fn command_examples_follow_visible_executors_and_the_frozen_schema() {
+    let mut parameters =
+        json!({"properties":{"executor":{"type":"string"},"args":{"type":"array"}}});
+    let sample = |p: &serde_json::Value| {
+        serde_json::from_str::<serde_json::Value>(&command_example(p).unwrap()).unwrap()
+    };
+    assert_eq!(
+        sample(&parameters),
+        json!({"executor":"sh","args":["-c","pwd"]})
+    );
+    for name in ["bash", "pwsh", "cmd", "python3"] {
+        parameters["properties"]["executor"]["enum"] = json!([name]);
+        assert_eq!(sample(&parameters)["executor"], name);
+    }
+    parameters["properties"]["executor"]["enum"] = json!(["custom"]);
+    assert_eq!(command_example(&parameters), None);
+    parameters["properties"]["executor"]["enum"] = json!(["bash"]);
+    let tool = |p| json!({"function":{"name":"command_execute","parameters":p}});
+    let prompt = compose_system("fixture", &json!({}), &[tool(parameters.clone())]);
+    assert!(prompt.contains(&format!("command_execute {}", sample(&parameters))));
+    let legacy =
+        json!({"required":["scripts","description"],"properties":{"scripts":{"items":parameters}}});
+    let old = compose_system("fixture", &json!({}), &[tool(legacy.clone())]);
+    assert!(old.contains(POLICY_COMMAND_EXAMPLE));
+    assert!(!old.contains("Example: command_execute"));
+    assert_eq!(sample(&legacy)["scripts"][0]["executor"], "bash");
+    assert!(sample(&legacy)["description"].is_string());
+}
+
+#[test]
 fn builtin_default_uses_the_exact_default_prompt() {
     let resolved = resolve(&PromptSettings::default(), None).unwrap();
     assert_eq!(resolved.source, PromptSource::Builtin);

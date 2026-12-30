@@ -1221,7 +1221,12 @@ async fn anthropic_protected_prefix_keeps_previous_examples_with_current_tool_sc
 
 #[tokio::test]
 async fn anthropic_protected_command_examples_survive_upgrade_and_reopen() {
-    for parent_version in [true, false] {
+    use crate::prompts::CommandExample;
+    for batch in [
+        Some(CommandExample::Legacy),
+        Some(CommandExample::Policy),
+        None,
+    ] {
         let mut f = fixture_with_thinking(
             vec![
                 signed_reply(text_reply("before reopen"), "SIGNED_COMMAND_BEFORE"),
@@ -1234,8 +1239,8 @@ async fn anthropic_protected_command_examples_survive_upgrade_and_reopen() {
             true,
         )
         .await;
-        let parent = parent_version.then(|| {
-            super::turn::legacy_prefix_fixture::Guard::before_command_policy_example(f.session)
+        let parent = batch.map(|example| {
+            super::turn::legacy_prefix_fixture::Guard::batch_commands(f.session, example)
         });
         submit(&f, "establish command guidance").await;
         done(&f).await;
@@ -1250,13 +1255,17 @@ async fn anthropic_protected_command_examples_survive_upgrade_and_reopen() {
         let system = requests[0]["system"].as_str().unwrap();
         assert_eq!(
             system.contains("arbitrary shell scripts require human approval."),
-            parent_version
+            matches!(batch, Some(CommandExample::Legacy))
         );
         assert_eq!(
             system.contains(
                 "Approval depends on the session policy and the frozen execution boundary."
             ),
-            !parent_version
+            matches!(batch, Some(CommandExample::Policy))
+        );
+        assert_eq!(
+            system.contains("Run one command with executor"),
+            batch.is_none()
         );
         assert_eq!(requests[0]["system"], requests[1]["system"]);
         assert_eq!(requests[0]["tools"], requests[1]["tools"]);

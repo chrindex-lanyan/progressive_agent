@@ -1,5 +1,55 @@
 use super::*;
 
+#[tokio::test]
+async fn repeated_rejections_keep_the_current_feedback_and_replay_every_snapshot() {
+    let bad = |id| calls(&[(id, "execute", json!({"scripts":["-lc"]}))]);
+    let f = fixture(
+        vec![
+            bad("bad1"),
+            bad("bad2"),
+            calls(&[("ok", "file.list", json!({"path":"."}))]),
+            text("done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    submit(&f).await;
+    done(&f).await;
+    let history = events(&f).await;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.kind == "tool.result" && e.payload["format_error"] == true)
+            .count(),
+        2
+    );
+    let replay = f.runtime.replay(f.session).await.unwrap();
+    assert!(
+        replay["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["matches"] == true)
+    );
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let ids = |i: usize| {
+        requests[i]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["tool_call_id"].as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(2), ["bad1", "bad2"]);
+    assert_eq!(ids(3), ["bad1", "ok"]);
+    let prefix = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(
+        &requests[3]["messages"].as_array().unwrap()[..prefix.len()],
+        prefix
+    );
+}
+
 fn write_pair() -> (u16, Value) {
     calls(&[
         (

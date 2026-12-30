@@ -323,14 +323,23 @@ impl Engine {
         wake_keep: Option<usize>,
     ) -> Result<Value, RpcError> {
         loop {
-            let request = chat::build_request_with_fallback(config, messages, definitions, true)
-                .map_err(|error| {
-                    member_error(
-                        error.code(),
-                        "protocol",
-                        "member tool request configuration is unsupported",
-                    )
-                })?;
+            let request = chat::build_request_for_snapshot(
+                config,
+                messages,
+                definitions,
+                true,
+                crate::providers::responses::ProjectionOptions {
+                    omit_repeated_rejections: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| {
+                member_error(
+                    error.code(),
+                    "protocol",
+                    "member tool request configuration is unsupported",
+                )
+            })?;
             let encoded = encode(&request)?;
             let input_tokens = crate::compaction::estimate_tokens(&encoded);
             let oversized = encoded.len() > MAX_MEMBER_REQUEST_BYTES;
@@ -733,6 +742,11 @@ impl Engine {
             "artifacts":[],
         });
         if let Some(hint) = crate::workspace_backend::remote_recovery_hint(code) {
+            normalized["result"]["hint"] = json!(hint);
+        } else if format_error
+            && super::tool_loop::has_format_hint(code)
+            && let Some(hint) = super::tool_loop::format_hint(&slot.name, code, &self.definitions)
+        {
             normalized["result"]["hint"] = json!(hint);
         }
         self.record_result(step_index, slot, &normalized, "none", format_error, true)
@@ -1863,6 +1877,29 @@ mod tests {
         assert_eq!(row["exit_code"], 7);
         assert_eq!(row["reaped"], true);
         assert_eq!(result["output_complete"], false);
+    }
+
+    #[test]
+    fn member_projects_duplicate_format_errors_without_changing_history() {
+        let config = ProviderConfig {
+            profile: chat::Profile::OpenAi,
+            ..Default::default()
+        };
+        let mut history = vec![json!({"role":"user","content":"inspect"})];
+        for id in ["first", "same", "current"] {
+            history.push(json!({"role":"assistant","tool_calls":[
+                {"id":id,"type":"function","function":{"name":"execute","arguments":r#"{"scripts":["-lc"]}"#}}
+            ]}));
+            history.push(json!({"role":"tool","tool_call_id":id,
+                "content":json!({"effect":"none","status":"failed","result":{"format_error":true,"code":"member_tool_unsupported"}}).to_string()}));
+        }
+        let original = history.clone();
+        let budget = crate::compaction::ContextBudget::new(100_000, 128, None);
+        let request = Engine::fitting_request(&mut history, &config, &[], budget, None).unwrap();
+        assert_eq!(history, original);
+        assert_eq!(request["messages"].as_array().unwrap().len(), 5);
+        assert_eq!(request["messages"][2]["tool_call_id"], "first");
+        assert_eq!(request["messages"][4]["tool_call_id"], "current");
     }
 
     #[test]

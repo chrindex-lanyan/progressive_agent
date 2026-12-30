@@ -5,6 +5,119 @@ use crate::permission::PermissionMode;
 use crate::tools::{PreparedTool, StartFn};
 use crate::workspace_backend::RemoteToolPlan;
 
+pub(super) fn has_format_hint(code: &str) -> bool {
+    matches!(
+        code,
+        "member_tool_unsupported"
+            | "unknown_tool"
+            | "invalid_arguments"
+            | "invalid_arguments_json"
+            | "invalid_batch"
+            | "invalid_executor"
+            | "unknown_executor"
+    )
+}
+
+// Suggestions are generated only after rejection. Never alias, repair or
+// retry a model call, and never advertise tools absent from its own request.
+pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<String> {
+    let unknown = matches!(code, "unknown_tool" | "member_tool_unsupported");
+    let wire = match name {
+        "exec_command" if unknown => "command_execute",
+        "write_content" if unknown => "file_write",
+        other => wire_tool_name(other),
+    };
+    let visible = tools.iter().filter_map(|t| {
+        let f = &t["function"];
+        Some((f["name"].as_str()?, &f["parameters"]))
+    });
+    let (wire, params) = if let Some(exact) = visible.clone().find(|(n, _)| *n == wire) {
+        exact
+    } else if unknown {
+        let mut options =
+            visible.filter(|(n, _)| n.strip_suffix(wire).is_some_and(|p| p.ends_with('_')));
+        let Some(first) = options.next() else {
+            return Some("Use an exact tool name from this request's tool list.".into());
+        };
+        if let Some(second) = options.next() {
+            let names = [first, second]
+                .into_iter()
+                .chain(options)
+                .take(4)
+                .map(|(n, p)| signature(n, p))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(format!(
+                "Choose the exact tool for your task. Matches: {names}."
+            ));
+        }
+        first
+    } else {
+        return None;
+    };
+    let mut example = match wire {
+        "help" => return Some("Omit names to list available tools, then copy exact function names into the names array.".into()),
+        "command_execute" | "job_start" => {
+            let shape = match code {
+                "invalid_batch" => "Check scripts count and timeout_ms against the schema.",
+                "unknown_executor" | "invalid_executor" => {
+                    "Use an available executor name, with its arguments in args."
+                }
+                _ if params["properties"]["executor"].is_object() => {
+                    "Use executor and args together, or scripts containing command objects. Do not mix forms."
+                }
+                _ => "Each scripts entry must be an object with executor and args.",
+            };
+            let mut hint = format!("Call {wire}. {shape}");
+            if let Some(example) = crate::prompts::command_example(params) {
+                hint.push_str(&format!(" Example: {example}"));
+            }
+            return Some(hint);
+        }
+        "file_read" => json!({"path":"README.md"}),
+        "file_write" => json!({"path":"new.txt","content":"...","create_new":true}),
+        "file_edit" => {
+            return Some(format!(
+                "Use {} with the current expected_sha256 for the path and an edits array of old/new pairs.",
+                signature(wire, params)
+            ));
+        }
+        _ => return Some(format!("Check the schema of {}.", signature(wire, params))),
+    };
+    if params["required"]
+        .as_array()
+        .is_some_and(|r| r.iter().any(|k| k == "description"))
+    {
+        example["description"] = json!("Describe the action");
+    }
+    let mut hint = format!("Call {wire}. Example: {example}");
+    if wire == "file_write" {
+        hint.push_str(" To update, replace create_new with expected_sha256 from the latest read.");
+    }
+    Some(hint)
+}
+
+fn signature(name: &str, params: &Value) -> String {
+    let fields = params["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|field| {
+            field.len() <= 64
+                && field
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+        .take(6)
+        .collect::<Vec<_>>();
+    if fields.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}({})", fields.join(", "))
+    }
+}
+
 pub(super) fn is_file_read(name: &str) -> bool {
     matches!(name, "file.read" | "file.list" | "file.glob")
 }
@@ -87,9 +200,14 @@ fn repeat_reminder_exempt(name: &str) -> bool {
     )
 }
 
-fn normalized_tool_arguments(raw_arguments: &str) -> String {
+fn normalized_tool_arguments(name: &str, raw_arguments: &str) -> String {
     serde_json::from_str::<Value>(raw_arguments)
-        .and_then(|arguments| serde_json::to_string(&arguments))
+        .and_then(|mut arguments| {
+            if name == "command.execute" {
+                crate::tools::normalize_command_args(&mut arguments);
+            }
+            serde_json::to_string(&arguments)
+        })
         .unwrap_or_else(|_| raw_arguments.to_owned())
 }
 
@@ -478,7 +596,12 @@ impl RuntimeService {
             Ok(v) => v,
             Err(_) => {
                 return self
-                    .tool_rejection(session, slot, "invalid_arguments_json", true)
+                    .reject_preparation(
+                        session,
+                        slot,
+                        snapshot,
+                        ToolError::new("invalid_arguments_json", true),
+                    )
                     .await;
             }
         };
@@ -537,7 +660,16 @@ impl RuntimeService {
                     .await?
                 {
                     Ok(help) => help,
-                    Err(code) => return self.tool_rejection(session, slot, code, true).await,
+                    Err(code) => {
+                        return self
+                            .reject_preparation(
+                                session,
+                                slot,
+                                Some(snapshot),
+                                ToolError::new(code, true),
+                            )
+                            .await;
+                    }
                 };
             let Some(host_args) = help.host_args else {
                 return super::plan_tools::call_help_tool(
@@ -692,7 +824,9 @@ impl RuntimeService {
                 }
             }
         } else if !self.backend.location().is_local() && slot.name != "help" {
-            return self.call_remote_tool(session, run, step, slot, args).await;
+            return self
+                .call_remote_tool(session, run, step, slot, args, snapshot)
+                .await;
         } else if !self.session_team_read_only(session)
             && matches!(
                 slot.name.as_str(),
@@ -775,9 +909,7 @@ impl RuntimeService {
         let prepared = match prepared {
             Ok(p) => p,
             Err(e) => {
-                return self
-                    .settle_tool_rejection(session, slot, e.rejection_result(), e.format_error)
-                    .await;
+                return self.reject_preparation(session, slot, snapshot, e).await;
             }
         };
         self.execute_prepared(
@@ -794,13 +926,14 @@ impl RuntimeService {
         .await
     }
 
-    pub(super) async fn call_remote_tool(
+    async fn call_remote_tool(
         self: &Arc<Self>,
         session: Uuid,
         run: Uuid,
         step: &Step,
         slot: &CallSlot,
         args: Value,
+        snapshot: Option<Uuid>,
     ) -> Result<(), RpcError> {
         let mode = self.session_permission_mode(session);
         let prepared = match self
@@ -809,9 +942,7 @@ impl RuntimeService {
         {
             Some(Ok(plan)) => plan,
             Some(Err(e)) => {
-                return self
-                    .settle_tool_rejection(session, slot, e.rejection_result(), e.format_error)
-                    .await;
+                return self.reject_preparation(session, slot, snapshot, e).await;
             }
             None => {
                 return self
@@ -1473,6 +1604,36 @@ impl RuntimeService {
         })
     }
 
+    async fn reject_preparation(
+        &self,
+        session: Uuid,
+        slot: &CallSlot,
+        snapshot: Option<Uuid>,
+        error: ToolError,
+    ) -> Result<(), RpcError> {
+        let mut result = error.rejection_result();
+        if error.format_error
+            && has_format_hint(error.code)
+            && result.get("hint").is_none()
+            && let Some(snapshot) = snapshot
+        {
+            let tools = self
+                .db(move |store| {
+                    let event = store
+                        .event_status(session, snapshot)?
+                        .filter(|event| event.kind == "request.snapshot")
+                        .ok_or_else(|| problem("missing tool request snapshot"))?;
+                    tool_description::frozen_tools(store, &event)
+                })
+                .await?;
+            if let Some(hint) = format_hint(&slot.name, error.code, &tools) {
+                result["hint"] = json!(hint);
+            }
+        }
+        self.settle_tool_rejection(session, slot, result, error.format_error)
+            .await
+    }
+
     pub(super) async fn tool_rejection(
         &self,
         session: Uuid,
@@ -1713,8 +1874,9 @@ impl RuntimeService {
         let trackable = !repeat_reminder_exempt(&slot.name)
             && !slot.name.is_empty()
             && slot.name.len() <= REPEAT_REMINDER_MAX_TOOL_BYTES;
-        let arguments = trackable
-            .then(|| normalized_tool_arguments(&tool_description::split(&slot.raw_arguments).0));
+        let arguments = trackable.then(|| {
+            normalized_tool_arguments(&slot.name, &tool_description::split(&slot.raw_arguments).0)
+        });
         let mut c = self.lock();
         let Some(state) = c.sessions.get_mut(&session) else {
             return;
@@ -1781,7 +1943,7 @@ impl RuntimeService {
         for reminder in pending {
             let created_at = now();
             let injected_at = created_at.clone();
-            let text = repeat_reminder_text(&reminder.tool, reminder.count);
+            let text = repeat_reminder_text(wire_tool_name(&reminder.tool), reminder.count);
             let message = crate::context::render_harness_message(
                 crate::context::HarnessOrigin::SystemReminder,
                 &created_at,
@@ -1819,10 +1981,20 @@ mod tests {
 
     #[test]
     fn repeat_reminder_normalizes_arguments_and_excludes_waiting_tools() {
-        let left = normalized_tool_arguments(r#"{"path":".","limit":2}"#);
-        let right = normalized_tool_arguments(r#"{"limit":2,"path":"."}"#);
+        let left = normalized_tool_arguments("file.list", r#"{"path":".","limit":2}"#);
+        let right = normalized_tool_arguments("file.list", r#"{"limit":2,"path":"."}"#);
         assert_eq!(left, right);
         assert_eq!(left, r#"{"limit":2,"path":"."}"#);
+        assert_eq!(
+            normalized_tool_arguments(
+                "command.execute",
+                r#"{"executor":"sh","args":["-c","pwd"]}"#
+            ),
+            normalized_tool_arguments(
+                "command.execute",
+                r#"{"scripts":[{"args":["-c","pwd"],"executor":"sh"}]}"#
+            ),
+        );
         for exempt in [
             "job.start",
             "job.read",

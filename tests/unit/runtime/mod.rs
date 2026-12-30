@@ -93,6 +93,7 @@ mod subscription_v2;
 mod team_wake;
 #[path = "title_tools.rs"]
 mod title_tool_tests;
+mod tool_feedback;
 pub(super) mod tool_labels;
 mod tool_recovery;
 mod wire_help;
@@ -3167,6 +3168,7 @@ async fn repeated_identical_tool_calls_get_advisory_reminders_without_blocking()
                 .any(|message| message["content"].as_str().is_some_and(|text| {
                     text.contains("source=system_reminder")
                         && text.contains("identical normalized arguments")
+                        && text.contains("file_list")
                         && text.contains("advisory observation")
                 })),
             "request {index} must see the advisory reminder"

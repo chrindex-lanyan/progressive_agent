@@ -328,7 +328,7 @@ async fn automatic_local_summary_failure_is_visible_once_even_when_raw_fits() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["mode"], "automatic");
     assert_eq!(rows[0]["outcome"], "failed");
-    assert_eq!(rows[0]["reason"], "l2_summary_request_invalid");
+    assert_eq!(rows[0]["reason"], "l2_summary_wire_limit");
 }
 
 #[tokio::test]
@@ -368,7 +368,7 @@ async fn local_summary_wire_over_window_falls_back_to_raw_without_pausing() {
             event.kind == "audit.note" && event.payload["action"] == "manual_compact_failed"
         })
         .expect("the optional summary failed before a request was sent");
-    assert_eq!(failed.payload["reason"], "l2_summary_request_invalid");
+    assert_eq!(failed.payload["reason"], "l2_summary_wire_limit");
     assert_eq!(failed.payload["detail"]["l2"]["stage"], "snapshot");
     let snapshots: Vec<_> = history
         .iter()
@@ -408,7 +408,7 @@ async fn local_summary_and_raw_wire_over_window_explicitly_fail_and_pause() {
         .find(|event| event.kind == "audit.note" && event.payload["action"] == "context_blocked")
         .expect("the raw window gate is recorded after the optional summary failed");
     assert_eq!(blocked.payload["gate"], "window");
-    assert_eq!(blocked.payload["reason"], "l2_summary_request_invalid");
+    assert_eq!(blocked.payload["reason"], "l2_summary_wire_limit");
     let detail = &blocked.payload["detail"];
     assert_eq!(detail["l2"]["stage"], "snapshot");
     assert!(detail["before_body_bytes"].as_u64().unwrap() + 256 > u64::from(WINDOW));
@@ -1835,7 +1835,7 @@ async fn provider_overflow_skips_same_step_candidate_when_coverage_cannot_grow()
 }
 
 #[tokio::test]
-async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() {
+async fn l1_pinning_survives_a_parallel_tail_group_via_summary_previews() {
     let f = fixture(
         vec![
             calls(&[
@@ -1850,12 +1850,8 @@ async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() 
                 ("b2", "file.list", json!({"path":"big2","limit":256})),
             ]),
             text("big listed"),
-            // Turn 4: Pass 1 (pinned) can extend over tiny messages before the
-            // parallel pair, then fails gate because big1+big2 exceed the
-            // 120K summary budget; Pass 2 (unpinned, capped to remaining 1 new
-            // summary) truncates big1 & big2 and succeeds within <= 2 summaries.
-            l2_reply("pass1 pinned extension before blocked pair"),
-            l2_reply("pass2 unpinned summary after truncating big1 and big2"),
+            // The pair can now fit in a single extension without evicting L1 pins.
+            l2_reply("summarized large pair"),
             text("turn4 succeeded without deadlock"),
         ],
         RuntimeSettings {
@@ -1920,8 +1916,7 @@ async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() 
         .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary")
         .count();
 
-    // Tighten budget to 130K: each big result (~70 KB) is below tier-0 (~123 KB),
-    // yet together (~140 KB) they exceed both summary_input_budget and strict gate.
+    // The parallel pair fits neither the final request nor a full summary request.
     let mut settings = f.runtime.live_settings();
     settings.context_budget_tokens = Some(36_500);
     f.runtime.install_runtime_settings(settings);
@@ -1937,7 +1932,7 @@ async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() 
 
     assert!(
         !controls(&f).await.budget_exhausted,
-        "unpinned L1 fallback must break parallel multi-tool deadlock"
+        "summary previews must break the parallel multi-tool deadlock"
     );
     let history = events(&f).await;
     let turn4_summaries = history
@@ -1946,8 +1941,8 @@ async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() 
         .count()
         - summaries_before_turn4;
     assert!(
-        (1..=2).contains(&turn4_summaries),
-        "Turn 4 must stay within the max-2 new summary bound, got {turn4_summaries}"
+        turn4_summaries == 1,
+        "the pair should fit in one summary, got {turn4_summaries}"
     );
     let finished = history
         .iter()
@@ -1981,9 +1976,13 @@ async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() 
         .iter()
         .map(|t| t.target_event_id)
         .collect();
-    assert_eq!(
-        chosen, big_ids,
-        "fallback must select the two large tail results"
+    assert_eq!(chosen.len(), 2, "the existing previews remain pinned");
+    assert!(chosen.is_disjoint(&big_ids));
+    let covered = &plan.l2.unwrap().covered.messages;
+    assert!(
+        big_ids
+            .iter()
+            .all(|id| covered.iter().any(|m| m.event_id == *id))
     );
     check_frozen_export(&f);
     assert_eq!(

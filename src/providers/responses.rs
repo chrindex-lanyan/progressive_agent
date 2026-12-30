@@ -62,6 +62,9 @@ const REQUEST_KEYS: [&str; 11] = [
 pub(crate) struct ProjectionOptions {
     pub(crate) parallel_tool_calls: bool,
     pub(crate) preserve_duplicate_ids: bool,
+    /// Older, canonical turns may have no carrier. Never discard a present
+    /// carrier to make an L1 preview restoration fit.
+    pub(crate) require_existing_carriers: bool,
     /// History present when a verified summary replaced the previous prefix.
     /// New replies after this boundary still bind to their exact request.
     pub(crate) checkpoint_history: usize,
@@ -341,6 +344,7 @@ fn project_messages(
                         }
                         Err(error)
                             if allow_canonical_fallback
+                                && !options.require_existing_carriers
                                 && super::continuation::is_resettable_error(&error) => {}
                         Err(error) => return Err(error),
                     }

@@ -3041,3 +3041,202 @@ async fn responses_projection_keeps_legacy_parallel_tool_calls_flag() {
         "projection must preserve the stored parallel flag without trusting the rest of the body"
     );
 }
+
+fn file_read_batch(base: usize, n: usize, thinking: bool) -> Vec<u8> {
+    let mut output = Vec::new();
+    if thinking {
+        output.push(reasoning_output(&format!("g{base}"), "OPAQUE_TEST"));
+    }
+    for j in base..base + n {
+        let args = json!({"description":"Inspect source","path":format!("s{j}.txt")});
+        output.push(json!({
+            "type":"function_call","id":format!("fc_{j}"),"call_id":format!("call_{j}"),
+            "name":"file_read","arguments":args.to_string(),"status":"completed"
+        }));
+    }
+    let mut events: Vec<_> = output
+        .iter()
+        .enumerate()
+        .map(|(i, item)| json!({"type":"response.output_item.done","output_index":i,"item":item}))
+        .collect();
+    events.push(json!({"type":"response.completed","response":{
+        "id":format!("resp_{base}"),"status":"completed","output":output,"usage":usage()
+    }}));
+    sse(&events)
+}
+
+#[tokio::test]
+async fn responses_compacts_large_parallel_group_before_main_limit() {
+    // The first indivisible batch alone is larger than the canonical L2 limit.
+    // After the fourth tail result the calibrated pressure exceeds 871,744.
+    let batch = |base, n, tokens| with_input_tokens(file_read_batch(base, n, true), tokens);
+    let summary = json!({"goal":"Audit example","constraints":[],"completed":[],"open":[],"risks":[],"next":[]});
+    let f = fixture_with_effort(
+        vec![
+            batch(0, 18, 12),
+            batch(18, 1, 320_000),
+            batch(19, 1, 338_000),
+            batch(20, 1, 356_000),
+            batch(21, 1, 854_588),
+            text_reply(&summary.to_string()),
+            continuation_reply("end", false, "FINISHED"),
+        ],
+        RuntimeSettings::default(),
+        Some("high"),
+    )
+    .await;
+    million_token_model(&f, "high");
+    let mut catalog = f.runtime.registry().catalog().clone();
+    let model = catalog
+        .providers
+        .get_mut("legacy")
+        .unwrap()
+        .models
+        .get_mut("default")
+        .unwrap();
+    model.max_output_tokens = 128000;
+    model.output_tokens = Some(128000);
+    *f.runtime.registry.write().unwrap() = Arc::new(
+        crate::runtime::ProviderRegistry::with_test_lookup(
+            catalog,
+            Arc::new(|_| Some("mock".into())),
+        )
+        .unwrap(),
+    );
+    for j in 0..22 {
+        std::fs::write(
+            f.workspace.join(format!("s{j}.txt")),
+            "a".repeat(if j >= 18 { 63500 } else { 61000 }),
+        )
+        .unwrap();
+    }
+    submit(&f, "read").await;
+    done_within(&f, Duration::from_secs(45)).await;
+    let events = history(&f);
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "tool.result").count(),
+        22
+    );
+    assert_eq!(
+        events
+            .iter()
+            .rev()
+            .find(|e| e.kind == "run.finished")
+            .unwrap()
+            .payload["status"],
+        "completed"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind == "context.summary")
+            .count(),
+        1
+    );
+    let bodies = f.mock.requests.lock().unwrap().clone();
+    let summary = bodies[bodies.len() - 2].to_string();
+    assert!(summary.contains("Harness L2 summary input"));
+    assert!(summary.contains("Harness summary preview"));
+    assert_eq!(bodies[bodies.len() - 2]["max_output_tokens"], 32768);
+    assert_eq!(bodies.last().unwrap()["max_output_tokens"], 128000);
+    assert!(!summary.contains("OPAQUE_TEST"));
+    let msgs = bodies.last().unwrap().to_string();
+    assert!(msgs.contains("Audit example"));
+    assert_eq!(msgs.matches("function_call_output").count(), 4);
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn responses_reuses_preview_prefix_after_enabling_thinking() {
+    let mut replies: Vec<_> = (0..9).map(|i| file_read_batch(i * 6, 6, false)).collect();
+    replies.extend([
+        text_reply("answer"),
+        text_reply("OK"),
+        text_reply("OK"),
+        text_reply("OK"),
+        continuation_reply("new", true, "SENTINEL"),
+        continuation_reply("end", false, "FINISHED"),
+    ]);
+    let f = fixture(replies, RuntimeSettings::default()).await;
+    let mut catalog = f.runtime.registry().catalog().clone();
+    let provider = catalog.providers.get_mut("legacy").unwrap();
+    let model = provider.models.get_mut("default").unwrap();
+    model.context_window = 1000000;
+    model.legacy_context = false;
+    model.context_window_source = crate::providers::catalog::ContextWindowSource::Declared;
+    model.max_output_tokens = 128000;
+    model.output_tokens = Some(128000);
+    let mut on = model.clone();
+    on.thinking = true;
+    on.thinking_levels = vec!["high".into(), "none".into()];
+    on.default_thinking_level = Some("high".into());
+    on.wire_model = "thinking".into();
+    provider.models.insert("thinking".into(), on);
+    f.runtime.install_catalog(
+        Arc::new(
+            ProviderRegistry::with_test_lookup(catalog, Arc::new(|_| Some("mock".into()))).unwrap(),
+        ),
+        CatalogSource::Config,
+    );
+    for j in 0..54 {
+        std::fs::write(f.workspace.join(format!("s{j}.txt")), "a".repeat(60000)).unwrap();
+    }
+    std::fs::write(f.workspace.join("source.txt"), "tiny").unwrap();
+    for text in ["look at files", "hello", "check", "OK"] {
+        submit(&f, text).await;
+        done_within(&f, Duration::from_secs(90)).await;
+        let events = history(&f);
+        assert_eq!(
+            events
+                .iter()
+                .rev()
+                .find(|e| e.kind == "run.finished")
+                .unwrap()
+                .payload["status"],
+            "completed"
+        );
+    }
+    f.runtime
+        .select_model(
+            f.session,
+            Uuid::new_v4(),
+            ModelSelection {
+                provider_id: "legacy".into(),
+                model_id: "thinking".into(),
+            },
+        )
+        .await
+        .unwrap();
+    submit(&f, "read again").await;
+    done_within(&f, Duration::from_secs(90)).await;
+    let events = history(&f);
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "tool.result").count(),
+        55
+    );
+    assert_eq!(
+        events
+            .iter()
+            .rev()
+            .find(|e| e.kind == "run.finished")
+            .unwrap()
+            .payload["status"],
+        "completed"
+    );
+    let bodies = f.mock.requests.lock().unwrap().clone();
+    let last = bodies.last().unwrap().to_string();
+    assert!(last.contains("SENTINEL"));
+    assert!(last.contains("Harness-truncated tool result"));
+    assert!(
+        !bodies
+            .iter()
+            .any(|b| b.to_string().contains("Harness L2 summary input"))
+    );
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}

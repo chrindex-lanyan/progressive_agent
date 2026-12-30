@@ -1,5 +1,105 @@
 use super::*;
 
+#[test]
+fn summary_forms_preserve_identity_unknown_results_and_utf8_without_mutating_history() {
+    let content = format!(
+        "status=completed {} artifact=résultat",
+        "结果🧪".repeat(4000)
+    );
+    let mut view = selectable_view(&content);
+    view.messages[2]["reasoning_content"] = json!("private");
+    let entries = l2_summary_entries(&view.messages[1..], &view.sources);
+    for form in [SummaryInputForm::PreviewV1, SummaryInputForm::BriefV1] {
+        let bytes = form.encode(&entries, Some("verified summary")).unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let projected = &body["messages"][2];
+        assert_eq!(projected["event_id"], entries[2]["event_id"]);
+        assert_eq!(projected["message"]["tool_call_id"], "call-1");
+        let excerpt = projected["message"]["content"].as_str().unwrap();
+        assert!(excerpt.starts_with("status=completed") && excerpt.ends_with("artifact=résultat"));
+        assert!(excerpt.contains("bytes omitted") && !excerpt.contains('�'));
+        assert_eq!(body["messages"][0], entries[0]);
+        assert_eq!(body["prior_summary"], "verified summary");
+        assert!(!body.to_string().contains("private"));
+        let mut unknown = entries.clone();
+        unknown[2]["outcome"] = json!("unknown");
+        assert_eq!(
+            form.encode(&unknown, None).unwrap(),
+            encode_l2_summary_entries(&unknown, None).unwrap()
+        );
+    }
+    assert_eq!(entries[2]["message"]["content"], content);
+}
+
+#[test]
+fn unmarked_summary_candidate_replays_full_input_and_original_output_budget() {
+    use crate::{journal::JournalEvent, projection, providers::chat};
+    let config = chat::ProviderConfig::default();
+    let legacy = l2_summary_provider_config(&config);
+    assert!(legacy.max_output_tokens > summary_request_config(&config).max_output_tokens);
+    let view = selectable_view(&"old".repeat(5000));
+    let entries = l2_summary_entries(&view.messages[1..], &view.sources);
+    let input = encode_l2_summary_entries(&entries, None).unwrap();
+    let messages = [
+        projection::stable_system_message(L2_SUMMARY_SYSTEM),
+        l2_summary_user_message(input.clone()).unwrap(),
+    ];
+    let request = chat::build_request(&legacy, &messages, &[]).unwrap();
+    let hash = digest(&serde_json::to_vec(&request).unwrap());
+    let system = L2_SUMMARY_SYSTEM.as_bytes();
+    let output =
+        br#"{"goal":"legacy","constraints":[],"completed":[],"open":[],"risks":[],"next":[]}"#;
+    let asset = |bytes: &[u8]| AssetRef {
+        sha256: digest(bytes),
+        bytes: bytes.len() as u64,
+    };
+    let event = |kind: &str, payload: Value| JournalEvent {
+        schema_version: 1,
+        event_id: Uuid::new_v4(),
+        session_id: Uuid::nil(),
+        seq: "1".into(),
+        kind: kind.into(),
+        created_at: String::new(),
+        payload,
+        checksum: None,
+    };
+    let selection = json!({"provider_id":"test","model_id":"legacy"});
+    let snapshot = event(
+        "request.snapshot",
+        json!({
+            "purpose":"context_summary","projection_version":2,
+            "system_context_version":projection::SUMMARY_SYSTEM_CONTEXT_VERSION,
+            "provider_config":legacy,"selection":selection,"request_sha256":hash,"system_asset":asset(system)
+        }),
+    );
+    let candidate = event(
+        L2_CANDIDATE_EVENT,
+        json!({
+            "snapshot_event_id":snapshot.event_id,"transport_instance_id":Uuid::new_v4(),
+            "request_sha256":hash,"output_asset":asset(output)
+        }),
+    );
+    let id = candidate.event_id;
+    let mut history = [snapshot, candidate];
+    let chain =
+        projection::l2_summary_sources(&history, id, entries.len(), &config, &selection).unwrap();
+    let read = |a: &AssetRef| {
+        Ok(if a.sha256 == digest(system) {
+            system.to_vec()
+        } else {
+            output.to_vec()
+        })
+    };
+    let rebuilt = projection::verify_l2_summary(&read, &chain, &entries, &config)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rebuilt.input, input);
+    history[1].payload["input_form"] = json!("brief_v1");
+    assert!(
+        projection::l2_summary_sources(&history, id, entries.len(), &config, &selection).is_err()
+    );
+}
+
 fn contract() -> Contract {
     chat_completions_v1()
 }
@@ -1556,7 +1656,14 @@ fn l2_extension_only_adds_closed_tool_groups_with_known_outcomes() {
         [3],
         "never cut a new summary inside the tool group"
     );
-    let input = l2_summary_input_after(&view.messages, &view.sources, &coverage, prior).unwrap();
+    let input = l2_summary_input_after(
+        &view.messages,
+        &view.sources,
+        &coverage,
+        prior,
+        SummaryInputForm::Full,
+    )
+    .unwrap();
     let body: Value = serde_json::from_slice(&input).unwrap();
     assert_eq!(body["version"], 2);
     assert_eq!(body["prior_summary"], "validated prior summary");
@@ -1578,7 +1685,16 @@ fn l2_extension_only_adds_closed_tool_groups_with_known_outcomes() {
             new_ends.is_empty(),
             "reuse does not permit covering an unknown effect"
         );
-        assert!(l2_summary_input_after(&view.messages, &protected, &coverage, prior).is_err());
+        assert!(
+            l2_summary_input_after(
+                &view.messages,
+                &protected,
+                &coverage,
+                prior,
+                SummaryInputForm::Full
+            )
+            .is_err()
+        );
     }
 }
 

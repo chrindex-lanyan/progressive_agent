@@ -531,7 +531,7 @@ async fn automatic_checkpoint_keeps_only_the_existing_tail_previews_after_restar
 }
 
 #[tokio::test]
-async fn automatic_summary_skips_a_parallel_group_too_large_after_wire_escaping() {
+async fn automatic_summary_previews_a_parallel_group_too_large_after_wire_escaping() {
     for prefix in [false, true] {
         check_oversized_group(prefix).await;
     }
@@ -574,7 +574,7 @@ async fn check_oversized_group(prefix: bool) {
     let content = json!({"status":"completed","effect":"read",
         "result":{"stdout":"\"".repeat(30_000)},"artifacts":[]})
     .to_string();
-    let slots = append_parallel_reads(&f, &content).await;
+    append_parallel_reads(&f, &content).await;
     append_text(&f, &"later text ".repeat(10_000)).await;
     append_text(&f, "recent one").await;
     append_text(&f, "recent two").await;
@@ -588,20 +588,24 @@ async fn check_oversized_group(prefix: bool) {
     done(&f).await;
     let requests = f.mock.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), if prefix { 5 } else { 3 });
-    let summary = requests[requests.len() - 3]["messages"].to_string();
-    assert!(summary.contains("later text"));
-    assert!(!summary.contains("first-read") && !summary.contains("second-read"));
+    let summaries: Vec<_> = requests
+        .iter()
+        .map(|r| r["messages"].to_string())
+        .filter(|body| body.contains("Harness L2 summary input"))
+        .collect();
+    let pair = summaries
+        .iter()
+        .find(|body| body.contains("first-read"))
+        .unwrap();
+    assert!(pair.contains("second-read"));
+    assert_eq!(pair.matches("Harness summary preview").count(), 2);
     for main in requests.iter().rev().take(2) {
-        let messages = main["messages"].as_array().unwrap();
-        let tools: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").collect();
-        assert_eq!(tools.len(), 2);
-        for (tool, slot) in tools.iter().zip(&slots) {
-            assert_eq!(tool["tool_call_id"], slot.provider_tool_id);
-            assert!(tool["content"] == content);
-        }
         let view = main["messages"].to_string();
-        assert!(view.find("second-read").unwrap() < view.find("LATER RANGE").unwrap());
-        assert_eq!(view.contains("FIRST RANGE"), prefix);
+        assert!(!view.contains("second-read") && !view.contains("first-read"));
+        assert!(view.contains("LATER RANGE"));
+        assert!(
+            view.contains("later text") || summaries.iter().any(|body| body.contains("later text"))
+        );
     }
     assert_eq!(f.runtime.replay(session).await.unwrap()["replayable"], true);
 }

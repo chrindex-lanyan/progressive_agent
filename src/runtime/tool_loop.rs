@@ -20,6 +20,37 @@ pub(super) fn read_batch_len(slots: &[CallSlot]) -> usize {
         .max(usize::from(!slots.is_empty()))
 }
 
+// Monotonic timings are diagnostics only. The durable admission timestamp
+// remains the recovery boundary even when reads complete out of order.
+pub(super) struct ToolTiming {
+    queued: Instant,
+    started: Instant,
+    finished: Instant,
+}
+
+impl ToolTiming {
+    pub(super) fn finish(queued: Instant, started: Instant) -> Self {
+        Self {
+            queued,
+            started,
+            finished: Instant::now(),
+        }
+    }
+
+    // The commit duration is only known after the append. Keep it in
+    // diagnostics instead of making a second durable write per tool.
+    pub(super) fn log(self, call_id: Uuid, persisting: Instant) {
+        log::debug!(
+            "tool timing call={} queue_ms={} execution_ms={} result_wait_ms={} persist_ms={}",
+            call_id,
+            (self.started - self.queued).as_millis(),
+            (self.finished - self.started).as_millis(),
+            (persisting - self.finished).as_millis(),
+            persisting.elapsed().as_millis()
+        );
+    }
+}
+
 enum ReadPlan {
     Local(Box<PreparedTool>),
     Remote(Box<RemoteToolPlan>, PermissionMode),
@@ -277,11 +308,11 @@ impl RuntimeService {
         step: &Step,
         slot: &CallSlot,
         plan: ReadPlan,
-    ) -> Result<Option<ToolOutcome>, RpcError> {
+    ) -> Result<Option<(ToolOutcome, ToolTiming)>, RpcError> {
         self.begin_tool(session, run, step).await?;
         let outcome = match plan {
             ReadPlan::Local(prepared) => {
-                let Some(start) = self
+                let Some((start, queued)) = self
                     .admit_local(
                         session,
                         run,
@@ -296,18 +327,24 @@ impl RuntimeService {
                 else {
                     return Ok(None);
                 };
-                self.execute_local_plan(session, run, slot, &self.tools, *prepared, start)
-                    .await?
+                let started = Instant::now();
+                let outcome = self
+                    .execute_local_plan(session, run, slot, &self.tools, *prepared, start)
+                    .await?;
+                (outcome, ToolTiming::finish(queued, started))
             }
             ReadPlan::Remote(prepared, mode) => {
-                let Some(start) = self
+                let Some((start, queued)) = self
                     .admit_remote(session, run, step, slot, &prepared, mode)
                     .await?
                 else {
                     return Ok(None);
                 };
-                self.execute_remote_plan(session, run, *prepared, start)
-                    .await?
+                let started = Instant::now();
+                let outcome = self
+                    .execute_remote_plan(session, run, *prepared, start)
+                    .await?;
+                (outcome, ToolTiming::finish(queued, started))
             }
         };
         Ok(Some(outcome))
@@ -363,11 +400,8 @@ impl RuntimeService {
         let outcomes = futures_util::future::join_all(work).await;
         for (slot, result) in batch.iter().zip(outcomes) {
             let settled = match result {
-                Ok(Some(outcome)) => {
-                    let format_error = outcome.result["format_error"] == true;
-                    let layer_failure = outcome.status == "failed";
-                    self.settle(session, slot, outcome, layer_failure, format_error)
-                        .await
+                Ok(Some((outcome, timing))) => {
+                    self.settle_executed(session, slot, outcome, timing).await
                 }
                 Ok(None) => continue,
                 Err(error) => Err(error),
@@ -780,18 +814,17 @@ impl RuntimeService {
             }
         };
 
-        let Some(start) = self
+        let Some((start, queued)) = self
             .admit_remote(session, run, step, slot, &prepared, mode)
             .await?
         else {
             return Ok(());
         };
+        let started = Instant::now();
         let outcome = self
             .execute_remote_plan(session, run, prepared, start)
             .await?;
-        let format_error = outcome.result["format_error"] == true;
-        let layer_failure = outcome.status == "failed";
-        self.settle(session, slot, outcome, layer_failure, format_error)
+        self.settle_executed(session, slot, outcome, ToolTiming::finish(queued, started))
             .await
     }
 
@@ -823,7 +856,7 @@ impl RuntimeService {
         slot: &CallSlot,
         prepared: &RemoteToolPlan,
         mode: PermissionMode,
-    ) -> Result<Option<StartFn>, RpcError> {
+    ) -> Result<Option<(StartFn, Instant)>, RpcError> {
         let call_id = slot.call_id;
         let read_only_session = self.session_team_read_only(session);
         let hash = prepared.digest.clone();
@@ -931,7 +964,7 @@ impl RuntimeService {
         prepared: &PreparedTool,
         is_blackboard: bool,
         external_dir_display: Option<&str>,
-    ) -> Result<Option<StartFn>, RpcError> {
+    ) -> Result<Option<(StartFn, Instant)>, RpcError> {
         let call_id = slot.call_id;
         let read_only = self.session_team_read_only(session);
         // Fail closed before intent or approval when the target introduces a
@@ -1065,8 +1098,9 @@ impl RuntimeService {
         step: &Step,
         slot: &CallSlot,
         hash: String,
-    ) -> Result<Option<StartFn>, RpcError> {
+    ) -> Result<Option<(StartFn, Instant)>, RpcError> {
         let call_id = slot.call_id;
+        let queued = Instant::now();
         self.append(
             session,
             "tool.started",
@@ -1090,13 +1124,16 @@ impl RuntimeService {
                 .permits
                 .insert(call_id, hash.clone());
         }
-        Ok(Some(self.tool_start(
-            session,
-            run,
-            step.id,
-            call_id,
-            hash,
-            slot.name == "job.start",
+        Ok(Some((
+            self.tool_start(
+                session,
+                run,
+                step.id,
+                call_id,
+                hash,
+                slot.name == "job.start",
+            ),
+            queued,
         )))
     }
 
@@ -1114,7 +1151,7 @@ impl RuntimeService {
         external_dir_display: Option<String>,
     ) -> Result<(), RpcError> {
         let read_only = self.session_team_read_only(session);
-        let Some(start) = self
+        let Some((start, queued)) = self
             .admit_local(
                 session,
                 run,
@@ -1129,6 +1166,7 @@ impl RuntimeService {
         else {
             return Ok(());
         };
+        let started = Instant::now();
         if slot.name == "job.start" {
             let outcome = match self.jobs() {
                 Some(jobs) => match jobs.start(session, prepared, start).await {
@@ -1148,11 +1186,21 @@ impl RuntimeService {
                 },
                 None => synthetic("background_jobs_unavailable", "none"),
             };
-            return self.settle(session, slot, outcome, false, false).await;
+            return self
+                .settle_inner(
+                    session,
+                    slot,
+                    outcome,
+                    false,
+                    false,
+                    Some(ToolTiming::finish(queued, started)),
+                )
+                .await;
         }
         let mut outcome = self
             .execute_local_plan(session, run, slot, &host, prepared, start)
             .await?;
+        let timing = ToolTiming::finish(queued, started);
         if let Some(super::plan_tools::HelpResult::Frozen(frozen)) = help_result {
             if outcome.status == "completed" {
                 outcome = frozen;
@@ -1252,10 +1300,27 @@ impl RuntimeService {
                 }
             }
         }
+        self.settle_executed(session, slot, outcome, timing).await
+    }
+
+    async fn settle_executed(
+        &self,
+        session: Uuid,
+        slot: &CallSlot,
+        outcome: ToolOutcome,
+        timing: ToolTiming,
+    ) -> Result<(), RpcError> {
         let format_error = outcome.result["format_error"] == true;
         let layer_failure = outcome.status == "failed";
-        self.settle(session, slot, outcome, layer_failure, format_error)
-            .await
+        self.settle_inner(
+            session,
+            slot,
+            outcome,
+            layer_failure,
+            format_error,
+            Some(timing),
+        )
+        .await
     }
 
     async fn execute_local_plan(
@@ -1456,6 +1521,20 @@ impl RuntimeService {
         layer_failure: bool,
         format_error: bool,
     ) -> Result<(), RpcError> {
+        self.settle_inner(session, slot, outcome, layer_failure, format_error, None)
+            .await
+    }
+
+    async fn settle_inner(
+        &self,
+        session: Uuid,
+        slot: &CallSlot,
+        outcome: ToolOutcome,
+        layer_failure: bool,
+        format_error: bool,
+        timing: Option<ToolTiming>,
+    ) -> Result<(), RpcError> {
+        let persisting = Instant::now();
         let id = slot.primary_result_event_id;
         let mut assets = Vec::new();
         for artifact in outcome.artifacts {
@@ -1512,6 +1591,13 @@ impl RuntimeService {
         if replan {
             payload["requires_review"] = json!(false);
         }
+        if let Some(t) = &timing {
+            payload["timing"] = json!({
+                "queue_ms": (t.started-t.queued).as_millis(),
+                "execution_ms": (t.finished-t.started).as_millis(),
+                "result_wait_ms": (persisting-t.finished).as_millis(),
+            });
+        }
         let requires_review = crate::journal::tool_result_requires_review(&payload);
         if let Some(scopes) = instruction_scopes {
             payload["instruction_scopes"] = scopes;
@@ -1550,6 +1636,9 @@ impl RuntimeService {
                 self.flag(session, ControlFlag::NeedsReview).await?;
             }
             return Ok(());
+        }
+        if let Some(t) = timing {
+            t.log(slot.call_id, persisting);
         }
         if slot.name == "job.read" {
             // A receipt, not an in-memory read, acknowledges a terminal job.

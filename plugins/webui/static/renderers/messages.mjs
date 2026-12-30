@@ -686,7 +686,7 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
   // The call inherits the persisted response that contains it, not an inferred start time.
   const stamps=[transcriptStamp(doc,source,'调用记录'),transcriptStamp(doc,result,'结果记录')].filter(Boolean);
   const summaryMeta=result
-    ?durationBadge(doc,result.duration_ms,'执行耗时（tool.started 至 tool.result）')
+    ?durationBadge(doc,result.duration_ms,'工具耗时')
     :el(doc,'span','card-duration is-pending','等待结果');
   node.dataset.eventId=result?.event_id??source?.event_id;
   const expand=options?.expandTranscript;

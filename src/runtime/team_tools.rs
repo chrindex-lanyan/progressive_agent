@@ -1074,6 +1074,7 @@ impl Engine {
                     .await;
             }
             self.control()?;
+            let queued = Instant::now();
             self.record_started(step_index, slot).await?;
             if !self
                 .runs
@@ -1086,6 +1087,7 @@ impl Engine {
             }
             let start = self.start_fn(step_index, slot, plan_hash);
             let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
+            let started = Instant::now();
             let outcome = match self.runtime.backend.execute_remote_tool(
                 prepared,
                 self.token.clone(),
@@ -1100,9 +1102,13 @@ impl Engine {
                     artifacts: Vec::new(),
                 },
             };
-            return self
+            let timing = super::tool_loop::ToolTiming::finish(queued, started);
+            let persisting = Instant::now();
+            let result = self
                 .settle_member_outcome(step_index, slot, outcome, Vec::new(), replan)
-                .await;
+                .await?;
+            timing.log(slot.call_id, persisting);
+            return Ok(result);
         }
         let tools = self.runtime.tools.clone();
         let call_id = slot.call_id;
@@ -1190,6 +1196,7 @@ impl Engine {
                 .await;
         }
         self.control()?;
+        let queued = Instant::now();
         self.record_started(step_index, slot).await?;
         if !self
             .runs
@@ -1203,6 +1210,7 @@ impl Engine {
 
         let start = self.start_fn(step_index, slot, plan_hash);
         let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
+        let started = Instant::now();
         let outcome = if slot.name == "help" {
             match start() {
                 Ok(()) => ToolOutcome {
@@ -1240,6 +1248,8 @@ impl Engine {
                 )
                 .await
         };
+        let timing = super::tool_loop::ToolTiming::finish(queued, started);
+        let persisting = Instant::now();
         let mut outcome = outcome;
         let mut artifacts = Vec::new();
         for artifact in std::mem::take(&mut outcome.artifacts) {
@@ -1257,8 +1267,11 @@ impl Engine {
                 "media_type":artifact.media_type,
             }));
         }
-        self.settle_member_outcome(step_index, slot, outcome, artifacts, replan)
-            .await
+        let result = self
+            .settle_member_outcome(step_index, slot, outcome, artifacts, replan)
+            .await?;
+        timing.log(slot.call_id, persisting);
+        Ok(result)
     }
 
     async fn settle_member_outcome(

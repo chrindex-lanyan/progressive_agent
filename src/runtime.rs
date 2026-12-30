@@ -2525,9 +2525,10 @@ impl RuntimeService {
                         }
                         if let Some(id) = event.payload["call_id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) {
                             item["call_id"] = json!(id);
-                            if let Some(&started) = tool_starts.get(&id)
-                                && let Some(ms) = usage::elapsed_ms(started, &event.created_at)
-                            {
+                            let execution_ms = event.payload["timing"]["execution_ms"].as_u64();
+                            if let Some(ms) = execution_ms.or_else(|| {
+                                usage::elapsed_ms(*tool_starts.get(&id)?, &event.created_at)
+                            }) {
                                 item["duration_ms"] = json!(ms);
                             }
                         }

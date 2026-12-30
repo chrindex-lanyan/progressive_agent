@@ -5804,6 +5804,25 @@ async fn read_batch_preserves_result_order_and_write_barriers() {
         }
     }
     assert_eq!(widths, [4, 3, 2, 1, 1, 1, 2, 1]);
+    let page = f.runtime.transcript(f.session, 0, 128).await.unwrap();
+    let messages = page["messages"].as_array().unwrap();
+    for result in history.iter().filter(|event| event.kind == "tool.result") {
+        let timing = &result.payload["timing"];
+        for field in ["queue_ms", "execution_ms", "result_wait_ms"] {
+            assert!(timing[field].is_u64(), "missing {field} in {timing}");
+        }
+        let row = messages
+            .iter()
+            .find(|m| m["event_id"] == result.event_id.to_string())
+            .unwrap();
+        assert_eq!(row["duration_ms"], timing["execution_ms"]);
+        assert!(
+            !row["message"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("result_wait_ms")
+        );
+    }
     assert_eq!(results, ["a", "b", "c", "d", "e", "write", "f", "g"]);
     let requests = f.mock.requests.lock().unwrap();
     let tools: Vec<_> = requests[1]["messages"]

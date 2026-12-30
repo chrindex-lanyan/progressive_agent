@@ -2630,6 +2630,19 @@ fn summarize_clipped_tool(message: &Value, item: &mut Value, operator: bool) {
         sha256: Option<&'a str>,
         created: Option<bool>,
         business_success: Option<bool>,
+        code: Option<&'a str>,
+        reaped: Option<bool>,
+        #[serde(borrow)]
+        scripts: Option<Vec<Script<'a>>>,
+        not_started: Option<Vec<serde::de::IgnoredAny>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Script<'a> {
+        code: Option<&'a str>,
+        timed_out: Option<bool>,
+        cancelled: Option<bool>,
+        reaped: Option<bool>,
+        exit_code: Option<i32>,
     }
     let Some(receipt) = message["content"]
         .as_str()
@@ -2644,6 +2657,28 @@ fn summarize_clipped_tool(message: &Value, item: &mut Value, operator: bool) {
             .is_some_and(|r| r.business_success == Some(false))
     {
         item["tool_failed"] = json!(true);
+    }
+    // Preserve only outcome evidence. In particular, a successful earlier
+    // script cannot prove that a later interrupted process was reaped.
+    if let Some(result) = &receipt.result
+        && let Some(scripts) = &result.scripts
+    {
+        let interruption = |code| match code {
+            Some("timeout") => Some("timeout"),
+            Some("cancelled") => Some("cancelled"),
+            _ => None,
+        };
+        let last = scripts.last().map(|s| {
+            json!({
+                "code":interruption(s.code), "timed_out":s.timed_out, "cancelled":s.cancelled,
+                "reaped":s.reaped, "exit_code":s.exit_code,
+            })
+        });
+        item["command_receipt"] = json!({
+            "code":interruption(result.code), "business_success":result.business_success,
+            "reaped":result.reaped, "scripts":last.as_slice(),
+            "has_not_started":result.not_started.as_ref().is_some_and(|rows|!rows.is_empty()),
+        });
     }
     if operator
         && receipt.status == "completed"
@@ -2684,6 +2719,7 @@ fn bounded_transcript_row(item: &Value, budget: usize, operator: bool) -> Result
         "tool_effect",
         "tool_failed",
         "file_receipt",
+        "command_receipt",
     ] {
         if let Some(value) = item.get(key) {
             row[key] = value.clone();

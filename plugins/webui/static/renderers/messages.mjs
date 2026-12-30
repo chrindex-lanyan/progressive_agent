@@ -701,8 +701,8 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
     // Indenting a fully available JSON string can make it exceed the visual
     // character budget. Prefer the complete compact text over another cut.
     resultValue=typeof raw==='string'&&raw.length<=MAX_CHARS&&typeof parsed==='object'&&JSON.stringify(parsed,null,2).length>MAX_CHARS?raw:parsed;
-    const effect=options?.toolEffect?.(result.event_id)??parsed?.effect;
-    if(result.type==='tool.result')outcome=commandOutcome(call,parsed,effect);
+    const effect=options?.toolEffect?.(result.event_id)??result.tool_effect??parsed?.effect;
+    if(result.type==='tool.result')outcome=commandOutcome(call,result.command_receipt??parsed,effect);
     if(!outcome&&result.type==='tool.result'&&effect==='unknown'){
       const code=parsed?.result?.code;
       const reason=code==='timeout'?'执行超时':code==='outcome_unknown'?'未取得最终结果'

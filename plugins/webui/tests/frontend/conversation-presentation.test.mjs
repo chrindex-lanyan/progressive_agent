@@ -279,6 +279,23 @@ test('command cards distinguish terminated processes from unknown effects and pa
   assert.equal(card.dataset.toolFailed,undefined);
 });
 
+test('clipped commands use the same process evidence even when the JSON preview is incomplete',()=>{
+  const row={call:call('t','command.execute',{scripts:[{executor:'bash',args:['-lc','make']}]})};
+  const full=JSON.stringify({status:'failed',effect:'unknown',result:{code:'timeout',scripts:[{stderr:'x'.repeat(100000),timed_out:true,reaped:true}]}});
+  const result={...message('r','tool',{tool_call_id:'t',content:full.slice(0,96000)}),
+    type:'tool.result',body_truncated:true,tool_effect:'unknown',tool_failed:true};
+  const title=(receipt,effect='unknown')=>{
+    const card=toolCard(doc,{...row,result:{...result,tool_effect:effect,command_receipt:receipt}},{expandTranscript(){}});
+    return descendants(card.children[0]).find(n=>n.className?.includes('tool-outcome'))?.textContent;
+  };
+  assert.equal(title({code:'timeout',scripts:[{timed_out:true,reaped:true}]}),'执行超时');
+  assert.equal(title({code:'timeout',scripts:[{timed_out:true,reaped:false}]}),'超时 · 进程状态未知');
+  assert.equal(title({code:'cancelled',scripts:[{cancelled:true,reaped:true}]}),'已取消');
+  assert.equal(title({code:'timeout',scripts:[],has_not_started:true},'none'),'批次超时');
+  assert.equal(title({business_success:false,scripts:[{exit_code:2}]},'confirmed'),'执行失败');
+  assert.equal(title(undefined),'结果未确认');
+});
+
 test('a clipped tool result uses its own durable effect, without guessing from preview text',()=>{
   const result = {...message('truncated','tool',{content:'{"effect":"unknown","result":{"content":"partial'}),type:'tool.result',truncated:true};
   const row={result};

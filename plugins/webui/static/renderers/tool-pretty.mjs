@@ -63,7 +63,7 @@ export function commandOutcome(call,parsed,effect){
     const timeout=code==='timeout';
     // A completed step's receipt says nothing about a subsequent interrupted command.
     const interrupted=last?.code===code||(timeout?last?.timed_out:last?.cancelled)===true;
-    if(!interrupted&&effect!=='unknown'&&p.not_started?.length){
+    if(!interrupted&&effect!=='unknown'&&(p.not_started?.length||p.has_not_started)){
       return {label:timeout?'批次超时':'批次已取消',tone:timeout?'is-warn':'is-muted',interruption:code};
     }
     const reaped=p.reaped===true||(interrupted&&last.reaped===true);

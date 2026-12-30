@@ -108,6 +108,9 @@ pub(super) fn prepared_approval_route(
     } else if prepared.risk == Risk::Allow {
         ApprovalRoute::Allow
     } else if let Some(reason) = prepared.workspace_command_rule_reason() {
+        if reason == "workspace_sandbox_git_metadata_requires_approval" {
+            return ApprovalRoute::Human("session_permission_policy");
+        }
         ApprovalRoute::Rule {
             category: "workspace_sandbox_policy",
             reason,
@@ -773,6 +776,14 @@ impl RuntimeService {
         } else {
             super::approval::tool_source_value("workspace", "local", "local")
         };
+        let local = !read_only;
+        if local
+            && mode == PermissionMode::WorkspaceWrite
+            && prepared.workspace_command_rule_reason()
+                == Some("workspace_sandbox_git_metadata_requires_approval")
+        {
+            plan["workspace_git_grant"] = json!(true);
+        }
         intent["plan"] = plan.clone();
         self.append(session, "tool.intent", intent).await?;
 
@@ -780,7 +791,6 @@ impl RuntimeService {
             let c = self.lock();
             c.sessions.get(&session).is_some_and(|s| s.force_manual)
         };
-        let local = !read_only;
         let route = prepared_approval_route(&prepared, mode, local, force_manual, || {
             self.eligible_review(session)
         });

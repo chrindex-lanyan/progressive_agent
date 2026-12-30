@@ -74,7 +74,7 @@ fn checkpoint_source(event: &JournalEvent) -> bool {
     let p = &event.payload;
     is_main_projection(event)
         && (event.kind != CHECKPOINT_KIND
-            || (p["manual_compact"] == true
+            || ((p["manual_compact"] == true || p["context_summary_segmented"] == true)
                 && p["input_ids"].as_array().is_some_and(Vec::is_empty)))
         && p["projection_version"] == 4
         && p["context_summary_candidate_event_id"].is_string()
@@ -140,6 +140,9 @@ pub(crate) fn live_checkpoint(
     // reusing the old route's pending candidate is not an option.
     let anchor = if checkpoint_source(last)
         && (last.payload["manual_compact"] == true
+            // Replanning from the original input would hit the same limit and
+            // could repeat a provider rejection on every step.
+            || last.payload["context_summary_excerpted"] == true
             || crate::providers::continuation::enabled(config)
             || last.payload["selection"] != *selection
             || !checkpoint_config_matches(&last.payload["provider_config"], &json!(config))

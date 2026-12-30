@@ -1431,6 +1431,16 @@ fn project_snapshot_inner(
     }
     let plan = if matches!(version, 3 | 4) {
         let plan = checked_context_plan(read, snapshot, version)?;
+        if !plan.l1.transforms.is_empty()
+            && crate::compaction::has_prefix_bound_continuation(&messages)
+            && (version != 3
+                || checkpoint_history > 0
+                || (continuation_reset && config.profile != chat::Profile::OpenAiResponses))
+        {
+            return Err(problem(
+                "a restored native preview prefix must verify without reset",
+            ));
+        }
         for transform in &plan.l1.transforms {
             let index = ids
                 .iter()
@@ -1513,6 +1523,7 @@ fn project_snapshot_inner(
             crate::providers::responses::ProjectionOptions {
                 parallel_tool_calls,
                 preserve_duplicate_ids,
+                require_existing_carriers: version == 3,
                 checkpoint_history: if crate::providers::continuation::enabled(&config) {
                     checkpoint_history
                 } else {
@@ -1568,6 +1579,7 @@ fn project_snapshot_inner(
 
 pub(crate) struct L2SummarySource {
     candidate: crate::compaction::L2Candidate,
+    output_tokens: u32,
     covered: usize,
     system_asset: AssetRef,
 }
@@ -1581,7 +1593,9 @@ pub(crate) fn l2_summary_sources(
     config: &ProviderConfig,
     selection: &Value,
 ) -> Result<Vec<L2SummarySource>, RpcError> {
-    let config = json!(crate::compaction::l2_summary_provider_config(config));
+    let legacy = json!(crate::compaction::l2_summary_provider_config(config));
+    let summary = crate::compaction::summary_request_config(config);
+    let current = json!(summary);
     let mut chain = Vec::new();
     loop {
         let (index, event) = prior
@@ -1599,11 +1613,18 @@ pub(crate) fn l2_summary_sources(
             .rev()
             .find(|(_, e)| candidate.matches_snapshot(e) && e.payload["selection"] == *selection)
             .ok_or_else(|| problem("L2 summary candidate snapshot mismatch"))?;
-        if source.payload["provider_config"] != config {
+        let output_tokens = if source.payload["provider_config"] == current {
+            summary.max_output_tokens
+        } else if event.payload.get("input_form").is_none()
+            && source.payload["provider_config"] == legacy
+        {
+            config.max_output_tokens
+        } else {
             return Err(problem("L2 summary candidate configuration mismatch"));
-        }
+        };
         let extension = candidate.extension;
         chain.push(L2SummarySource {
+            output_tokens,
             candidate,
             covered,
             system_asset: parse(source.payload["system_asset"].clone())?,
@@ -1621,6 +1642,7 @@ pub(crate) fn l2_summary_sources(
 }
 
 pub(crate) struct VerifiedL2Summary {
+    pub input_form: crate::compaction::SummaryInputForm,
     pub rendered: String,
     pub input: Vec<u8>,
 }
@@ -1633,7 +1655,7 @@ pub(crate) fn verify_l2_summary(
     entries: &[Value],
     config: &ProviderConfig,
 ) -> Result<Option<VerifiedL2Summary>, RpcError> {
-    let config = crate::compaction::l2_summary_provider_config(config);
+    let mut config = crate::compaction::summary_request_config(config);
     let mut start = 0;
     let mut result: Option<VerifiedL2Summary> = None;
     for source in sources {
@@ -1643,11 +1665,14 @@ pub(crate) fn verify_l2_summary(
         if sources.len() > 1 && !closed_l2_tool_group(chunk) {
             return Ok(None);
         }
-        let input = crate::compaction::encode_l2_summary_entries(
-            chunk,
-            result.as_ref().map(|summary| summary.rendered.as_str()),
-        )
-        .map_err(|_| problem("invalid frozen L2 summary input"))?;
+        config.max_output_tokens = source.output_tokens;
+        let input_form = source.candidate.input_form;
+        let input = input_form
+            .encode(
+                chunk,
+                result.as_ref().map(|summary| summary.rendered.as_str()),
+            )
+            .map_err(|_| problem("invalid frozen L2 summary input"))?;
         if input.len() > crate::compaction::L2_SUMMARY_INPUT_MAX_BYTES {
             return Ok(None);
         }
@@ -1663,7 +1688,11 @@ pub(crate) fn verify_l2_summary(
         let output = verified_asset(read, &source.candidate.output_asset)?;
         let (_, rendered) = crate::compaction::parse_l2_summary(&output)
             .map_err(|_| problem("invalid L2 summary candidate output"))?;
-        result = Some(VerifiedL2Summary { rendered, input });
+        result = Some(VerifiedL2Summary {
+            rendered,
+            input,
+            input_form,
+        });
         start = source.covered;
     }
     Ok(result)

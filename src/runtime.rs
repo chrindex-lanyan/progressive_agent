@@ -1859,6 +1859,8 @@ impl RuntimeService {
                             "manual_compact",
                             "manual_l1_reuse",
                             "l1_preview_delta",
+                            "context_summary_excerpted",
+                            "context_summary_segmented",
                             "step_id",
                             "selection",
                             crate::projection::CHECKPOINT_FIELD,

@@ -70,6 +70,8 @@ const executionBoundaryLabels = new Map([
   ['bubblewrap_runtime_only','Bubblewrap 隔离：仅系统运行时，不挂载工作区'],
   ['bubblewrap_read_only_workspace','Bubblewrap 隔离：将工作区根目录只读挂载到 /workspace'],
   ['bubblewrap_read_only_workspace_view','Bubblewrap 隔离：/workspace 是过滤后的只读工作区视图，不包含 Git 元数据或受保护路径'],
+  ['bubblewrap_workspace_repositories','隔离命令可读写工作区及其中的 Git 仓库（含子仓库），不开放网络'],
+  ['bubblewrap_bash_workspace_repositories','隔离 Bash 可读写工作区及其中的 Git 仓库（含子仓库），不开放网络'],
   ['bubblewrap_writable_workspace','Bubblewrap 隔离：将工作区根目录可写挂载到 /workspace'],
   ['bubblewrap_writable_cwd_only','Bubblewrap 隔离：仅将所选工作目录可写挂载到 /workspace，不挂载父目录或同级目录'],
   ['bubblewrap_writable_bash_workspace','Bubblewrap 隔离：Bash 可写入挂载到 /workspace 的主工作区（含根 Git 元数据）'],
@@ -362,6 +364,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
         li.dataset.inspected='true';
         const origin = approvalOrigin(result.display);
         if(origin)li.dataset.approvalOrigin=origin;
+        if(result.display.commands?.some(command=>['bubblewrap_workspace_repositories','bubblewrap_bash_workspace_repositories'].includes(command.execution_boundary)))li.dataset.workspaceGit='true';
         if(result.can_remember_session===true && (origin || result.display.origin_grant==null))li.dataset.canRememberSession='true';
         else delete li.dataset.canRememberSession;
       }
@@ -371,6 +374,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       controller?.abort();controller=null;
       details.replaceChildren();details.hidden=false;reset();
       delete li.dataset.inspected;
+      delete li.dataset.workspaceGit;
       delete li.dataset.canRememberSession;
       delete li.dataset.approvalOrigin;
       setNote(active?'查看完整操作后才能允许；仍可直接拒绝。':'');
@@ -615,9 +619,10 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
         const denyBtn=actionButtons.find(b=>b.dataset?.decision==='deny')??null;
         const reasonInput=actions.querySelector('textarea');
         const origin=row.node.dataset.approvalOrigin;
-        rememberBtn=el(document,'button','secondary',origin?'本次会话允许该站点':'本会话允许');
+        const git=row.node.dataset.workspaceGit==='true';
+        rememberBtn=el(document,'button','secondary',git?'本会话允许读写子仓库':origin?'本次会话允许该站点':'本会话允许');
         rememberBtn.dataset.decision='allow_session';
-        rememberBtn.setAttribute('aria-label',origin?'本次会话允许该站点 '+origin:'允许并在本会话记住该工具');
+        rememberBtn.setAttribute('aria-label',git?'本会话允许隔离命令和后台作业读写工作区内的 Git 子仓库':origin?'本次会话允许该站点 '+origin:'允许并在本会话记住该工具');
         rememberBtn.onclick=()=>{
           if(rememberBtn.disabled)return;
           decide(pending,true,reasonInput?.value??'',{rememberSession:true});

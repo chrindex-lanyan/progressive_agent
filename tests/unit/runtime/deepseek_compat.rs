@@ -108,7 +108,7 @@ async fn deepseek_manual_summary_uses_selected_model_and_surfaces_failure() {
     assert_eq!(requests[1]["model"], "deepseek-v4.1-flash");
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[1], requests[2]);
-    assert_eq!(requests[1]["max_tokens"], 128_000);
+    assert_eq!(requests[1]["max_tokens"], 32_768);
     assert!(
         requests
             .iter()

@@ -774,8 +774,9 @@ fn compaction_projection(
         };
         // A committed checkpoint can be observed before its summary audit.
         // The explicit marker takes precedence over legacy asset matching.
-        let manual = event.kind == crate::projection::CHECKPOINT_KIND
-            || event.payload["manual_compact"] == true;
+        let manual = event.payload["manual_compact"] == true
+            || (event.kind == crate::projection::CHECKPOINT_KIND
+                && event.payload["context_summary_segmented"] != true);
         let audit = if version == Some(4) {
             summary_by_snapshot
                 .get(&event.event_id)
@@ -888,6 +889,7 @@ fn compaction_projection(
                 "l1_replaced_bytes": l1_replaced_bytes,
                 "l2_covered_count": if version == Some(4) { summary["l2"]["covered"]["count"].as_u64() } else { None },
                 "l2_reused": l2_reused,
+                "l2_excerpted": event.payload["context_summary_excerpted"] == true,
                 "l2_skip": l2_skip,
             });
             if let Some((added, reused)) = previews {

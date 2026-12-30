@@ -22,6 +22,8 @@ pub(super) fn boundary(scope: Scope) -> &'static str {
         Scope::Workspace => "bubblewrap_writable_workspace",
         Scope::WorkingDirectory => "bubblewrap_writable_cwd_only",
         Scope::BashWorkspace => "bubblewrap_writable_bash_workspace",
+        Scope::WorkspaceRepositories => "bubblewrap_workspace_repositories",
+        Scope::BashWorkspaceRepositories => "bubblewrap_bash_workspace_repositories",
         Scope::BashWorkingDirectory => "bubblewrap_writable_bash_cwd_only",
         Scope::MaskedHost | Scope::BashMaskedHost => "bubblewrap_masked_host",
     }
@@ -1746,6 +1748,8 @@ impl Inner {
             Scope::ReadOnlyView
             | Scope::ReadOnlyWorkspace
             | Scope::Workspace
+            | Scope::WorkspaceRepositories
+            | Scope::BashWorkspaceRepositories
             | Scope::BashWorkspace => Some(Path::new(".")),
             Scope::WorkingDirectory | Scope::BashWorkingDirectory => {
                 if cwd.as_os_str().is_empty()
@@ -1830,14 +1834,9 @@ impl Inner {
             return Err(err("conflict"));
         }
         let mut remaining = SCAN_ENTRIES;
-        if let Some(reason) = self.scan_tree(
-            &root_dir,
-            relative,
-            root_id,
-            scope.whole_workspace_writable(),
-            &mut remaining,
-            check,
-        )? {
+        if let Some(reason) =
+            self.scan_tree(&root_dir, relative, root_id, scope, &mut remaining, check)?
+        {
             // Bash refuses this scope rather than creating an unsandboxed
             // plan for human approval. Registered native executors retain
             // their existing approval reason and decision path.
@@ -1854,7 +1853,7 @@ impl Inner {
         root_dir: &Dir,
         relative: &Path,
         root_id: Identity,
-        whole_workspace_writable: bool,
+        scope: Scope,
         remaining: &mut usize,
         check: &impl Fn() -> Result<(), ToolError>,
     ) -> Result<Option<&'static str>, ToolError> {
@@ -1864,6 +1863,7 @@ impl Inner {
         // Cargo and other build tools hard-link outputs inside the checkout.
         // A full writable mount is safe only if every name for such an inode
         // is accounted for by this scan. Filtered views stay conservative.
+        let whole_workspace_writable = scope.whole_workspace_writable();
         let mut links = BTreeMap::new();
         let mut dirs = vec![(PathBuf::from("."), root_id)];
         while let Some((subdir, expected_id)) = dirs.pop() {
@@ -1883,7 +1883,9 @@ impl Inner {
                 let entry = entry.map_err(|_| unsupported())?;
                 let name = entry.file_name();
                 if let Some(reason) = name_exclusion(&name)
-                    && !(whole_workspace_writable && subdir == Path::new(".") && name == ".git")
+                    && !(whole_workspace_writable
+                        && (scope.includes_nested_git() || subdir == Path::new("."))
+                        && name == ".git")
                 {
                     return Ok(Some(reason));
                 }
@@ -1944,7 +1946,14 @@ impl Inner {
                     ino: m.ino(),
                 };
                 if self
-                    .scan_tree(&dir, relative, id, false, &mut remaining, check)?
+                    .scan_tree(
+                        &dir,
+                        relative,
+                        id,
+                        Scope::ReadOnlyView,
+                        &mut remaining,
+                        check,
+                    )?
                     .is_some()
                 {
                     continue;
@@ -2019,7 +2028,11 @@ impl Inner {
                 configure_view(cmd, mounts);
                 cmd.arg("--chdir").arg(project_cwd());
             }
-            Scope::ReadOnlyWorkspace | Scope::Workspace | Scope::BashWorkspace => {
+            Scope::ReadOnlyWorkspace
+            | Scope::Workspace
+            | Scope::BashWorkspace
+            | Scope::WorkspaceRepositories
+            | Scope::BashWorkspaceRepositories => {
                 let mount = if scope.permits_workspace_writes() {
                     "--bind"
                 } else {

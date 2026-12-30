@@ -776,7 +776,8 @@ test('manual compaction explains the same skip reason in feedback and history', 
   const f = fixture(t, {usage: {compaction: {history}}});
   for (const [reason, label] of [
     ['l2_protected_tool', '历史中有执行效果未知的工具'],
-    ['l2_input_limit', '摘要模型的输入上限'],
+    ['l2_input_limit', '超出摘要输入预算'],
+    ['l2_summary_wire_limit', '未发送摘要请求'],
     ['l2_recent_window', '近期保护窗口'],
     ['l2_no_new_history', '没有新增可摘要的历史'],
   ]) {
@@ -848,7 +849,7 @@ test('compaction history splits visible L1 previews only when both counts are kn
     {l1_transforms: 54, l1_added: 3, l1_reused: 51, reused_steps: 5},
     {l1_transforms: 8, l1_added: 2, l1_reused: 0, l2_covered_count: 12},
     {projection_version: 3, l1_transforms: 9, l1_added: 0, l1_reused: 9},
-    {l1_transforms: 4, l1_added: 0, l1_reused: 0, l2_covered_count: 18},
+    {l1_transforms: 4, l1_added: 0, l1_reused: 0, l2_covered_count: 18, l2_excerpted: true},
     {l1_transforms: 10, l1_added: null, l1_reused: 4},
   ].map((row, i) => ({seq: String(5 - i), mode: 'automatic', outcome: 'applied', ...row}));
   const f = fixture(t, {usage: {compaction: {history}}});
@@ -858,7 +859,7 @@ test('compaction history splits visible L1 previews only when both counts are kn
     'L1 新增 3 · 沿用 51 · 后续沿用 5 步',
     'L1 新增 2 · L2 12 条',
     'L1 沿用 9',
-    'L2 18 条',
+    'L2 18 条 · 超限摘录 · 部分细节已省略',
     'L1 10',
   ]);
 });

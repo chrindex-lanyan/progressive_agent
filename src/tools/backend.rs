@@ -377,6 +377,8 @@ impl PreparedTool {
         // A mixed batch is labelled by its widest mount; the audit summary
         // still lists the separate boundary of every script in order.
         [
+            Scope::WorkspaceRepositories,
+            Scope::BashWorkspaceRepositories,
             Scope::Workspace,
             Scope::BashWorkspace,
             Scope::WorkingDirectory,
@@ -545,7 +547,7 @@ pub(crate) fn secret_component(value: &str) -> bool {
             || s.starts_with("id_ecdsa") || s.starts_with("id_dsa")
             || s.ends_with(".pem") || s.ends_with(".key") || s.ends_with(".p12")
             || s.ends_with(".pfx") || s.ends_with(".keystore")
-            || s == ".git" // Sensitive by default; writable Bash has a scoped root exception.
+            || s == ".git" // Sensitive by default; writable workspace scans have scoped exceptions.
             || s.starts_with(".progressive-agent-tmp-")
 }
 fn check_search_start_path(path: &Path) -> Result<(), ToolError> {
@@ -730,10 +732,14 @@ fn check_external_file_path(path: &Path) -> Result<(), ToolError> {
 }
 
 fn check_sensitive(path: &Path) -> Result<(), ToolError> {
+    check_sensitive_components(path, false)
+}
+
+fn check_sensitive_components(path: &Path, workspace_git: bool) -> Result<(), ToolError> {
     for c in path.components() {
         if let Component::Normal(v) = c {
             let s = v.to_str().ok_or_else(|| err("unsupported_path_encoding"))?;
-            if secret_component(s) {
+            if !(workspace_git && s == ".git") && secret_component(s) {
                 return Err(err("sensitive_path_denied"));
             }
         }
@@ -913,7 +919,7 @@ impl Inner {
         &self,
         fd: i32,
         expected: &Path,
-        allow_root_git: bool,
+        workspace_git: bool,
     ) -> Result<(), ToolError> {
         // Kernel-provided handle metadata, NOT a path used to reopen a user
         // file. This catches ancestor relocation and sensitive-directory
@@ -937,14 +943,8 @@ impl Inner {
         let relative = actual
             .strip_prefix(&self.root_path)
             .map_err(|_| err("outside_workspace"))?;
-        // Writable Bash scanning treats only the checkout root metadata as
-        // workspace content; nested .git and other sensitive names stay denied.
-        let sensitive_path = if allow_root_git {
-            relative.strip_prefix(".git").unwrap_or(relative)
-        } else {
-            relative
-        };
-        check_sensitive(sensitive_path)?;
+        // The scanner verifies the allowed .git depth before descending.
+        check_sensitive_components(relative, workspace_git)?;
         if actual != self.root_path.join(expected) {
             return Err(err("conflict"));
         }

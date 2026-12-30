@@ -262,7 +262,7 @@ async fn install_declared_window(f: &mut Fixture, window: u32, output_tokens: u3
 }
 
 async fn locally_oversized_summary(recent_text: String, manual: bool) -> Fixture {
-    let f = summary_window_fixture(vec![text("raw reply")]).await;
+    let f = summary_window_fixture(vec![l2_reply("bounded quotes"), text("main reply")]).await;
     // Quotes cost two bytes in the serialized history and four in the wire
     // summary body, where that history is itself embedded as a JSON string.
     // The summary candidate clears WINDOW - 2048 (and the input hard max),
@@ -319,16 +319,34 @@ async fn assert_no_summary_admission(f: &Fixture, attempts: usize) -> Vec<Journa
 }
 
 #[tokio::test]
-async fn automatic_local_summary_failure_is_visible_once_even_when_raw_fits() {
-    let f = locally_oversized_summary("x".repeat(300_000), false).await;
-    assert!(!controls(&f).await.budget_exhausted);
-    assert_no_summary_admission(&f, 1).await;
-    let state = f.runtime.state_window(f.session).await.unwrap();
-    let rows = state["usage"]["compaction"]["history"].as_array().unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["mode"], "automatic");
-    assert_eq!(rows[0]["outcome"], "failed");
-    assert_eq!(rows[0]["reason"], "l2_summary_request_invalid");
+async fn automatic_and_queued_wire_overflows_use_excerpts_before_raw_or_pause() {
+    for (manual, tail_len) in [(false, 300_000), (true, 64), (false, 520_000)] {
+        let tail = "x".repeat(tail_len);
+        let f = locally_oversized_summary(tail.clone(), manual).await;
+        assert!(!controls(&f).await.budget_exhausted);
+        let requests = f.mock.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0]["messages"]
+                .to_string()
+                .contains("Partial excerpts")
+        );
+        for request in &requests {
+            assert!(req_tokens(request) + 256 <= WINDOW as usize);
+        }
+        let main = requests[1]["messages"].to_string();
+        assert!(main.contains("bounded quotes") && main.contains("newest") && main.contains(&tail));
+        let state = f.runtime.state_window(f.session).await.unwrap();
+        let rows = state["usage"]["compaction"]["history"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["mode"], if manual { "manual" } else { "automatic" });
+        assert_eq!(rows[0]["outcome"], "applied");
+        assert_eq!(rows[0]["l2_excerpted"], true);
+        assert_eq!(
+            f.runtime.replay(f.session).await.unwrap()["replayable"],
+            true
+        );
+    }
 }
 
 #[tokio::test]
@@ -358,71 +376,12 @@ async fn automatic_pressure_with_only_recent_history_is_not_a_failure() {
 }
 
 #[tokio::test]
-async fn local_summary_wire_over_window_falls_back_to_raw_without_pausing() {
-    let f = locally_oversized_summary("short protected tail".into(), true).await;
-    assert!(!controls(&f).await.budget_exhausted);
-    let history = assert_no_summary_admission(&f, 1).await;
-    let failed = history
-        .iter()
-        .find(|event| {
-            event.kind == "audit.note" && event.payload["action"] == "manual_compact_failed"
-        })
-        .expect("the optional summary failed before a request was sent");
-    assert_eq!(failed.payload["reason"], "l2_summary_request_invalid");
-    assert_eq!(failed.payload["detail"]["l2"]["stage"], "snapshot");
-    let snapshots: Vec<_> = history
-        .iter()
-        .filter(|event| event.kind == "request.snapshot")
-        .collect();
-    assert_eq!(snapshots.len(), 1);
-    assert_eq!(snapshots[0].payload["purpose"], "main");
-    assert!(history.iter().any(|event| event.kind == "model.response"
-        && event.payload["message"]["content"] == "raw reply"));
-    let requests = f.mock.requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert!(req_tokens(&requests[0]) + 256 <= WINDOW as usize);
-    let original = "\"".repeat(QUOTES);
-    assert!(
-        requests[0]["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| {
-                message["role"] == "user"
-                    && message["content"]
-                        .as_str()
-                        .is_some_and(|text| text.contains(&original))
-            })
-    );
-}
-
-#[tokio::test]
-async fn local_summary_and_raw_wire_over_window_explicitly_fail_and_pause() {
-    let f = locally_oversized_summary("x".repeat(520_000), false).await;
-    assert!(controls(&f).await.budget_exhausted);
-    let history = assert_no_summary_admission(&f, 0).await;
-    assert!(f.mock.requests.lock().unwrap().is_empty());
-    assert!(!history.iter().any(|event| event.kind == "request.snapshot"));
-    let blocked = history
-        .iter()
-        .find(|event| event.kind == "audit.note" && event.payload["action"] == "context_blocked")
-        .expect("the raw window gate is recorded after the optional summary failed");
-    assert_eq!(blocked.payload["gate"], "window");
-    assert_eq!(blocked.payload["reason"], "l2_summary_request_invalid");
-    let detail = &blocked.payload["detail"];
-    assert_eq!(detail["l2"]["stage"], "snapshot");
-    assert!(detail["before_body_bytes"].as_u64().unwrap() + 256 > u64::from(WINDOW));
-    assert!(history.iter().any(|event| event.kind == "run.finished"
-        && event.payload["status"] == "failed"
-        && event.payload["reason"] == "context_window_exceeded"));
-}
-
-#[tokio::test]
 async fn local_summary_wire_over_window_shrinks_to_the_longest_fitting_prefix() {
     let f = summary_window_fixture(vec![
         l2_reply("shortened prefix"),
         text("first main"),
-        text("reused main"),
+        l2_reply("quote excerpts"),
+        text("second main"),
     ])
     .await;
     let quotes = "\"".repeat(QUOTES);
@@ -452,9 +411,10 @@ async fn local_summary_wire_over_window_shrinks_to_the_longest_fitting_prefix() 
     context_turn(&f, "use the same bounded summary", true).await;
     assert!(!controls(&f).await.budget_exhausted);
     let history = events(&f).await;
-    // The quote-heavy next entry cannot fit another summary. Reuse the
-    // committed manual checkpoint directly, without a second application.
-    assert_eq!(context_events(&history, "context.summary").count(), 1);
+    // A second explicit /compact may now advance past the large entry.
+    let last = context_events(&history, "context.summary").last().unwrap();
+    assert_eq!(last.payload["excerpted"], true);
+    assert_eq!(context_events(&history, "context.summary").count(), 2);
     let main = context_events(&history, "request.snapshot").last().unwrap();
     assert_eq!(
         main.payload[crate::projection::CHECKPOINT_FIELD],
@@ -463,9 +423,11 @@ async fn local_summary_wire_over_window_shrinks_to_the_longest_fitting_prefix() 
     assert!(main.payload[crate::projection::CHECKPOINT_FIELD].is_string());
     {
         let requests = f.mock.requests.lock().unwrap();
-        assert_eq!(requests.len(), 3, "one summary and two main requests");
+        assert_eq!(requests.len(), 4, "two summaries and two main requests");
         assert!(requests[0]["tools"].is_null());
-        assert!(requests[2].to_string().contains("shortened prefix"));
+        assert!(requests[2].to_string().contains("Partial excerpts"));
+        assert!(requests[3].to_string().contains("quote excerpts"));
+        assert!(!requests[3].to_string().contains(&quotes));
         assert!(req_tokens(&requests[0]) + 256 <= WINDOW as usize);
         assert!(
             requests[1]["messages"]
@@ -1575,6 +1537,102 @@ fn structured_overflow_400() -> (u16, Value) {
 }
 
 #[tokio::test]
+async fn l2_oversized_text_and_rejected_summary_converge_with_bounded_excerpts() {
+    for (manual, rejected, count) in [
+        (false, false, 1),
+        (true, false, 1),
+        (false, true, 1),
+        (false, false, 6),
+    ] {
+        let mut replies = Vec::new();
+        if rejected {
+            replies.push(structured_overflow_400());
+        } else if count > 1 {
+            replies.push(l2_reply("partial"));
+        }
+        replies.extend([l2_reply("RECOVERED FROM EXCERPTS"), text("done")]);
+        let mut f = fixture(
+            replies,
+            RuntimeSettings {
+                context_budget_tokens: Some(64_000),
+                model_retry_limit: 1,
+                compaction: crate::compaction::CompactionSettings {
+                    l1_enabled: false,
+                    l1_keep_recent_messages: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await;
+        let session = f.session;
+        f.runtime.hydrate(session).await.unwrap();
+        f.runtime.bind_session_model(session).await.unwrap();
+        f.runtime.activate();
+        let len = if rejected || count > 1 {
+            165_000
+        } else {
+            420_000
+        };
+        for _ in 0..count {
+            let body = format!("TASK_START {} TASK_END", "a".repeat(len));
+            f.runtime
+                .append(session, "user.message", old_user_payload(body))
+                .await
+                .unwrap();
+        }
+        if manual {
+            f.runtime
+                .append(session, "user.message", old_user_payload("kept".into()))
+                .await
+                .unwrap();
+        }
+        f.runtime
+            .append(session, "user.message", old_user_payload("RECENT".into()))
+            .await
+            .unwrap();
+        if manual {
+            f.runtime.request_compact(session).await.unwrap();
+            done(&f).await;
+            reopen_fixture(&mut f).await;
+            f.runtime.activate();
+        }
+        context_turn(&f, "current task", false).await;
+        let history = events(&f).await;
+        let requests = f.mock.requests.lock().unwrap().clone();
+        assert_eq!(
+            requests.len(),
+            2 + usize::from(rejected || count > 1),
+            "manual={manual} rejected={rejected} count={count} last={:?}",
+            history.last().unwrap().payload
+        );
+        let excerpt = requests[requests.len() - 2]["messages"].to_string();
+        assert!(
+            excerpt.contains("Partial excerpts")
+                && excerpt.contains("TASK_START")
+                && excerpt.contains("TASK_END")
+        );
+        if rejected {
+            assert!(excerpt.len() < requests[0]["messages"].to_string().len());
+        }
+        let main = requests.last().unwrap()["messages"].to_string();
+        assert!(
+            main.contains("RECOVERED FROM EXCERPTS")
+                && main.contains("RECENT")
+                && main.contains("current task")
+        );
+        assert!(!main.contains("TASK_START"));
+        assert!(
+            history
+                .iter()
+                .any(|e| e.kind == "context.summary" && e.payload["excerpted"] == true)
+        );
+        assert!(!controls(&f).await.budget_exhausted);
+        assert_eq!(f.runtime.replay(session).await.unwrap()["replayable"], true);
+    }
+}
+
+#[tokio::test]
 async fn provider_overflow_recovers_once_via_bounded_l2_and_replays() {
     let f = fixture(
         vec![
@@ -1835,7 +1893,7 @@ async fn provider_overflow_skips_same_step_candidate_when_coverage_cannot_grow()
 }
 
 #[tokio::test]
-async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() {
+async fn l1_pinning_survives_a_parallel_tail_group_via_summary_previews() {
     let f = fixture(
         vec![
             calls(&[
@@ -1850,12 +1908,8 @@ async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() 
                 ("b2", "file.list", json!({"path":"big2","limit":256})),
             ]),
             text("big listed"),
-            // Turn 4: Pass 1 (pinned) can extend over tiny messages before the
-            // parallel pair, then fails gate because big1+big2 exceed the
-            // 120K summary budget; Pass 2 (unpinned, capped to remaining 1 new
-            // summary) truncates big1 & big2 and succeeds within <= 2 summaries.
-            l2_reply("pass1 pinned extension before blocked pair"),
-            l2_reply("pass2 unpinned summary after truncating big1 and big2"),
+            // The pair can now fit in a single extension without evicting L1 pins.
+            l2_reply("summarized large pair"),
             text("turn4 succeeded without deadlock"),
         ],
         RuntimeSettings {
@@ -1920,8 +1974,7 @@ async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() 
         .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary")
         .count();
 
-    // Tighten budget to 130K: each big result (~70 KB) is below tier-0 (~123 KB),
-    // yet together (~140 KB) they exceed both summary_input_budget and strict gate.
+    // The parallel pair fits neither the final request nor a full summary request.
     let mut settings = f.runtime.live_settings();
     settings.context_budget_tokens = Some(36_500);
     f.runtime.install_runtime_settings(settings);
@@ -1937,7 +1990,7 @@ async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() 
 
     assert!(
         !controls(&f).await.budget_exhausted,
-        "unpinned L1 fallback must break parallel multi-tool deadlock"
+        "summary previews must break the parallel multi-tool deadlock"
     );
     let history = events(&f).await;
     let turn4_summaries = history
@@ -1946,8 +1999,8 @@ async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() 
         .count()
         - summaries_before_turn4;
     assert!(
-        (1..=2).contains(&turn4_summaries),
-        "Turn 4 must stay within the max-2 new summary bound, got {turn4_summaries}"
+        turn4_summaries == 1,
+        "the pair should fit in one summary, got {turn4_summaries}"
     );
     let finished = history
         .iter()
@@ -1981,9 +2034,13 @@ async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() 
         .iter()
         .map(|t| t.target_event_id)
         .collect();
-    assert_eq!(
-        chosen, big_ids,
-        "fallback must select the two large tail results"
+    assert_eq!(chosen.len(), 2, "the existing previews remain pinned");
+    assert!(chosen.is_disjoint(&big_ids));
+    let covered = &plan.l2.unwrap().covered.messages;
+    assert!(
+        big_ids
+            .iter()
+            .all(|id| covered.iter().any(|m| m.event_id == *id))
     );
     check_frozen_export(&f);
     assert_eq!(

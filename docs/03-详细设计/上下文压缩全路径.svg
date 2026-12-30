@@ -1,0 +1,210 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1576" height="1700" viewBox="0 0 1576 1700" role="img" aria-label="PA 上下文压缩、超限恢复与检查点路径">
+<defs>
+<marker id="blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#17559a"/></marker>
+<marker id="orange" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#99420c"/></marker>
+<marker id="gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#486079"/></marker>
+<marker id="green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#056a52"/></marker>
+<marker id="red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#a5303b"/></marker>
+</defs>
+<rect width="1576" height="1700" fill="#fff"/>
+<g font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif">
+<text x="46" y="52" fill="#132e4b" font-size="32" font-weight="700">PA  /  上下文压缩与恢复</text>
+<text x="46" y="86" fill="#43536b" font-size="19">主会话按编号自上而下。橙色路径共用本次规划的摘要额度，所有对外请求单独检查。</text>
+<text x="1128" y="55" fill="#99420c" font-size="20" font-weight="700">A　缩小输入　　B　请求重试　　C　补足覆盖</text>
+<path d="M46 1493H1530" stroke="#c5d2de" stroke-width="2"/>
+<text x="46" y="1530" fill="#132e4b" font-size="23" font-weight="700">独立路径   /   不共用主会话摘要计划</text>
+<g>
+<rect x="46" y="116" width="440" height="104" rx="14" fill="#edf5ff" stroke="#17559a" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="62" y="147" fill="#17559a" font-size="21" font-weight="700">01   自动主请求</text>
+<text x="62" y="177" fill="#263d54" font-size="17">新消息、恢复、工具回填、目标续跑</text>
+<text x="62" y="202" fill="#263d54" font-size="17">每个模型步骤重新计算有效历史</text>
+</g>
+<g>
+<rect x="568" y="116" width="440" height="104" rx="14" fill="#edf5ff" stroke="#17559a" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="584" y="147" fill="#17559a" font-size="21" font-weight="700">02   手动 /compact</text>
+<text x="584" y="177" fill="#263d54" font-size="17">运行中排队，空闲时独立执行</text>
+<text x="584" y="202" fill="#263d54" font-size="17">上下文暂停可压缩，审批与累计限额仍生效</text>
+</g>
+<g>
+<rect x="1090" y="116" width="440" height="104" rx="14" fill="#fff4df" stroke="#99420c" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="1106" y="147" fill="#99420c" font-size="21" font-weight="700">03   主请求被服务端拒绝</text>
+<text x="1106" y="177" fill="#263d54" font-size="17">仅结构化 context_window_exceeded</text>
+<text x="1106" y="202" fill="#263d54" font-size="17">不重复消费输入，最多重建一次</text>
+</g>
+<g>
+<rect x="568" y="268" width="440" height="104" rx="14" fill="#edf5ff" stroke="#17559a" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="584" y="299" fill="#17559a" font-size="21" font-weight="700">04   还原并实测</text>
+<text x="584" y="329" fill="#263d54" font-size="17">冻结模型与设置，合并检查点、增量和预览</text>
+<text x="584" y="354" fill="#263d54" font-size="17">按协议编码，校准估算，分别计算两种预算</text>
+</g>
+<g>
+<rect x="46" y="268" width="440" height="104" rx="14" fill="#f1f5f8" stroke="#486079" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="62" y="299" fill="#486079" font-size="21" font-weight="700">关闭压缩或历史受整体保护</text>
+<text x="62" y="329" fill="#263d54" font-size="17">主请求执行发送检查，手动说明原因</text>
+<text x="62" y="354" fill="#263d54" font-size="17">停止、存储异常、审批与累计预算独立处理</text>
+</g>
+<g>
+<rect x="568" y="424" width="440" height="104" rx="14" fill="#edf5ff" stroke="#17559a" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="584" y="455" fill="#17559a" font-size="21" font-weight="700">05   选定压缩强度</text>
+<text x="584" y="485" fill="#263d54" font-size="17">低压力沿用旧计划，软阈值触发主动压缩</text>
+<text x="584" y="510" fill="#263d54" font-size="17">硬阈值、发送超限、手动和溢出均进入规划</text>
+</g>
+<g>
+<rect x="1090" y="424" width="440" height="104" rx="14" fill="#e6f8f0" stroke="#056a52" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="1106" y="455" fill="#056a52" font-size="21" font-weight="700">低压力与近期复用</text>
+<text x="1106" y="485" fill="#263d54" font-size="17">校验缓存摘要、已有 L1 预览和最近检查点</text>
+<text x="1106" y="510" fill="#263d54" font-size="17">无需新摘要时直接进入 10</text>
+</g>
+<g>
+<rect x="568" y="578" width="440" height="104" rx="14" fill="#edf5ff" stroke="#17559a" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="584" y="609" fill="#17559a" font-size="21" font-weight="700">06   L1 工具预览（可关闭）</text>
+<text x="584" y="639" fill="#263d54" font-size="17">按节省量缩短旧结果，保留近期和未送达组</text>
+<text x="584" y="664" fill="#263d54" font-size="17">必要时取消固定预览再选一次，复测请求体</text>
+</g>
+<g>
+<rect x="46" y="578" width="440" height="104" rx="14" fill="#e6f8f0" stroke="#056a52" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="62" y="609" fill="#056a52" font-size="21" font-weight="700">L1 已够用或 L2 关闭</text>
+<text x="62" y="639" fill="#263d54" font-size="17">沿用合规预览或原文，进入 10</text>
+<text x="62" y="664" fill="#263d54" font-size="17">手动请求无法执行时在压缩记录中说明</text>
+</g>
+<g>
+<rect x="568" y="732" width="440" height="104" rx="14" fill="#edf5ff" stroke="#17559a" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="584" y="763" fill="#17559a" font-size="21" font-weight="700">07   L2 选择可替换区间</text>
+<text x="584" y="793" fill="#263d54" font-size="17">按完整轮次或工具组切分，核验候选来源</text>
+<text x="584" y="818" fill="#263d54" font-size="17">近期、图片和未送达的未知结果保留原位</text>
+</g>
+<g>
+<rect x="46" y="732" width="440" height="104" rx="14" fill="#f1f5f8" stroke="#486079" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="62" y="763" fill="#486079" font-size="21" font-weight="700">协议与边界</text>
+<text x="62" y="793" fill="#263d54" font-size="17">Responses 可在验证后的工具组之间切分</text>
+<text x="62" y="818" fill="#263d54" font-size="17">签名续接按轮次，普通历史允许跨段保留</text>
+</g>
+<g>
+<rect x="1090" y="732" width="440" height="104" rx="14" fill="#fff0ee" stroke="#a5303b" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="1106" y="763" fill="#a5303b" font-size="21" font-weight="700">无可用区间或摘要未成功</text>
+<text x="1106" y="793" fill="#263d54" font-size="17">可发送时保留原文或 L1，记录跳过或失败</text>
+<text x="1106" y="818" fill="#263d54" font-size="17">不可发送时进入 12，保留已有进度</text>
+</g>
+<g>
+<rect x="568" y="886" width="440" height="104" rx="14" fill="#edf5ff" stroke="#17559a" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="584" y="917" fill="#17559a" font-size="21" font-weight="700">08   单独核算摘要输入</text>
+<text x="584" y="947" fill="#263d54" font-size="17">原文 → 工具预览 8 KiB → 1 KiB → 短前缀</text>
+<text x="584" y="972" fill="#263d54" font-size="17">同时检查输入字节、转义后协议体和输出预留</text>
+</g>
+<g>
+<rect x="1090" y="886" width="440" height="104" rx="14" fill="#fff4df" stroke="#99420c" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="1106" y="917" fill="#99420c" font-size="21" font-weight="700">A   超限摘录</text>
+<text x="1106" y="947" fill="#263d54" font-size="17">在合法区间内保留任务、开头和最近进度</text>
+<text x="1106" y="972" fill="#263d54" font-size="17">逐次减半并重新编码，原始事件保留</text>
+</g>
+<g>
+<rect x="568" y="1040" width="440" height="104" rx="14" fill="#edf5ff" stroke="#17559a" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="584" y="1071" fill="#17559a" font-size="21" font-weight="700">09   同模型生成结构化摘要</text>
+<text x="584" y="1101" fill="#263d54" font-size="17">工具关闭，校验完成状态、字段与来源</text>
+<text x="584" y="1126" fill="#263d54" font-size="17">合法候选先落盘，应用后才记为压缩成功</text>
+</g>
+<g>
+<rect x="46" y="1040" width="440" height="104" rx="14" fill="#fff4df" stroke="#99420c" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="62" y="1071" fill="#99420c" font-size="21" font-weight="700">B   摘要超窗或格式错误</text>
+<text x="62" y="1101" fill="#263d54" font-size="17">结构化超窗改用更小摘录，格式错误重试</text>
+<text x="62" y="1126" fill="#263d54" font-size="17">仅在允许重试时，与扩展、跨段共用两次额度</text>
+</g>
+<g>
+<rect x="568" y="1194" width="440" height="104" rx="14" fill="#edf5ff" stroke="#17559a" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="584" y="1225" fill="#17559a" font-size="21" font-weight="700">10   重建并校验最终主请求</text>
+<text x="584" y="1255" fill="#263d54" font-size="17">合并系统、工具、摘要、留存消息与附加项</text>
+<text x="584" y="1280" fill="#263d54" font-size="17">检查真实体积、估算、限额和压缩收益</text>
+</g>
+<g>
+<rect x="1090" y="1194" width="440" height="104" rx="14" fill="#fff4df" stroke="#99420c" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="1106" y="1225" fill="#99420c" font-size="21" font-weight="700">C   压后仍大且有额度</text>
+<text x="1106" y="1255" fill="#263d54" font-size="17">连续历史尝试扩展，仍不足时扩大摘录范围</text>
+<text x="1106" y="1280" fill="#263d54" font-size="17">跨保护组先存中间检查点，再处理下一段</text>
+</g>
+<g>
+<rect x="46" y="1194" width="440" height="104" rx="14" fill="#e6f8f0" stroke="#056a52" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="62" y="1225" fill="#056a52" font-size="21" font-weight="700">独立手动压缩完成</text>
+<text x="62" y="1255" fill="#263d54" font-size="17">只写检查点，不消费输入，不启动主请求</text>
+<text x="62" y="1280" fill="#263d54" font-size="17">下一步、重开或切换模型时还原有效历史</text>
+</g>
+<g>
+<rect x="568" y="1350" width="440" height="104" rx="14" fill="#e6f8f0" stroke="#056a52" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="584" y="1381" fill="#056a52" font-size="21" font-weight="700">11   冻结计划并发送</text>
+<text x="584" y="1411" fill="#263d54" font-size="17">溢出恢复还必须比失败请求更小</text>
+<text x="584" y="1436" fill="#263d54" font-size="17">若首次发送被判超窗，回到 03</text>
+</g>
+<g>
+<rect x="1090" y="1350" width="440" height="104" rx="14" fill="#fff0ee" stroke="#a5303b" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="1106" y="1381" fill="#a5303b" font-size="21" font-weight="700">12   保留记录并提示</text>
+<text x="1106" y="1411" fill="#263d54" font-size="17">仅受保护内容就超窗，或额度内无合规解</text>
+<text x="1106" y="1436" fill="#263d54" font-size="17">本地阻断可缩短输入、换模型或另开会话</text>
+</g>
+<g>
+<rect x="46" y="1350" width="440" height="104" rx="14" fill="#f1f5f8" stroke="#486079" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="62" y="1381" fill="#486079" font-size="21" font-weight="700">历史回放与验证</text>
+<text x="62" y="1411" fill="#263d54" font-size="17">按冻结输入形式、原事件和摘要资产重建</text>
+<text x="62" y="1436" fill="#263d54" font-size="17">检查摘要来源、调用配对及请求哈希</text>
+</g>
+<g>
+<rect x="46" y="1554" width="440" height="104" rx="14" fill="#f1f5f8" stroke="#486079" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="62" y="1585" fill="#486079" font-size="21" font-weight="700">团队成员 · 有工具</text>
+<text x="62" y="1615" fill="#263d54" font-size="17">首次唤醒可丢弃旧历史，再缩短旧工具结果</text>
+<text x="62" y="1640" fill="#263d54" font-size="17">保留最新批次，超额收件可推迟</text>
+</g>
+<g>
+<rect x="568" y="1554" width="440" height="104" rx="14" fill="#f1f5f8" stroke="#486079" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="584" y="1585" fill="#486079" font-size="21" font-weight="700">团队成员 · 无工具</text>
+<text x="584" y="1615" fill="#263d54" font-size="17">直接检查输入上限与 6 MiB 协议体</text>
+<text x="584" y="1640" fill="#263d54" font-size="17">成员路径不调用主会话 L2</text>
+</g>
+<g>
+<rect x="1090" y="1554" width="440" height="104" rx="14" fill="#f1f5f8" stroke="#486079" stroke-opacity=".42" stroke-width="1.5"/>
+<text x="1106" y="1585" fill="#486079" font-size="21" font-weight="700">上下游辅助路径</text>
+<text x="1106" y="1615" fill="#263d54" font-size="17">工具输出限长、标题生成、回忆和导出</text>
+<text x="1106" y="1640" fill="#263d54" font-size="17">各自有边界，均不触发主会话压缩</text>
+</g>
+<path d="M266 220V242H686V268" fill="none" stroke="#17559a" stroke-width="2.5" marker-end="url(#blue)"/>
+<path d="M1310 220V242H890V268" fill="none" stroke="#99420c" stroke-width="2.5" marker-end="url(#orange)"/>
+<path d="M788 220V268" fill="none" stroke="#17559a" stroke-width="2.5" marker-end="url(#blue)"/>
+<path d="M568 320H486" fill="none" stroke="#486079" stroke-width="2.5" marker-end="url(#gray)"/>
+<text x="511" y="310" fill="#486079" font-size="16">停用</text>
+<path d="M788 372V424" fill="none" stroke="#17559a" stroke-width="2.5" marker-end="url(#blue)"/>
+<path d="M1008 476H1090" fill="none" stroke="#056a52" stroke-width="2.5" marker-end="url(#green)"/>
+<text x="1033" y="466" fill="#056a52" font-size="16">复用</text>
+<path d="M788 528V578" fill="none" stroke="#17559a" stroke-width="2.5" marker-end="url(#blue)"/>
+<path d="M568 630H486" fill="none" stroke="#056a52" stroke-width="2.5" marker-end="url(#green)"/>
+<text x="511" y="620" fill="#056a52" font-size="16">足够</text>
+<path d="M788 682V732" fill="none" stroke="#17559a" stroke-width="2.5" marker-end="url(#blue)"/>
+<text x="800" y="713" fill="#17559a" font-size="16">仍有压力或强制摘要</text>
+<path d="M486 784H568" fill="none" stroke="#486079" stroke-width="2.5" marker-end="url(#gray)"/>
+<text x="511" y="774" fill="#486079" font-size="16">约束</text>
+<path d="M1008 784H1090" fill="none" stroke="#a5303b" stroke-width="2.5" marker-end="url(#red)"/>
+<text x="1033" y="774" fill="#a5303b" font-size="16">无解</text>
+<path d="M788 836V886" fill="none" stroke="#17559a" stroke-width="2.5" marker-end="url(#blue)"/>
+<text x="800" y="867" fill="#17559a" font-size="16">准备摘要或校验复用</text>
+<path d="M1008 938H1090" fill="none" stroke="#99420c" stroke-width="2.5" marker-end="url(#orange)"/>
+<text x="1033" y="928" fill="#99420c" font-size="16">过大</text>
+<path d="M1310 990V1016H912V1040" fill="none" stroke="#99420c" stroke-width="2.5" marker-end="url(#orange)"/>
+<path d="M788 990V1040" fill="none" stroke="#17559a" stroke-width="2.5" marker-end="url(#blue)"/>
+<path d="M568 1072H486" fill="none" stroke="#99420c" stroke-width="2.5" marker-end="url(#orange)"/>
+<text x="511" y="1062" fill="#99420c" font-size="16">失败</text>
+<path d="M486 1118H568" fill="none" stroke="#99420c" stroke-width="2.5" marker-end="url(#orange)"/>
+<text x="511" y="1108" fill="#99420c" font-size="16">再试</text>
+<path d="M1008 1092H1074V812H1090" fill="none" stroke="#a5303b" stroke-width="2.5" marker-end="url(#red)"/>
+<text x="1022" y="1081" fill="#a5303b" font-size="16">耗尽</text>
+<path d="M788 1144V1194" fill="none" stroke="#17559a" stroke-width="2.5" marker-end="url(#blue)"/>
+<text x="800" y="1175" fill="#17559a" font-size="16">与复用的候选汇合</text>
+<path d="M1008 1246H1090" fill="none" stroke="#99420c" stroke-width="2.5" marker-end="url(#orange)"/>
+<text x="1033" y="1236" fill="#99420c" font-size="16">仍大</text>
+<path d="M1310 1194V1157H1054V1120H1008" fill="none" stroke="#99420c" stroke-width="2.5" marker-end="url(#orange)"/>
+<text x="1134" y="1146" fill="#99420c" font-size="16">再生成一次</text>
+<path d="M568 1246H486" fill="none" stroke="#056a52" stroke-width="2.5" marker-end="url(#green)"/>
+<text x="511" y="1236" fill="#056a52" font-size="16">手动</text>
+<path d="M788 1298V1350" fill="none" stroke="#056a52" stroke-width="2.5" marker-end="url(#green)"/>
+<text x="800" y="1330" fill="#056a52" font-size="16">通过发送检查</text>
+<path d="M1310 1298V1350" fill="none" stroke="#a5303b" stroke-width="2.5" marker-end="url(#red)"/>
+<text x="1322" y="1330" fill="#a5303b" font-size="16">无可行方案</text>
+<path d="M568 1402H486" fill="none" stroke="#486079" stroke-width="2.5" marker-end="url(#gray)"/>
+<text x="511" y="1392" fill="#486079" font-size="16">回放</text>
+</g>
+</svg>

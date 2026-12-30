@@ -1132,6 +1132,20 @@ pub(crate) fn l2_summary_provider_config(
     config
 }
 
+// L2 accepts a bounded JSON result. Do not reserve a long main completion
+// for this independent request. The same cap is used on the wire and at admission.
+pub(crate) fn summary_output_tokens(configured: u32) -> u32 {
+    configured.min(32 * 1024)
+}
+
+pub(crate) fn summary_request_config(
+    config: &crate::providers::chat::ProviderConfig,
+) -> crate::providers::chat::ProviderConfig {
+    let mut config = l2_summary_provider_config(config);
+    config.max_output_tokens = summary_output_tokens(config.max_output_tokens);
+    config
+}
+
 pub(crate) fn l2_summary_user_message(input: Vec<u8>) -> Result<Value, PlanError> {
     let text = String::from_utf8(input).map_err(|_| PlanError::InvalidPlan)?;
     Ok(json!({"role":"user", "content":format!("{L2_SUMMARY_INPUT_PREFIX}\n{text}")}))
@@ -1150,6 +1164,8 @@ pub(crate) struct L2Candidate {
     pub transport_instance_id: Uuid,
     pub request_sha256: String,
     pub output_asset: AssetRef,
+    #[serde(default)]
+    pub input_form: SummaryInputForm,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension: Option<L2Extension>,
 }
@@ -1353,11 +1369,13 @@ pub(crate) fn has_provider_continuation(messages: &[Value]) -> bool {
 /// PA v2 replays the ordered blocks of an individual assistant message. Its
 /// request digest binds the original response, not later history projections.
 /// Other carriers keep their existing prefix and boundary requirements.
+fn binds_prefix(message: &Value) -> bool {
+    message.get(crate::providers::continuation::FIELD).is_some()
+        && !crate::providers::chat::semantic_v2::has_carrier(message)
+}
+
 pub(crate) fn has_prefix_bound_continuation(messages: &[Value]) -> bool {
-    messages.iter().any(|message| {
-        message.get(crate::providers::continuation::FIELD).is_some()
-            && !crate::providers::chat::semantic_v2::has_carrier(message)
-    })
+    messages.iter().any(binds_prefix)
 }
 
 fn has_image_input(messages: &[Value]) -> bool {
@@ -1595,8 +1613,9 @@ pub(crate) fn l2_start_with_fit(
         } else {
             let mut fits = |from: usize| -> Result<bool, &'static str> {
                 let entries = l2_summary_entries(&messages[from + 1..=end], &sources[from..end]);
-                let input =
-                    encode_l2_summary_entries(&entries, None).map_err(|_| "l2_planning_failed")?;
+                let input = SummaryInputForm::BriefV1
+                    .encode(&entries, None)
+                    .map_err(|_| "l2_planning_failed")?;
                 Ok(input.len() <= max_input && (!tool_group || fits_wire(input)?))
             };
             if tool_group {
@@ -1681,6 +1700,42 @@ pub(crate) fn plan_l2_coverage_for_model(
     prior: Option<(usize, &str)>,
     config: Option<&crate::providers::chat::ProviderConfig>,
 ) -> Result<Option<(L2Coverage, Vec<usize>)>, PlanError> {
+    plan_l2_range(
+        messages,
+        sources,
+        keep_recent_messages,
+        l1_skipped,
+        Some(max_input_bytes),
+        prior,
+        config,
+    )
+}
+
+/// The recovery reader can excerpt a whole interval. Only size is deferred
+/// to the encoder. Pairing, outcome and continuation checks stay identical.
+pub(crate) fn recovery_coverage(
+    messages: &[Value],
+    sources: &[MessageSource],
+    keep: usize,
+    skipped: &[PlanSkipped],
+    config: &crate::providers::chat::ProviderConfig,
+) -> Result<Option<L2Coverage>, PlanError> {
+    Ok(
+        plan_l2_range(messages, sources, keep, skipped, None, None, Some(config))?
+            .map(|(range, _)| range),
+    )
+}
+
+fn plan_l2_range(
+    messages: &[Value],
+    sources: &[MessageSource],
+    keep_recent_messages: usize,
+    l1_skipped: &[PlanSkipped],
+    input_bound: Option<usize>,
+    prior: Option<(usize, &str)>,
+    config: Option<&crate::providers::chat::ProviderConfig>,
+) -> Result<Option<(L2Coverage, Vec<usize>)>, PlanError> {
+    let max_input_bytes = input_bound.unwrap_or(L2_SUMMARY_INPUT_MAX_BYTES);
     let continuation = has_prefix_bound_continuation(messages);
     if continuation && has_image_input(messages) {
         return Ok(None);
@@ -1762,17 +1817,19 @@ pub(crate) fn plan_l2_coverage_for_model(
             }
         }
         if index < limit && index >= prior_count {
-            let entry = serde_json::to_vec(&l2_summary_entry(
-                message,
-                source.event_id,
-                &source.seq,
-                &source.kind,
-                source
-                    .tool_result
-                    .as_ref()
-                    .is_some_and(ToolResultFacts::unknown),
-            ))
-            .map_err(|_| PlanError::InvalidPlan)?;
+            if input_bound.is_none() {
+                if unresolved_calls.is_empty() && can_end(index + 1) {
+                    selected_end = index + 1;
+                }
+                continue;
+            }
+            let mut entry = summary_entry_for_source(message, source);
+            // Find all reachable boundaries before trying richer representations
+            // against the actual encoded request. Legacy full-only planners have no model.
+            if config.is_some() {
+                SummaryInputForm::BriefV1.project(&mut entry);
+            }
+            let entry = serde_json::to_vec(&entry).map_err(|_| PlanError::InvalidPlan)?;
             let comma = usize::from(index != prior_count);
             size = size.saturating_add(comma).saturating_add(entry.len());
             if size > max_input_bytes {
@@ -1844,6 +1901,138 @@ pub(crate) fn l2_summary_entry(
     entry
 }
 
+/// Frozen with each candidate. Unmarked historical candidates use full entries.
+/// Only the summary reader gets these excerpts. The live tail, coverage hashes
+/// and original journal always refer to the unabridged messages.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SummaryInputForm {
+    #[default]
+    Full,
+    PreviewV1,
+    BriefV1,
+    ExcerptsV1 {
+        bytes: u32,
+    },
+}
+
+impl SummaryInputForm {
+    pub(crate) const PREFERENCE: [Self; 3] = [Self::Full, Self::PreviewV1, Self::BriefV1];
+
+    fn project(self, entry: &mut Value) {
+        let limit = match self {
+            Self::Full | Self::ExcerptsV1 { .. } => return,
+            Self::PreviewV1 => 8192,
+            Self::BriefV1 => 1024,
+        };
+        if entry["message"]["role"] != "tool" || entry["outcome"] == "unknown" {
+            return;
+        }
+        let Some(content) = entry["message"]["content"].as_str() else {
+            return;
+        };
+        if content.len() <= limit + 128 {
+            return;
+        }
+        let head = floor_char_boundary(content, limit * 3 / 4);
+        let tail = ceil_char_boundary(content, content.len() - limit / 4);
+        // The enclosing entry identifies the original event, tool call and sequence.
+        entry["message"]["content"] = json!(format!(
+            "{}\n[Harness summary preview: {} bytes omitted; original in session journal]\n{}",
+            &content[..head],
+            tail - head,
+            &content[tail..]
+        ));
+    }
+
+    pub(crate) fn encode(
+        self,
+        entries: &[Value],
+        prior: Option<&str>,
+    ) -> Result<Vec<u8>, PlanError> {
+        if let Self::ExcerptsV1 { bytes } = self {
+            if prior.is_some() {
+                return Err(PlanError::InvalidPlan);
+            }
+            return recovery_excerpts(entries, bytes as usize);
+        }
+        if self == Self::Full {
+            return encode_l2_summary_entries(entries, prior);
+        }
+        let mut projected = entries.to_vec();
+        for entry in &mut projected {
+            self.project(entry);
+        }
+        encode_l2_summary_entries(&projected, prior)
+    }
+}
+
+/// Last-resort input to the same summary model. Bind the request to *all*
+/// entries, even when the budget can only show the task and recent work.
+/// Each excerpt is data in a valid JSON envelope, never a live tool call.
+fn recovery_excerpts(entries: &[Value], budget: usize) -> Result<Vec<u8>, PlanError> {
+    if !(256..=L2_SUMMARY_INPUT_MAX_BYTES).contains(&budget) || entries.is_empty() {
+        return Err(PlanError::Limits);
+    }
+    let mut hash = Sha256::new();
+    for entry in entries {
+        serde_json::to_writer(&mut hash, entry).map_err(|_| PlanError::InvalidPlan)?;
+    }
+    let last_task = entries.iter().rposition(|e| e["kind"] == "user.message");
+    let mut remaining = budget;
+    let mut selected = BTreeMap::new();
+    let priority = last_task
+        .into_iter()
+        .chain([0])
+        .chain((0..entries.len()).rev());
+    for i in priority {
+        if remaining < 128 || selected.contains_key(&i) {
+            continue;
+        }
+        let entry = &entries[i];
+        let message = &entry["message"];
+        let limit = if Some(i) == last_task || i == 0 {
+            (budget / 4).max(128)
+        } else {
+            (budget / entries.len()).clamp(256, 8192)
+        }
+        .min(remaining);
+        let serialized;
+        let text = if let Some(content) = message["content"].as_str()
+            && message.get("tool_calls").is_none()
+        {
+            content
+        } else {
+            serialized = message.to_string();
+            &serialized
+        };
+        let excerpt = if text.len() > limit {
+            let head = floor_char_boundary(text, limit * 3 / 4);
+            let tail = ceil_char_boundary(text, text.len() - limit / 4);
+            format!("{} …[omitted]… {}", &text[..head], &text[tail..])
+        } else {
+            text.to_owned()
+        };
+        remaining = remaining.saturating_sub(excerpt.len() + 96);
+        selected.insert(
+            i,
+            json!({"seq":entry["seq"],"kind":entry["kind"],"excerpt":excerpt}),
+        );
+    }
+    let unknown = entries
+        .iter()
+        .filter(|e| e["outcome"] == "unknown")
+        .map(|e| &e["event_id"])
+        .collect::<Vec<_>>();
+    serde_json::to_vec(&json!({
+        "version": 3, "history": "Partial excerpts only. Missing details are unknown. Check original events before acting.",
+        "source_sha256": format!("{:x}", hash.finalize()),
+        "omitted_messages": entries.len() - selected.len(),
+        "unknown_tool_outcomes":unknown,
+        "messages":selected.into_values().collect::<Vec<_>>(),
+    })).map_err(|_| PlanError::InvalidPlan)
+}
+
 pub(crate) fn encode_l2_summary_entries(
     entries: &[Value],
     prior_summary: Option<&str>,
@@ -1855,22 +2044,24 @@ pub(crate) fn encode_l2_summary_entries(
     serde_json::to_vec(&envelope).map_err(|_| PlanError::InvalidPlan)
 }
 
+fn summary_entry_for_source(message: &Value, source: &MessageSource) -> Value {
+    l2_summary_entry(
+        message,
+        source.event_id,
+        &source.seq,
+        &source.kind,
+        source
+            .tool_result
+            .as_ref()
+            .is_some_and(ToolResultFacts::unknown),
+    )
+}
+
 pub(crate) fn l2_summary_entries(messages: &[Value], sources: &[MessageSource]) -> Vec<Value> {
     messages
         .iter()
         .zip(sources)
-        .map(|(message, source)| {
-            l2_summary_entry(
-                message,
-                source.event_id,
-                &source.seq,
-                &source.kind,
-                source
-                    .tool_result
-                    .as_ref()
-                    .is_some_and(ToolResultFacts::unknown),
-            )
-        })
+        .map(|(message, source)| summary_entry_for_source(message, source))
         .collect()
 }
 
@@ -1881,7 +2072,7 @@ pub fn l2_summary_input(
     sources: &[MessageSource],
     coverage: &L2Coverage,
 ) -> Result<Vec<u8>, PlanError> {
-    l2_summary_input_after(messages, sources, coverage, None)
+    l2_summary_input_after(messages, sources, coverage, None, SummaryInputForm::Full)
 }
 
 pub(crate) fn l2_summary_input_after(
@@ -1889,6 +2080,7 @@ pub(crate) fn l2_summary_input_after(
     sources: &[MessageSource],
     coverage: &L2Coverage,
     prior: Option<(usize, &str)>,
+    form: SummaryInputForm,
 ) -> Result<Vec<u8>, PlanError> {
     let start = coverage.insertion_index as usize;
     let end = start
@@ -1912,7 +2104,26 @@ pub(crate) fn l2_summary_input_after(
         return Err(PlanError::Structure);
     }
     let start = start + prior_count;
-    let entries = l2_summary_entries(&messages[start + 1..end + 1], &sources[start..end]);
+    if matches!(form, SummaryInputForm::ExcerptsV1 { .. }) {
+        return form.encode(
+            &l2_summary_entries(&messages[start + 1..=end], &sources[start..end]),
+            prior.map(|(_, s)| s),
+        );
+    }
+    // Bound scratch memory even if a large number of tool results can fit
+    // only as short excerpts. Never clone the entire expanded segment here.
+    let mut entries = Vec::new();
+    let mut content_bytes = 0usize;
+    for (message, source) in messages[start + 1..=end].iter().zip(&sources[start..end]) {
+        let mut entry = summary_entry_for_source(message, source);
+        form.project(&mut entry);
+        content_bytes =
+            content_bytes.saturating_add(entry["message"]["content"].as_str().map_or(0, str::len));
+        if content_bytes > L2_SUMMARY_INPUT_MAX_BYTES {
+            return Err(PlanError::Limits);
+        }
+        entries.push(entry);
+    }
     let bytes = encode_l2_summary_entries(&entries, prior.map(|(_, summary)| summary))?;
     if bytes.len() > L2_SUMMARY_INPUT_MAX_BYTES {
         return Err(PlanError::Limits);
@@ -2116,7 +2327,11 @@ fn plan_l1_inner(
     pinned_only: bool,
     allow_empty: bool,
 ) -> Result<Option<(L1Draft, bool)>, PlanError> {
-    if has_prefix_bound_continuation(messages) || !contract.allows(KIND_TOOL_RESULT_REPLACE) {
+    // A new native continuation may bind the exact previews used by the
+    // preceding request. Only restore that set, never pick new replacements.
+    if (has_prefix_bound_continuation(messages) && (!pinned_only || allow_empty))
+        || !contract.allows(KIND_TOOL_RESULT_REPLACE)
+    {
         return Ok(None);
     }
     if limits.preview_bytes == 0 || limits.max_transforms == 0 {
@@ -2407,14 +2622,17 @@ pub fn apply_transforms(
     transforms: &[PlanTransform],
     mut replacement: impl FnMut(&AssetRef) -> Result<Vec<u8>, PlanError>,
 ) -> Result<(), PlanError> {
-    if !transforms.is_empty() && has_prefix_bound_continuation(messages) {
-        return Err(PlanError::InvalidPlan);
-    }
+    // Reinstating a frozen prefix is allowed only before the first native
+    // carrier. Request construction must also verify the restored prefix.
+    let first_bound = messages.iter().position(binds_prefix);
     for transform in transforms {
         let history_index = context_event_ids
             .iter()
             .position(|id| id == &transform.target_event_id)
             .ok_or(PlanError::Structure)?;
+        if first_bound.is_some_and(|first| history_index + 1 >= first) {
+            return Err(PlanError::InvalidPlan);
+        }
         let message = messages
             .get_mut(history_index + 1)
             .ok_or(PlanError::Structure)?;

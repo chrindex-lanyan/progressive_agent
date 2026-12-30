@@ -4,8 +4,8 @@ use super::*;
 pub(crate) fn history(
     store: &mut Storage,
     source: Uuid,
-    through: Uuid,
-) -> Result<Vec<JournalEvent>, RpcError> {
+    through: Option<Uuid>,
+) -> Result<(Uuid, Vec<JournalEvent>), RpcError> {
     // Validate the source journal, but do not retain request snapshots,
     // intermediate state, or the potentially large tail after the chosen reply.
     let mut journal = Vec::new();
@@ -18,20 +18,43 @@ pub(crate) fn history(
             )
             && crate::projection::is_history(event)
         {
-            found = event.event_id == through && event.kind == "model.response";
+            found = Some(event.event_id) == through && event.kind == "model.response";
             journal.push(event.clone());
         }
         Ok(())
     })?;
-    if !found {
+    if through.is_some() && !found {
         return Err(RpcError::invalid_params(
             "assistant answer not found in this session",
         ));
     }
+    // The sidebar can target an unopened session. Resolve its last answer
+    // from this same snapshot, excluding later questions and tool-only steps.
+    let anchor = loop {
+        let Some(event) = journal.last() else {
+            return Err(RpcError::invalid_params("no complete assistant answer")
+                .with_data(json!({"reason":"no_completed_answer"})));
+        };
+        if event.kind == "model.response" {
+            let message = message_from(store, event)?;
+            if message["content"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+                && message["tool_calls"].as_array().is_none_or(Vec::is_empty)
+            {
+                break event.event_id;
+            }
+        }
+        if through.is_some() {
+            return Err(RpcError::invalid_params(
+                "fork requires a complete assistant answer",
+            ));
+        }
+        journal.pop();
+    };
     let mut messages = Vec::with_capacity(journal.len());
     let mut pending = std::collections::HashMap::new();
     for mut event in journal {
-        let end = event.event_id == through;
         let mut id = Uuid::new_v4();
         match event.kind.as_str() {
             "user.message"
@@ -44,19 +67,6 @@ pub(crate) fn history(
             }
             "model.response" => {
                 let mut slots = durable_slots(store, &event)?;
-                if end {
-                    let message = message_from(store, &event)?;
-                    if !slots.is_empty()
-                        || !pending.is_empty()
-                        || message["content"]
-                            .as_str()
-                            .is_none_or(|s| s.trim().is_empty())
-                    {
-                        return Err(RpcError::invalid_params(
-                            "fork requires a complete assistant answer",
-                        ));
-                    }
-                }
                 for slot in &mut slots {
                     let old = slot.primary_result_event_id;
                     slot.primary_result_event_id = Uuid::new_v4();
@@ -98,5 +108,10 @@ pub(crate) fn history(
         event.event_id = id;
         messages.push(event);
     }
-    Ok(messages)
+    if !pending.is_empty() {
+        return Err(RpcError::invalid_params(
+            "fork requires a complete assistant answer",
+        ));
+    }
+    Ok((anchor, messages))
 }

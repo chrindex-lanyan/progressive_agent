@@ -633,10 +633,13 @@ test('session row menu exposes fix-title, copy-id, archive, and stop disabled wh
   const menu = descendants(f.doc.body).find(node => node.className.includes('workbench-session-menu'));
   assert.ok(menu && !menu.hidden);
   assert.equal(menu.style.right, 'auto', 'floating session menu must reset inherited .app-menu right:0');
-  const [fixItem, copyItem, archiveItem, stopItem] = menu.childNodes;
+  const [fixItem, forkItem, copyItem, archiveItem, stopItem] = menu.childNodes;
   assert.equal(fixItem.dataset.sessionAction, 'fix-title');
   assert.equal(fixItem.textContent, '修改标题');
   assert.equal(fixItem.disabled, false);
+  assert.equal(forkItem.dataset.sessionAction, 'fork');
+  assert.equal(forkItem.textContent, '分叉会话');
+  assert.equal(forkItem.disabled, false);
   assert.equal(copyItem.dataset.sessionAction, 'copy-id');
   assert.equal(copyItem.title, S);
   assert.equal(archiveItem.dataset.sessionAction, 'archive');
@@ -660,6 +663,34 @@ test('session row menu exposes fix-title, copy-id, archive, and stop disabled wh
   assert.equal(archived.length, 1);
   assert.equal(archived[0].wid, A);
   assert.equal(archived[0].sid, S);
+});
+
+test('sidebar forks the chosen session in its workspace without selecting the source', async()=>{
+  const rows=[row(A,'/a'),row(B,'/b')],calls=[],forkId=A.slice(0,-1)+'4';
+  const client=createWorkbenchClient({callAt:async (...args)=>{
+    calls.push(args);
+    if(calls.length===1)throw Object.assign(new Error('no answer'),{data:{reason:'no_completed_answer'}});
+    return {id:forkId,title:'分支 · demo'};
+  }});
+  const f=picker({
+    open:async id=>rows.find(item=>item.id===id),
+    sessions:async id=>({sessions:id===B?[{id:S,title:'demo'}]:[],has_more:false}),
+    forkSession:client.forkSession,
+  },{newOperation:()=>A});
+  f.view.initialize(rows,rows[0]);await settle();
+  const branch=f.get('workbench-list').children[1];
+  descendants(branch).find(n=>'workspaceToggle' in n.dataset).onclick();
+  await settle();
+  const fork=()=>{
+    descendants(branch).find(n=>n.dataset.sessionMenu===S).onclick();
+    return descendants(f.doc.body).find(n=>n.dataset.sessionAction==='fork').onclick();
+  };
+  await fork();
+  assert.match(f.get('workbench-status').textContent,/还没有完整的助手回复/);
+  assert.deepEqual(f.selected,[]);
+  await fork();
+  assert.deepEqual(calls[1],[B,'session.fork',{session_id:S,operation_id:A}]);
+  assert.deepEqual(f.selected,[[B,forkId]]);
 });
 
 test('clicking a workspace heading collapses and expands its sessions independently, closing open menus and auto-expanding on create or switch', async () => {

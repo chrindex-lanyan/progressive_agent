@@ -26,7 +26,7 @@ async fn session_fork_continues_after_a_complete_tool_exchange_without_replaying
         .event_id;
     let fork = f
         .runtime
-        .db(move |s| s.fork_session(Uuid::new_v4(), source, end, false, false))
+        .db(move |s| s.fork_session(Uuid::new_v4(), source, Some(end), false, false))
         .await
         .unwrap()
         .id;

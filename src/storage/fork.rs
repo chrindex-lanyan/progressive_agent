@@ -6,7 +6,7 @@ impl Storage {
         &mut self,
         operation_id: Uuid,
         source: Uuid,
-        through: Uuid,
+        through: Option<Uuid>,
         team_enabled: bool,
         blackboard_enabled: bool,
     ) -> std::result::Result<SessionInfo, RpcError> {
@@ -16,7 +16,8 @@ impl Storage {
             let origin = &previous.event.payload["fork"];
             if previous.workspace_id != self.workspace_id
                 || origin["session_id"] != json!(source)
-                || origin["event_id"] != json!(through)
+                || (origin["latest"] == true) != through.is_none()
+                || through.is_some_and(|id| origin["event_id"] != json!(id))
             {
                 return Err(RpcError::new(CONFLICT, "operation_id already used"));
             }
@@ -36,7 +37,7 @@ impl Storage {
                 .take(507)
                 .collect::<String>()
         ))?;
-        let history = crate::runtime::fork::history(self, source, through)?;
+        let (anchor, history) = crate::runtime::fork::history(self, source, through)?;
         let digest = creation_digest(self.workspace_id, &title, metadata.selection.as_ref())
             .map_err(storage_error)?;
         let (session, mut op) = self.new_session_operation(
@@ -48,7 +49,7 @@ impl Storage {
             digest,
         )?;
         let read_only = metadata.permission_mode == PermissionMode::ReadOnly;
-        op.event.payload["fork"] = json!({"session_id":source,"event_id":through,
+        op.event.payload["fork"] = json!({"session_id":source,"event_id":anchor,"latest":through.is_none(),
             "read_only":read_only,"thinking_level":metadata.thinking_level});
         op.event.checksum = Some(event_digest(&op.event).map_err(storage_error)?);
         // Keep the new row uncommitted until the entire prefix has a durable

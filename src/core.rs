@@ -4497,7 +4497,7 @@ impl Core {
                 struct ForkSession {
                     operation_id: Uuid,
                     session_id: Uuid,
-                    event_id: Uuid,
+                    event_id: Option<Uuid>,
                 }
                 let args: ForkSession = object(params)?;
                 let session = self

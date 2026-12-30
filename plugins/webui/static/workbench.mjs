@@ -219,6 +219,11 @@ export function createWorkbenchClient(rpc){
       if(!workspaceId(session?.id))throw new Error('宿主返回了无效的会话。');
       return session;
     },
+    async forkSession(row,source,operation){
+      const session=await rpc.callAt(row.id,'session.fork',{session_id:source,operation_id:operation});
+      if(!workspaceId(session?.id))throw new Error('宿主返回了无效的会话。');
+      return session;
+    },
     async verifySession(row,session){
       const id=workspaceId(session),value=id&&await rpc.callAt(row.id,'session.get',{session_id:id});
       if(workspaceId(value?.id)!==id||!id)throw new Error('指定会话不属于这个工作区，或已不可访问。');
@@ -339,13 +344,14 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   sessionMenu.setAttribute('aria-label','会话操作');
   sessionMenu.hidden=true;
   const menuFixTitle=button('修改标题');menuFixTitle.setAttribute('role','menuitem');menuFixTitle.dataset.sessionAction='fix-title';
+  const menuFork=button('分叉会话');menuFork.setAttribute('role','menuitem');menuFork.dataset.sessionAction='fork';
   const menuCopyId=button('','复制会话 ID');menuCopyId.setAttribute('role','menuitem');menuCopyId.dataset.sessionAction='copy-id';
   const menuCopyLabel=doc.createElement('span');menuCopyLabel.textContent='复制会话 ID';
   const menuCopyHint=doc.createElement('span');menuCopyHint.className='workbench-session-id-hint';
   menuCopyId.append(menuCopyLabel,menuCopyHint);
   const menuArchive=button('归档');menuArchive.setAttribute('role','menuitem');menuArchive.dataset.sessionAction='archive';
   const menuStop=button('停止');menuStop.setAttribute('role','menuitem');menuStop.dataset.sessionAction='stop';
-  sessionMenu.append(menuFixTitle,menuCopyId,menuArchive,menuStop);
+  sessionMenu.append(menuFixTitle,menuFork,menuCopyId,menuArchive,menuStop);
   function sessionPendingApproval(branch,id){
     return branch.pendingApprovalSessions.has(id)||!!isSessionPendingApproval?.(branch.item.id,id);
   }
@@ -419,6 +425,8 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const isCurrent=branch.item.id===selected?.id;
     menuFixTitle.disabled=archived||!isCurrent||pickerSelecting||menuState.busy||!onSessionFixTitle;
     menuFixTitle.title=archived?'会话已归档':(!isCurrent?'请先切换到此工作区再修改标题':'修改会话标题');
+    menuFork.disabled=isArchivedWorkspace(branch.item)||selecting||menuState.busy;
+    menuFork.title=isArchivedWorkspace(branch.item)?'请先恢复工作区':'从最近一条完整的助手回复分叉';
     menuArchive.textContent=archived?'已归档':'归档';
     menuArchive.disabled=archived||pickerSelecting||menuState.busy;
     menuArchive.title=archived?'会话已归档':'归档此会话';
@@ -471,6 +479,12 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const {branch,id}=menuState, session=branch.sessions.get(id);
     closeSessionMenu({restoreFocus:true});
     onSessionFixTitle?.(branch.item.id,id,session);
+  };
+  menuFork.onclick=()=>{
+    if(!menuState||menuFork.disabled)return;
+    const {branch,id}=menuState,workspaceId=branch.item.id;
+    closeSessionMenu({restoreFocus:true});
+    return run(()=>open(workspaceId),null,{create:true,forkFrom:id,workspaceId});
   };
   menuCopyId.onclick=()=>{
     if(!menuState)return;
@@ -1758,13 +1772,13 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     }}finally{if(pass===browseGeneration&&generation===scopeGeneration){browsing=false;busy();}}
   }
   function close(){if(pickerSelecting)return;dialog.close();}
-  async function run(launch,session,{picker=false,create=false,manage=false,failed=()=>{},wanted=()=>true,replace=false,workspaceId}={}){
+  async function run(launch,session,{picker=false,create=false,forkFrom=null,manage=false,failed=()=>{},wanted=()=>true,replace=false,workspaceId}={}){
     if(selecting&&(!replace||pickerSelecting)){failed();return false;}
     const generation=scopeGeneration,pass=++selectionPass;
     const active=()=>generation===scopeGeneration&&pass===selectionPass&&live();
     selecting=true;pickerSelecting=picker;busy();
     const report=(text,isError)=>picker?pickerMessage(text,isError):message(text,isError);
-    report('正在打开工作区…');
+    report(forkFrom?'正在分叉会话…':'正在打开工作区…');
     let finishOpen;
     try{
       if(!picker)beforeSelect(workspaceId);
@@ -1787,10 +1801,11 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
         beforeSelect(row.id);if(isArchivedWorkspace(row))throw new Error('归档工作区不能新建会话。');
         confirmed=beforeCreate(row);
         if(confirmed===false){report('');return false;}
-        const operation=createOperations.get(row.id)??newOperation();createOperations.set(row.id,operation);
-        created=await client.create(row,operation,defaultTitle());
+        const key=forkFrom?row.id+'/'+forkFrom:row.id;
+        const operation=createOperations.get(key)??newOperation();createOperations.set(key,operation);
+        created=forkFrom?await client.forkSession(row,forkFrom,operation):await client.create(row,operation,defaultTitle());
         if(!active()||!wanted())return false;
-        createOperations.delete(row.id);session=created.id;
+        createOperations.delete(key);session=created.id;
       }else if(session){record=await client.verifySession(row,session);if(!active()||!wanted())return false;}
       renderList();report('');
       const branch=branches.get(row.id);
@@ -1812,7 +1827,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       }
       finally{manageTrigger=null;if(created&&active()&&wanted()&&branch)void load(branch,{force:true});}
       return true;
-    }catch(error){if(active()&&wanted()){failed(error);report((create?'无法新建或打开会话：':picker?'无法添加工作区：':WORKSPACE_OPEN_FAILED)+note(error),true);onError(error);}return false;}
+    }catch(error){if(active()&&wanted()){failed(error);report((forkFrom?'无法分叉会话：':create?'无法新建或打开会话：':picker?'无法添加工作区：':WORKSPACE_OPEN_FAILED)+note(error),true);onError(error);}return false;}
     finally{finishOpen?.();if(active()){selecting=false;pickerSelecting=false;busy();}}
   }
   function switchTo(id,session,failed,wanted){return run(()=>open(id),session,{failed,wanted,replace:true,workspaceId:id});}

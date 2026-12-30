@@ -138,7 +138,6 @@ pub(super) fn project_with_checkpoint(
     let mut requests = 0u64;
     let mut missing_usage = 0u64;
     let mut totals = Totals::default();
-    let mut last_prompt_tokens: Option<u64> = None;
     let mut last_main_response_snapshot_id: Option<Uuid> = None;
     type UsageAnchor<'a> = (
         u64,
@@ -173,13 +172,7 @@ pub(super) fn project_with_checkpoint(
                 .is_none_or(|purpose| purpose == "main");
         totals.begin_event();
         if let Some(usage) = usage {
-            let mut ignored = None;
-            let prompt_slot = if is_main {
-                &mut last_prompt_tokens
-            } else {
-                &mut ignored
-            };
-            totals.observe(usage, prompt_slot);
+            totals.observe(usage, is_main);
             if is_main
                 && let Some(prompt) = usage
                     .get("prompt_tokens")
@@ -241,6 +234,7 @@ pub(super) fn project_with_checkpoint(
         }
     }
 
+    let last_prompt_tokens = totals.last_main_prompt;
     let totals = totals.into_value();
     let context_window = configuration["capabilities"]["context_window"].as_u64();
     let context_window_source =
@@ -1013,6 +1007,7 @@ fn estimated_input_tokens(
 
 #[derive(Default)]
 struct Totals {
+    last_main_prompt: Option<u64>,
     prompt_tokens: u64,
     completion_tokens: u64,
     total_tokens: u64,
@@ -1035,11 +1030,13 @@ impl Totals {
     /// explicit `null`, strings, negative or fractional values are ignored and
     /// never throw. Details counters are `null` until at least one event
     /// reports them.
-    fn observe(&mut self, usage: &Map<String, Value>, last_prompt: &mut Option<u64>) {
+    fn observe(&mut self, usage: &Map<String, Value>, is_main: bool) {
         let prompt = usage.get("prompt_tokens").and_then(Value::as_u64);
         if let Some(value) = prompt {
             self.prompt_tokens = self.prompt_tokens.saturating_add(value);
-            *last_prompt = Some(value);
+            if is_main {
+                self.last_main_prompt = Some(value);
+            }
             self.record_number();
         }
         if let Some(value) = usage.get("completion_tokens").and_then(Value::as_u64) {
@@ -1058,9 +1055,10 @@ impl Totals {
             .and_then(|details| details.get("cached_tokens"))
             .and_then(Value::as_u64)
             .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64));
-        // Only pair counters from the same response. A route omitting cached
-        // tokens must not implicitly contribute a cache miss to the denominator.
-        if let (Some(hit), Some(input)) = (cached, prompt)
+        // Auxiliary calls have a separate prompt. Their usage still counts
+        // toward totals, but only paired main counters measure chat cache hits.
+        if is_main
+            && let (Some(hit), Some(input)) = (cached, prompt)
             && input > 0
             && hit <= input
         {

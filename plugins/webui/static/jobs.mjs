@@ -65,7 +65,7 @@ function joinedChunks(record,stream) {
   return new TextDecoder().decode(joined);
 }
 export function jobOutputText(record) {
-  if(!record?.chunks?.length)return '[空]';
+  if(!record?.chunks?.length)return '暂无输出';
   let text=`标准输出
 ${joinedChunks(record,'stdout')}
 标准错误

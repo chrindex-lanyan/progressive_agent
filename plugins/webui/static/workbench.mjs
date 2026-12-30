@@ -1302,7 +1302,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     setCollapsed(branch,!branch.collapsed);
   }
   function mark(branch){
-    const {item,toggle,panel,add,manage,name,runningSessions}=branch;
+    const {item,toggle,panel,add,manage,name}=branch;
     const collapsed=branchCollapsed(branch);
     name.set(item.name,workspaceRunning(branch),workspacePendingApproval(branch));
     toggle.title=item.path;
@@ -1647,7 +1647,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       for(const branch of branches.values())if(!branch.li.hidden)matched+=1;
     }
     empty.hidden=matched>0;
-    if(!empty.hidden)empty.textContent=total?'无匹配':'[空]';
+    if(!empty.hidden)empty.textContent=total?'无匹配':'暂无工作区';
   }
   function renderList(){
     const output=$('workbench-list');

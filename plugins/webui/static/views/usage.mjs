@@ -504,14 +504,14 @@ export function createUsageView(state) {
     setHidden('usage-inspection', true);
     set('usage-inspection', '');
     if (!session) {
-      set('usage-empty', '[空]');
+      set('usage-empty', '请选择会话');
       setHidden('usage-empty', false); setHidden('usage-body', true);
       setHidden('usage-warning', true);
       hideCompaction();
       return;
     }
     if (!usage || typeof usage !== 'object' || Array.isArray(usage)) {
-      set('usage-empty', '[空]');
+      set('usage-empty', '暂无用量记录');
       setHidden('usage-empty', false); setHidden('usage-body', true);
       setHidden('usage-warning', true);
       hideCompaction();

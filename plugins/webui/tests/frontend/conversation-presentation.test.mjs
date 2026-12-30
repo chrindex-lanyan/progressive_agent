@@ -20,13 +20,16 @@ test('message metadata uses the browser clock and exact sequence, without rewrit
   const before=structuredClone([question,reply,reminder]);
   const render=records=>transcriptRows(records).map(({item})=>messageNode(doc,item));
   const [q,a,r]=render([question,reply,reminder]);
-  assert.deepEqual(badges(q),['序号 321 · 2026-11-24 18:46:10']);
-  assert.deepEqual(badges(a),['序号 9007199254740993 · 2026-11-24 18:46:12']);
-  assert.deepEqual(badges(r),['序号 402 · 2026-11-24 18:46:13']);
+  assert.equal(times(q)[0].textContent,'11-24 18:46');
+  assert.equal(times(q)[0].getAttribute('title'),'2026-11-24 18:46:10 · 序号 321');
+  assert.equal(times(a).length,1,'only the answer footer shows its time');
+  assert.equal(times(a)[0].textContent,'18:46');
+  assert.equal(times(r)[0].getAttribute('title'),'2026-11-24 18:46:13 · 序号 402');
+  for(const node of [q,a,r])assert.doesNotMatch(node.textContent,/序号/);
   assert.equal(times(a)[0].getAttribute('datetime'),reply.created_at);
-  assert.equal(times(a)[0].getAttribute('title'),reply.created_at);
+  assert.equal(times(a)[0].getAttribute('title'),'2026-11-24 18:46:12 · 序号 9007199254740993');
   assert.equal(times(q)[0].getAttribute('datetime'),question.created_at);
-  assert.deepEqual(badges(render([reply])[0]),badges(a));
+  assert.equal(times(render([reply])[0])[0].getAttribute('title'),times(a)[0].getAttribute('title'));
   assert.deepEqual([question,reply,reminder],before,'rendering keeps the input records untouched');
 });
 
@@ -44,8 +47,8 @@ test('legacy records show whichever durable fields are valid without inventing t
   assert.deepEqual(badges(missing),[]);
   assert.equal(times(missing).length,0);
   assert.match(missing.textContent,/仍然可读/);
-  assert.deepEqual(badges(messageNode(doc,{...base,seq:7,created_at:'2026-02-30T12:00:00Z'})),['序号 7']);
-  assert.deepEqual(badges(messageNode(doc,{...base,seq:'bad',created_at:'2026-11-24T10:46:14Z'})),['2026-11-24 18:46:14']);
+  assert.equal(messageNode(doc,{...base,seq:7,created_at:'2026-02-30T12:00:00Z'}).children[0].title,'序号 7');
+  assert.equal(times(messageNode(doc,{...base,seq:'bad',created_at:'2026-11-24T10:46:14Z'}))[0].getAttribute('title'),'2026-11-24 18:46:14');
   assert.deepEqual(badges(messageNode(doc,{...base,seq:9007199254740992,created_at:'2026-11-24T10:46:14'})),[]);
 });
 
@@ -88,7 +91,7 @@ test('tool cards show their source and result stamps with one collapsed disclosu
 test('a local date can cross midnight without changing the stored nanosecond timestamp',()=>{
   const created_at='2026-11-29T17:04:32.123456789Z';
   const node=messageNode(doc,{...message('after-midnight','user',{content:'继续'}),created_at});
-  assert.deepEqual(badges(node),['序号 1 · 2026-11-30 01:04:32']);
+  assert.equal(times(node)[0].getAttribute('title'),'2026-11-30 01:04:32 · 序号 1');
   assert.equal(times(node)[0].getAttribute('datetime'),created_at);
 });
 
@@ -97,12 +100,12 @@ test('the timezone offset follows the recorded instant across daylight saving ch
   t.after(()=>{process.env.TZ=before;});
   process.env.TZ='America/New_York';
   const timeEl=created_at=>times(messageNode(doc,{...message('dst','user',{content:'继续'}),created_at}))[0];
-  // Local labels omit timezone suffixes while datetime/title preserve exact UTC instants across DST.
+  // Local labels omit timezone suffixes while datetime fields preserve exact UTC instants across DST.
   const first=timeEl('2026-11-01T05:30:00Z'), second=timeEl('2026-11-01T06:30:00Z');
-  assert.equal(timeEl('2026-11-01T04:30:00Z').textContent,'2026-11-01 00:30:00');
-  assert.equal(first.textContent,'2026-11-01 01:30:00');
-  assert.equal(second.textContent,'2026-11-01 01:30:00');
-  assert.equal(timeEl('2026-11-01T07:30:00Z').textContent,'2026-11-01 02:30:00');
+  assert.equal(timeEl('2026-11-01T04:30:00Z').textContent,'11-01 00:30');
+  assert.equal(first.textContent,'11-01 01:30');
+  assert.equal(second.textContent,'11-01 01:30');
+  assert.equal(timeEl('2026-11-01T07:30:00Z').textContent,'11-01 02:30');
   assert.equal(first.getAttribute('datetime'),'2026-11-01T05:30:00Z');
   assert.equal(second.getAttribute('datetime'),'2026-11-01T06:30:00Z');
   assert.equal(formatTimeRange('2026-11-01T04:30:00Z','2026-11-01T07:30:00Z'),'2026-11-01 00:30:00 - 02:30:00');

@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
 import {createState,HARNESS_CAPABILITIES,harnessSupported,INGRESS_CAPABILITIES,ingressSupported,ingressOperationSupported} from '../../static/state.mjs';
 import {createSettingsView, renderGraphicsDiagnostics, settingsSupported, SETTINGS_CAPABILITIES} from '../../static/views/settings.mjs';
 import {Node, descendants} from './fake-dom.mjs';
@@ -164,12 +163,6 @@ function fixture(t, capabilities, override = null) {
     if (method === 'harness.settings.save') return {...JSON.parse(JSON.stringify(harnessGet)), saved: true, source: 'settings'};
     if (method === 'harness.settings.reset') return {...JSON.parse(JSON.stringify(harnessGet)), source: 'config'};
     if (method === 'grant.list') return {grants:[]};
-    if (method === 'kb.observe.summary') return {scope:params.scope,schema_version:6,limits:{},usage:{used_bytes:1,limit_bytes:100,percent:1,warning:false,full:false},counts:{categories:1,tags:1,items:1,active_items:1,draft_items:0,evidence:0,relations:0,revisions:0},warnings:[],capabilities:[...KB_CAPABILITIES,KB_REVIEW_READ,KB_REVIEW_WRITE]};
-    if (method === 'kb.category.list') return {scope:params.scope,categories:[{id:'cat-1',parent_id:null,name:'Cat',depth:1,revision:1}]};
-    if (method === 'kb.tag.list') return {scope:params.scope,tags:[{id:'tag-1',name:'Tag One',revision:1}]};
-    if (method === 'kb.item.list') return {scope:params.scope,total:1,offset:0,limit:50,items:[{id:'item-1',category_id:'cat-1',title:'KB item',body:'body',process:'p',structure:'s',relation_summary:'r',status:'active',confidence:0.5,revision:2,tags:['Tag One'],related_labels:[]}]};
-    if (method === 'kb.item.get') return {scope:params.scope,item:{id:'item-1',category_id:'cat-1',title:'KB item',body:'body',process:'p',structure:'s',relation_summary:'r',status:'active',confidence:0.5,revision:2,tags:['Tag One'],related_labels:[],evidence:[],relations:[],revisions:[]}};
-    if (method === 'kb.proposal.list') return {scope:params.scope,total:1,offset:0,limit:20,proposals:[{scope:'workspace',id:'prop-1',target_item_id:'item-1',base_revision:2,candidate:{title:'KB candidate'},candidate_digest:'d',reason:'review',status:'pending_review',revision:1,created_by:'u',created_at:'now',reviewed_by:null,reviewed_at:null,review_note:null,applied_revision:null,result:null,error:null,operation_id:null}]};
     throw new Error('Unexpected RPC ' + method);
   }};
   const view = createSettingsView(state, {rpc, refreshCatalog() {},

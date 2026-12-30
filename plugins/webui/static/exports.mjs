@@ -33,7 +33,8 @@ export function showDownload(node, url, filename, summary='') {
   }
 }
 
-export function finishDownload({detail}) {
+export function finishDownload(event) {
+  const {detail}=event;
   for(const id of ['export-status','audit-export-status']){
     const node=$(id);
     const pending=downloads.get(node?.firstChild);

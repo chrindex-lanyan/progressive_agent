@@ -99,6 +99,23 @@ function noticeFixture(t){
   return {...f,emit,notices};
 }
 
+test('current failure is shown once with retry count and becomes history on resume',t=>{
+  const f=noticeFixture(t);
+  f.state.data.metadata={lifecycle:'active'};
+  f.state.data.active_run_id=null;
+  f.state.data.runs=[{id:'r',status:'failed',reason:'provider_error'}];
+  f.emit(2,'model.failed',{attempt_id:'a',purpose:'main',kind:'transport',code:'http_transport',attempt:2});
+  f.emit(3,'run.finished',{status:'failed',model_failure_attempt_id:'a'});
+  assert.deepEqual(f.notices(),[]);
+  assert.equal(f.node('run-activity').hidden,true);
+  assert.match(f.node('run-failure-notice').textContent,/已重试 2 次.*检查网络.*http_transport/);
+  f.state.data.active_run_id='next';
+  assert.deepEqual(f.notices(),['本轮运行失败 · 已重试 2 次 · transport · http_transport']);
+  assert.equal(f.node('run-activity').hidden,false);
+  assert.equal(f.node('run-failure-notice').hidden,true);
+  assert.deepEqual([...f.state.messages.keys()],['u']);
+});
+
 test('one visible retry row follows a frozen request without changing transcript records',t=>{
   const f=noticeFixture(t);
   const failed={purpose:'main',snapshot_event_id:'s',retryable:true,max_attempts:4,http_status:503,code:'<private>',body:'private'};
@@ -109,7 +126,7 @@ test('one visible retry row follows a frozen request without changing transcript
   assert.deepEqual(f.notices(),[]);
   assert.equal(f.node('run-activity-label').textContent,'正在重试（2/3）… · HTTP 503');
   assert.deepEqual([...f.state.messages.keys()],['u']);
-  assert.match(f.node('transcript-status').textContent,/1 条/);
+  assert.equal(f.node('transcript-status').textContent,'','live updates do not expose the event cursor');
   f.emit(4,'model.response',{purpose:'main',snapshot_event_id:'s'});
   f.set('e4','model.response',4,{run_id:'r',message:{role:'assistant',content:'检查完成'}});
   assert.deepEqual(f.notices(),['重试成功（第 2 次）']);
@@ -185,6 +202,38 @@ test('run failure stays at its original turn with only the linked error tags',t=
   assert.ok(f.render().textContent.indexOf('本轮运行失败')<f.render().textContent.indexOf('下一轮'));
   selectSession(f.state,{id:'elsewhere'});
   assert.deepEqual(f.notices(),[]);
+});
+
+test('current failures retain terminal provider tags when no model.failed event exists',t=>{
+  const f=noticeFixture(t);
+  f.state.data.metadata={lifecycle:'active'};
+  f.state.data.active_run_id=null;
+  f.state.data.runs=[{id:'r',status:'failed',requests:0}];
+  f.emit(2,'run.finished',{status:'failed',provider_kind:'protocol',provider_code:'invalid_request',body:'private'});
+  assert.deepEqual(f.notices(),[]);
+  const message=f.node('run-failure-notice').textContent;
+  assert.match(message,/发出模型请求前.*protocol · invalid_request/);
+  assert.doesNotMatch(message,/private/);
+});
+
+test('a current summary block keeps its diagnostic and recovery action together across pages',t=>{
+  const f=noticeFixture(t),reason='l2_summary_request_failed';
+  f.state.data.metadata={lifecycle:'active'};
+  f.state.data.active_run_id=null;
+  f.state.data.runs=[{id:'r',status:'failed',reason:'context_window_exceeded',context_block_reason:reason}];
+  f.state.data.usage={compaction:{history:[{seq:'2',run_id:'r',outcome:'blocked',reason,
+    summary_failure:{wire_model:'flash',error:{http_status:503,kind:'server',code:'unavailable'}}}]}};
+  const verify=()=>{
+    assert.deepEqual(f.notices(),[]);
+    const message=f.node('run-failure-notice').textContent;
+    assert.match(message,/摘要模型请求失败 · flash · HTTP 503 · server · unavailable.*恢复/);
+    assert.equal(message.split('摘要模型请求失败').length,2);
+  };
+  verify();
+  f.emit(3,'run.finished',{status:'failed',reason:'context_window_exceeded',context_block_reason:reason});
+  verify();
+  f.state.data.active_run_id='next';
+  assert.deepEqual(f.notices(),['主请求未发送 · 摘要模型请求失败 · flash · HTTP 503 · server · unavailable']);
 });
 
 test('a blocked context explains the local cause once in the transcript',t=>{

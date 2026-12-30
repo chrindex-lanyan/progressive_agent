@@ -9,7 +9,7 @@
 import {humanizeError} from '../rpc.mjs';
 import {bindTabStrip} from './tabs.mjs';
 import {cancelStatusAutoClear, scheduleStatusAutoClear, STATUS_AUTO_CLEAR_MS} from './dom.mjs';
-import {boundedPre, el, markdown} from '../renderers/safe.mjs';
+import {el, markdown} from '../renderers/safe.mjs';
 import {copyPlainText} from '../renderers/messages.mjs';
 import {buildCodeViewer, detectLanguage, indentUnitFor, renderHighlightBackdrop, HIGHLIGHT_BACKDROP_MAX_CHARS} from '../renderers/code-highlight.mjs';
 import {
@@ -513,7 +513,7 @@ export function createWorkspaceFilesView(state, {
     if (totalShown === 0 && !loadingDirs.has('')) {
       const emptyLabel = query
         ? '无匹配'
-        : (dirs.has('') ? '[空]' : '目录暂未加载，请点击刷新重试');
+        : (dirs.has('') ? '空目录' : '目录暂未加载，请点击刷新重试');
       list.append(el(doc, 'li', 'wf-tree-empty', emptyLabel));
     }
     refs.tree.replaceChildren(list);

@@ -51,7 +51,7 @@ test('unchanged and changed snapshots preserve mounted rows, focused summary and
   reply(()=>({...plan,items:plan.items.map(i=>({...i,status:'done'}))}));await view.reconcile();
   assert.equal(rows.children[0],first);assert.equal(bar.open,true);assert.equal(toggle.focused,true);assert.equal(rows.scrollTop,24);
   assert.equal(bar.hidden,false);assert.match($('task-plan-counts').textContent,/阻塞 0 · 已完成 2/);
-  reply(()=>({...plan,items:[]}));await view.reconcile();assert.equal(bar.hidden,true);assert.equal($('task-plan-status').textContent,'[空]');
+  reply(()=>({...plan,items:[]}));await view.reconcile();assert.equal(bar.hidden,true);assert.equal($('task-plan-status').textContent,'暂无任务');
 });
 
 for (const change of ['session','workspace','logout','capability']) test(change+' scope clears the old plan and rejects late reads',async t=>{

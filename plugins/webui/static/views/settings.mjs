@@ -151,7 +151,6 @@ const MODEL_FIELDS = new Set(['id', 'wire_model', 'label', 'enabled', 'context_w
 
 const ID_PATTERN = /^[A-Za-z0-9_.-]+$/;
 const ENV_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,255}$/;
-const WIRE_PATTERN = /^[A-Za-z0-9\-_.:/]{1,256}$/;
 // A committed provider write only proves persistence: until the authoritative
 // catalog GET has been reviewed and applied, no control may unlock and the
 // footer must not keep promising that a write is still in flight.
@@ -608,7 +607,7 @@ function parseJsonText(value, fallback) {
 function parseHeadersText(value) {
   const parsed = parseJsonText(value, {});
   if (!plain(parsed)) throw new Error('请求头必须是 JSON 对象');
-  for (const [name, source] of Object.entries(parsed)) {
+  for (const source of Object.values(parsed)) {
     if (!plain(source)) throw new Error('请求头条目必须是对象');
     const keys = Object.keys(source);
     if (keys.length !== 1 || keys[0] !== 'value_env' || typeof source.value_env !== 'string'
@@ -1626,11 +1625,10 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       add.textContent = selected > 0 ? '加入草稿（' + selected + '）' : '加入草稿';
     }
     const note = $('settings-discovery-add-note');
-    if (note) note.textContent = templateReady && discovery?.plan
-      ? '仅导入已知的模型能力，保存后生效。' : templateReady && discovery?.accountRef
-      ? '随模型导入上下文窗口、图片输入和思考档位，保存后生效。' : templateReady
-      ? '加入后使用默认模型模板，不会自动保存。'
-      : 'Core 未提供默认模型模板；不能加入草稿。已发现候选仍可查看，不会写入任何草稿。';
+    if (note) {
+      note.hidden = templateReady && !discovery?.models.length;
+      note.textContent = templateReady ? '加入草稿后，请保存服务商。' : '未提供默认模型模板，只能查看候选模型。';
+    }
   }
   function renderDiscoveryResults() {
     const host = $('settings-discovery-list');
@@ -1668,8 +1666,11 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
           if (thinking_levels.length) facts.push(thinking_levels.join(' / '));
           fact.textContent = facts.join(' · ');
           fact.hidden = !facts.length;
-        } else fact.append(doc.createTextNode('wire_model：'), el(doc, 'code', '', row.wire_model),
-          doc.createTextNode(' · 建议 ID：'), el(doc, 'code', '', row.suggested_id));
+        } else {
+          if (row.display_name !== row.wire_model) fact.append(el(doc, 'code', '', row.wire_model));
+          else fact.hidden = true;
+          label.title = '建议 ID · ' + row.suggested_id;
+        }
         item.append(fact);
         if (duplicate) item.append(el(doc, 'span', 'badge', '已在草稿中'));
         host.append(item);
@@ -1677,23 +1678,16 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     }
     if (empty) {
       empty.hidden = !(discovery.started && !discovery.failed && discovery.models.length === 0 && !discovery.busy);
-      empty.textContent = empty.hidden ? '' : '[空]';
+      empty.textContent = empty.hidden ? '' : '未发现可用模型';
     }
     if (truncatedNode) {
       truncatedNode.hidden = !discovery.truncated;
       truncatedNode.textContent = discovery.truncated
-        ? '服务端结果已截断（truncated=true）；这里只显示部分候选，请以服务商管理端为准。' : '';
+        ? '模型列表已截断，仅显示部分结果。' : '';
     }
     if (meta) {
-      if (!discovery.started || discovery.failed) meta.textContent = '';
-      else {
-        const parts = ['候选 ' + discovery.models.length + ' 个'];
-        if (discovery.responseProfile) parts.push('返回协议：' + discovery.responseProfile);
-        if (Number.isSafeInteger(discovery.pages)) parts.push('页数：' + discovery.pages);
-        if (discovery.invalidRows) parts.push('已忽略不合法条目 ' + discovery.invalidRows + ' 个');
-        if (discovery.truncated) parts.push('已截断');
-        meta.textContent = parts.join(' · ');
-      }
+      meta.textContent = discovery.started && !discovery.failed && discovery.invalidRows
+        ? '已忽略 ' + discovery.invalidRows + ' 条无效结果' : '';
     }
     renderDiscoveryState();
   }
@@ -1714,7 +1708,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     discovery = {providerKey, providerId: provider.id, profile: provider.profile, accountRef: provider.account_ref,
       base_url: provider.base_url, targetKey: discoveryTargetKey(provider.profile, provider.base_url),
       keySource, needsKey, plan: discoveryPlan(provider), generation: discoveryGeneration, busy: false, started: false, failed: false,
-      models: [], selected: new Set(), truncated: false, pages: null, invalidRows: 0, responseProfile: ''};
+      models: [], selected: new Set(), truncated: false, invalidRows: 0};
     const title = $('settings-discovery-title');
     if (title) title.textContent = '发现模型 · ' + (provider.name || provider.id || '未命名');
     const target = $('settings-discovery-target');
@@ -1740,9 +1734,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     if (truncated) { truncated.hidden = true; truncated.textContent = ''; }
     const meta = $('settings-discovery-meta');
     if (meta) meta.textContent = '';
-    setDiscoveryStatus(needsKey
-      ? '输入一次性 API 密钥后点击「开始发现」'
-      : '点击「开始发现」拉取候选');
+    setDiscoveryStatus('');
     renderDiscoveryState();
     openDiscoveryDialog(dialog);
     (needsKey ? keyInput : $('settings-discovery-start'))?.focus?.();
@@ -1796,9 +1788,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     discovery.models = [];
     discovery.selected = new Set();
     discovery.truncated = false;
-    discovery.pages = null;
     discovery.invalidRows = 0;
-    discovery.responseProfile = '';
     $('settings-discovery-list')?.replaceChildren();
     if ($('settings-discovery-empty')) { $('settings-discovery-empty').hidden = true; $('settings-discovery-empty').textContent = ''; }
     if ($('settings-discovery-truncated')) { $('settings-discovery-truncated').hidden = true; $('settings-discovery-truncated').textContent = ''; }
@@ -1859,13 +1849,11 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
       discovery.failed = false;
       discovery.models = normalized.models;
       discovery.truncated = normalized.truncated;
-      discovery.pages = normalized.pages;
       discovery.invalidRows = normalized.invalid_rows;
-      discovery.responseProfile = isCodingPlan(provider) ? '' : normalized.profile;
       discovery.selected = new Set();
       setDiscoveryStatus(normalized.models.length
         ? '发现 ' + normalized.models.length + ' 个候选模型'
-        : '[空]', normalized.models.length ? 'is-ok' : '');
+        : '', normalized.models.length ? 'is-ok' : '');
       renderDiscoveryResults();
       return true;
     } catch (error) {
@@ -2018,9 +2006,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     discovery.models = [];
     discovery.selected = new Set();
     discovery.truncated = false;
-    discovery.pages = null;
     discovery.invalidRows = 0;
-    discovery.responseProfile = '';
     clearDiscoveryKey();
     const list = $('settings-discovery-list'); if (list) list.replaceChildren();
     const empty = $('settings-discovery-empty'); if (empty) { empty.hidden = true; empty.textContent = ''; }
@@ -2088,8 +2074,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     recomputeDirty();
     closeDiscovery({silent: true});
     renderProviders(); renderDefaults();
-    status('settings-status', '已把 ' + added + ' 个候选模型加入本地草稿（未保存，未改变默认选择或 revision）。'
-      + (skipped ? '已跳过 ' + skipped + ' 个重复项。' : '') + ' 请检查后点击“保存服务商”。', 'is-ok');
+    status('settings-status', '已将 ' + added + ' 个模型加入草稿，'
+      + (skipped ? '跳过 ' + skipped + ' 个重复项，' : '') + '请点击「保存服务商」。', 'is-ok');
     return true;
   }
   // Compare form values without parsing or collapsing invalid edits into a save payload.
@@ -3080,7 +3066,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     providerViews.clear(); modelViews.clear();
     if (!host) { syncProviderRail(); return; }
     if (!draft) { host.replaceChildren(el(doc, 'p', 'empty', '—')); syncProviderRail(); return; }
-    if (!draft.providers.length) { host.replaceChildren(el(doc, 'p', 'empty', '[空]')); syncProviderRail(); return; }
+    if (!draft.providers.length) { host.replaceChildren(el(doc, 'p', 'empty', '从上方添加服务商，开始配置模型')); syncProviderRail(); return; }
     const keys = new Set(draft.providers.map(provider => provider.key));
     for (const key of [...collapsedProviders]) if (!keys.has(key)) collapsedProviders.delete(key);
     const modelKeys = new Set(draft.providers.flatMap(provider => provider.models.map(model => model.key)));

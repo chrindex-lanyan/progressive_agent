@@ -10,19 +10,23 @@ function transcriptTime(doc,raw) {
   time.setAttribute('datetime',raw);time.setAttribute('title',raw);
   return time;
 }
-function answerTime(doc,raw) {
-  const label=formatLocalTime(raw);
+function sequenceLabel(seq) {
+  const valid=typeof seq==='string'?/^[1-9]\d*$/.test(seq):Number.isSafeInteger(seq)&&seq>0;
+  return valid?'序号 '+seq:'';
+}
+function messageTime(doc,item,answer=false) {
+  const label=formatLocalTime(item.created_at);
   if(label===null)return null;
-  const time=el(doc,'time','msg-answer-time',label.slice(11,16));
-  time.setAttribute('datetime',raw);time.setAttribute('title',label);
+  const time=el(doc,'time',answer?'msg-answer-time':'msg-time',label.slice(answer?11:5,16));
+  time.setAttribute('datetime',item.created_at);
+  time.setAttribute('title',[label,sequenceLabel(item.seq)].filter(Boolean).join(' · '));
   return time;
 }
 function transcriptStamp(doc,item,kind) {
-  const seq=item?.seq;
-  const hasSeq=typeof seq==='string'?/^[1-9]\d*$/.test(seq):Number.isSafeInteger(seq)&&seq>0;
+  const seq=sequenceLabel(item?.seq);
   const time=transcriptTime(doc,item?.created_at);
-  if(!hasSeq&&!time)return null;
-  const label=[kind,hasSeq?'序号 '+seq:null].filter(Boolean).join(' · ');
+  if(!seq&&!time)return null;
+  const label=[kind,seq].filter(Boolean).join(' · ');
   const stamp=el(doc,'span','badge',label);
   if(time){if(label)stamp.append(' · ');stamp.append(time);}
   return stamp;
@@ -317,7 +321,7 @@ export function messageNode(doc,item,options) {
   const roleLabel=reminderLabel??(machineNotice?inputOriginLabel(injectionOrigin):messageRoleLabels[role]);
   // Collapsed notices stay compact: record sequence and time belong to the
   // expanded body, matching the tool card's meta row.
-  const stamp=transcriptStamp(doc,item,machineNotice?'通知记录':undefined);
+  const stamp=hasReasoning||machineNotice?transcriptStamp(doc,item,machineNotice?'通知记录':undefined):null;
   let sourceBadge=null;
   if(injectionOrigin) {
     article.setAttribute('data-input-origin',injectionOrigin);
@@ -343,9 +347,13 @@ export function messageNode(doc,item,options) {
     article.append(noticeFold);
   }else {
     const head=el(doc,'div','msg-head'); head.append(el(doc,'strong','',roleLabel));
-    const elapsed=role==='assistant'?durationBadge(doc,item.request_duration_ms,'主请求耗时（请求快照至响应落盘）'):null;
+    const elapsed=role==='assistant'?durationBadge(doc,item.request_duration_ms,'模型请求耗时'):null;
     if(elapsed)head.append(elapsed);
-    if(stamp)head.append(stamp);
+    if(role!=='assistant'||!copyableText){
+      const time=messageTime(doc,item);
+      if(time)head.append(time);
+      else if(sequenceLabel(item.seq))head.title=sequenceLabel(item.seq);
+    }
     if(sourceBadge)head.append(sourceBadge);
     if(role==='user'&&copyableText)head.append(messageCopyButton(doc,copyableText,{role,clippedBody:bodyClipped}));
     article.append(head);
@@ -376,8 +384,9 @@ export function messageNode(doc,item,options) {
   if(role==='assistant'&&copyableText){
     const actions=el(doc,'div','msg-actions');
     actions.append(messageCopyButton(doc,copyableText,{role,clippedBody:bodyClipped}));
-    const time=answerTime(doc,item.created_at);
+    const time=messageTime(doc,item,true);
     if(time)actions.append(time);
+    else actions.title=sequenceLabel(item.seq);
     article.append(actions);
   }
   if(role==='user'&&options?.imageNodes)article.append(...options.imageNodes(doc,item.images));

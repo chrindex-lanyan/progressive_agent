@@ -1,7 +1,7 @@
-import {el,boundedPre,clipped,patchChildren} from '../renderers/safe.mjs';
+import {el,clipped,patchChildren} from '../renderers/safe.mjs';
 import {TURN_LIVE_TAIL,selectLiveTailRange,messageNode,messageReasoningNode,renderPreview,followReasoningOnOpen,syncReasoningSummary,transcriptRows,toolCard} from '../renderers/messages.mjs';
 import {decimal,mergeRecords,TRANSCRIPT_WINDOW,eligibility,workspaceWritable,context,current,operationId,activeSession,pendingApprovalId,permissionScope,outcomeAcknowledgementSupported,outcomeAcknowledgementEligible,sessionSettingBlock,LIVE_SESSION_SETTINGS,SESSION_PERMISSION_SET,currentModelSelection,settleModelOptimistic} from '../state.mjs';
-import {$,status,setText,option,capabilityControls,STATUS_AUTO_CLEAR_MS} from './dom.mjs';
+import {$,status,setText,setValue,option,capabilityControls,STATUS_AUTO_CLEAR_MS} from './dom.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
 import {matchesSession} from '../search-match.mjs';
 import {imageInputAvailable,imageMetadataNodes} from '../images.mjs';
@@ -373,7 +373,7 @@ export function inputNode(document, input) {
   }
   li.append(badge);
   const content = typeof input?.content === 'string' ? input.content : '';
-  li.append(el(document, 'p', 'queue-summary', clipped(content, 240) || '[空]'));
+  li.append(el(document, 'p', 'queue-summary', clipped(content, 240) || '无文字内容'));
   li.append(...imageMetadataNodes(document,input?.images));
   li.append(el(document, 'p', 'queue-meta', formatLocalTime(input?.created_at) ?? '—'));
   const details = el(document, 'details', 'queue-ids');
@@ -445,12 +445,12 @@ function runFinishedProviderTags(events, runId) {
   const payload = latestRunFinished(events, runId);
   return payload ? modelFailureTags({kind: payload.provider_kind, code: payload.provider_code}) : '';
 }
-function contextBlockMessage(run, events) {
+function contextBlockMessage(run, events, block) {
   const blocked = run.context_block_reason ? run : latestRunFinished(events, run.id);
-  const reason = blocked?.context_block_reason;
-  const explanation = compactionReason({reason});
+  const reason = blocked?.context_block_reason || block?.reason;
+  const explanation = block && block.reason === reason ? block.cause : compactionReason({reason});
   if (!explanation) return '';
-  const input = blocked.context_input_tokens, limit = blocked.context_input_limit_tokens;
+  const input = blocked?.context_input_tokens, limit = blocked?.context_input_limit_tokens;
   const detail = reason !== 'request_wire_limit' && Number.isSafeInteger(input) && input >= 0 && Number.isSafeInteger(limit) && limit >= 0
     ? `主请求初始估算 ${input.toLocaleString('en-US')} tok，本地发送上限 ${limit.toLocaleString('en-US')} tok。` : '';
   let next = '请缩短输入或换用更大窗口的模型后恢复。也可在同一工作区新建会话，查询原会话继续。';
@@ -461,9 +461,9 @@ function contextBlockMessage(run, events) {
   else if (reason === 'l2_summary_request_failed' || reason === 'l2_summary_invalid_output') next = '请查看压缩记录，核对模型和服务状态后恢复。也可在同一工作区新建会话，查询原会话继续。';
   return `Core 未发送本次主请求。${explanation}。${detail}${next}`;
 }
-export function explainRunFailure(run, events) {
-  if (['context_window_exceeded', 'context_input_budget_exceeded', 'l2_summary_insufficient'].includes(run?.reason)) {
-    const message = contextBlockMessage(run, events);
+export function explainRunFailure(run, events, block=null) {
+  if (block || ['context_window_exceeded', 'context_input_budget_exceeded', 'l2_summary_insufficient'].includes(run?.reason)) {
+    const message = contextBlockMessage(run, events, block);
     if (message) return message;
   }
   const reasons = {
@@ -538,7 +538,9 @@ export function explainRunFailure(run, events) {
     else message='模型请求失败。服务商未提供更具体的可安全展示的原因。';
     return tags ? message+'（'+tags+'）' : message;
   }
-  return run?.requests===0 ? '运行在发出模型请求前失败。Core 没有记录更具体的原因。' : '运行未完成。Core 没有记录更具体的原因。';
+  const tags=runFinishedProviderTags(events,run?.id);
+  const message=run?.requests===0 ? '运行在发出模型请求前失败。' : '运行未完成。';
+  return tags ? message+'（'+tags+'）' : message+'Core 没有记录更具体的原因。';
 }
 const zonedMillis = value => {
   const match=typeof value==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.(\d{1,9}))?(?:Z|[+-]\d{2}:\d{2})$/.exec(value);
@@ -791,7 +793,7 @@ export function createRunActivityView(state,{clock=globalThis.window,now=()=>Dat
     // A stale read must not turn a previously running turn into the paused glyph.
     // Keep the last stable mode glyph and show the separate "状态待同步" marker.
     const kind=['running','compacting'].includes(mode)?'running':['stopped','failed'].includes(mode)?'stopped':'paused';
-    root.hidden=false;
+    root.hidden=mode==='failed'&&!!$('run-failure-notice')?.textContent;
     if(root.dataset.state!==mode)root.dataset.state=mode;
     if(root.dataset.stale!==String(stale))root.dataset.stale=String(stale);
     if(sync)sync.hidden=!stale;
@@ -1435,7 +1437,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if(!initialNotice)return;
     const {box,notice,retry}=initialNotice;
     // Run notices can arrive independently, even if the transcript request failed.
-    const text=!session?'':initialError?'无法加载会话历史，请重试。':messageReady&&!rowsByKey.size?'[空]':'';
+    const text=!session?'':initialError?'无法加载会话历史，请重试。':messageReady&&!rowsByKey.size?'暂无消息':'';
     if(notice.textContent!==text)notice.textContent=text;
     // Keep keyboard focus on the retry control while it is busy; move it
     // to the conversation once a successful request removes that control.
@@ -1701,7 +1703,13 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const transcript=$('transcript-list');
     const timeline=state.timeline,archive=timeline.archive;
     const archiveRecords=archive?mergeRecords(archive.messages,[]):[];
-    const {notices,summaryRunId,retry}=runNotices(state);
+    const d=state.data,lastRun=d?.runs?.at(-1),failure=$('run-failure-notice');
+    const showFailure=!!failure&&!d?.active_run_id&&lastRun?.status==='failed'&&observedLife(state)==='active'&&selectedActivity(state).state!=='queued';
+    const {notices,summaryRunId,retry,failureRetries,failureBlock}=runNotices(state,showFailure?lastRun.id:null);
+    if(failure){
+      failure.hidden=!showFailure;
+      setText(failure,showFailure?['本轮运行失败',failureRetries,explainRunFailure(lastRun,state.events,failureBlock)].filter(Boolean).join(' · '):'');
+    }
     runActivity.render(summaryRunId,retry);
     const liveRecords=mergeRecords(state.messages,[]);
     const gap=!!(archive&&archive.after!==null);
@@ -2361,9 +2369,14 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     }
     initialHistory(scroller,transcript,session);
     const archiveView=state.timeline.archive&&(!following||gapAvailable());
-    $('transcript-status').textContent=session&&timeline.messageReady?(archiveView?'历史窗口':'实时窗口')+' · '+records.length+' 条'+(!archiveView?' · seq '+state.transcriptCursor:'')
-      +(timeline.legacyLimited?' · 旧版 Core 不支持倒序查阅历史；积压记录会分批追赶，完整历史可导出。':'')
-      +(!archiveView&&timeline.lateLimited?' · 迟到消息补齐已达上限；完整记录可导出。':''):'';
+    let note='';
+    if(session&&timeline.messageReady){
+      if(archiveView)note='历史记录 · 已加载 '+records.length+' 条';
+      if(timeline.legacyLimited||(!archiveView&&timeline.lateLimited)){
+        note='仅显示部分历史，可导出完整会话记录。';
+      }
+    }
+    setText($('transcript-status'),note);
   }
   function awaitingQuestion(){
     const d=state.data;
@@ -2412,7 +2425,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         const pendingApproval=session.status==='waiting_approval'||(isSelected&&!!activePendingId);
         const b=el(document,'button','session-item'+(isSelected?' is-selected':'')+(pendingApproval?' is-pending-approval':''));
         b.dataset.sessionId=session.id;b.setAttribute('aria-pressed',String(isSelected));
-        const meta=el(document,'span','session-meta',sessionStatusText(session.status)+' · '+session.id.slice(0,8));
+        b.title=session.id;
+        const meta=el(document,'span','session-meta',sessionStatusText(session.status));
         if(isSelected)selectedListMeta=meta;
         const titleRow=el(document,'span','session-title-row');
         titleRow.append(el(document,'span','session-title',session.title||'无标题'));
@@ -2425,10 +2439,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         b.onclick=()=>onSelect(session);li.append(b);$('session-list').append(li);
       }
       $('sessions-empty').hidden=visible.length>0;
-      if(!visible.length)$('sessions-empty').textContent=sessionQuery||state.sessionQuery||(state.sessions?.length??0)>0?'无匹配':'[空]';
+      if(!visible.length)$('sessions-empty').textContent=sessionQuery||state.sessionQuery||(state.sessions?.length??0)>0?'无匹配':'暂无会话';
     }
     if(selectedListMeta&&state.session){
-      const text=headerText(header)+' · '+state.session.id.slice(0,8);
+      const text=headerText(header);
       if(selectedListMeta.textContent!==text)selectedListMeta.textContent=text;
     }
   }
@@ -2503,14 +2517,19 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if(!state.modelDirty&&binding){
       const provider=$('model-provider'),model=$('model-select');
       const previous=provider.value;
-      if(previous!==binding.provider_id)provider.value=binding.provider_id;
+      setValue(provider,binding.provider_id);
       if(previous!==provider.value)models();
-      if(model.value!==binding.model_id)model.value=binding.model_id;
+      setValue(model,binding.model_id);
     }
     const appendOption=$('prompt-mode').querySelector?.('option[value="append"]'),appendSupported=!!d?.metadata&&Object.hasOwn(d.metadata,'prompt_mode');
     if(appendOption)appendOption.disabled=!appendSupported;
     $('prompt-mode').title=appendSupported?'选择覆盖，或继承并追加；合并后的提示由 Core 固定':'当前 Core 的追加不可用；仍可覆盖或清除会话提示';
-    if(!state.promptDirty){const mode=d?.metadata?.prompt_mode==='append'?'append':'override',missing=d?.metadata?.system_prompt===null||d?.metadata?.system_prompt===undefined;$('prompt-mode').value=mode;$('prompt-override').value=d?.metadata?.system_prompt??'';$('prompt-dirty').textContent=missing?'继承服务端系统提示':mode==='append'?'已保存：继承服务端提示并追加会话原文':'已保存会话覆盖（包括有效空串）';}
+    if(!state.promptDirty){
+      const mode=d?.metadata?.prompt_mode==='append'?'append':'override',prompt=d?.metadata?.system_prompt;
+      setValue($('prompt-mode'),mode);
+      setValue($('prompt-override'),prompt??'');
+      setText($('prompt-dirty'),prompt==null?'继承服务端系统提示':mode==='append'?'已保存，继承服务端提示并追加':'已覆盖会话提示'+(prompt===''?'（空白）':''));
+    }
     let notice='';
     if(session){
       if(c?.storage_poisoned)notice='存储需要恢复，写入操作已禁用';
@@ -2544,7 +2563,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     // Sync health updates only the label/icon, not the mounted header status.
     if(headerKey!==headerSignature){
       headerSignature=headerKey;headerLabel=headerIcon=null;
-      const meta=$('chat-meta');meta.textContent='';
+      const meta=$('chat-meta');meta.textContent='';meta.title=session?.id??'';
       if(session){
         const statusNode=el(document,'span','chat-run-status');
         if(headerKind){
@@ -2552,7 +2571,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           headerIcon.setAttribute('aria-hidden','true');statusNode.append(headerIcon);
         }
         headerLabel=el(document,'span');statusNode.append(headerLabel);
-        meta.append(document.createTextNode(session.id+' · '),statusNode);
+        meta.append(statusNode);
       }else meta.textContent='';
     }
     const statusLabel=headerText(header);
@@ -2578,14 +2597,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       if(text.textContent!==message)text.textContent=message;
       button.hidden=!blockedByOutcome||!supported||!e.active;
       button.disabled=!outcomeAcknowledgementEligible(state,e)||state.busy.has('action');
-    }
-    const lastRun=d?.runs?.at(-1),failure=$('run-failure-notice');
-    if(failure){
-      failure.hidden=!!d?.active_run_id||observedLife(state)!=='active'||lastRun?.status!=='failed'||activity.state==='queued';
-      if(!failure.hidden){
-        const message='运行失败：'+explainRunFailure(lastRun,state.events);
-        if(failure.textContent!==message)failure.textContent=message;
-      }else if(failure.textContent)failure.textContent='';
     }
     const activityLabel=$('activity-status-label');
     if(activityLabel.textContent!==activity.label)activityLabel.textContent=activity.label;
@@ -2654,8 +2665,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       busy:'会话尚不可接受模型切换，请等待操作完成或检查服务状态。'}[modelBlock];
     for(const id of ['model-provider','model-select','model-save-btn'])$(id).disabled=!!modelBlock||modelBusy;
     const switchNote=$('model-switch-note');
-    if(switchNote)switchNote.textContent=modelSwitchNote||(d?.active_run_id?'保存从下一个推理步骤生效，不改变已冻结的请求。':'')
-      +'保存时 Core 会检查模型能否保留现有历史；不兼容时请新建会话。';
+    setText(switchNote,modelSwitchNote||(d?.active_run_id?'新模型从下一步生效，当前请求不受影响。':''));
     const modelReady=!!c&&c.configured===true&&c.ready===true&&c.storage_poisoned!==true;
     // The textarea stays editable so a draft survives a missing model; only
     // the submit action is disabled (WDA-007).
@@ -2706,7 +2716,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     $('delete-btn').disabled=!state.capabilities.has('session.delete')||!e.manage||e.life==='deleted'||blocked;
     $('restore-btn').disabled=!state.capabilities.has('session.restore')||!e.manage||e.active||blocked;
     $('export-btn').disabled=$('export-btn').disabled||!session||state.busy.has('export');
-    $('export-format').disabled=state.busy.has('export');
+    const exportFormat=/** @type {HTMLSelectElement} */ ($('export-format'));
+    exportFormat.disabled=state.busy.has('export');
     $('model-probe-btn').disabled=!state.capabilities.has('provider.test')||!binding
       ||bindingProvider?.provider_version===2||state.busy.has('probe');
     sessions(header);

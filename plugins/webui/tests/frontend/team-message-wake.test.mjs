@@ -65,13 +65,13 @@ test('wake-capable team loads and refreshes the message list without writes', as
   const reads = ['team.get','team.message.list'];
   assert.deepEqual(f.calls, reads);
   const list = f.node('settings-team-messages');
-  assert.equal(list.textContent, '[空]');
+  assert.equal(list.textContent, '暂无团队消息');
   messages.push({id:'m3', content:'Final meeting notes', sender_member_id:'member', recipient_member_id:'leader',
     role:'assistant', status:'delivered', created_at:'now'});
   assert.equal(await f.view.refresh(), true);
   assert.deepEqual(f.calls, [...reads, ...reads]);
   assert.ok(list.textContent.includes('Final meeting notes'));
-  assert.notEqual(list.textContent, '[空]');
+  assert.notEqual(list.textContent, '暂无团队消息');
 });
 
 test('worker-directed receipts show only evidence returned by the server', async t => {

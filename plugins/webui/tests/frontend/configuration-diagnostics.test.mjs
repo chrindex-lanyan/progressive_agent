@@ -38,8 +38,9 @@ test('common session panels localize status without exposing raw internal diagno
   assert.equal(node('model-binding').textContent, 'm-raw');
   assert.equal(node('model-binding').title, '服务商：p-raw · 请求模型：未知 · 模型 ID：m-raw');
   assert.equal(node('manage-lifecycle').textContent, '已归档');
-  assert.equal(node('chat-meta').textContent, session.id + ' · 已归档');
-  assert.match(node('session-list').textContent, /My Session已归档 · aaaaaaaa/);
+  assert.equal(node('chat-meta').textContent, '已归档');
+  assert.equal(node('session-list').textContent, 'My Session已归档');
+  assert.equal(node('session-list').children[0].children[0].title, session.id);
   assert.equal(node('session-list').children[0].children[0].dataset.sessionId, session.id);
 });
 
@@ -90,25 +91,25 @@ test('session header prefers live run activity over the stale last-run status', 
   state.data = {session, active_run_id: 'run-live', controls: {}, metadata: {lifecycle: 'active'}};
   const view = createWorkspaceView(state, () => {});
   view.render();
-  assert.equal(node('chat-meta').textContent, session.id + ' · 运行中');
-  const status=node('chat-meta').childNodes[1], icon=status.childNodes[0];
-  assert.equal(node('chat-meta').childNodes[0].textContent,session.id+' · ');
+  assert.equal(node('chat-meta').textContent, '运行中');
+  const status=node('chat-meta').childNodes[0], icon=status.childNodes[0];
+  assert.equal(node('chat-meta').title,session.id);
   assert.equal(status.className,'chat-run-status');
   assert.equal(icon.dataset.kind,'running');
   assert.equal(icon.getAttribute('aria-hidden'),'true');
   assert.match(icon.className,/\boperation-spinner\b/);
   assert.equal(status.childNodes[1].textContent,'运行中');
   view.render();
-  assert.equal(node('chat-meta').childNodes[1],status,'same-state refresh keeps the animation node');
+  assert.equal(node('chat-meta').childNodes[0],status,'same-state refresh keeps the animation node');
   state.data = {session, active_run_id: 'run-live', pending_approval_id: 'approval-live', controls: {}, metadata: {lifecycle: 'active'}};
   view.render();
-  assert.equal(node('chat-meta').textContent, session.id + ' · 等待审批');
-  assert.equal(node('chat-meta').childNodes[1].childNodes[0].dataset.kind,'paused');
-  assert.doesNotMatch(node('chat-meta').childNodes[1].childNodes[0].className,/operation-spinner/);
+  assert.equal(node('chat-meta').textContent, '等待审批');
+  assert.equal(node('chat-meta').childNodes[0].childNodes[0].dataset.kind,'paused');
+  assert.doesNotMatch(node('chat-meta').childNodes[0].childNodes[0].className,/operation-spinner/);
   state.data = {session, controls: {}, metadata: {lifecycle: 'active'}};
   view.render();
-  assert.equal(node('chat-meta').textContent, session.id + ' · 已停止');
-  assert.equal(node('chat-meta').childNodes[1].childNodes[0].dataset.kind,'stopped');
+  assert.equal(node('chat-meta').textContent, '已停止');
+  assert.equal(node('chat-meta').childNodes[0].childNodes[0].dataset.kind,'stopped');
 });
 
 test('header icons follow displayed state, clear on deselection, and never imply a live run from lifecycle',t=>{
@@ -128,14 +129,14 @@ test('header icons follow displayed state, clear on deselection, and never imply
     session.status=status;
     state.data={session,metadata:{lifecycle:'active'},controls:{},...extra};
     view.render();
-    assert.equal(node('chat-meta').textContent,session.id+' · '+label);
-    const children=node('chat-meta').childNodes[1].childNodes;
+    assert.equal(node('chat-meta').textContent,label);
+    const children=node('chat-meta').childNodes[0].childNodes;
     assert.equal(children.length,kind?2:1);
     if(kind){assert.equal(children[0].dataset.kind,kind);assert.equal(children[0].getAttribute('aria-hidden'),'true');}
   }
   state.data=null;view.render();
-  assert.equal(node('chat-meta').textContent,session.id+' · 加载中');
-  assert.equal(node('chat-meta').childNodes[1].childNodes.length,1);
+  assert.equal(node('chat-meta').textContent,'加载中');
+  assert.equal(node('chat-meta').childNodes[0].childNodes.length,1);
   state.session=null;view.render();
   assert.equal(node('chat-meta').textContent,'');
   assert.equal(node('chat-meta').childNodes.length,0);

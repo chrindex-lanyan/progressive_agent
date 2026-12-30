@@ -310,6 +310,9 @@ body[data-resizing="true"]{cursor:col-resize;-webkit-user-select:none;user-selec
 .system-notice-summary>:last-child{margin-bottom:0}
 .msg-row.msg-tool,.msg-row.tool-card{position:relative;width:100%;max-width:var(--measure-chat);margin:0 auto 7px;--tool-pad-y:7px;--tool-pad-x:14px;padding:var(--tool-pad-y) var(--tool-pad-x);border:1px solid var(--line-soft);border-radius:9px;background:var(--soft);box-shadow:inset 3px 0 0 var(--tool-accent);font-size:12.5px;text-align:start}
 .msg-row.tool-card[data-tool-failed="true"]{--tool-accent:var(--danger)}
+.msg-row.tool-card[data-tool-tone="is-warn"]{--tool-accent:var(--warn)}
+.msg-row.tool-card[data-tool-tone="is-error"]{--tool-accent:var(--danger)}
+.msg-row.tool-card[data-tool-tone="is-muted"]{--tool-accent:var(--muted)}
 /* Extend the header through the card padding without covering the disclosure body. */
 .msg-row.tool-card>header{
   display:flex;align-items:baseline;align-content:center;flex-wrap:wrap;gap:3px 10px;

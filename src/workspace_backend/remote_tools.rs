@@ -601,7 +601,7 @@ pub fn remote_tool_definitions(
                     "properties": {
                         "description": {"type": "string", "minLength": 1, "maxLength": 80},
                         "scripts": {"type": "array", "minItems": 1, "maxItems": MAX_SCRIPTS, "items": script_schema},
-                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS, "description": "Shared foreground budget for all scripts (default 30s, max 300s). For longer builds/tests raise this top-level value. Per-script limits can only shorten it. No automatic background handoff."},
+                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS, "description": "Whole batch (default 30s, max 300s). For long builds/tests set top-level timeout_ms (e.g. 180000) or use job_start if available. Inner timeouts cannot extend it. No automatic handoff."},
                         "escalate": {
                             "type": "string",
                             "enum": ["network"],

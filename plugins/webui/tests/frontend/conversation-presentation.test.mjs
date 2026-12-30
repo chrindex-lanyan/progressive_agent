@@ -244,6 +244,41 @@ test('tool cards mark failed calls before expansion and clear the mark when reus
   assert.equal(card.dataset.toolFailed,undefined);
 });
 
+test('command cards distinguish terminated processes from unknown effects and partial streams',()=>{
+  const row={call:call('t','command.execute',{scripts:[{executor:'bash',args:['-lc','make']}]}),source:message('s','assistant',{})};
+  const card=toolCard(doc,row);
+  const update=(result,effect='unknown',status='failed')=>{
+    const content=JSON.stringify({status,effect,result});
+    toolCard(doc,{...row,result:{...message('r','tool',{tool_call_id:'t',content}),type:'tool.result'}},undefined,card);
+    return descendants(card.children[0]).find(node=>node.className?.includes('tool-outcome'));
+  };
+  const pretty=()=>descendants(card).find(node=>node.className==='tool-card-pretty').textContent;
+  const script={ordinal:0,timed_out:true,reaped:true,signal:9,stderr:'warning: unused variable'};
+  const timeout={code:'timeout',business_success:false,output_complete:false,scripts:[script]};
+  const badge=update(timeout);
+  assert.equal(badge.textContent,'执行超时');
+  assert.match(badge.title,/已回收.*部分改动/);
+  assert.equal(card.dataset.toolTone,'is-warn');
+  assert.match(pretty(),/warning: unused variable/);
+  assert.doesNotMatch(pretty(),/结果未确认|输出不完整|失败|timeout|已超时/);
+  assert.equal(update({...timeout,scripts:[{...script,code:'timeout',stderr_truncated:true}]},'none').textContent,'执行超时');
+  assert.match(pretty(),/输出已截断/);
+  assert.doesNotMatch(pretty(),/timeout/);
+  assert.equal(update({...timeout,scripts:[{...script,reaped:false}]}).textContent,'超时 · 进程状态未知');
+  assert.equal(card.dataset.toolTone,'is-error');
+  const prior={...timeout,scripts:[{ordinal:0,exit_code:0,reaped:true}],not_started:[{ordinal:2}]};
+  assert.equal(update(prior,'unknown','interrupted').textContent,'超时 · 进程状态未知');
+  assert.equal(update(prior,'confirmed','completed').textContent,'批次超时');
+  assert.equal(update({code:'cancelled',scripts:[{cancelled:true,code:'cancelled',reaped:true}]},'unknown','cancelled').textContent,'已取消');
+  assert.equal(card.dataset.toolTone,'is-muted');
+  assert.equal(update({code:'remote_effect_unknown'}).textContent,'执行结果未知');
+  assert.match(pretty(),/SSH 连接中断/);
+  assert.equal(update({scripts:[{exit_code:2}]},'confirmed','completed').textContent,'执行失败');
+  assert.equal(update({scripts:[{exit_code:0,stderr:script.stderr}]},'confirmed','completed'),undefined);
+  assert.equal(card.dataset.toolTone,undefined);
+  assert.equal(card.dataset.toolFailed,undefined);
+});
+
 test('a clipped tool result uses its own durable effect, without guessing from preview text',()=>{
   const result = {...message('truncated','tool',{content:'{"effect":"unknown","result":{"content":"partial'}),type:'tool.result',truncated:true};
   const row={result};

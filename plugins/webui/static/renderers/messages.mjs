@@ -1,6 +1,6 @@
 import {el,clipped,markdown,boundedPre,codePreview,patchChildren,MAX_CHARS} from './safe.mjs';
 const MESSAGE_PREVIEW_CHARS=64*1024;
-import {canRenderPretty,renderToolPretty,toolResultFailed} from './tool-pretty.mjs';
+import {canRenderPretty,commandOutcome,renderToolPretty,toolResultFailed} from './tool-pretty.mjs';
 import {uiIcon} from '../ui-icons.mjs';
 import {formatLocalTime,formatDuration} from '../time.mjs';
 
@@ -605,7 +605,7 @@ function syncToolViewMode(content,rawMode,toggleNode=null){
     toggle.setAttribute('aria-pressed',String(rawMode));
   }
 }
-function paintToolContent(content,{doc,call,args,resultValue,hasResult,unknown,stamps,callKey,resultKey,callParams,resultParams}) {
+function paintToolContent(content,{doc,call,args,resultValue,hasResult,outcome,stamps,callKey,resultKey,callParams,resultParams}) {
   const oldMeta=[...content.children].find(child=>child.className==='msg-head tool-card-meta');
   const oldToggle=[...oldMeta?.children??[]].find(child=>child.className==='tool-raw-toggle')??null;
   const oldBoxes=new Map([...content.children]
@@ -614,6 +614,7 @@ function paintToolContent(content,{doc,call,args,resultValue,hasResult,unknown,s
   const callLazy=resultParams?null:callParams;
   const callBox=call?prepareToolBox(doc,oldBoxes.get(callKey),'调用参数',args,callLazy,'call',callKey):null;
   const resultBox=hasResult?prepareToolBox(doc,oldBoxes.get(resultKey),'结果',resultValue,resultParams,'result',resultKey):null;
+  const unknown=outcome?.unknown;
   const prettySupported=canRenderPretty({call,args,resultValue,hasResult,callLazy:!!callLazy,resultLazy:!!resultParams});
   const rawMode=content.dataset.viewMode==='raw';
   const next=[];
@@ -633,7 +634,7 @@ function paintToolContent(content,{doc,call,args,resultValue,hasResult,unknown,s
     next.push(metadata);
   }
   if(prettySupported){
-    const pretty=renderToolPretty(doc,{call,args,resultValue,hasResult,callLazy:!!callLazy,resultLazy:!!resultParams,unknown:hasResult?unknown:null});
+    const pretty=renderToolPretty(doc,{call,args,resultValue,hasResult,callLazy:!!callLazy,resultLazy:!!resultParams,unknown:hasResult?unknown:null,interruption:outcome?.interruption});
     pretty.hidden=rawMode;
     next.push(pretty);
   }
@@ -656,14 +657,14 @@ function paintToolContent(content,{doc,call,args,resultValue,hasResult,unknown,s
   patchChildren(content,next);
   return resultParams?resultBox:callParams?callBox:null;
 }
-function toolDisclosure(doc,{call,args,resultValue,hasResult,unknown,stamps,expand,key,open,callParams,resultParams,callKey,resultKey}) {
+function toolDisclosure(doc,{call,args,resultValue,hasResult,outcome,stamps,expand,key,open,callParams,resultParams,callKey,resultKey}) {
   const details=el(doc,'details','tool-fold tool-card-fold');
   details.dataset.foldKey=key;
   const summary=el(doc,'summary','fold-icon');
   summary.setAttribute('title','展开或收起工具调用详情');
   summary.setAttribute('aria-label','工具调用详情');
   const content=el(doc,'div','tool-card-content');
-  const lazyBox=paintToolContent(content,{doc,call,args,resultValue,hasResult,unknown,stamps,callKey,resultKey,callParams,resultParams});
+  const lazyBox=paintToolContent(content,{doc,call,args,resultValue,hasResult,outcome,stamps,callKey,resultKey,callParams,resultParams});
   details.append(summary,content);
   const lazy=resultParams??callParams;
   details.dataset.lazyPreview=String(!!lazy);
@@ -692,7 +693,7 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
   const callParams=expand&&call?.arguments_truncated===true&&source
     ?{event_id:source.event_id,section:'tool_arguments',tool_call_index:index}:null;
   const resultParams=expand&&result?.body_truncated===true?{event_id:result.event_id,section:'body'}:null;
-  let resultValue,unknown=null,outcomeLabel=null,failed=false;
+  let resultValue,outcome=null,failed=false;
   if(result){
     const raw=result.display_content??result.message?.content;
     const parsed=jsonOrText(raw);
@@ -701,21 +702,29 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
     // character budget. Prefer the complete compact text over another cut.
     resultValue=typeof raw==='string'&&raw.length<=MAX_CHARS&&typeof parsed==='object'&&JSON.stringify(parsed,null,2).length>MAX_CHARS?raw:parsed;
     const effect=options?.toolEffect?.(result.event_id)??parsed?.effect;
-    if(result.type==='tool.result'&&effect==='unknown'){
+    if(result.type==='tool.result')outcome=commandOutcome(call,parsed,effect);
+    if(!outcome&&result.type==='tool.result'&&effect==='unknown'){
       const code=parsed?.result?.code;
       const reason=code==='timeout'?'执行超时':code==='outcome_unknown'?'未取得最终结果'
         :typeof code==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(code)?code:'';
-      unknown='结果未确认'+(reason?' · '+reason:'');
-      outcomeLabel=code==='timeout'?'超时 · 结果未确认'
+      const unknown='结果未确认'+(reason?' · '+reason:'');
+      const label=code==='timeout'?'超时 · 结果未确认'
         :code==='cancelled'?'取消 · 结果未确认'
         :['plugin_disconnected','remote_disconnected','remote_effect_unknown'].includes(code)?'断连 · 结果未确认'
         :'结果未确认';
+      outcome={label,tone:'is-warn',unknown};
     }
   }
   if(failed)node.dataset.toolFailed='true';
   else delete node.dataset.toolFailed;
   const heading=[label];
-  if(outcomeLabel)heading.push(el(doc,'span','badge is-warn tool-outcome',outcomeLabel));
+  if(outcome){
+    const badge=el(doc,'span',`badge ${outcome.tone} tool-outcome`,outcome.label);
+    if(outcome.title)badge.title=outcome.title;
+    heading.push(badge);
+  }
+  if(outcome&&!outcome.unknown)node.dataset.toolTone=outcome.tone;
+  else delete node.dataset.toolTone;
   if(summaryMeta)heading.push(summaryMeta);
   patchChildren(header,heading);
   // One disclosure per card. A present result is the stable identity anchor:
@@ -739,11 +748,11 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
     // Release the old preview before painting any node it owns. A later bind
     // then starts the new section on the same already-open disclosure.
     if(oldLazyPreview&&lazyChanged&&expand)expand(doc,details,null,null);
-    const lazyBox=paintToolContent(oldContent,{doc,call,args,resultValue,hasResult:!!result,unknown,stamps,callKey,resultKey,callParams,resultParams});
+    const lazyBox=paintToolContent(oldContent,{doc,call,args,resultValue,hasResult:!!result,outcome,stamps,callKey,resultKey,callParams,resultParams});
     if(lazyParams&&lazyChanged)expand(doc,details,lazyBox,lazyParams);
     details.dataset.foldKey=key;details.dataset.lazyPreview=String(!!lazyParams);details.dataset.lazyParams=lazyKey;
   }else{
-    details=toolDisclosure(doc,{call,args,resultValue,hasResult:!!result,unknown,stamps,expand,key,open:oldDetails?.open,callParams,resultParams,callKey,resultKey});
+    details=toolDisclosure(doc,{call,args,resultValue,hasResult:!!result,outcome,stamps,expand,key,open:oldDetails?.open,callParams,resultParams,callKey,resultKey});
   }
   patchChildren(controls,[details]);
   header.setAttribute?.('role','button');

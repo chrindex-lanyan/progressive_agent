@@ -42,11 +42,42 @@ export function toolResultFailed(call,parsed){
   if(!isObject(parsed))return false;
   const {ok,payload}=unwrapResult(parsed);
   if(ok===false)return true;
-  if(!commandTools.has(toolKey(call)))return false;
+  return commandTools.has(toolKey(call))&&commandBusinessFailed(payload);
+}
+
+function commandBusinessFailed(payload){
   if(typeof payload.business_success==='boolean')return !payload.business_success;
   const exit=payload.exit_code??payload.status_code;
   return (Number.isSafeInteger(exit)&&exit!==0)||
     (Array.isArray(payload.scripts)&&payload.scripts.some(s=>Number.isSafeInteger(s?.exit_code)&&s.exit_code!==0));
+}
+
+// A timeout describes the process. The effect describes possible changes left behind.
+export function commandOutcome(call,parsed,effect){
+  if(!['command_execute','root_command_execute','ssh_exec'].includes(toolKey(call)))return null;
+  const {payload:p}=unwrapResult(parsed);
+  if(!p)return null;
+  const last=Array.isArray(p.scripts)?p.scripts.at(-1):p;
+  const code=p.code??(last?.timed_out?'timeout':last?.cancelled?'cancelled':null);
+  if(code==='timeout'||code==='cancelled'){
+    const timeout=code==='timeout';
+    // A completed step's receipt says nothing about a subsequent interrupted command.
+    const interrupted=last?.code===code||(timeout?last?.timed_out:last?.cancelled)===true;
+    if(!interrupted&&effect!=='unknown'&&p.not_started?.length){
+      return {label:timeout?'批次超时':'批次已取消',tone:timeout?'is-warn':'is-muted',interruption:code};
+    }
+    const reaped=p.reaped===true||(interrupted&&last.reaped===true);
+    if(!reaped&&(effect==='unknown'||interrupted)){
+      return {label:timeout?'超时 · 进程状态未知':'取消 · 进程状态未知',tone:'is-error',interruption:code};
+    }
+    return {label:timeout?'执行超时':'已取消',tone:timeout?'is-warn':'is-muted',interruption:code,
+      title:reaped&&effect==='unknown'?'进程已回收，可能留下部分改动，请在重试前核对产物。':null};
+  }
+  if(effect==='unknown')return {label:'执行结果未知',tone:'is-warn'};
+  if(commandBusinessFailed(p)){
+    return {label:'执行失败',tone:'is-error'};
+  }
+  return null;
 }
 
 function unwrapResult(raw){
@@ -103,7 +134,7 @@ function formatCmdParts(spec){
   else if(Array.isArray(spec?.command))parts.push(...spec.command.map(shellQuote));
   return parts;
 }
-function renderCommand(doc,parent,key,args,env){
+function renderCommand(doc,parent,key,args,env,interruption){
   const a=parseObject(args),p=env.payload;
   const reqScripts=Array.isArray(a?.scripts)?a.scripts.filter(isObject):null;
   const resScripts=Array.isArray(p?.scripts)?p.scripts.filter(isObject):null;
@@ -113,12 +144,14 @@ function renderCommand(doc,parent,key,args,env){
     if(typeof p?.status==='string'&&key.startsWith('job_'))topChips.push(chip(doc,p.status));
     if(Number.isFinite(a?.timeout_ms))topChips.push(chip(doc,'限时 '+Math.round(a.timeout_ms/1000)+'s'));
     else if(Number.isFinite(a?.timeout_seconds))topChips.push(chip(doc,'限时 '+a.timeout_seconds+'s'));
-    if(p?.output_complete===false)topChips.push(chip(doc,'输出不完整','is-warn'));
+    if(!interruption&&p?.output_complete===false)topChips.push(chip(doc,'输出不完整','is-warn'));
     if(topChips.length){
       const row=el(doc,'div','tool-pretty-chips');row.append(...topChips);parent.append(row);
     }
-    if(env.ok===false)appendErrorCallout(doc,parent,env.error,env.obj);
-    else if(p?.business_success===false&&p.code)appendErrorCallout(doc,parent,p,env.obj);
+    if(!interruption||env.error?.message){
+      if(env.ok===false)appendErrorCallout(doc,parent,env.error,env.obj);
+      else if(p?.business_success===false&&p.code)appendErrorCallout(doc,parent,p,env.obj);
+    }
     const count=Math.max(reqScripts?.length??0,resScripts?.length??0);
     for(let i=0;i<count;i++){
       const req=reqScripts?.[i]??null;
@@ -132,12 +165,12 @@ function renderCommand(doc,parent,key,args,env){
       }
       const sChips=[];
       if(typeof req?.cwd==='string'&&req.cwd)sChips.push(chip(doc,'cwd: '+req.cwd));
-      if(res?.timed_out===true)sChips.push(chip(doc,'已超时','is-warn'));
-      if(res?.cancelled===true)sChips.push(chip(doc,'已取消','is-warn'));
+      if(res?.timed_out===true&&(count>1||!interruption))sChips.push(chip(doc,'已超时','is-warn'));
+      if(res?.cancelled===true&&(count>1||!interruption))sChips.push(chip(doc,'已取消','is-warn'));
       if(res?.stdout_truncated||res?.stderr_truncated)sChips.push(chip(doc,'输出已截断','is-warn'));
       const exitCode=Number.isSafeInteger(res?.exit_code)?res.exit_code:null;
       if(exitCode!==null)sChips.push(chip(doc,'exit '+exitCode,exitCode===0?'is-ok':'is-error'));
-      if(typeof res?.code==='string'&&res.code)sChips.push(chip(doc,res.code,'is-warn'));
+      if(typeof res?.code==='string'&&res.code&&res.code!==interruption)sChips.push(chip(doc,res.code,'is-warn'));
       if(sChips.length){
         const row=el(doc,'div','tool-pretty-chips');row.append(...sChips);parent.append(row);
       }
@@ -164,14 +197,14 @@ function renderCommand(doc,parent,key,args,env){
   const exitCode=Number.isSafeInteger(p?.exit_code)?p.exit_code:Number.isSafeInteger(p?.status_code)?p.status_code:null;
   if(exitCode!==null)chips.push(chip(doc,'exit '+exitCode,exitCode===0?'is-ok':'is-error'));
   if(typeof p?.signal==='string'&&p.signal)chips.push(chip(doc,'signal '+p.signal,'is-warn'));
-  if(p?.timed_out===true)chips.push(chip(doc,'已超时','is-warn'));
+  if(!interruption&&p?.timed_out===true)chips.push(chip(doc,'已超时','is-warn'));
   if(typeof p?.status==='string'&&key.startsWith('job_'))chips.push(chip(doc,p.status));
   if(Number.isFinite(a?.timeout_seconds))chips.push(chip(doc,'限时 '+a.timeout_seconds+'s'));
   if(p?.truncated===true||p?.stdout_truncated===true||p?.stderr_truncated===true)chips.push(chip(doc,'输出已截断','is-warn'));
   if(chips.length){
     const row=el(doc,'div','tool-pretty-chips');row.append(...chips);parent.append(row);
   }
-  if(env.ok===false)appendErrorCallout(doc,parent,env.error,env.obj);
+  if((!interruption||env.error?.message)&&env.ok===false)appendErrorCallout(doc,parent,env.error,env.obj);
   const wroteOut=appendStreamBlock(doc,parent,'stdout',p?.stdout);
   const wroteErr=appendStreamBlock(doc,parent,'stderr',p?.stderr,'is-stderr');
   const wroteCombined=!wroteOut&&appendStreamBlock(doc,parent,'输出',p?.output??p?.content??p?.text);
@@ -345,7 +378,7 @@ export function canRenderPretty({call,args,resultValue,hasResult,callLazy,result
   return hasCall||hasRes;
 }
 
-export function renderToolPretty(doc,{call,args,resultValue,hasResult,callLazy,resultLazy,unknown=null}){
+export function renderToolPretty(doc,{call,args,resultValue,hasResult,callLazy,resultLazy,unknown=null,interruption=null}){
   const box=el(doc,'div','tool-card-pretty');
   if(unknown)box.append(el(doc,'span','badge is-warn',unknown));
   const key=toolKey(call);
@@ -357,7 +390,7 @@ export function renderToolPretty(doc,{call,args,resultValue,hasResult,callLazy,r
     env.error={code,message:remoteConnectionErrors.get(code)};
   }
   if(commandTools.has(key)){
-    renderCommand(doc,box,key,activeArgs,env);
+    renderCommand(doc,box,key,activeArgs,env,interruption);
   }else if(['file_read','root_file_read','ssh_read'].includes(key)){
     renderFileRead(doc,box,activeArgs,env);
   }else if(['file_edit','root_file_edit'].includes(key)){

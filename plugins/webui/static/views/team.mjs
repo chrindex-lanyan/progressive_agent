@@ -268,13 +268,9 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
   }
   function renderMembers() {
     const list = $('settings-team-members'); if (!list) return;
+    const expanded = new Set(Array.from(list.children, row => row.children[0])
+      .filter(details => details?.open).map(details => details.dataset.memberId));
     list.replaceChildren();
-    const leader = data?.leader;
-    const leaderNode = $('settings-team-leader');
-    if (leaderNode) {
-      leaderNode.textContent = leader ? '负责人：' + leader.name : '';
-      leaderNode.title = leader?.id ? '负责人 ID：' + leader.id : '';
-    }
     const allMembers = members();
     observationEntries = allMembers.some(observable);
     const ordered = allMembers
@@ -285,13 +281,13 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const collapsedLimit = Math.max(TEAM_MEMBERS_INITIAL_LIMIT, urgentCount);
     if (collapsedLimit >= ordered.length) membersExpanded = false;
     const visible = membersExpanded ? ordered : ordered.slice(0, collapsedLimit);
+    const leader = data?.leader;
+    const showLeader = leader && !visible.some(member => member.id === leader.id);
+    setText('settings-team-leader', showLeader ? '负责人：' + leader.name : '');
+    setHidden('settings-team-leader', !showLeader);
     const countBadge = $('settings-team-members-count');
     if (countBadge) {
-      const runningCount = ordered.filter(member => {
-        const act = activityMember(member.id);
-        return act && (act.state === 'running' || act.state === 'busy');
-      }).length;
-      countBadge.textContent = runningCount > 0 ? runningCount + ' 运行中 · ' + ordered.length : String(ordered.length);
+      countBadge.textContent = String(ordered.length);
       countBadge.hidden = ordered.length === 0;
     }
     for (const member of visible) {
@@ -302,10 +298,14 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       const li = el(
         document,
         'li',
-        'card settings-team-member'
+        'settings-team-member'
           + (observing ? ' is-observing' : isRunning ? ' is-running' : isInactive ? ' is-inactive' : ''),
       );
-      const head = el(document, 'div', 'settings-team-member-head');
+      const metaDetails = el(document, 'details', 'team-member-meta');
+      metaDetails.dataset.memberId = member.id;
+      metaDetails.open = expanded.has(member.id);
+      const summary = el(document, 'summary');
+      const head = el(document, 'span', 'settings-team-member-head');
       head.append(el(document, 'strong', 'settings-team-member-name', act?.name || member.name));
       if (member.role === 'leader') {
         head.append(el(document, 'span', 'badge', '负责人'));
@@ -321,7 +321,9 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       if (toolsEnabled() && act?.tools === true) {
         head.append(el(document, 'span', 'badge settings-team-tools', '工具'));
       }
-      li.append(head);
+      summary.append(head);
+      metaDetails.append(summary);
+      li.append(metaDetails);
 
       const metaParts = [];
       if (member.model_selection?.provider_id && member.model_selection?.model_id) {
@@ -333,12 +335,10 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
         if (counters) metaParts.push(counters);
       }
       if (metaParts.length) {
-        li.append(el(document, 'p', 'hint settings-team-member-model', metaParts.join(' · ')));
+        summary.append(el(document, 'span', 'settings-team-member-model', metaParts.join(' · ')));
       }
       if (member.context) {
-        const ctxNode = el(document, 'p', 'settings-team-context', member.context);
-        ctxNode.title = member.context;
-        li.append(ctxNode);
+        summary.append(el(document, 'span', 'settings-team-context', member.context));
       }
       if (member.role !== 'leader' && isInactive) {
         const completion = [...(activity?.recent_completions ?? []), ...completionRows]
@@ -346,10 +346,10 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
         const stoppedText = completion?.error_code === 'member_stopped'
           ? '已手动停止 · 可发消息唤醒'
           : '已停用 · 可发消息唤醒';
-        li.append(el(document, 'p', 'hint settings-team-member-stopped', stoppedText));
+        metaDetails.append(el(document, 'p', 'hint settings-team-member-stopped', stoppedText));
       }
 
-      const actions = el(document, 'div', 'actions team-member-actions');
+      const actions = el(document, 'div', 'team-member-actions');
       if (observable(member)) {
         const button = el(document, 'button', 'team-member-observe', observing ? '查看中' : '查看子会话');
         button.type = 'button'; button.dataset.memberId = member.id;
@@ -369,14 +369,11 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       }
       if (actions.children.length) li.append(actions);
 
-      const metaDetails = el(document, 'details', 'team-member-meta');
-      metaDetails.append(el(document, 'summary', '', '详情'));
       metaDetails.append(el(document, 'p', 'hint', 'id：' + member.id + (member.revision != null ? ' · revision：' + member.revision : '')));
       if (completionReadReady() && act && (act.active_dispatch_id || act.active_run_id || act.lease_deadline)) {
         metaDetails.append(el(document, 'p', 'hint', 'dispatch：' + text(act.active_dispatch_id, '无')
           + ' · run：' + text(act.active_run_id, '无') + ' · lease：' + (formatLocalTime(act.lease_deadline) ?? '无')));
       }
-      li.append(metaDetails);
       list.append(li);
     }
 
@@ -575,6 +572,11 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
   }
   function own(object, key) { return plain(object) && Object.hasOwn(object, key); }
   function renderMetrics() {
+    const inactive = modeKnown() && !data.enabled;
+    const empty = inactive && !members().some(member=>member.role !== 'leader')
+      && !activity?.active_runs?.length && !activity?.recent_completions?.length && !completionRows.length;
+    setHidden('settings-team-members-details',empty);
+    setHidden('session-team-metrics',empty);
     if (!data) {
       setText('session-team-metrics', busy === 'load' ? '加载中…' : '');
       return;
@@ -601,7 +603,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const note = block === 'legacy_active' ? '运行期间不可切换'
       : block === 'inactive' || block === 'workspace' ? '当前不可写'
       : block === 'busy' ? '请稍候'
-      : '';
+      : known && !data.enabled ? '启用后可让子智能体分工处理任务。' : '';
     setText('settings-team-mode-note', note);
     setHidden('settings-team-mode-note', !modeSupported() || !note);
   }

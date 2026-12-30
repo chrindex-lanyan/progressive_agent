@@ -942,9 +942,9 @@ impl Engine {
     }
 
     async fn execute_slot(
-        &mut self,
+        &self,
         step_index: u32,
-        slot: CallSlot,
+        slot: &CallSlot,
         replan: &mut bool,
     ) -> Result<Value, RpcError> {
         self.control()?;
@@ -953,17 +953,15 @@ impl Engine {
             .iter()
             .filter_map(|definition| definition["function"]["name"].as_str().map(core_tool_name))
             .collect::<Vec<_>>();
-        self.record_intent(step_index, &slot).await?;
-        self.tools_used = self.tools_used.saturating_add(1);
 
         if !tool_names.contains(&slot.name.as_str()) {
             return self
-                .denied(step_index, &slot, "member_tool_unsupported", true)
+                .denied(step_index, slot, "member_tool_unsupported", true)
                 .await;
         }
         if slot.raw_arguments.len() > MAX_MEMBER_TOOL_ARGUMENT_BYTES {
             return self
-                .denied(step_index, &slot, "member_tool_arguments_too_large", false)
+                .denied(step_index, slot, "member_tool_arguments_too_large", false)
                 .await;
         }
         let (business, description) = tool_description::split(&slot.raw_arguments);
@@ -971,7 +969,7 @@ impl Engine {
             Ok(arguments) => arguments,
             Err(_) => {
                 return self
-                    .denied(step_index, &slot, "invalid_arguments_json", true)
+                    .denied(step_index, slot, "invalid_arguments_json", true)
                     .await;
             }
         };
@@ -982,20 +980,20 @@ impl Engine {
                 .any(|entry| tool_description::required_for(entry, &slot.name))
         {
             return self
-                .denied(step_index, &slot, "invalid_tool_description", true)
+                .denied(step_index, slot, "invalid_tool_description", true)
                 .await;
         }
         let arguments = match decode_wire_arguments(&slot.name, arguments) {
             Ok(arguments) => arguments,
             Err(_) => {
                 return self
-                    .denied(step_index, &slot, "invalid_arguments", true)
+                    .denied(step_index, slot, "invalid_arguments", true)
                     .await;
             }
         };
         if encode(&arguments)?.len() > MAX_MEMBER_TOOL_ARGUMENT_BYTES {
             return self
-                .denied(step_index, &slot, "member_tool_arguments_too_large", false)
+                .denied(step_index, slot, "member_tool_arguments_too_large", false)
                 .await;
         }
         if slot.name == "help"
@@ -1009,12 +1007,12 @@ impl Engine {
                 })
         {
             return self
-                .denied(step_index, &slot, "member_tool_unsupported", true)
+                .denied(step_index, slot, "member_tool_unsupported", true)
                 .await;
         }
 
         if slot.name == super::team_messaging::SEND {
-            return self.execute_message(step_index, &slot, arguments).await;
+            return self.execute_message(step_index, slot, arguments).await;
         }
         let mode = self.runtime.session_permission_mode(self.session);
         let force_manual = self.runtime.session_force_manual(self.session);
@@ -1043,12 +1041,12 @@ impl Engine {
                 Some(Ok(plan)) => plan,
                 Some(Err(error)) => {
                     return self
-                        .denied(step_index, &slot, error.code, error.format_error)
+                        .denied(step_index, slot, error.code, error.format_error)
                         .await;
                 }
                 None => {
                     return self
-                        .denied(step_index, &slot, "remote_workspace_not_ready", false)
+                        .denied(step_index, slot, "remote_workspace_not_ready", false)
                         .await;
                 }
             };
@@ -1059,7 +1057,7 @@ impl Engine {
             };
             let effect = if mutating { "unknown" } else { "read" };
             let plan_hash = prepared.digest.clone();
-            self.record_prepared(step_index, &slot, &plan_hash, risk, effect)
+            self.record_prepared(step_index, slot, &plan_hash, risk, effect)
                 .await?;
             let route = super::tool_loop::remote_approval_route(
                 &prepared,
@@ -1072,22 +1070,24 @@ impl Engine {
                 || matches!(route, ApprovalRoute::Human(_))
             {
                 return self
-                    .denied(step_index, &slot, "member_tool_requires_approval", false)
+                    .denied(step_index, slot, "member_tool_requires_approval", false)
                     .await;
             }
             self.control()?;
-            self.record_started(step_index, &slot).await?;
+            let queued = Instant::now();
+            self.record_started(step_index, slot).await?;
             if !self
                 .runs
                 .issue_tool_permit(self.run_id, slot.call_id, plan_hash.clone())
             {
                 let normalized = json!({"status":"interrupted","effect":"none","result":{"code":"admission_revoked","not_executed":true},"artifacts":[]});
-                self.record_result(step_index, &slot, &normalized, "none", false, false)
+                self.record_result(step_index, slot, &normalized, "none", false, false)
                     .await?;
                 return Ok(normalized);
             }
-            let start = self.start_fn(step_index, &slot, plan_hash);
+            let start = self.start_fn(step_index, slot, plan_hash);
             let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
+            let started = Instant::now();
             let outcome = match self.runtime.backend.execute_remote_tool(
                 prepared,
                 self.token.clone(),
@@ -1102,9 +1102,13 @@ impl Engine {
                     artifacts: Vec::new(),
                 },
             };
-            return self
-                .settle_member_outcome(step_index, &slot, outcome, Vec::new(), replan)
-                .await;
+            let timing = super::tool_loop::ToolTiming::finish(queued, started);
+            let persisting = Instant::now();
+            let result = self
+                .settle_member_outcome(step_index, slot, outcome, Vec::new(), replan)
+                .await?;
+            timing.log(slot.call_id, persisting);
+            return Ok(result);
         }
         let tools = self.runtime.tools.clone();
         let call_id = slot.call_id;
@@ -1123,13 +1127,13 @@ impl Engine {
             Ok(prepared) => prepared,
             Err(error) => {
                 return self
-                    .denied(step_index, &slot, error.code, error.format_error)
+                    .denied(step_index, slot, error.code, error.format_error)
                     .await;
             }
         };
         if prepared.name != slot.name {
             return self
-                .denied(step_index, &slot, "member_tool_unsupported", true)
+                .denied(step_index, slot, "member_tool_unsupported", true)
                 .await;
         }
         if mutating
@@ -1153,7 +1157,7 @@ impl Engine {
                 "result":outcome.result,
                 "artifacts":[],
             });
-            self.record_result(step_index, &slot, &normalized, "none", false, true)
+            self.record_result(step_index, slot, &normalized, "none", false, true)
                 .await?;
             return Ok(normalized);
         }
@@ -1172,7 +1176,7 @@ impl Engine {
             "read"
         };
         let plan_hash = prepared.digest.clone();
-        self.record_prepared(step_index, &slot, &plan_hash, risk, effect)
+        self.record_prepared(step_index, slot, &plan_hash, risk, effect)
             .await?;
         // Members cannot request operator approval. Reuse the main policy to
         // decide whether the current permission mode and sandbox already permit
@@ -1188,23 +1192,25 @@ impl Engine {
             || matches!(route, ApprovalRoute::Human(_))
         {
             return self
-                .denied(step_index, &slot, "member_tool_requires_approval", false)
+                .denied(step_index, slot, "member_tool_requires_approval", false)
                 .await;
         }
         self.control()?;
-        self.record_started(step_index, &slot).await?;
+        let queued = Instant::now();
+        self.record_started(step_index, slot).await?;
         if !self
             .runs
             .issue_tool_permit(self.run_id, slot.call_id, plan_hash.clone())
         {
             let normalized = json!({"status":"interrupted","effect":"none","result":{"code":"admission_revoked","not_executed":true},"artifacts":[]});
-            self.record_result(step_index, &slot, &normalized, "none", false, false)
+            self.record_result(step_index, slot, &normalized, "none", false, false)
                 .await?;
             return Ok(normalized);
         }
 
-        let start = self.start_fn(step_index, &slot, plan_hash);
+        let start = self.start_fn(step_index, slot, plan_hash);
         let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
+        let started = Instant::now();
         let outcome = if slot.name == "help" {
             match start() {
                 Ok(()) => ToolOutcome {
@@ -1242,6 +1248,8 @@ impl Engine {
                 )
                 .await
         };
+        let timing = super::tool_loop::ToolTiming::finish(queued, started);
+        let persisting = Instant::now();
         let mut outcome = outcome;
         let mut artifacts = Vec::new();
         for artifact in std::mem::take(&mut outcome.artifacts) {
@@ -1259,12 +1267,15 @@ impl Engine {
                 "media_type":artifact.media_type,
             }));
         }
-        self.settle_member_outcome(step_index, &slot, outcome, artifacts, replan)
-            .await
+        let result = self
+            .settle_member_outcome(step_index, slot, outcome, artifacts, replan)
+            .await?;
+        timing.log(slot.call_id, persisting);
+        Ok(result)
     }
 
     async fn settle_member_outcome(
-        &mut self,
+        &self,
         step_index: u32,
         slot: &CallSlot,
         outcome: ToolOutcome,
@@ -1404,6 +1415,49 @@ impl Engine {
             self.activity(&call);
         }
         Ok(())
+    }
+
+    async fn execute_batch(
+        &mut self,
+        step_index: u32,
+        batch: &[CallSlot],
+        skip: bool,
+    ) -> Result<bool, RpcError> {
+        // Intent order defines the durable member transcript. Each call still
+        // checks its own admission and consumes its own one-shot permit.
+        if !skip {
+            for slot in batch {
+                self.control()?;
+                self.record_intent(step_index, slot).await?;
+                self.tools_used = self.tools_used.saturating_add(1);
+            }
+        }
+        // Drain all started reads even if a sibling fails. join_all keeps
+        // provider order while allowing independent results to finish early.
+        let engine = &*self;
+        let outcomes = futures_util::future::join_all(batch.iter().map(|slot| async move {
+            let mut replan = skip;
+            let outcome = if skip {
+                engine
+                    .record_interrupted_evidence(step_index, slot, "previous_command_uncertain")
+                    .await
+            } else {
+                engine.execute_slot(step_index, slot, &mut replan).await
+            };
+            (outcome, replan)
+        }))
+        .await;
+        let mut replan = false;
+        for (slot, (outcome, uncertain)) in batch.iter().zip(outcomes) {
+            replan |= uncertain;
+            self.messages.push(json!({
+                "role":"tool",
+                "tool_call_id":slot.provider_tool_id,
+                "content":serde_json::to_string(&outcome?)
+                    .map_err(|_| problem("member tool result encoding failed"))?,
+            }));
+        }
+        Ok(replan)
     }
 
     async fn run(&mut self) -> Result<MemberToolRunSuccess, RpcError> {
@@ -1608,32 +1662,22 @@ impl Engine {
                 .await?;
             self.messages.push(completion.message.clone());
             let mut replan = false;
-            for (index, slot) in slots.iter().cloned().enumerate() {
-                let provider_tool_id = slot.provider_tool_id.clone();
-                let result = if replan {
-                    self.record_interrupted_evidence(
-                        step_index,
-                        &slot,
-                        "previous_command_uncertain",
-                    )
-                    .await
+            let mut pending = slots.as_slice();
+            while !pending.is_empty() {
+                let count = if replan {
+                    1
                 } else {
-                    self.execute_slot(step_index, slot.clone(), &mut replan)
-                        .await
+                    super::tool_loop::read_batch_len(pending)
                 };
-                let normalized = match result {
-                    Ok(normalized) => normalized,
+                let (batch, remaining) = pending.split_at(count);
+                match self.execute_batch(step_index, batch, replan).await {
+                    Ok(uncertain) => replan = uncertain,
                     Err(error) => {
-                        self.settle_unfinished(step_index, &slots[index..]).await?;
+                        self.settle_unfinished(step_index, pending).await?;
                         return Err(error);
                     }
-                };
-                self.messages.push(json!({
-                    "role":"tool",
-                    "tool_call_id":provider_tool_id,
-                    "content":serde_json::to_string(&normalized)
-                        .map_err(|_| problem("member tool result encoding failed"))?,
-                }));
+                }
+                pending = remaining;
             }
         }
     }

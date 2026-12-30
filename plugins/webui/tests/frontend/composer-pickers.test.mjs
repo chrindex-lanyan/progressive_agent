@@ -130,6 +130,7 @@ function fixture() {
   );
   model.value = 'pa\0one';
   byId('composer-model-trigger');
+  byId('failure-model');
   byId('composer-model-trigger-value');
   byId('composer-model-menu').hidden = true;
   byId('composer-model-picker');
@@ -203,6 +204,23 @@ test('permission picker projects committed state, hints, danger mode and change 
   assert.equal(trigger.dataset.mode, 'danger-full-access');
   assert.equal(menu.hidden, true);
   assert.equal(f.nodes.get('composer-permission-trigger-value').textContent, '完全权限（本地）');
+});
+
+test('failure shortcut opens the model picker through the bubbling click and shares its disabled state', () => {
+  const f = fixture();
+  const shortcut = f.nodes.get('failure-model');
+  const menu = f.nodes.get('composer-model-menu');
+  click(shortcut);
+  f.doc.click(shortcut);
+  assert.equal(menu.hidden, false);
+  assert.equal(shortcut.getAttribute('aria-expanded'), 'true');
+  f.doc.click(f.nodes.get('composer-permission-trigger'));
+  assert.equal(menu.hidden, true);
+  assert.equal(shortcut.getAttribute('aria-expanded'), 'false');
+  f.model.disabled = true;
+  f.pickers.sync();
+  click(shortcut);
+  assert.equal(menu.hidden, true);
 });
 
 test('model picker builds provider groups, supports keyboard/outside close and disabled state', () => {

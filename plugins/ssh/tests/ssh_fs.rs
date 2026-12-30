@@ -25,11 +25,11 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use pa_plugin_protocol::workspace::{
     FsGlobParams, FsListParams, FsMkdirParams, FsReadEncoding, FsReadParams, FsRemoveParams,
     FsRenameParams, FsSearchParams, FsStatParams, FsWriteEncoding, FsWriteParams, METHOD_FS_GLOB,
-    METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_REMOVE, METHOD_FS_RENAME,
-    METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_REVIEW,
-    METHOD_GIT_STATUS, METHOD_GIT_WRITE, METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER,
-    METHOD_SSH_OPEN, RemoteEffect, RemoteWorkspaceState, SshAuthRef, SshCloseParams,
-    SshInstallHelperParams, SshOpenParams, SshTarget, WorkspaceCallEnvelope,
+    METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_READ_TEXT, METHOD_FS_REMOVE,
+    METHOD_FS_RENAME, METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_GIT_DIFF,
+    METHOD_GIT_REVIEW, METHOD_GIT_STATUS, METHOD_GIT_WRITE, METHOD_SSH_CLOSE,
+    METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN, RemoteEffect, RemoteWorkspaceState, SshAuthRef,
+    SshCloseParams, SshInstallHelperParams, SshOpenParams, SshTarget, WorkspaceCallEnvelope,
 };
 use pa_workspace_ssh::PluginRuntime;
 use russh::{
@@ -471,6 +471,32 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
     )
     .await;
     assert_eq!(esc_read["error"]["data"]["code"], "outside_workspace");
+
+    let selected = rpc(
+        &rt,
+        101,
+        METHOD_FS_READ_TEXT,
+        env_params(
+            "fs-box",
+            &workspace,
+            json!({"path":"src/app.rs","selection":{"kind":"bytes","offset":4,"limit":2}}),
+        ),
+    )
+    .await;
+    assert_eq!(selected["result"]["slice"]["content"], "fn");
+    assert_eq!(selected["result"]["sha256"], sha2);
+    let escaped = rpc(
+        &rt,
+        102,
+        METHOD_FS_READ_TEXT,
+        env_params(
+            "fs-box",
+            &workspace,
+            json!({"path":"escape.txt","selection":{"kind":"metadata"}}),
+        ),
+    )
+    .await;
+    assert_eq!(escaped["error"]["data"]["code"], "outside_workspace");
 
     // 5. Base64 write + read + stat.
     let bin_bytes = b"\x89PNG\r\n\x1a\nhello\0world";

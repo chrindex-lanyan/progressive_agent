@@ -41,6 +41,73 @@ fn user(core: &Arc<Core>, session: Uuid, text: &str) -> Uuid {
 }
 
 #[tokio::test]
+async fn transcript_tail_indexes_recent_user_turns_outside_the_message_window() {
+    let (temp, core, session) = setup();
+    core.configure_runtime(
+        Arc::new(ToolHost::new(temp.path(), Default::default()).unwrap()),
+        None,
+        None,
+        RuntimeSettings::default(),
+    )
+    .await
+    .unwrap();
+    core.initialized();
+    let ids: Vec<_> = (1..=40)
+        .map(|i| user(&core, session, &format!("prompt {i}")))
+        .collect();
+    let tail = core
+        .business(
+            "session.transcript",
+            json!({"session_id":session,"tail":true,"limit":1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tail["messages"].as_array().unwrap().len(), 1);
+    let turns = tail["recent_turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 10);
+    assert_eq!(
+        turns[0],
+        json!({"turn_index":31,"seq":"32","event_id":ids[30]})
+    );
+    assert_eq!(turns[9]["turn_index"], 40);
+    assert_eq!(tail["turn_neighbors"][0]["turn_index"], 22);
+    assert_eq!(tail["turn_neighbors"][8]["event_id"], json!(ids[29]));
+    let preview = core
+        .business(
+            "session.transcript",
+            json!({"session_id":session,"after_seq":"31","limit":1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview["messages"][0]["event_id"], turns[0]["event_id"]);
+    assert_eq!(preview["messages"][0]["display_content"], "prompt 31");
+    let neighbors = preview["turn_neighbors"].as_array().unwrap();
+    assert_eq!(neighbors.len(), 18);
+    assert_eq!(neighbors[0]["turn_index"], 22);
+    assert_eq!(neighbors[8]["turn_index"], 30);
+    assert_eq!(neighbors[9]["turn_index"], 32);
+    assert_eq!(neighbors[17]["turn_index"], 40);
+    let earlier = core
+        .business(
+            "session.transcript",
+            json!({"session_id":session,"before_seq":"33","limit":1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(earlier["turn_neighbors"], preview["turn_neighbors"]);
+    let last = user(&core, session, "next");
+    let next = core
+        .business(
+            "session.transcript",
+            json!({"session_id":session,"after_seq":tail["next_seq"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(next["recent_turns"][0]["turn_index"], 32);
+    assert_eq!(next["recent_turns"][9]["event_id"], json!(last));
+}
+
+#[tokio::test]
 async fn transcript_preview_rpc_uses_display_origin_and_business_arguments() {
     let (temp, core, session) = setup();
     core.configure_runtime(
@@ -186,6 +253,94 @@ async fn transcript_preview_rpc_uses_display_origin_and_business_arguments() {
         .code,
         -32602
     );
+}
+
+#[tokio::test]
+async fn transcript_keeps_outcome_separate_from_tool_output_clipping() {
+    let (temp, core, session) = setup();
+    core.configure_runtime(
+        Arc::new(ToolHost::new(temp.path(), Default::default()).unwrap()),
+        None,
+        None,
+        RuntimeSettings::default(),
+    )
+    .await
+    .unwrap();
+    core.initialized();
+    for (status, business) in [
+        ("failed", None),
+        ("completed", Some(false)),
+        ("completed", Some(true)),
+    ] {
+        let body = json!({"status":status,"effect":"none","result":{"stdout":"x".repeat(100_000),"business_success":business}});
+        append(
+            &core,
+            session,
+            "tool.result",
+            json!({"status":status,"effect":"none",
+            "message":{"role":"tool","tool_call_id":"test","content":body.to_string()}}),
+        );
+    }
+    let page = core
+        .business("session.transcript", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let rows = page["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|item| item["body_truncated"] == true));
+    assert_eq!(rows[0]["tool_failed"], true);
+    assert_eq!(rows[1]["tool_failed"], true);
+    assert!(rows[2].get("tool_failed").is_none());
+}
+
+#[tokio::test]
+async fn clipped_command_keeps_only_the_final_process_facts() {
+    let (temp, core, session) = setup();
+    core.configure_runtime(
+        Arc::new(ToolHost::new(temp.path(), Default::default()).unwrap()),
+        None,
+        None,
+        RuntimeSettings::default(),
+    )
+    .await
+    .unwrap();
+    core.initialized();
+    for reaped in [true, false] {
+        let body = json!({"status":"failed","effect":"unknown","result":{
+            "code":"timeout","business_success":false,
+            "scripts":[{"exit_code":0,"reaped":true},{"timed_out":true,"reaped":reaped,"stderr":"x".repeat(100_000)}],
+            "not_started":[{"ordinal":2}]
+        }});
+        append(
+            &core,
+            session,
+            "tool.result",
+            json!({"status":"failed","effect":"unknown",
+            "message":{"role":"tool","tool_call_id":"test","content":body.to_string()}}),
+        );
+    }
+    let page = core
+        .business("session.transcript", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let rows = page["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (row, reaped) in rows.iter().zip([true, false]) {
+        assert_eq!(row["body_truncated"], true);
+        let receipt = &row["command_receipt"];
+        assert_eq!(receipt["code"], "timeout");
+        assert_eq!(receipt["has_not_started"], true);
+        assert_eq!(receipt["scripts"].as_array().unwrap().len(), 1);
+        assert_eq!(receipt["scripts"][0]["timed_out"], true);
+        assert_eq!(receipt["scripts"][0]["reaped"], reaped);
+        assert!(!receipt.to_string().contains("stderr"));
+        assert!(
+            !row["message"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("command_receipt")
+        );
+    }
 }
 
 #[tokio::test]

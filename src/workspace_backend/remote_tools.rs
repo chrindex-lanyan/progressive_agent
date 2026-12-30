@@ -14,13 +14,14 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use pa_plugin_protocol::{
     RpcError,
     workspace::{
-        FsGlobPage, FsGlobParams, FsGlobResult, FsListParams, FsListResult, FsReadEncoding,
-        FsReadParams, FsReadResult, FsSearchPage, FsSearchParams, FsSearchResult, FsWriteEncoding,
-        FsWriteParams, FsWriteResult, HandshakeResult, JobReadParams, JobReadResult,
-        JobStartParams, JobStartResult, MAX_JOB_TIMEOUT_MS, METHOD_FS_GLOB, METHOD_FS_LIST,
-        METHOD_FS_READ, METHOD_FS_SEARCH, METHOD_FS_WRITE, METHOD_JOB_READ, METHOD_JOB_START,
-        METHOD_PROC_CANCEL, METHOD_PROC_EXEC, ProcCancelParams, ProcExecParams, ProcExecResult,
-        RemoteEffect,
+        FsGlobPage, FsGlobParams, FsGlobResult, FsListParams, FsListResult, FsSearchPage,
+        FsSearchParams, FsSearchResult, FsTextParams, FsTextResult, FsTextSelection, FsTextSlice,
+        FsWriteEncoding, FsWriteParams, FsWriteResult, HandshakeResult, JobReadParams,
+        JobReadResult, JobStartParams, JobStartResult, MAX_JOB_TIMEOUT_MS,
+        MAX_TEXT_FILE_BYTES as MAX_REMOTE_READ_BYTES, MAX_TEXT_SLICE_BYTES, METHOD_FS_GLOB,
+        METHOD_FS_LIST, METHOD_FS_READ_TEXT, METHOD_FS_SEARCH, METHOD_FS_WRITE, METHOD_JOB_READ,
+        METHOD_JOB_START, METHOD_PROC_CANCEL, METHOD_PROC_EXEC, ProcCancelParams, ProcExecParams,
+        ProcExecResult, RemoteEffect,
     },
 };
 use serde::Deserialize;
@@ -40,9 +41,6 @@ use crate::{
 
 const MAX_PATH: usize = 4096;
 const MAX_REMOTE_EDIT_BYTES: usize = crate::workspace_backend::MAX_REMOTE_EDIT_BYTES as usize;
-const MAX_REMOTE_READ_BYTES: usize = 8 * 1024 * 1024;
-const MAX_REMOTE_READ_INLINE_BYTES: usize = 128 * 1024;
-const REMOTE_READ_CHUNK_BYTES: usize = 256 * 1024;
 const SEARCH_REGEX_SIZE_LIMIT: usize = 4 * 1024 * 1024;
 const SEARCH_REGEX_DFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 const MAX_LIST_SCAN: usize = 10_000;
@@ -601,7 +599,7 @@ pub fn remote_tool_definitions(
                     "properties": {
                         "description": {"type": "string", "minLength": 1, "maxLength": 80},
                         "scripts": {"type": "array", "minItems": 1, "maxItems": MAX_SCRIPTS, "items": script_schema},
-                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS, "description": "Shared foreground budget for all scripts (default 30s, max 300s). For longer builds/tests raise this top-level value. Per-script limits can only shorten it. No automatic background handoff."},
+                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS, "description": "Whole batch (default 30s, max 300s). For long builds/tests set top-level timeout_ms (e.g. 180000) or use job_start if available. Inner timeouts cannot extend it. No automatic handoff."},
                         "escalate": {
                             "type": "string",
                             "enum": ["network"],
@@ -1351,14 +1349,17 @@ fn outcome_from_rpc_error(err: RpcError, default_effect: &str) -> ToolOutcome {
     let code = rpc_error_code(&err);
     let effect = rpc_error_effect(&err, default_effect);
     let message = super::remote_recovery_hint(&code).unwrap_or(&err.message);
+    let mut result =
+        json!({"code":code,"message":message,"format_error":code=="invalid_utf8_boundary"});
+    if code == "file_too_large"
+        && let Some(bytes) = err.data.as_ref().and_then(|d| d["bytes"].as_u64())
+    {
+        result["bytes"] = json!(bytes);
+    }
     ToolOutcome {
         status: "failed".into(),
         effect,
-        result: json!({
-            "code": code,
-            "message": message,
-            "format_error": false,
-        }),
+        result,
         artifacts: Vec::new(),
     }
 }
@@ -1416,91 +1417,46 @@ async fn await_remote_rpc(
     }
 }
 
-async fn read_full_remote_utf8(
+fn malformed_read() -> ToolOutcome {
+    ToolOutcome {
+        status: "failed".into(),
+        effect: "none".into(),
+        result: json!({"code":"malformed_remote_response","format_error":false}),
+        artifacts: Vec::new(),
+    }
+}
+
+async fn read_remote_text(
     backend: &PluginWorkspaceBackend,
     path: &str,
-    max_bytes: usize,
+    selection: FsTextSelection,
     cancel: &CancellationToken,
     deadline: Instant,
-) -> Result<(String, String, u64), ToolOutcome> {
-    let mut raw_bytes = Vec::new();
-    let mut offset = 0u64;
-    let mut total_bytes;
-    let mut reported_sha: Option<String> = None;
-
-    loop {
-        let req = FsReadParams {
-            path: path.to_string(),
-            offset,
-            max_bytes: Some(REMOTE_READ_CHUNK_BYTES),
-            encoding: FsReadEncoding::Base64,
-        };
-        let raw = await_remote_rpc(
-            backend,
-            METHOD_FS_READ,
-            json!(req),
-            REMOTE_FS_RPC_TIMEOUT,
-            cancel,
-            deadline,
-            false,
-        )
-        .await?;
-        let parsed: FsReadResult = serde_json::from_value(raw).map_err(|_| ToolOutcome {
-            status: "failed".into(),
-            effect: "none".into(),
-            result: json!({"code": "malformed_remote_response", "format_error": false}),
-            artifacts: Vec::new(),
-        })?;
-        total_bytes = parsed.bytes;
-        if parsed.bytes > max_bytes as u64 {
-            return Err(ToolOutcome {
-                status: "failed".into(),
-                effect: "read".into(),
-                result: json!({"code": "file_too_large", "bytes": parsed.bytes, "format_error": false}),
-                artifacts: Vec::new(),
-            });
-        }
-        if reported_sha.is_none() {
-            reported_sha = parsed.sha256;
-        }
-        let encoded = parsed.content.unwrap_or_default();
-        let chunk = BASE64.decode(encoded.as_bytes()).map_err(|_| ToolOutcome {
-            status: "failed".into(),
-            effect: "read".into(),
-            result: json!({"code": "malformed_remote_response", "format_error": false}),
-            artifacts: Vec::new(),
-        })?;
-        if raw_bytes.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(ToolOutcome {
-                status: "failed".into(),
-                effect: "read".into(),
-                result: json!({"code": "file_too_large", "format_error": false}),
-                artifacts: Vec::new(),
-            });
-        }
-        raw_bytes.extend_from_slice(&chunk);
-        if !parsed.has_more || chunk.is_empty() || parsed.next_offset <= offset {
-            break;
-        }
-        offset = parsed.next_offset;
+) -> Result<FsTextResult, ToolOutcome> {
+    let params = FsTextParams {
+        path: path.into(),
+        selection,
+    };
+    let raw = await_remote_rpc(
+        backend,
+        METHOD_FS_READ_TEXT,
+        json!(params),
+        REMOTE_FS_RPC_TIMEOUT,
+        cancel,
+        deadline,
+        false,
+    )
+    .await?;
+    let result: FsTextResult = serde_json::from_value(raw).map_err(|_| malformed_read())?;
+    match (params.selection, &result.slice) {
+        (FsTextSelection::Metadata, FsTextSlice::Metadata)
+        | (FsTextSelection::Edit, FsTextSlice::Edit { .. }) => {}
+        (FsTextSelection::Bytes { .. }, FsTextSlice::Bytes { content, .. })
+        | (FsTextSelection::Lines { .. }, FsTextSlice::Lines { content, .. })
+            if content.len() <= MAX_TEXT_SLICE_BYTES => {}
+        _ => return Err(malformed_read()),
     }
-
-    if raw_bytes.contains(&0) {
-        return Err(ToolOutcome {
-            status: "failed".into(),
-            effect: "read".into(),
-            result: json!({"code": "binary_file", "format_error": false}),
-            artifacts: Vec::new(),
-        });
-    }
-    let sha256 = reported_sha.unwrap_or_else(|| format!("{:x}", Sha256::digest(&raw_bytes)));
-    let text = String::from_utf8(raw_bytes).map_err(|_| ToolOutcome {
-        status: "failed".into(),
-        effect: "read".into(),
-        result: json!({"code": "binary_file", "format_error": false}),
-        artifacts: Vec::new(),
-    })?;
-    Ok((text, sha256, total_bytes))
+    Ok(result)
 }
 
 pub async fn execute_remote_tool(
@@ -1600,110 +1556,56 @@ pub async fn execute_remote_tool(
             end_line,
             metadata_only,
         } => {
-            let (text, sha256, bytes) = match read_full_remote_utf8(
-                backend,
-                &path,
-                MAX_REMOTE_READ_BYTES,
-                &cancel,
-                not_after,
-            )
-            .await
-            {
+            let selection = if metadata_only {
+                FsTextSelection::Metadata
+            } else if start_line.is_some() || end_line.is_some() {
+                FsTextSelection::Lines {
+                    start: start_line.unwrap_or(1),
+                    end: end_line.unwrap_or(MAX_REMOTE_READ_BYTES),
+                }
+            } else {
+                FsTextSelection::Bytes {
+                    offset: offset.unwrap_or(0),
+                    limit: limit.unwrap_or(MAX_TEXT_SLICE_BYTES),
+                }
+            };
+            let FsTextResult {
+                bytes,
+                lines,
+                sha256,
+                slice,
+            } = match read_remote_text(backend, &path, selection, &cancel, not_after).await {
                 Ok(v) => v,
                 Err(outcome) => return outcome,
             };
-            let total_lines = if text.is_empty() {
-                0
-            } else {
-                text.lines().count()
-            };
-            if metadata_only {
-                return ToolOutcome {
-                    status: "completed".into(),
-                    effect: "read".into(),
-                    result: json!({
-                        "path": path,
-                        "bytes": bytes,
-                        "lines": total_lines,
-                        "encoding": "utf-8",
-                        "sha256": sha256,
-                    }),
-                    artifacts: Vec::new(),
-                };
-            }
-            if start_line.is_some() || end_line.is_some() {
-                let all_lines: Vec<&str> = text.split_inclusive('\n').collect();
-                let start = start_line.unwrap_or(1);
-                let requested_end = end_line
-                    .unwrap_or(all_lines.len().max(1))
-                    .min(all_lines.len());
-                let mut content = String::new();
-                let mut actual_end = start.saturating_sub(1);
-                let mut truncated = false;
-                if start <= all_lines.len() && !all_lines.is_empty() {
-                    for (idx, line) in all_lines[(start - 1)..requested_end].iter().enumerate() {
-                        if content.len().saturating_add(line.len()) > MAX_REMOTE_READ_INLINE_BYTES {
-                            if content.is_empty() {
-                                let mut cut = MAX_REMOTE_READ_INLINE_BYTES.min(line.len());
-                                while cut > 0 && !line.is_char_boundary(cut) {
-                                    cut -= 1;
-                                }
-                                content.push_str(&line[..cut]);
-                                actual_end = start + idx;
-                            }
-                            truncated = true;
-                            break;
-                        }
-                        content.push_str(line);
-                        actual_end = start + idx;
-                    }
+            let result = match slice {
+                FsTextSlice::Metadata => {
+                    json!({"path":path,"bytes":bytes,"lines":lines,"encoding":"utf-8","sha256":sha256})
                 }
-                return ToolOutcome {
-                    status: "completed".into(),
-                    effect: "read".into(),
-                    result: json!({
-                        "path": path,
-                        "bytes": bytes,
-                        "lines": total_lines,
-                        "start_line": start,
-                        "end_line": actual_end,
-                        "truncated": truncated,
-                        "sha256": sha256,
-                        "content": content,
-                    }),
-                    artifacts: Vec::new(),
-                };
-            }
-            let start = offset.unwrap_or(0).min(text.len());
-            if !text.is_char_boundary(start) {
-                return ToolOutcome {
-                    status: "failed".into(),
-                    effect: "read".into(),
-                    result: json!({"code": "invalid_utf8_boundary", "format_error": true}),
-                    artifacts: Vec::new(),
-                };
-            }
-            let max_slice = limit.map_or(MAX_REMOTE_READ_INLINE_BYTES, |l| {
-                l.min(MAX_REMOTE_READ_INLINE_BYTES)
-            });
-            let mut end = start.saturating_add(max_slice).min(text.len());
-            while end > start && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            let slice = &text[start..end];
+                FsTextSlice::Lines {
+                    start_line,
+                    end_line,
+                    truncated,
+                    content,
+                } => json!({
+                    "path":path,"bytes":bytes,"lines":lines,"sha256":sha256,
+                    "start_line":start_line,"end_line":end_line,"truncated":truncated,"content":content
+                }),
+                FsTextSlice::Bytes {
+                    offset,
+                    next_offset,
+                    truncated,
+                    content,
+                } => json!({
+                    "path":path,"bytes":bytes,"lines":lines,"sha256":sha256,
+                    "offset":offset,"next_offset":next_offset,"truncated":truncated,"content":content
+                }),
+                FsTextSlice::Edit { .. } => return malformed_read(),
+            };
             ToolOutcome {
                 status: "completed".into(),
                 effect: "read".into(),
-                result: json!({
-                    "path": path,
-                    "bytes": bytes,
-                    "offset": start,
-                    "next_offset": end,
-                    "truncated": end < text.len(),
-                    "lines": total_lines,
-                    "sha256": sha256,
-                    "content": slice,
-                }),
+                result,
                 artifacts: Vec::new(),
             }
         }
@@ -1758,21 +1660,32 @@ pub async fn execute_remote_tool(
             expected_sha256,
             edits,
         } => {
-            let (mut current, actual_sha, _) = match read_full_remote_utf8(
-                backend,
-                &path,
-                MAX_REMOTE_EDIT_BYTES,
-                &cancel,
-                not_after,
-            )
-            .await
-            {
-                Ok(v) => v,
-                Err(mut outcome) => {
-                    outcome.effect = "none".into();
-                    return outcome;
-                }
-            };
+            let (mut current, actual_sha) =
+                match read_remote_text(backend, &path, FsTextSelection::Edit, &cancel, not_after)
+                    .await
+                {
+                    Ok(FsTextResult {
+                        bytes,
+                        sha256,
+                        slice: FsTextSlice::Edit { base64 },
+                        ..
+                    }) => {
+                        let Some(text) = BASE64
+                            .decode(base64)
+                            .ok()
+                            .filter(|buf| buf.len() == bytes && bytes <= MAX_REMOTE_EDIT_BYTES)
+                            .and_then(|buf| String::from_utf8(buf).ok())
+                        else {
+                            return malformed_read();
+                        };
+                        (text, sha256)
+                    }
+                    Ok(_) => return malformed_read(),
+                    Err(mut outcome) => {
+                        outcome.effect = "none".into();
+                        return outcome;
+                    }
+                };
             if actual_sha != expected_sha256 {
                 return ToolOutcome {
                     status: "failed".into(),
@@ -2787,32 +2700,25 @@ for raw in sys.stdin:
             "truncated": False,
             "total_seen": len(entries),
         })
-    elif method == "fs.read":
+    elif method == "fs.read_text":
         path = p["path"]
         if path not in files:
             reply(rid, error={"code": -32004, "message": "not found", "data": {"code": "not_found", "effect": "none"}})
             continue
         data = files[path]
-        off = p.get("offset", 0)
-        mb = p.get("max_bytes", 262144)
-        chunk = data[off:off+mb]
-        enc = p.get("encoding", "auto")
-        content = base64.b64encode(chunk).decode() if enc == "base64" else chunk.decode()
-        reply(rid, {
-            "path": path,
-            "bytes": len(data),
-            "offset": off,
-            "chunk_bytes": len(chunk),
-            "next_offset": off + len(chunk),
-            "has_more": off + len(chunk) < len(data),
-            "sha256": sha(data),
-            "encoding": "base64" if enc == "base64" else "utf8",
-            "content": content,
-            "binary": False,
-            "truncated": False,
-            "symlink": False,
-            "in_git": False,
-        })
+        s = p["selection"]
+        part = {"kind": s["kind"]}
+        lines = data.splitlines(True)
+        if s["kind"] == "lines":
+            part.update(start_line=s["start"],end_line=min(len(lines),s["end"]),truncated=False,
+                        content=b"".join(lines[s["start"]-1:s["end"]]).decode())
+        elif s["kind"] == "bytes":
+            off = s["offset"]
+            end = min(off+s["limit"],len(data))
+            part.update(offset=off,next_offset=end,truncated=end<len(data),content=data[off:end].decode())
+        elif s["kind"] == "edit":
+            part.update(base64=base64.b64encode(data).decode())
+        reply(rid, {"bytes":len(data),"lines":len(lines),"sha256":sha(data),"slice":part})
     elif method == "fs.write":
         path = p["path"]
         if path == "disconnect.txt":
@@ -3069,6 +2975,16 @@ for raw in sys.stdin:
         )
         .await;
         assert_eq!(lines.result["content"], "beta\n");
+        assert_eq!(lines.result["sha256"], sha);
+        let bytes = run_tool(
+            "file.read",
+            json!({"path":"hello.txt","offset":6,"limit":4}),
+            PermissionMode::ReadOnly,
+        )
+        .await;
+        assert_eq!(bytes.result["content"], "beta");
+        assert_eq!(bytes.result["next_offset"], 10);
+        assert_eq!(bytes.result["sha256"], sha);
 
         // 2. file.edit exact single match + CAS conflict
         let edited = run_tool(

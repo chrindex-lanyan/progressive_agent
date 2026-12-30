@@ -138,7 +138,9 @@ test('exact detail is explicit, scope-bound and cleared when history is hidden',
   assert.deepEqual(calls.map(c=>[c.id,c.evaluation]),[['approval-1',false]],'only the current pending approval is inspected automatically');
   assert.ok(pending.querySelector('.approval-command'));
   const review=history.querySelector('details');review.open=true;
-  await review.querySelector('button').onclick();
+  assert.equal(review.querySelector('button'),null);
+  await review.ontoggle();
+  assert.equal(review.querySelector('button'),null);
   assert.deepEqual(calls.map(c=>[c.id,c.evaluation]),[['approval-1',false],['auto-1',true]]);
   for(const row of [pending,review]){
     assert.deepEqual(JSON.parse(row.querySelector('.approval-command').textContent),['-c','printf a b','']);
@@ -149,11 +151,89 @@ test('exact detail is explicit, scope-bound and cleared when history is hidden',
   }
   assert.equal(allow.disabled,false);
   panel.open=false;f.view();assert.equal(review.querySelector('.approval-command'),null);
+  assert.equal(review.open,false);
   assert.equal(calls[1].signal.aborted,true);
   f.state.connectionEpoch++;f.view();
   assert.equal(firstApproval(f).querySelector('.approval-command'),null);
   assert.equal(calls[0].signal.aborted,true);
   assert.equal(calls.length,2,'a reconnect never silently re-requests the same approval');
+});
+
+test('approval history separates the boundary and displays actual script lines without decoding literal escapes',async t=>{
+  const script='git status\nprintf "%s\\n" "first"\ngit diff --stat';
+  const command={executor:'bash',argv:['-c',script],execution_boundary:'bubblewrap_writable_workspace',cwd:'/repo'};
+  const f=fixture(t,{inspectApproval:async(id,{evaluation})=>({session_id:'session-1',
+    [evaluation?'evaluation_id':'approval_id']:id,display:{commands:[command]},can_allow:!evaluation})});
+  f.state.capabilities.add('approval.inspect');
+  f.state.data.approval_state={evaluations:[{event_id:'e',tool:'command.execute',outcome:'allowed'}]};
+  f.node('approvals-panel').open=true;
+  f.view();
+  const row=f.node('approvals-list').querySelector('details');
+  row.open=true;
+  await row.ontoggle();
+  assert.match(row.textContent,/执行边界：Bubblewrap 隔离\n将工作区根目录/);
+  assert.deepEqual(Array.from(row.querySelectorAll('.approval-argument'),n=>n.textContent),command.argv);
+  assert.deepEqual(JSON.parse(firstApproval(f).querySelector('.approval-command').textContent),command.argv);
+});
+
+test('opening a historical approval loads just that row and retry is only offered after failure',async t=>{
+  const calls=[];
+  const f=fixture(t,{inspectApproval:async(id,{evaluation})=>{
+    calls.push([id,evaluation]);
+    if(calls.length===1)throw new Error('offline');
+    return {session_id:'session-1',approval_id:id,can_allow:false,display:{description:'检查文档'}};
+  }});
+  f.state.data.pending_approval_id=null;
+  f.state.approvals=['a','b'].map(id=>({id,source:'human',status:'allowed'}));
+  f.state.capabilities.add('approval.inspect');
+  f.node('approvals-panel').open=true;
+  f.view();
+  const row=f.node('approvals-list').querySelector('details');
+  assert.deepEqual(calls,[]);
+  assert.equal(row.querySelector('button'),null);
+  row.open=true;
+  await row.ontoggle();
+  const retry=row.querySelector('button');
+  assert.equal(retry.textContent,'重试');
+  await retry.onclick();
+  f.view();
+  assert.equal(row.querySelector('button'),null);
+  assert.match(row.textContent,/检查文档/);
+  assert.doesNotMatch(row.textContent,/允许保持禁用|加载详情/);
+  assert.deepEqual(calls,[['a',false],['a',false]]);
+  row.open=false;
+  row.ontoggle();
+  assert.doesNotMatch(row.textContent,/检查文档/);
+});
+
+test('late evaluation details cannot reappear after collapse, reopening, or switching sessions',async t=>{
+  const requests=[];
+  const f=fixture(t,{inspectApproval:(id,{signal})=>new Promise(resolve=>requests.push({signal,
+    finish:description=>resolve({session_id:'session-1',evaluation_id:id,display:{description}})}))});
+  f.state.capabilities.add('approval.inspect');
+  f.state.data.pending_approval_id=null;
+  f.state.approvals=[];
+  f.state.data.approval_state={evaluations:[{event_id:'e',tool:'command.execute',outcome:'allowed'}]};
+  f.node('approvals-panel').open=true;
+  f.view();
+  const history=f.node('approvals-list'),row=history.querySelector('details');
+  row.open=true;
+  const first=row.ontoggle();
+  row.open=false;
+  row.ontoggle();
+  assert.ok(requests[0].signal.aborted);
+  row.open=true;
+  const second=row.ontoggle();
+  requests[0].finish('过期结果');
+  await first;
+  assert.doesNotMatch(row.textContent,/过期结果/);
+  f.state.session={id:'session-2'};
+  f.view();
+  assert.ok(requests[1].signal.aborted);
+  requests[1].finish('旧会话');
+  await second;
+  assert.doesNotMatch(history.textContent,/旧会话/);
+  assert.equal(requests.length,2);
 });
 
 test('operator details distinguish the selected cwd from each execution mount', async t => {
@@ -176,6 +256,12 @@ test('operator details distinguish the selected cwd from each execution mount', 
   const facts = detail.querySelectorAll('.approval-facts');
   const boundaries = facts.filter(node => node.textContent.startsWith('执行边界：'));
   assert.equal(boundaries.length, commands.length);
+  const order = Array.from(detail.children);
+  const firstCommand = detail.querySelector('.approval-command');
+  const firstDirectory = facts.find(node=>node.textContent.startsWith('工作目录'));
+  assert.equal(firstCommand.textContent, JSON.stringify(commands[0].argv));
+  assert.ok(order.indexOf(boundaries[0]) < order.indexOf(firstCommand));
+  assert.ok(order.indexOf(firstCommand) < order.indexOf(firstDirectory));
   assert.match(boundaries[0].textContent, /未隔离的宿主机执行/);
   assert.equal(detail.querySelector('.is-error'), boundaries[0], 'host execution retains the red warning');
   assert.match(boundaries[1].textContent, /仅系统运行时.*不挂载工作区/);
@@ -214,7 +300,7 @@ test('only explicit operator details disclose the URL and warn on its query', as
     assert.doesNotMatch(row.textContent, queryWarning);
   }
   await pending.querySelector('button').onclick();
-  await history.querySelector('button').onclick();
+  await history.ontoggle();
   const details = pending.querySelector('.approval-operation');
   assert.ok(details.textContent.includes(JSON.stringify(url)));
   assert.match(details.textContent, queryWarning);
@@ -283,7 +369,7 @@ test('remaining time is a countdown, past deadline is explicit, absent is unavai
   assert.equal(remainingText('2026-11-01T23:59:59Z', now), '已超时/等待调度');
   assert.equal(remainingText(null, now), '剩余时间不可得');
   assert.equal(remainingText('not-a-date', now), '剩余时间不可得');
-  assert.match(remainingText('2026-11-03T02:03:04Z', now), /^剩余 1 天 2 小时 3 分 4 秒$/);
+  assert.match(remainingText('2026-11-03T02:03:04Z', now), /^剩余 1 天 2 小时$/);
 });
 test('approval card and action status sit above the composer outside transcript and inspector', () => {
   const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');

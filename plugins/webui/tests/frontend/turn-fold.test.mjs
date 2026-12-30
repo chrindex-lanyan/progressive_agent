@@ -108,7 +108,10 @@ test('current failure is shown once with retry count and becomes history on resu
   f.emit(3,'run.finished',{status:'failed',model_failure_attempt_id:'a'});
   assert.deepEqual(f.notices(),[]);
   assert.equal(f.node('run-activity').hidden,true);
-  assert.match(f.node('run-failure-notice').textContent,/已重试 2 次.*检查网络.*http_transport/);
+  assert.match(f.node('run-failure-notice').textContent,/检查网络/);
+  assert.doesNotMatch(f.node('run-failure-notice').textContent,/http_transport/);
+  assert.match(f.node('failure-code').textContent,/已重试 2 次.*http_transport/);
+  assert.equal(f.node('failure-details').hidden,false);
   f.state.data.active_run_id='next';
   assert.deepEqual(f.notices(),['本轮运行失败 · 已重试 2 次 · transport · http_transport']);
   assert.equal(f.node('run-activity').hidden,false);
@@ -222,7 +225,7 @@ for(const {reason,requests,pattern} of [
     f.emit(2,'run.finished',{status:'failed',reason,model_failure_attempt_id:null});
     assert.deepEqual(f.notices(),[]);
     const message=f.node('run-failure-notice').textContent;
-    assert.match(message,pattern);
+    assert.match(message+' '+f.node('failure-code').textContent,pattern);
     assert.doesNotMatch(message,/没有记录/);
     f.state.data.runs=[{id:'r',status:'failed',requests}];
     f.render();
@@ -240,11 +243,12 @@ test('current failures retain terminal provider tags when no model.failed event 
   f.emit(2,'run.finished',{status:'failed',reason:'runtime_step_failed',provider_kind:'protocol',provider_code:'invalid_request',body:'private'});
   assert.deepEqual(f.notices(),[]);
   const message=f.node('run-failure-notice').textContent;
-  assert.match(message,/发出模型请求前.*protocol · invalid_request/);
+  assert.match(message,/发出模型请求前/);
+  assert.equal(f.node('failure-code').textContent,'protocol · invalid_request');
   assert.doesNotMatch(message,/private|runtime_step_failed/);
   f.emit(3,'run.finished',{status:'failed',reason:'private error details'});
   f.render();
-  assert.doesNotMatch(f.node('run-failure-notice').textContent,/private|invalid_request/);
+  assert.doesNotMatch(f.node('run-failure-notice').textContent+f.node('failure-code').textContent,/private|invalid_request/);
 });
 
 test('a current summary block keeps its diagnostic and recovery action together across pages',t=>{
@@ -942,6 +946,94 @@ test('collapsed live tail CSS applies bottom-to-top mist fade when earlier steps
   assert.doesNotMatch(styles, /\.turn-ruler\[data-fade-top="true"\]:focus-within/);
 });
 
+test('fork actions follow delayed workspace readiness without needing a new message',t=>{
+  const f=fixture(t,{forkSession:()=>{}});
+  f.state.capabilities.add('workspace.get');
+  f.state.capabilities.add('session.fork');
+  f.set('question','user.message',1,{turn_index:1,message:{role:'user',content:'问题'}});
+  f.set('answer','model.response',2,{message:{role:'assistant',content:'回复'}});
+  const available=()=>descendants(f.render()).some(n=>n.className==='msg-fork-btn');
+  assert.equal(available(),false);
+  f.state.workspaceLifecycle={execution_available:true};
+  assert.equal(available(),true);
+  f.state.workspaceLifecycle.execution_available=false;
+  assert.equal(available(),false);
+});
+
+test('turn ruler keeps ten real positions with only the newest turn loaded and reads older content on demand',async t=>{
+  const reads=[];
+  const f=fixture(t,{readTurn:async(marker,{preview})=>{
+    reads.push([marker.turn_index,preview===true]);
+    const item={...marker,type:'user.message',message:{role:'user',content:'按需显示第'+marker.turn_index+'轮'}};
+    if(!preview)f.state.timeline.archive={messages:new Map([[item.event_id,item]]),before:item.seq,after:item.seq};
+    return item;
+  }});
+  f.state.capabilities.add('session.transcript.window');
+  f.state.timeline.liveBefore='40';
+  f.state.timeline.recentTurns=Array.from({length:10},(_,i)=>({event_id:'u'+(31+i),seq:String(31+i),turn_index:31+i}));
+  f.set('u40','user.message',40,{turn_index:40,message:{role:'user',content:'最新用户输入'}});
+  const transcript=f.render(),ruler=f.node('turn-ruler');
+  assert.deepEqual(ruler.children.map(b=>b.dataset.turnNumber),Array.from({length:10},(_,i)=>String(31+i)));
+  assert.equal(ruler.dataset.fadeTop,'true');
+  assert.equal(ruler.children.at(-1).getAttribute('aria-current'),'location');
+  assert.deepEqual(reads,[]);
+  const first=ruler.children[0];
+  first.onpointerenter({pointerType:'mouse'});
+  first.onpointerleave();
+  ruler.children[1].onfocus();
+  await new Promise(resolve=>setTimeout(resolve,200));
+  assert.deepEqual(reads,[[32,true]]);
+  assert.match(ruler.children[1].textContent,/按需显示第32轮/);
+  assert.doesNotMatch(transcript.textContent,/按需显示/);
+  await first.onclick();
+  assert.match(transcript.textContent,/按需显示第31轮/);
+  assert.equal(ruler.children[0].getAttribute('aria-current'),'location');
+  ruler.children[0].onclick();
+  assert.deepEqual(reads,[[32,true],[31,false]]);
+});
+
+test('turn ruler rolls through unloaded turns, stays centered and stops at either end',async t=>{
+  const markers=Array.from({length:40},(_,i)=>({event_id:'u'+(i+1),seq:String(i+1),turn_index:i+1}));
+  const reads=[];
+  const f=fixture(t,{readTurn:async marker=>{
+    const number=marker.turn_index;
+    reads.push(number);
+    const item={...marker,type:'user.message',message:{role:'user',content:'轮次'+number}};
+    f.state.timeline.archive={messages:new Map([[item.event_id,item]]),before:item.seq,after:item.seq};
+    for(const m of markers.slice(Math.max(0,number-10),number+9))f.state.timeline.turnNeighbors.set(m.turn_index,m);
+    return item;
+  }});
+  f.state.capabilities.add(TRANSCRIPT_WINDOW);
+  f.state.timeline.liveBefore='40';
+  f.state.timeline.recentTurns=markers.slice(-10);
+  f.set('u40','user.message',40,{turn_index:40,message:{role:'user',content:'最新'}});
+  f.render();
+  const ruler=f.node('turn-ruler');
+  const check=(start,selected)=>{
+    assert.deepEqual(ruler.children.map(btn=>Number(btn.dataset.turnNumber)),Array.from({length:10},(_,i)=>start+i));
+    assert.equal(ruler.children[selected-start].getAttribute('aria-current'),'location');
+  };
+  check(31,40);
+  await ruler.children[0].onclick();
+  check(26,31);
+  assert.equal(ruler.dataset.fadeBottom,'true');
+  assert.equal(ruler.dataset.fadeTop,'true');
+  await ruler.children[0].onclick();
+  check(21,26);
+  assert.deepEqual(reads,[31,26]);
+  for(let n=21;n>=1;n-=5)await ruler.children[0].onclick();
+  check(1,1);
+  assert.equal(ruler.dataset.fadeTop,'false');
+  await ruler.children[9].onclick();
+  check(5,10);
+  for(let n=14;n<=38;n+=4)await ruler.children[9].onclick();
+  check(31,38);
+  await ruler.children[9].onclick();
+  check(31,40);
+  assert.equal(ruler.dataset.fadeBottom,'false');
+  assert.equal(reads.at(-1),38);
+});
+
 test('turn ruler shows at most the latest ten turns with tooltips, top fade, and click-to-jump', t => {
   const f = fixture(t);
   const scroller = f.node('conversation-scroll');
@@ -986,6 +1078,8 @@ test('turn ruler shows at most the latest ten turns with tooltips, top fade, and
   turn7Btn.onclick();
   // 900 + (260 - 100) - 12 = 1048
   assert.equal(scroller.scrollTop, 1048);
+  assert.equal(ruler.children[5],turn7Btn);
+  assert.equal(ruler.children[0].dataset.turnNumber,'2');
   assert.match(turn7Btn.className, /\bis-active\b/);
   assert.equal(turn7Btn.getAttribute('aria-current'), 'location');
   assert.doesNotMatch(ruler.children.at(-1).className, /\bis-active\b/);

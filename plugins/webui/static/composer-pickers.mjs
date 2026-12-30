@@ -121,6 +121,7 @@ function fitFloatingToViewport(doc, menu) {
 function createPicker(doc, config, controls) {
   const source = doc?.getElementById?.(config.sourceId);
   const trigger = doc?.getElementById?.(config.triggerId);
+  const shortcut = config.shortcutId && doc?.getElementById?.(config.shortcutId);
   const menu = doc?.getElementById?.(config.menuId);
   const valueNode = doc?.getElementById?.(config.valueId);
   const container = doc?.getElementById?.(config.containerId);
@@ -135,7 +136,7 @@ function createPicker(doc, config, controls) {
   let open = false;
 
   const contains = target =>
-    !!trigger.contains?.(target) || !!menu.contains?.(target) || !!wrapper?.contains?.(target);
+    !!trigger.contains?.(target) || !!shortcut?.contains?.(target) || !!menu.contains?.(target) || !!wrapper?.contains?.(target);
 
   function close({restoreFocus = false} = {}) {
     if (menu.style) menu.style.transform = '';
@@ -146,6 +147,7 @@ function createPicker(doc, config, controls) {
     open = false;
     menu.hidden = true;
     trigger.setAttribute?.('aria-expanded', 'false');
+    shortcut?.setAttribute('aria-expanded', 'false');
     controls.forget(api);
     if (restoreFocus) trigger.focus?.({preventScroll: true});
   }
@@ -166,6 +168,7 @@ function createPicker(doc, config, controls) {
     open = true;
     menu.hidden = false;
     trigger.setAttribute?.('aria-expanded', 'true');
+    shortcut?.setAttribute('aria-expanded', 'true');
     controls.remember(api);
     fitFloatingToViewport(doc, menu);
     focusOption(focus);
@@ -275,12 +278,14 @@ function createPicker(doc, config, controls) {
     }
   }
 
-  trigger.addEventListener?.('click', event => {
+  function toggleMenu(event) {
     event?.preventDefault?.();
     if (trigger.disabled) return;
     if (open) close({restoreFocus: true});
     else openMenu();
-  });
+  }
+  trigger.addEventListener?.('click', toggleMenu);
+  shortcut?.addEventListener('click', toggleMenu);
   trigger.addEventListener?.('keydown', event => {
     if (event?.key === 'ArrowDown' || event?.key === 'ArrowUp') {
       event.preventDefault?.();
@@ -575,6 +580,7 @@ export function createComposerPickers(doc = globalThis.document) {
   const model = createPicker(doc, {
     sourceId: 'composer-model-select',
     triggerId: 'composer-model-trigger',
+    shortcutId: 'failure-model',
     valueId: 'composer-model-trigger-value',
     menuId: 'composer-model-menu',
     wrapperId: 'composer-model-picker',

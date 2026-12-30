@@ -1221,10 +1221,16 @@ async fn no_tools_exposes_empty_schema_and_forbidden_calls_are_audit_only() {
 #[tokio::test]
 async fn reconcile_calls_matches_canonical_evidence_in_manifest_order() {
     let (_temp, runtime, session) = fixture(PromptSettings::default()).await;
-    let calls: Vec<_> = ["first", "second", "third"]
-        .into_iter()
-        .map(|id| json!({"id":id,"type":"function","function":{"name":"file_read","arguments":"{}"}}))
-        .collect();
+    // Only the second call has canonical start evidence. Use a mutation so
+    // its missing outcome must still require review after recovery.
+    let calls: Vec<_> = [
+        ("first", "file_read"),
+        ("second", "file_write"),
+        ("third", "file_read"),
+    ]
+    .into_iter()
+    .map(|(id, name)| json!({"id":id,"type":"function","function":{"name":name,"arguments":"{}"}}))
+    .collect();
     let message = json!({"role":"assistant","content":null,"tool_calls":calls});
     let mut slots = call_slots(&message).unwrap();
     // Fixed IDs guarantee that the alternate (uppercase) spelling differs.

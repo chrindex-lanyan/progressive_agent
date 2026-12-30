@@ -47,6 +47,7 @@ export function isTransientBannerText(text){
 // Stable Core/user-facing codes. The raw body is kept on RpcError.data for
 // diagnostics, but users only see a Chinese action (WDA-004/WEBUI-B-05).
 const CODE_MESSAGES=new Map([
+  ['no_completed_answer','该会话还没有完整的助手回复。'],
   ['workspace_cleanup_pending','PA 数据未清理完，请关闭占用文件的程序后重试清理。'],
   ...remoteConnectionErrors,
   ['network_unreachable',NETWORK_UNREACHABLE],

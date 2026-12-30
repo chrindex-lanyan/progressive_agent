@@ -110,16 +110,25 @@ test('bundled preset plugins show built-in origin while retaining user controls'
   const presetCard = cards.find(node => node.dataset?.pluginId === 'ssh');
   const localCard = cards.find(node => node.dataset?.pluginId === 'demo');
   assert.ok(presetCard && localCard);
-  assert.ok(descendants(presetCard).some(node => node.className?.includes('pm-badge-builtin') && node.textContent === '内置'));
-  assert.ok(!descendants(localCard).some(node => node.className?.includes('pm-badge-builtin')));
+  assert.doesNotMatch(presetCard.textContent, /版本与管理/);
+  assert.ok(descendants(presetCard).some(node => node.className === 'pm-version'));
+  assert.equal(descendants(presetCard).some(node => node.dataset?.pluginUninstall), false);
   const presetToggle = descendants(presetCard).find(node => node.dataset?.pluginToggle === 'ssh');
   assert.equal(presetToggle.disabled, false);
   assert.equal(presetToggle.checked, true);
   assert.equal(await view.openDetail('ssh'), true);
+  const selected = descendants(doc.getElementById('pm-list')).find(node => node.dataset?.pluginId === 'ssh');
+  assert.ok(selected.contains(doc.getElementById('pm-detail')));
+  assert.ok(descendants(selected).some(node => node.dataset?.pluginUninstall === 'ssh'));
   const meta = descendants(doc.getElementById('pm-detail-meta'));
   assert.ok(meta.some(node => node.textContent === '来源'));
   assert.ok(meta.some(node => node.textContent === '内置预置'));
   assert.ok(!meta.some(node => node.textContent === '本地目录'));
+  assert.equal(await view.openDetail('demo'), true);
+  assert.match(doc.getElementById('pm-detail-meta').textContent, /本地目录/);
+  doc.getElementById('pm-detail-close-btn').onclick();
+  assert.equal(doc.getElementById('pm-detail').hidden, true);
+  assert.equal(descendants(doc.getElementById('pm-list')).some(node => node.dataset?.pluginUninstall), false);
 });
 
 test('loads list in workbench host mode, protects webui, installs via inspect, toggles, configures and uninstalls', async () => {
@@ -283,15 +292,17 @@ test('workbench manages on-demand tools per workspace without exposing host proc
   }});
   assert.equal(await view.load(),true);
   const find = (key,id) => descendants(doc.getElementById('pm-list')).find(n=>n.dataset?.[key]===id);
+  await view.openDetail('browser');
   assert.equal(find('pluginStart','browser'),undefined);
-  assert.equal(find('pluginStop','another'),undefined);
-  assert.equal(find('pluginRestart','another'),undefined);
+  await view.openDetail('host');
   assert.ok(find('pluginStop','host'));
   assert.ok(find('pluginRestart','host'));
   assert.equal(doc.getElementById('pm-reload-all-btn').textContent,'重载宿主插件');
-  assert.match(find('pluginId','browser').textContent,/按工作区调用已启用/);
+  assert.match(find('pluginId','browser').textContent,/已启用/);
   assert.doesNotMatch(find('pluginId','browser').textContent,/未运行/);
   assert.equal(await view.openDetail('another'),true);
+  assert.equal(find('pluginStop','another'),undefined);
+  assert.equal(find('pluginRestart','another'),undefined);
   assert.equal(doc.getElementById('pm-logs-details').hidden,true);
   const meta = doc.getElementById('pm-detail-meta').textContent;
   assert.match(meta,/按工作区调用，首次使用时启动/);
@@ -302,7 +313,11 @@ test('workbench manages on-demand tools per workspace without exposing host proc
   toggle.checked = false;
   assert.equal(await toggle.onchange(),true);
   assert.match(find('pluginId','browser').textContent,/已禁用/);
-  assert.deepEqual(calls.map(c=>c.method),['workbench.plugin.list','workbench.plugin.config.get','workbench.plugin.disable']);
+  assert.deepEqual(calls.map(c=>c.method),[
+    'workbench.plugin.list',
+    'workbench.plugin.config.get', 'workbench.plugin.config.get', 'workbench.plugin.config.get',
+    'workbench.plugin.disable',
+  ]);
 });
 
 test('daemon lifecycle controls start, stop, reload, fetch logs, and oneshot hides daemon buttons', async () => {
@@ -350,10 +365,13 @@ test('daemon lifecycle controls start, stop, reload, fetch logs, and oneshot hid
 
   await view.load();
   const findBtn = (attr, val) => descendants(doc.getElementById('pm-list')).find(n => n.dataset?.[attr] === val);
-  assert.ok(findBtn('pluginStart', 'svc'));
+  assert.equal(findBtn('pluginStart', 'svc'), undefined, 'life cycle controls stay in details');
+  await view.openDetail('pdf');
   assert.equal(findBtn('pluginStart', 'pdf'), undefined, 'oneshot hides start button');
   assert.equal(findBtn('pluginStop', 'pdf'), undefined, 'oneshot hides stop button');
 
+  await view.openDetail('svc');
+  assert.ok(findBtn('pluginStart', 'svc'));
   await findBtn('pluginStart', 'svc').onclick();
   assert.equal(daemon.pid, 4242);
   assert.ok(findBtn('pluginStop', 'svc'));
@@ -424,6 +442,32 @@ test('concurrent log loading does not deadlock busy operations or drop openDetai
   assert.equal(inputAfter, input, 'failed save must keep existing form controls intact');
   assert.equal(inputAfter.value, 'http://edited-by-user', 'unsaved edits must survive failed save');
   assert.equal(inputAfter.disabled, false, 'busy flag must clear even when loadLogs ran during saveConfig');
+});
+
+test('unsaved plugin fields survive a cancelled collapse or plugin switch',async()=>{
+  let discard=false, confirmations=0;
+  const plugin={id:'example',name:'example',kind:'tool',enabled:true};
+  const {view,doc}=setup({confirm:()=>{confirmations++;return discard;},handler:async method=>{
+    if(method==='plugin.list')return {plugins:[WEBUI,plugin]};
+    if(method==='plugin.config.get')return {id:plugin.id,revision:1,values:{endpoint:'saved'},schema:{type:'object',properties:{endpoint:{type:'string'}}}};
+    throw Error(method);
+  }});
+  await view.load();await view.openDetail('example');
+  const input=()=>descendants(doc.getElementById('pm-config-form')).find(n=>n.id==='pm-cfg-endpoint');
+  input().value='edited';
+  const toggle=descendants(doc.getElementById('pm-list')).find(n=>n.dataset.pluginDetail==='example');
+  toggle.onclick();
+  assert.equal(doc.getElementById('pm-detail').hidden,false);
+  assert.equal(await view.openDetail('webui'),false);
+  assert.equal(input().value,'edited');
+  assert.equal(view.isDirty(),true);
+  input().value='saved';
+  assert.equal(view.isDirty(),false);
+  input().value='edited';
+  discard=true;
+  assert.equal(await view.openDetail('webui'),true);
+  assert.equal(view.isDirty(),false);
+  assert.equal(confirmations,3);
 });
 
 test('standard-protocol provider plugins delegate credentials to Model Providers while custom-protocol provider plugins keep their own schema form', async () => {

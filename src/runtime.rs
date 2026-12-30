@@ -31,6 +31,7 @@ mod approval;
 pub(crate) mod auto_continue_tools;
 mod budget;
 mod controls;
+pub(crate) mod fork;
 mod instructions;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/unit/runtime/instructions.rs"]
@@ -1896,6 +1897,7 @@ impl RuntimeService {
                         "purpose",
                         "snapshot_event_id",
                         "usage",
+                        "forked",
                         "inspection_candidate",
                     ],
                 ),
@@ -2415,16 +2417,42 @@ impl RuntimeService {
             // only effective direct user messages so injections and legacy
             // operator/team inputs do not consume a round number.
             let mut turn_indexes: HashMap<Uuid, u64> = HashMap::new();
-            let mut turn_count = 0u64;
-            for event in journal.iter() {
+            // The ruler can move past a page in either direction. Keep positions
+            // from this pass, without reading message assets outside the page.
+            let mut turns = Vec::new();
+            for (index, event) in journal.iter().enumerate() {
                 if event.kind == "user.message"
                     && is_effective_history(event, &bound)
                     && event.payload.get("origin").and_then(Value::as_str).is_none_or(|origin| origin == "user")
                 {
-                    turn_count += 1;
-                    turn_indexes.insert(event.event_id, turn_count);
+                    turns.push((index as u64 + 1, event));
+                    turn_indexes.insert(event.event_id, turns.len() as u64);
                 }
             }
+            let with_turns = |mut page: Value, first: u64, last: u64| {
+                const LIMIT: usize = 10;
+                let marker = |(_, event): &(u64, &JournalEvent)| {
+                    json!({"event_id":event.event_id,"seq":event.seq,"turn_index":turn_indexes[&event.event_id]})
+                };
+                let recent = if last == size && !turns.is_empty() {
+                    let start = turns.len().saturating_sub(LIMIT);
+                    page["recent_turns"] = Value::Array(turns[start..].iter().map(marker).collect());
+                    start
+                } else {
+                    turns.len()
+                };
+                // Loaded rows already carry their own ordinals. Only send
+                // adjacent positions that aren't included in the tail index.
+                let left = turns.partition_point(|(seq, _)| *seq < first).min(recent);
+                let right = turns.partition_point(|(seq, _)| *seq <= last).min(recent);
+                let neighbors: Vec<_> = turns[left.saturating_sub(LIMIT - 1)..left].iter()
+                    .chain(&turns[right..(right + LIMIT - 1).min(recent)])
+                    .map(marker).collect();
+                if !neighbors.is_empty() {
+                    page["turn_neighbors"] = Value::Array(neighbors);
+                }
+                page
+            };
             let (mut scanned, backwards) = match cursor {
                 TranscriptCursor::After(after) => (after.min(size), false),
                 TranscriptCursor::Earlier(before) => (before.unwrap_or(size + 1).min(size + 1).max(1), true),
@@ -2489,16 +2517,18 @@ impl RuntimeService {
                     }
                     if event.kind == "tool.result" {
                         item["tool_effect"] = event.payload["effect"].clone();
-                        if operator && truncated
-                            && let Some(receipt) = file_receipt_summary(&original_message)
-                        {
-                            item["file_receipt"] = receipt;
+                        if matches!(event.payload["status"].as_str(), Some("failed" | "error")) {
+                            item["tool_failed"] = json!(true);
+                        }
+                        if truncated {
+                            summarize_clipped_tool(&original_message, &mut item, operator);
                         }
                         if let Some(id) = event.payload["call_id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) {
                             item["call_id"] = json!(id);
-                            if let Some(&started) = tool_starts.get(&id)
-                                && let Some(ms) = usage::elapsed_ms(started, &event.created_at)
-                            {
+                            let execution_ms = event.payload["timing"]["execution_ms"].as_u64();
+                            if let Some(ms) = execution_ms.or_else(|| {
+                                usage::elapsed_ms(*tool_starts.get(&id)?, &event.created_at)
+                            }) {
                                 item["duration_ms"] = json!(ms);
                             }
                         }
@@ -2539,13 +2569,15 @@ impl RuntimeService {
                 Ok(true)
             };
             if backwards {
+                let last = scanned - 1;
                 for event in events.iter().rev() {
                     if !append(event)? { break; }
                     scanned -= 1;
                 }
                 messages.reverse();
-                return Ok(json!({"session_id":session,"messages":messages,"next_seq":size.to_string(),
-                    "prev_seq":scanned.to_string(),"has_older":scanned>1}));
+                let page = json!({"session_id":session,"messages":messages,"next_seq":size.to_string(),
+                    "prev_seq":scanned.to_string(),"has_older":scanned>1});
+                return Ok(with_turns(page, scanned, last));
             }
             let mut scanned_count = 0;
             for event in &events {
@@ -2575,35 +2607,88 @@ impl RuntimeService {
                 late_bytes += encoded;
                 late_messages.push(item);
             }
-            Ok(json!({"session_id":session,"messages":messages,"next_seq":after.max(scanned).to_string(),"has_more":scanned<size,
-                "late_messages":late_messages,"late_messages_truncated":late_truncated}))
+            let page = json!({"session_id":session,"messages":messages,"next_seq":after.max(scanned).to_string(),"has_more":scanned<size,
+                "late_messages":late_messages,"late_messages_truncated":late_truncated});
+            Ok(with_turns(page, after.saturating_add(1), scanned))
             }),
         }).await
     }
 }
 
-// Keep evidence of a successful file change even if its replacement preview
-// was too large for the transcript. Skip the preview during deserialization.
-fn file_receipt_summary(message: &Value) -> Option<Value> {
+// Keep the outcome visible even when the JSON preview ends inside stdout.
+// Read only the small receipt fields, not the command output or file preview.
+fn summarize_clipped_tool(message: &Value, item: &mut Value, operator: bool) {
     #[derive(serde::Deserialize)]
     struct Receipt<'a> {
         status: &'a str,
-        effect: &'a str,
+        effect: Option<&'a str>,
         #[serde(borrow)]
-        result: FileVersion<'a>,
+        result: Option<Summary<'a>>,
     }
     #[derive(serde::Deserialize)]
-    struct FileVersion<'a> {
-        sha256: &'a str,
+    struct Summary<'a> {
+        sha256: Option<&'a str>,
         created: Option<bool>,
+        business_success: Option<bool>,
+        code: Option<&'a str>,
+        reaped: Option<bool>,
+        #[serde(borrow)]
+        scripts: Option<Vec<Script<'a>>>,
+        not_started: Option<Vec<serde::de::IgnoredAny>>,
     }
-    let receipt: Receipt<'_> = serde_json::from_str(message["content"].as_str()?).ok()?;
-    let hash = receipt.result.sha256;
-    if receipt.status != "completed" || receipt.effect != "confirmed" || hash.len() != 64 {
-        return None;
+    #[derive(serde::Deserialize)]
+    struct Script<'a> {
+        code: Option<&'a str>,
+        timed_out: Option<bool>,
+        cancelled: Option<bool>,
+        reaped: Option<bool>,
+        exit_code: Option<i32>,
     }
-    Some(json!({"status":receipt.status,"effect":receipt.effect,
-        "result":{"sha256":hash,"created":receipt.result.created}}))
+    let Some(receipt) = message["content"]
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Receipt<'_>>(text).ok())
+    else {
+        return;
+    };
+    if matches!(receipt.status, "failed" | "error")
+        || receipt
+            .result
+            .as_ref()
+            .is_some_and(|r| r.business_success == Some(false))
+    {
+        item["tool_failed"] = json!(true);
+    }
+    // Preserve only outcome evidence. In particular, a successful earlier
+    // script cannot prove that a later interrupted process was reaped.
+    if let Some(result) = &receipt.result
+        && let Some(scripts) = &result.scripts
+    {
+        let interruption = |code| match code {
+            Some("timeout") => Some("timeout"),
+            Some("cancelled") => Some("cancelled"),
+            _ => None,
+        };
+        let last = scripts.last().map(|s| {
+            json!({
+                "code":interruption(s.code), "timed_out":s.timed_out, "cancelled":s.cancelled,
+                "reaped":s.reaped, "exit_code":s.exit_code,
+            })
+        });
+        item["command_receipt"] = json!({
+            "code":interruption(result.code), "business_success":result.business_success,
+            "reaped":result.reaped, "scripts":last.as_slice(),
+            "has_not_started":result.not_started.as_ref().is_some_and(|rows|!rows.is_empty()),
+        });
+    }
+    if operator
+        && receipt.status == "completed"
+        && receipt.effect == Some("confirmed")
+        && let Some(result) = receipt.result
+        && let Some(hash) = result.sha256.filter(|hash| hash.len() == 64)
+    {
+        item["file_receipt"] = json!({"status":"completed","effect":"confirmed",
+            "result":{"sha256":hash,"created":result.created}});
+    }
 }
 
 const TRANSCRIPT_PAGE_BYTES: usize = {
@@ -2632,7 +2717,9 @@ fn bounded_transcript_row(item: &Value, budget: usize, operator: bool) -> Result
         "turn_index",
         "windows_paths",
         "tool_effect",
+        "tool_failed",
         "file_receipt",
+        "command_receipt",
     ] {
         if let Some(value) = item.get(key) {
             row[key] = value.clone();

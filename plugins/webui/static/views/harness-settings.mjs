@@ -601,10 +601,18 @@ function ingressText(readOnly) {
 export function createHarnessView(state, {rpc, onError = fallbackOnError, onStatus = (text, kind, opts) => status('settings-status', text, kind, opts),
   onDirty = () => {}, onBusyChange = () => {}, onRender = () => {}} = {}) {
   let response = null, draft = null, loaded = false, busy = null, requestSequence = 0, revision = null;
-  let runtimeUnlocked = false, runtimeDirty = false, nonRuntimeDirty = false;
-  let runtimeBaseline = null, nonRuntimeBaseline = null;
-  const nonRuntimeSignature = draft => JSON.stringify([promptValue(draft.prompts.global), promptValue(draft.prompts.workspace), draft.tools]);
-  const isDirty = () => runtimeDirty || nonRuntimeDirty;
+  let runtimeUnlocked = false, runtimeDirty = false, promptsDirty = false, toolsDirty = false;
+  let runtimeBaseline = null, promptBaseline = null, toolsBaseline = null;
+  const promptSignature = draft => JSON.stringify([promptValue(draft.prompts.global), promptValue(draft.prompts.workspace)]);
+  function dirtyTabs({saving = false} = {}) {
+    if (!draft || !loaded) return [];
+    const tabs = [];
+    if (runtimeDirty && (!saving || runtimeUnlocked)) tabs.push('runtime');
+    if (promptsDirty) tabs.push('prompts');
+    if (toolsDirty) tabs.push('tools');
+    return tabs;
+  }
+  const isDirty = () => runtimeDirty || promptsDirty || toolsDirty;
   const runtimeFields = [], skillExtraControls = [];
   const runtimeToggle = $('settings-runtime-edit-toggle');
   const expandedExecutors = new Set();
@@ -667,7 +675,10 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   function markDirty(runtime = false) {
     if (!draft) return;
     if (runtime) runtimeDirty = JSON.stringify(draft.runtime) !== runtimeBaseline;
-    else nonRuntimeDirty = nonRuntimeSignature(draft) !== nonRuntimeBaseline;
+    else {
+      promptsDirty = promptSignature(draft) !== promptBaseline;
+      toolsDirty = JSON.stringify(draft.tools) !== toolsBaseline;
+    }
     onBusyChange(); onDirty(isDirty());
   }
   function canUnlockRuntime() { return loaded && !busy && harnessSupported(state); }
@@ -695,7 +706,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   function setRuntimeUnlocked(value) {
     if (runtimeUnlocked === value) return;
     runtimeUnlocked = value;
-    renderRuntimeEditing(); onBusyChange();
+    renderRuntimeEditing(); onBusyChange(); onDirty(isDirty());
   }
   function toggleRuntimeEditing() {
     if (canUnlockRuntime()) setRuntimeUnlocked(!runtimeUnlocked);
@@ -769,9 +780,17 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     draft.runtime.context_budget_tokens = value;
     renderCompactionThreshold();
   });
+  function renderRetryPreview() {
+    const note = $('settings-retry-preview');
+    if (!note) return;
+    const {empty_reply_limit, model_retry_limit} = draft.runtime;
+    const attempts = Number(empty_reply_limit), retries = Number(model_retry_limit);
+    note.textContent = String(model_retry_limit).trim() && Number.isSafeInteger(attempts) && attempts > 0 && Number.isSafeInteger(retries) && retries >= 0
+      ? '连续空回复 · 首次 1 次，最多再试 ' + Math.min(attempts - 1, retries) + ' 次（受模型重试上限约束）' : '';
+  }
   for (const [id, field] of [['settings-runtime-empty-reply-limit', 'empty_reply_limit'],
     ['settings-runtime-model-retry-limit', 'model_retry_limit']]) {
-    bindRuntime(id, value => { draft.runtime[field] = value; });
+    bindRuntime(id, value => { draft.runtime[field] = value; renderRetryPreview(); });
   }
   const remindersManaged = () => state.workbench && response?.reminders_managed === true;
   for (const [field, {id, toggle}] of Object.entries(REMINDER_FIELDS)) {
@@ -853,7 +872,12 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const item = draft.prompts[level];
     setValue('settings-prompt-' + level + '-mode', item.mode);
     const textarea = $('settings-prompt-' + level);
-    if (textarea) { textarea.value = item.text; textarea.disabled = item.mode !== 'custom'; }
+    if (textarea) {
+      textarea.value = item.text;
+      textarea.disabled = item.mode !== 'custom';
+      const editor = textarea.closest?.('.settings-field');
+      if (editor) editor.hidden = textarea.disabled;
+    }
     updatePromptCount(level);
     for (const buttonId of ['settings-prompt-' + level + '-builtin']) {
       const button = $(buttonId); if (button) button.disabled = !loaded || !!busy;
@@ -874,9 +898,9 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     if (!draft || busy) return;
     draft.prompts[level] = {mode: 'inherit', text: ''};
     markDirty(); renderPrompt(level);
-    setStatus(!nonRuntimeDirty ? '' : level === 'global'
-      ? '已选择全局使用内置提示；点击“保存提示词”后生效。'
-      : '已选择工作区跟随全局提示；点击“保存提示词”后生效。');
+    setStatus(!promptsDirty ? '' : level === 'global'
+      ? '已选择全局使用内置提示；点击“保存更改”后生效。'
+      : '已选择工作区跟随全局提示；点击“保存更改”后生效。');
   }
   function executorField(parent, id, labelText, value, onInput, placeholder = '') {
     const wrap = el(doc, 'div', 'settings-field');
@@ -889,7 +913,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const host = $('settings-tools-executors'); if (!host || !draft) return;
     host.replaceChildren();
     if (!draft.tools.executors.length) {
-      host.append(el(doc, 'p', 'empty', '暂无执行器'));
+      host.append(el(doc, 'p', 'empty', executorDiscoverySupported(state) ? '未自定义，使用自动检测' : '暂无自定义执行器'));
       return;
     }
     for (const executor of draft.tools.executors) {
@@ -1260,25 +1284,41 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
         : state.workspaceLifecycleLoading ? '正在读取…' : '不可得'));
     setText('settings-system-max-clients', Number.isSafeInteger(readOnly.max_clients) ? String(readOnly.max_clients) : '不可得');
     setText('settings-system-ingress', ingressText(readOnly));
-    const caps = $('settings-system-capabilities');
-    if (caps) {
-      const wasOpen = (caps.querySelector?.('details') ?? caps.children?.find?.(child => child.tagName === 'DETAILS'))?.open === true;
-      const supported = displayedHarnessCapabilities(state);
-      const labels = ['读取设置', '保存设置', '恢复启动配置'];
-      caps.textContent = supported.map(cap => labels[HARNESS_CAPABILITIES.indexOf(cap)]).join(' · ') || '不可得';
-      if (supported.length) {
-        const details = el(doc, 'details');
-        if (wasOpen) details.open = true;
-        details.append(el(doc, 'summary', '', '协议明细'), el(doc, 'code', '', supported.join(' · ')));
-        caps.append(details);
+    const apply = plain(response?.apply) ? response.apply : {};
+    const restart = Array.isArray(response?.restart_required) ? response.restart_required : [];
+    const overridden = Array.isArray(response?.overridden) ? response.overridden : null;
+    setText('settings-system-restart', restart.length ? restart.map(sectionLabel).join(' · ') : '无');
+    const rows = $('settings-system-apply');
+    if (rows) {
+      rows.replaceChildren();
+      for (const [key, label] of Object.entries(SECTION_LABELS)) {
+        const row = el(doc, 'tr');
+        const heading = el(doc, 'th', '', label);
+        heading.setAttribute('scope', 'row');
+        const changed = overridden?.includes(key);
+        const comparison = el(doc, 'td', changed ? 'is-overridden' : '',
+          overridden ? (changed ? '已覆盖' : '一致') : '—');
+        const pending = restart.includes(key);
+        const timing = el(doc, 'td', pending ? 'is-pending' : '',
+          pending ? '待重启' : applyText(apply[key]));
+        row.append(heading, comparison, timing);
+        rows.append(row);
       }
     }
-    const apply = plain(response?.apply) ? response.apply : {};
-    setText('settings-system-apply', Object.keys(SECTION_LABELS).map(key => sectionLabel(key) + '：' + applyText(apply[key])).join(' · '));
-    const restart = Array.isArray(response?.restart_required) ? response.restart_required : [];
-    setText('settings-system-restart', restart.length ? restart.map(sectionLabel).join(' · ') : '无');
-    const overridden = Array.isArray(response?.overridden) ? response.overridden : [];
-    setText('settings-system-overridden', '相对启动基线已覆盖：' + (overridden.length ? overridden.map(sectionLabel).join(' · ') : '无（当前设置与启动配置一致）'));
+    const caps = $('settings-system-capabilities');
+    if (caps) {
+      const supported = displayedHarnessCapabilities(state);
+      const labels = ['读取设置', '保存设置', '恢复启动配置'];
+      caps.replaceChildren();
+      for (const method of supported) {
+        const entry = el(doc, 'div');
+        const value = el(doc, 'dd');
+        value.append(el(doc, 'code', '', method));
+        entry.append(el(doc, 'dt', '', labels[HARNESS_CAPABILITIES.indexOf(method)]), value);
+        caps.append(entry);
+      }
+      if (!supported.length) caps.textContent = '不可得';
+    }
     const semantics = plain(response?.semantics) ? response.semantics : {};
     setText('settings-system-semantics', semantics.save === 'full_replace'
       ? '保存会完整替换运行参数、系统提示和工具设置；恢复会重新使用启动时的 TOML 和环境变量配置。' : '保存和恢复方式：不可得');
@@ -1326,6 +1366,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     setValue('settings-runtime-context-budget', runtime.context_budget_tokens);
     setValue('settings-runtime-empty-reply-limit', runtime.empty_reply_limit);
     setValue('settings-runtime-model-retry-limit', runtime.model_retry_limit);
+    renderRetryPreview();
     setHidden('settings-failure-help', !runtime.tool_failure_help_threshold_supported);
     setValue('settings-failure-help-threshold', runtime.tool_failure_help_threshold);
     setHidden('settings-max-team-members', !runtime.max_team_members_supported);
@@ -1377,10 +1418,11 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   function applyResponse(result, retainedRuntime = null) {
     response = result; draft = fromHarnessResponse(result); loaded = true; expandedExecutors.clear();
     runtimeBaseline = JSON.stringify(draft.runtime);
-    nonRuntimeBaseline = nonRuntimeSignature(draft);
+    promptBaseline = promptSignature(draft);
+    toolsBaseline = JSON.stringify(draft.tools);
     if (retainedRuntime) draft.runtime = retainedRuntime;
     runtimeDirty = retainedRuntime !== null && JSON.stringify(retainedRuntime) !== runtimeBaseline;
-    nonRuntimeDirty = false;
+    promptsDirty = toolsDirty = false;
     revision = Number.isSafeInteger(result.revision) && result.revision >= 0 ? result.revision : null;
     applySchema(result.schema); render(); notify();
   }
@@ -1485,7 +1527,9 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       if (!plain(item)) continue;
       const row = el(document, 'li', 'settings-detected-item');
       row.append(el(document, 'strong', '', textOf(item.name, '（未命名）')));
-      row.append(el(document, 'span', 'settings-detected-program', textOf(item.program, '不可得')));
+      const path = el(document, 'details', 'settings-detected-program');
+      path.append(el(document, 'summary', '', '执行路径'), el(document, 'code', '', textOf(item.program, '不可得')));
+      row.append(path);
       row.append(el(document, 'span', 'badge', executorSourceLabel(item.source)));
       list.append(row);
     }
@@ -1520,8 +1564,8 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   }
   function clear() {
     requestSequence++; busy = null; response = null; draft = null; loaded = false; revision = null; expandedExecutors.clear();
-    runtimeUnlocked = runtimeDirty = nonRuntimeDirty = false;
-    runtimeBaseline = nonRuntimeBaseline = null;
+    runtimeUnlocked = runtimeDirty = promptsDirty = toolsDirty = false;
+    runtimeBaseline = promptBaseline = toolsBaseline = null;
     skillsScope = skillsView = catalogRead = null;
     setSkillStatus('');
     for (const id of ['settings-reminders-managed', 'settings-clock-notice', 'settings-progress-reminders']) setHidden(id, true);
@@ -1549,8 +1593,8 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       if (discardStaleSkills()) renderLoadedSkills();
     }, isRuntimeUnlocked: () => runtimeUnlocked,
     isDetectedSupported: () => executorDiscoverySupported(state),
-    isLoaded: () => loaded, isDirty,
-    hasChangesToSave: () => nonRuntimeDirty || (runtimeUnlocked && runtimeDirty)
+    isLoaded: () => loaded, isDirty, dirtyTabs,
+    hasChangesToSave: () => promptsDirty || toolsDirty || (runtimeUnlocked && runtimeDirty)
       || (Array.isArray(response?.warnings) && response.warnings.includes('settings_file_invalid')),
     isBusy: () => busy !== null, pendingOperation: () => busy, draft: () => draft, response: () => response};
 }

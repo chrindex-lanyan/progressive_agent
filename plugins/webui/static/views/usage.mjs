@@ -341,7 +341,6 @@ export function sessionPulseView(data) {
     contextSource: context.source, contextAmount: context.amount,
   };
 }
-const compactAmount = new Intl.NumberFormat('zh-CN', {notation: 'compact', maximumFractionDigits: 2});
 const COMPACTION_HISTORY_INITIAL = 5;
 const COMPACTION_HISTORY_STEP = 10;
 const TRIGGER_LABELS = {manual: '手动', hard_gate: '强制压缩阈值', soft_pressure: '软压力', overflow_recovery: '溢出恢复', automatic: '自动'};
@@ -432,23 +431,8 @@ export function createUsageView(state) {
   function setMetric(id, value) {
     const node = $(id);
     if (!node) return;
-    const parts = [];
-    let offset = 0;
-    for (const match of value.matchAll(/(?<![\w.])\d+(?:\.\d+)?(?:e[+-]?\d+)?(?![\w.])/gi)) {
-      const number = Number(match[0]);
-      if (number < 10000 || number > Number.MAX_SAFE_INTEGER) continue;
-      const [whole, fraction] = match[0].split('.');
-      const exact = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (fraction === undefined ? '' : '.' + fraction);
-      const detail = document.createElement('small');
-      detail.className = 'usage-exact';
-      detail.textContent = '（' + exact + '）';
-      parts.push(value.slice(offset, match.index), compactAmount.format(number), detail);
-      offset = match.index + match[0].length;
-    }
-    if (!parts.length) { node.textContent = value; return; }
-    parts.push(value.slice(offset));
-    node.textContent = '';
-    node.append(...parts);
+    node.textContent = value.replace(/(?<![\w.])\d{4,}(?!\w)/g, digits =>
+      digits.replace(/\B(?=(\d{3})+(?!\d))/g, ','));
   }
   function setHidden(id, hidden) { const node = $(id); if (node) node.hidden = hidden; }
   function hideCompaction() { setHidden('usage-compaction', true); setHidden('usage-predicted-trigger', true); setHidden('usage-compaction-history', true); }
@@ -555,7 +539,9 @@ export function createUsageView(state) {
     setMetric('usage-cached', tokenText(totals.cached_tokens));
     setMetric('usage-cache-hit', tokenText(totals.cache_hit_tokens));
     const dupCache = integer(totals.cache_hit_tokens) !== null && integer(totals.cached_tokens) === integer(totals.cache_hit_tokens);
-    setHidden('usage-cache-hit-card', dupCache);
+    setHidden('usage-cached-card', integer(totals.cached_tokens) === null);
+    setHidden('usage-cache-hit-card', dupCache || integer(totals.cache_hit_tokens) === null);
+    setHidden('usage-reasoning-card', integer(totals.reasoning_tokens) === null);
     setMetric('usage-reasoning', tokenText(totals.reasoning_tokens));
     const cumulative = cumulativeView(usage.cumulative);
     setHidden('usage-cumulative', !cumulative.visible);

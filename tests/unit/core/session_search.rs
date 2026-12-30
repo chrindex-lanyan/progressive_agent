@@ -1,5 +1,174 @@
 use super::*;
 
+#[tokio::test]
+async fn session_fork_is_an_independent_prefix_with_closed_tool_pairs() {
+    use crate::journal::{AppendOutcome, EventDraft, SessionAction};
+    use crate::permission::PermissionMode;
+    let (temp, core, ids) = setup(1);
+    let source = ids[0];
+    let through = Uuid::new_v4();
+    let tool = Uuid::new_v4();
+    let result = Uuid::new_v4();
+    let call = Uuid::new_v4();
+    {
+        let mut store = core.storage.lock().unwrap();
+        store
+            .apply_session_action(
+                source,
+                Uuid::new_v4(),
+                SessionAction::SetPermissionMode {
+                    mode: PermissionMode::ReadOnly,
+                    expected_revision: 0,
+                    confirm_dangerous: false,
+                },
+            )
+            .unwrap();
+        let asset = store
+            .put_asset(br#"{"role":"assistant","content":"first reply"}"#)
+            .unwrap();
+        for (id, kind, payload) in [
+            (
+                Uuid::new_v4(),
+                "user.message",
+                json!({"message":{"role":"user","content":"first question"}}),
+            ),
+            (
+                tool,
+                "model.response",
+                json!({"purpose":"main","message":{"role":"assistant","content":"","tool_calls":[{"id":"c","type":"function","function":{"name":"file_read","arguments":"{}"}}]},
+                "call_slots":[{"index":0,"call_id":call,"primary_result_event_id":result,"name":"file.read","provider_tool_id":"c","provider_tool_name":"file_read","raw_arguments":"{}"}]}),
+            ),
+            (
+                result,
+                "tool.result",
+                json!({"message":{"role":"tool","tool_call_id":"c","content":"data"},"call_id":call,"primary_result_event_id":result,"provider_tool_id":"c","status":"completed","effect":"none"}),
+            ),
+            (
+                through,
+                "model.response",
+                json!({"purpose":"main","message_asset":asset,"usage":{"prompt_tokens":32}}),
+            ),
+            (
+                Uuid::new_v4(),
+                "user.message",
+                json!({"message":{"role":"user","content":"later question"}}),
+            ),
+        ] {
+            let write = store.append(EventDraft {
+                event_id: id,
+                session_id: source,
+                kind: kind.into(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                payload,
+            });
+            assert!(matches!(write, AppendOutcome::Committed(_)), "{write:?}");
+        }
+    }
+    let operation = Uuid::new_v4();
+    let params = json!({"operation_id":operation,"session_id":source,"event_id":through});
+    let fork = core.business("session.fork", params.clone()).await.unwrap();
+    assert_eq!(
+        core.business("session.fork", params.clone()).await.unwrap(),
+        fork
+    );
+    let id: Uuid = serde_json::from_value(fork["id"].clone()).unwrap();
+    assert_ne!(id, source);
+    let mut other = params.clone();
+    other["event_id"] = json!(tool);
+    assert!(core.business("session.fork", other.clone()).await.is_err());
+    other["operation_id"] = json!(Uuid::new_v4());
+    assert!(core.business("session.fork", other).await.is_err());
+    assert!(
+        core.business_with_subject("session.fork", params, "observer")
+            .await
+            .is_err()
+    );
+    drop(core);
+    let store = Storage::open(&temp.path().join("data"), &temp.path().join("workspace")).unwrap();
+    assert_eq!(store.list_all_sessions().unwrap().len(), 2);
+    assert_eq!(
+        store.session_metadata(id).unwrap().permission_mode,
+        PermissionMode::ReadOnly
+    );
+    assert_eq!(store.observed_journal(source).unwrap().len(), 7);
+    let history = store.observed_journal(id).unwrap();
+    assert_eq!(history.len(), 5);
+    assert_eq!(history[1].payload["message"]["content"], "first question");
+    assert_ne!(history[2].event_id, tool);
+    let slot = &history[2].payload["call_slots"][0];
+    assert_eq!(slot["primary_result_event_id"], json!(history[3].event_id));
+    assert_eq!(slot["call_id"], history[3].payload["call_id"]);
+    assert_ne!(slot["call_id"], json!(call));
+    assert!(history[4].payload.get("usage").is_none());
+    let answer =
+        crate::projection::message_from_reader(&|a| store.read_asset(a), &history[4]).unwrap();
+    assert_eq!(answer["content"], "first reply");
+}
+
+#[tokio::test]
+async fn session_fork_without_anchor_uses_last_answer_and_keeps_it_on_retry() {
+    use crate::journal::{AppendOutcome, EventDraft};
+    let (_temp, core, ids) = setup(1);
+    let source = ids[0];
+    let params = json!({"operation_id":Uuid::new_v4(),"session_id":source});
+    let error = core
+        .business("session.fork", params.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.data.unwrap()["reason"], "no_completed_answer");
+    assert_eq!(
+        core.storage
+            .lock()
+            .unwrap()
+            .list_all_sessions()
+            .unwrap()
+            .len(),
+        1
+    );
+    let append = |kind: &str, payload: Value| {
+        let event_id = Uuid::new_v4();
+        let write = core.storage.lock().unwrap().append(EventDraft {
+            event_id,
+            session_id: source,
+            kind: kind.into(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            payload,
+        });
+        assert!(matches!(write, AppendOutcome::Committed(_)), "{write:?}");
+        event_id
+    };
+    let answer = |text: &str| {
+        append(
+            "model.response",
+            json!({"purpose":"main","message":{"role":"assistant","content":text}}),
+        )
+    };
+    answer("first");
+    let anchor = answer("second");
+    append(
+        "user.message",
+        json!({"message":{"role":"user","content":"later"}}),
+    );
+    append(
+        "model.response",
+        json!({"purpose":"main","message":{"role":"assistant","content":"checking","tool_calls":[{"id":"c","type":"function","function":{"name":"file_read","arguments":"{}"}}]},
+        "call_slots":[{"index":0,"call_id":Uuid::new_v4(),"primary_result_event_id":Uuid::new_v4(),"name":"file.read","provider_tool_id":"c","provider_tool_name":"file_read","raw_arguments":"{}"}]}),
+    );
+    let fork = core.business("session.fork", params.clone()).await.unwrap();
+    let id = serde_json::from_value(fork["id"].clone()).unwrap();
+    let history = core.storage.lock().unwrap().observed_journal(id).unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0].payload["fork"]["event_id"], json!(anchor));
+    assert_eq!(history[2].payload["message"]["content"], "second");
+    assert_eq!(
+        core.business("session.fork", params.clone()).await.unwrap(),
+        fork
+    );
+    let mut explicit = params;
+    explicit["event_id"] = json!(anchor);
+    assert!(core.business("session.fork", explicit).await.is_err());
+}
+
 fn setup(count: usize) -> (tempfile::TempDir, Arc<Core>, Vec<Uuid>) {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");

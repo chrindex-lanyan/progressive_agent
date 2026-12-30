@@ -220,6 +220,35 @@ impl RuntimeService {
         self.finish_call_recovery(session, actions).await
     }
 
+    // A failed dispatcher may already have run the tool or committed its
+    // primary. Recover just this slot, leaving its siblings to their owner.
+    pub(super) async fn recover_failed_slot(
+        &self,
+        session: Uuid,
+        slot: &CallSlot,
+        error: RpcError,
+        snapshot: &mut Option<CallEvidence>,
+    ) -> Result<(), RpcError> {
+        if self.is_poisoned() {
+            return Err(error);
+        }
+        let evidence = match snapshot {
+            Some(evidence) => evidence,
+            None => snapshot.insert(
+                self.db(move |store| CallEvidence::read(store, session))
+                    .await?,
+            ),
+        };
+        let call = slot.call_id.to_string();
+        if evidence.primaries.contains_key(&call) {
+            // Never turn a post-commit error into synthetic late evidence.
+            return Err(error);
+        }
+        let started = evidence.started.contains(&call);
+        self.finish_call_recovery(session, vec![CallRecovery::Missing(slot.clone(), started)])
+            .await
+    }
+
     async fn finish_call_recovery(
         &self,
         session: Uuid,
@@ -233,6 +262,9 @@ impl RuntimeService {
                         super::questions::reconcile(self, session, &slot).await?
                     {
                         outcome
+                    } else if started && super::tool_loop::is_file_read(&slot.name) {
+                        // The read may have run, but it cannot have changed the workspace.
+                        synthetic("interrupted", "read")
                     } else if started {
                         synthetic("outcome_unknown", "unknown")
                     } else {
@@ -305,7 +337,7 @@ struct PrimaryResult {
 }
 
 #[derive(Default)]
-struct CallEvidence {
+pub(super) struct CallEvidence {
     primaries: HashMap<String, PrimaryResult>,
     started: HashSet<String>,
     has_response: bool,

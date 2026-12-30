@@ -32,6 +32,19 @@ function makeDoc({clipboard=null,execResult=true}={}) {
 
 const findCopyButtons=node=>descendants(node).filter(n=>n.tagName==='BUTTON'&&n.className==='msg-copy-btn');
 
+test('only durable assistant answers offer a fork at their event id next to copy and time',async()=>{
+  const {doc}=makeDoc(),ids=[];
+  const row={event_id:'answer-id',type:'model.response',created_at:'2026-11-01T01:00:00Z',message:{role:'assistant',content:'answer'}};
+  const options={forkSession:id=>ids.push(id)};
+  const actions=descendants(messageNode(doc,row,options)).find(n=>n.className==='msg-actions');
+  assert.deepEqual(actions.children.map(n=>n.className),['msg-copy-btn','msg-fork-btn','msg-answer-time']);
+  await actions.children[1].onclick();
+  assert.deepEqual(ids,['answer-id']);
+  for(const node of [messageNode(doc,row),messageNode(doc,{...row,message:{...row.message,tool_calls:[{}]}},options)]){
+    assert.ok(!descendants(node).some(n=>n.className==='msg-fork-btn'));
+  }
+});
+
 test('long user messages collapse to four lines without changing the copied text',async()=>{
   const written=[],{doc}=makeDoc({clipboard:{writeText:async text=>{written.push(text);}}});
   const first='一\n二\n三\n四',content=first+'\n五\n<script>正文</script>';

@@ -2,6 +2,7 @@
 // Default card shows only essential fields (ID, transport, command/args or url/token,
 // enabled switch, live status & test/refresh). Secondary options stay collapsed under
 // <details class="settings-advanced">. Bearer tokens are write-only and never echoed.
+import {uiIcon} from '../ui-icons.mjs';
 import {el, clipped} from '../renderers/safe.mjs';
 import {$, option} from './dom.mjs';
 import {MCP_CAPABILITIES, MCP_REFRESH_CAPABILITY, mcpRefreshSupported} from '../state.mjs';
@@ -131,9 +132,10 @@ function parseTimeoutSec(text, limits) {
   return {ok: true, ms};
 }
 
-function canonicalRows(rows) {
+function canonicalRows(rows, {connectionOnly = false} = {}) {
   return JSON.stringify(rows.map(r => ({
     id: r.id.trim(),
+    displayName: connectionOnly ? undefined : r.displayName.trim(),
     transport: r.transport,
     enabled: !!r.enabled,
     command: r.transport === 'stdio' ? r.command.trim() : '',
@@ -295,12 +297,12 @@ export function createMcpSettingsView(state, {
     return canonicalRows(rows) !== baseline || hasPendingToken();
   }
 
-  function isRowDirty(row) {
+  function connectionChanged(row) {
     if (!row.savedId) return true;
     if (row.id.trim() !== row.savedId) return true;
     if (row.transport === 'http' && (pendingTokens.get(row.key) ?? '').trim()) return true;
     if (row.transport === 'http' && row.clearBearerToken) return true;
-    return canonicalRows([row]) !== baselineBySavedId.get(row.savedId);
+    return canonicalRows([row], {connectionOnly: true}) !== baselineBySavedId.get(row.savedId);
   }
 
   function toRow(item) {
@@ -314,6 +316,7 @@ export function createMcpSettingsView(state, {
       key: 'mcp-row-' + rowSeq,
       savedId: typeof item?.id === 'string' ? item.id : null,
       id: typeof item?.id === 'string' ? item.id : '',
+      displayName: typeof item?.display_name === 'string' ? item.display_name : '',
       transport,
       enabled: item?.enabled !== false,
       command: typeof item?.command === 'string' ? item.command : '',
@@ -340,6 +343,8 @@ export function createMcpSettingsView(state, {
   }
 
   function applyResponse(res) {
+    // Older Cores reject unknown save fields, even when empty.
+    limits.max_display_name_chars = undefined;
     if (res?.limits && typeof res.limits === 'object') {
       limits = {...limits, ...res.limits};
     }
@@ -351,7 +356,7 @@ export function createMcpSettingsView(state, {
     pendingTokens.clear();
     baselineBySavedId.clear();
     for (const row of rows) {
-      if (row.savedId) baselineBySavedId.set(row.savedId, canonicalRows([row]));
+      if (row.savedId) baselineBySavedId.set(row.savedId, canonicalRows([row], {connectionOnly: true}));
     }
     baseline = canonicalRows(rows);
     loaded = true;
@@ -368,7 +373,8 @@ export function createMcpSettingsView(state, {
 
   function updateCardHeader(row, refs) {
     const idLabel = row.id.trim() || '新 MCP 服务';
-    if (refs.title) refs.title.textContent = idLabel;
+    if (refs.nameInput) refs.nameInput.placeholder = row.id.trim() || '输入服务名称';
+    else refs.title.textContent = row.displayName.trim() || idLabel;
     const meta = STATUS_META[row.status] ?? STATUS_META.disconnected;
     if (refs.dot) {
       refs.dot.className = 'mcp-status-dot ' + meta.cls;
@@ -379,7 +385,7 @@ export function createMcpSettingsView(state, {
       const summary = row.status === 'ready' && count > 0
         ? `已连接 · ${count} 个工具`
         : meta.label;
-      refs.badge.textContent = row.savedId && isRowDirty(row) ? '已保存配置：' + summary : summary;
+      refs.badge.textContent = row.savedId && connectionChanged(row) ? '已保存配置：' + summary : summary;
       refs.badge.className = 'badge mcp-status-badge ' + meta.cls;
     }
   }
@@ -409,7 +415,38 @@ export function createMcpSettingsView(state, {
     const titleGroup = el(document, 'div', 'mcp-card-title');
     refs.dot = el(document, 'span', 'mcp-status-dot');
     refs.dot.setAttribute('aria-hidden', 'true');
-    refs.title = el(document, 'h4', '');
+    if (limits.max_display_name_chars) {
+      refs.title = el(document, 'label', 'mcp-name');
+      const input = el(document, 'input');
+      refs.nameInput = input;
+      input.id = row.key + '-display-name';
+      input.type = 'text';
+      input.autocomplete = 'off';
+      input.disabled = busy !== null;
+      input.value = row.displayName;
+      input.setAttribute('aria-label', 'MCP 服务显示名称');
+      refs.title.title = '编辑显示名称，留空使用服务 ID';
+      refs.title.htmlFor = input.id;
+      let original = row.displayName;
+      input.onfocus = () => { original = row.displayName; };
+      input.onblur = () => { input.value = row.displayName = row.displayName.trim(); };
+      input.oninput = () => {
+        row.displayName = input.value;
+        notifyChange();
+      };
+      input.onkeydown = event => {
+        if (event.isComposing || !['Enter', 'Escape'].includes(event.key)) return;
+        event.preventDefault();
+        if (event.key === 'Escape') {
+          input.value = row.displayName = original;
+          notifyChange();
+        }
+        input.blur();
+      };
+      refs.title.append(input, uiIcon(document, 'edit'));
+    } else {
+      refs.title = el(document, 'h4', '');
+    }
     const kindBadge = el(document, 'span', 'badge mcp-transport-badge', row.transport === 'stdio' ? 'stdio' : 'HTTP');
     refs.badge = el(document, 'span', 'badge mcp-status-badge');
     titleGroup.append(refs.dot, refs.title, kindBadge, refs.badge);
@@ -823,6 +860,15 @@ export function createMcpSettingsView(state, {
         onStatus(`存在重复的服务 ID「${checked.payload.id}」。`, 'is-error');
         return false;
       }
+      if (limits.max_display_name_chars) {
+        const name = row.displayName.trim();
+        if (Array.from(name).length > limits.max_display_name_chars || /[\x00-\x1f\x7f]/.test(name)) {
+          onStatus('显示名称不能包含控制字符，最多 ' + limits.max_display_name_chars + ' 个字符。', 'is-error');
+          $(row.key + '-display-name')?.focus?.();
+          return false;
+        }
+        checked.payload.display_name = name;
+      }
       seenIds.add(checked.payload.id);
       payload.push(checked.payload);
     }
@@ -911,7 +957,7 @@ export function createMcpSettingsView(state, {
 
   async function probeServer(row) {
     if (!row || busy !== null || probes.has(row.key)) return false;
-    const useSaved = !!row.savedId && !isRowDirty(row);
+    const useSaved = !!row.savedId && !connectionChanged(row);
     let params;
     if (useSaved) {
       params = {server_id: row.savedId};
@@ -977,6 +1023,7 @@ export function createMcpSettingsView(state, {
       key: 'mcp-row-' + rowSeq,
       savedId: null,
       id: '',
+      displayName: '',
       transport: 'http',
       enabled: true,
       command: '',
@@ -1002,7 +1049,7 @@ export function createMcpSettingsView(state, {
     rows.push(row);
     render();
     notifyChange();
-    $(`${row.key}-id`)?.focus?.();
+    ($(row.key + '-display-name') ?? $(row.key + '-id'))?.focus?.();
     return row;
   }
 

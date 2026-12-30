@@ -2475,6 +2475,7 @@ impl Core {
                         "session.blackboard.set",
                         "tool.verification.acknowledge",
                         "session.disk_usage",
+                        "session.fork",
                         "approval.session_grant",
                     ]);
                 }
@@ -4489,6 +4490,28 @@ impl Core {
                         Err(error)
                     }
                 }
+            }
+            "session.fork" if operator => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct ForkSession {
+                    operation_id: Uuid,
+                    session_id: Uuid,
+                    event_id: Option<Uuid>,
+                }
+                let args: ForkSession = object(params)?;
+                let session = self
+                    .with_store(move |store| {
+                        store.fork_session(
+                            args.operation_id,
+                            args.session_id,
+                            args.event_id,
+                            team_enabled_by_default,
+                            blackboard_enabled_by_default,
+                        )
+                    })
+                    .await?;
+                serde_json::to_value(session).map_err(|_| internal())
             }
             "session.create" => {
                 let args: CreateSession = object(params)?;

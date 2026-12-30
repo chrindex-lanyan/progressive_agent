@@ -20,13 +20,14 @@ const OBSERVATION_BYTES: usize = 512 * 1024;
 // state projection per worker; the event page budget is independent.
 const STATE_HISTORY_BYTES: usize = 4 * 1024 * 1024;
 
-// An optimization only for local Linux filesystems. ctime cannot be restored
-// by an ordinary writer (unlike mtime); device/inode also bind replacements.
-// Elsewhere always do the physical verification. No session-sized cache.
+// Bind an append proof to the file identity, length and change timestamp.
+// Observation caches have a separate, stricter stability requirement.
 #[derive(Clone, PartialEq, Eq)]
 struct TranscriptFileVersion {
     #[cfg(target_os = "linux")]
     identity: (u64, u64, u64, i64, i64, i64, i64, u32, u32, u32, u64),
+    #[cfg(windows)]
+    identity: (u32, u64, u64, i64, i64),
 }
 
 impl TranscriptFileVersion {
@@ -58,8 +59,8 @@ impl TranscriptFileVersion {
 // verification. An entry is reused only while the file generation, the durable
 // journal receipt, the persisted creation event and the committed tail are all
 // unchanged, so external writes, truncation, replacement or a receipt change
-// force the full verification path again. Without a file generation (off
-// Linux) the cache is never populated or consulted.
+// force the full verification path again. Without a file generation
+// the cache is never populated or consulted.
 const MAX_CACHED_JOURNALS: usize = 4;
 
 // Last large prefix this connection physically verified and extended. It holds
@@ -139,9 +140,9 @@ fn journal_cache_charge(
 }
 
 fn transcript_file_version(path: &Path) -> Result<Option<TranscriptFileVersion>> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     return transcript_metadata_version(path, &fs::symlink_metadata(path)?);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = path;
         Ok(None)
@@ -176,11 +177,59 @@ fn transcript_metadata_version(
             ),
         }))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        ensure!(
+            m.is_file() && !crate::platform::is_reparse_point(m),
+            "invalid transcript journal file"
+        );
+        windows_version(&File::open(path)?)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (path, m);
         Ok(None)
     }
+}
+
+// LastWriteTime alone can be restored. ChangeTime also changes on metadata
+// updates. Fall back to physical verification when the volume lacks either
+// a stable file identifier or a change timestamp.
+#[cfg(windows)]
+fn windows_version(file: &File) -> Result<Option<TranscriptFileVersion>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: file owns the handle and both output buffers have the exact
+    // size and type required by their respective Win32 calls.
+    let ok = unsafe {
+        GetFileInformationByHandle(file.as_raw_handle(), &mut info) != 0
+            && GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                std::ptr::from_mut(&mut basic).cast(),
+                std::mem::size_of_val(&basic) as u32,
+            ) != 0
+    };
+    let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    if !ok || id == 0 || basic.ChangeTime <= 0 {
+        return Ok(None);
+    }
+    ensure!(info.nNumberOfLinks == 1, "invalid transcript link count");
+    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    Ok(Some(TranscriptFileVersion {
+        identity: (
+            info.dwVolumeSerialNumber,
+            id,
+            size,
+            basic.ChangeTime,
+            basic.LastWriteTime,
+        ),
+    }))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1646,7 +1695,7 @@ impl Storage {
         };
         let Some(remaining) = self.journal_cache_max_bytes.checked_sub(accounted_bytes) else {
             // The physical size alone can underestimate the decoded prefix.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             {
                 self.oversized_journal = Some((session, version.identity.2));
             }
@@ -1764,7 +1813,7 @@ impl Storage {
         let Some(version) =
             transcript_file_version(&path)?.filter(|_| self.journal_cache_max_bytes != 0)
         else {
-            // Disabled or no reusable generation (including non-Linux): always
+            // Disabled or no reusable generation: always
             // verify the physical journal and never retain decoded events.
             self.invalidate_journal_cache(session_id);
             #[cfg(test)]
@@ -2212,7 +2261,11 @@ fn visible_append_file(
     if expected.is_some() && visible.as_ref() != expected {
         return Ok(false);
     }
-    Ok(transcript_metadata_version(path, &file.metadata()?)? == visible)
+    #[cfg(windows)]
+    let opened = windows_version(file)?;
+    #[cfg(not(windows))]
+    let opened = transcript_metadata_version(path, &file.metadata()?)?;
+    Ok(opened == visible)
 }
 
 fn sync_append(file: &mut File, path: &Path, line: &[u8]) -> Result<()> {

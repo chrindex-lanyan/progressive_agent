@@ -32,6 +32,7 @@
     "fs.list",
     "fs.stat",
     "fs.read",
+    "fs.read_text",
     "fs.write",
     "fs.mkdir",
     "fs.remove",

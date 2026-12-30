@@ -419,7 +419,7 @@ test('workspace totals count distinct paths and mark uncounted files without loa
   view.select('git');
   await tick();
   assert.equal(get('scope').hidden,true);
-  assert.match(get('summary').textContent,/2 个文件\+5−3部分统计/);
+  assert.match(get('summary').textContent,/2 个文件1 个未跟踪\+5−3/);
   view.select('turn');
   assert.equal(get('summary').hidden,true);
 });

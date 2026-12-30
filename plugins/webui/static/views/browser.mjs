@@ -74,6 +74,8 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
   const desktop = desktopViewport(win,doc,node('native'));
   const commands = ['control', 'show', 'close', 'open', 'type', 'enter', 'refresh'].map(node);
   let pane = null;
+  let controlContext = null;
+  const resume = node('resume');
   let capabilityRequest = 0;
 
   // Plugin availability and operator permissions both come from the active Core.
@@ -119,6 +121,8 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
     node('inputs').hidden = !interactive;
     node('control').textContent = pane?.takeover ? '交还模型' : '接管交互';
     node('control').title = pane?.takeover ? '交还前请确认页面没有敏感内容' : '接管后关闭面板仍由你控制';
+    if (pane?.active !== undefined) controlContext = pane.takeover ? pane.ctx : null;
+    if (resume) resume.hidden = !!pane || !controlContext || !current(state,controlContext) || tab.hidden;
     canvas.tabIndex = interactive ? 0 : -1;
   }
   function setNative(enabled) {
@@ -196,7 +200,7 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
         text.value = ime.value = '';
       }
       owner.origin = frame.origin;
-      node('state').textContent = owner.takeover ? '已接管' : owner.active ? '实时预览' : '未打开';
+      node('state').textContent = owner.takeover ? '你在控制' : owner.active ? '模型在控制' : '未打开';
       node('state').dataset.state = frame.blocked ? 'warning' : owner.takeover ? 'takeover' : 'preview';
       if (native) {
         node('origin').textContent = frame.origin ?? '';
@@ -217,7 +221,7 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
         drawPointer(frame);
         node('origin').textContent = frame.origin ?? '';
       } else if (owner.active && frame.blocked) {
-        node('state').textContent = owner.takeover ? '已接管' : '访问受限';
+        node('state').textContent = owner.takeover ? '你在控制' : '访问受限';
         clearPreview('超出授权站点');
         node('origin').textContent = frame.origin ?? '';
       } else {
@@ -308,6 +312,10 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
 
   function sync(visible) {
     tab.hidden = !state.authenticated || !state.capabilities.has('browser.control');
+    if (controlContext && (tab.hidden || !current(state,controlContext))) {
+      controlContext = null;
+      if (resume) resume.hidden = true;
+    }
     if (tab.hidden || !visible || doc.hidden || !activeSession(state)) {
       if (pane) reset();
       return;

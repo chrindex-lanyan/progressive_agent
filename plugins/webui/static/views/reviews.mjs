@@ -67,18 +67,18 @@ function formatToolSource(source) {
   return '';
 }
 const executionBoundaryLabels = new Map([
-  ['bubblewrap_runtime_only','Bubblewrap 隔离：仅系统运行时，不挂载工作区'],
-  ['bubblewrap_read_only_workspace','Bubblewrap 隔离：将工作区根目录只读挂载到 /workspace'],
-  ['bubblewrap_read_only_workspace_view','Bubblewrap 隔离：/workspace 是过滤后的只读工作区视图，不包含 Git 元数据或受保护路径'],
+  ['bubblewrap_runtime_only','Bubblewrap 隔离\n仅系统运行时，不挂载工作区'],
+  ['bubblewrap_read_only_workspace','Bubblewrap 隔离\n将工作区根目录只读挂载到 /workspace'],
+  ['bubblewrap_read_only_workspace_view','Bubblewrap 隔离\n/workspace 是过滤后的只读工作区视图，不包含 Git 元数据或受保护路径'],
   ['bubblewrap_workspace_repositories','隔离命令可读写工作区及其中的 Git 仓库（含子仓库），不开放网络'],
   ['bubblewrap_bash_workspace_repositories','隔离 Bash 可读写工作区及其中的 Git 仓库（含子仓库），不开放网络'],
   ['bubblewrap_project_files','隔离命令可读写整个项目中的敏感文件和目录（含 .env、.npmrc、证书和密钥）。命令不能联网，输出可能发送给模型。'],
   ['bubblewrap_project_files_and_git','隔离命令可读写 Git 子仓库和整个项目中的敏感文件和目录（含 .env、.npmrc、证书和密钥）。命令不能联网，输出可能发送给模型。'],
-  ['bubblewrap_writable_workspace','Bubblewrap 隔离：将工作区根目录可写挂载到 /workspace'],
-  ['bubblewrap_writable_cwd_only','Bubblewrap 隔离：仅将所选工作目录可写挂载到 /workspace，不挂载父目录或同级目录'],
-  ['bubblewrap_writable_bash_workspace','Bubblewrap 隔离：Bash 可写入挂载到 /workspace 的主工作区（含根 Git 元数据）'],
-  ['bubblewrap_writable_bash_cwd_only','Bubblewrap 隔离：Bash 仅可写入挂载到 /workspace 的所选工作目录，不挂载父目录或同级目录'],
-  ['bubblewrap_masked_host','Bubblewrap 宿主机提权隔离：可访问宿主机路径与网络，仍屏蔽敏感目录与受保护路径'],
+  ['bubblewrap_writable_workspace','Bubblewrap 隔离\n将工作区根目录可写挂载到 /workspace'],
+  ['bubblewrap_writable_cwd_only','Bubblewrap 隔离\n仅将所选工作目录可写挂载到 /workspace，不挂载父目录或同级目录'],
+  ['bubblewrap_writable_bash_workspace','Bubblewrap 隔离\nBash 可写入挂载到 /workspace 的主工作区（含根 Git 元数据）'],
+  ['bubblewrap_writable_bash_cwd_only','Bubblewrap 隔离\nBash 仅可写入挂载到 /workspace 的所选工作目录，不挂载父目录或同级目录'],
+  ['bubblewrap_masked_host','Bubblewrap 宿主机提权隔离\n可访问宿主机路径与网络，仍屏蔽敏感目录与受保护路径'],
 ]);
 // Only the inspected, Core-assigned origin can describe a grant. Tool
 // arguments and the developer preview address are not permission scopes.
@@ -90,7 +90,18 @@ function approvalOrigin(display) {
     return ['https:', 'http:'].includes(url.protocol) && url.origin === origin ? origin : '';
   } catch { return ''; }
 }
-function appendApprovalOperation(document, body, a, state) {
+function approvalCommand(document,value,history) {
+  const args=Array.isArray(value)?value:[value];
+  if(!history||!args.some(arg=>typeof arg==='string'&&arg.includes('\n'))){
+    return el(document,'pre','approval-command',JSON.stringify(value));
+  }
+  const block=el(document,'pre','approval-command');
+  for(const arg of args){
+    block.append(el(document,'span','approval-argument',arg===''?'""':arg));
+  }
+  return block;
+}
+function appendApprovalOperation(document, body, a, state, history) {
   const display=a?.display;
   if (!display) return;
   const fact=(label,value)=>body.append(el(document,'p','approval-facts',label+'：'+value));
@@ -148,14 +159,14 @@ function appendApprovalOperation(document, body, a, state) {
       body.append(el(document,'strong','approval-facts is-warn','网络访问：本次单次开启（工作区文件系统仍受沙箱约束）'));
     }
     if (typeof command.command==='string') {
-      body.append(el(document,'pre','approval-command',JSON.stringify(command.command)));
+      body.append(approvalCommand(document,command.command,history));
     } else if (argvCommand) {
+      body.append(approvalCommand(document,command.argv,history));
       fact('执行器',JSON.stringify(command.executor));
       // Only runtime-only reports a sandbox cwd; the other known values use a host path.
       const cwdScope=boundary==='bubblewrap_runtime_only'?'，沙箱内':(host||boundaryLabel?'，宿主路径':'');
       fact('工作目录（cwd'+cwdScope+'）',JSON.stringify(command.cwd));
       if(command.env_overrides)fact('环境','包含显式覆盖（值不显示）');
-      body.append(el(document,'pre','approval-command',JSON.stringify(command.argv)));
     }
   }
   if(display.execution_boundary==='host_plugin_no_os_sandbox') {
@@ -213,8 +224,8 @@ export function remainingText(deadline, now = Date.now()) {
   if (days) parts.push(days + ' 天');
   if (hours) parts.push(hours + ' 小时');
   if (minutes) parts.push(minutes + ' 分');
-  parts.push(seconds + ' 秒');
-  return '剩余 ' + parts.join(' ');
+  if(!days&&!hours)parts.push(seconds + ' 秒');
+  return '剩余 ' + parts.slice(0,2).join(' ');
 }
 function approvalStatus(a) {
   const value = a?.status;
@@ -345,25 +356,25 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     if(active)body.append(note);
     if(typeof inspectApproval!=='function'||!state.capabilities.has('approval.inspect'))return null;
     const details=el(document,'div','approval-operation');
-    const inspect=el(document,'button',active?'approval-toggle':'','查看本条审批详情');
-    if(active&&header){
-      header.append(inspect);
-      body.append(details);
-    }else{
-      if(!active)body.append(note);
-      body.append(inspect,details);
-    }
+    const inspect=active?el(document,'button','approval-toggle','查看本条审批详情'):null;
+    if(active)header.append(inspect);
+    else body.append(note);
+    body.append(details);
     let controller=null;
-    function reset(){
-      inspect.textContent='查看本条审批详情';inspect.disabled=false;inspect.onclick=loadDetails;
+    function failed(message){
+      setNote(message);
+      if(active){inspect.disabled=false;return;}
+      const retry=el(document,'button','','重试');
+      retry.onclick=loadDetails;
+      details.replaceChildren(retry);
     }
     function toggle(){
       details.hidden=!details.hidden;
       inspect.textContent=details.hidden?'展开操作详情':'收起操作详情';
     }
     function present(result){
-      appendApprovalOperation(document,details,result,state);
-      setNote(active&&result.can_allow===true?'':result.can_allow===true?'详情可能含敏感参数，请勿转发。':'审批状态可能已变化；详情仅供查看，允许保持禁用。');
+      appendApprovalOperation(document,details,result,state,!active);
+      setNote(active&&result.can_allow!==true?'审批状态可能已变化；详情仅供查看，允许保持禁用。':'');
       if(active&&result.can_allow===true){
         li.dataset.inspected='true';
         const origin = approvalOrigin(result.display);
@@ -376,45 +387,57 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
         if(result.can_remember_session===true && (origin || result.display.origin_grant==null))li.dataset.canRememberSession='true';
         else delete li.dataset.canRememberSession;
       }
+      if(active&&!isEditableFocus(currentFocus()))$('pending-approval-dock').scrollTop=0;
       if(active){inspect.textContent=details.hidden?'展开操作详情':'收起操作详情';inspect.disabled=false;inspect.onclick=toggle;}
     }
     function clear(){
       controller?.abort();controller=null;
-      details.replaceChildren();details.hidden=false;reset();
+      details.replaceChildren();details.hidden=false;
+      if(!active){
+        setNote('');
+        if(collapse.open)collapse.open=false;
+        return;
+      }
+      inspect.textContent='查看本条审批详情';inspect.disabled=false;inspect.onclick=loadDetails;
       delete li.dataset.inspected;
       delete li.dataset.workspaceGrant;
       delete li.dataset.canRememberSession;
       delete li.dataset.approvalOrigin;
-      setNote(active?'查看完整操作后才能允许；仍可直接拒绝。':'');
+      setNote('查看完整操作后才能允许；仍可直接拒绝。');
     }
-    if(collapse)collapse.ontoggle=()=>{if(!collapse.open)clear();};
+    if(collapse)collapse.ontoggle=()=>collapse.open?loadDetails():clear();
     async function loadDetails({auto=false}={}){
       if(active)autoInspected=id;
+      else if(!collapse.open||!historyVisible()||!li.parentNode)return;
       controller?.abort();
       const own=new AbortController(), key=scope(), session=state.session?.id;
-      controller=own;inspect.disabled=true;
-      const live=()=>controller===own&&scope()===key&&li.parentNode&&(active||historyVisible());
+      controller=own;
+      if(active)inspect.disabled=true;
+      else{details.replaceChildren();setNote('正在加载详情…');}
+      const live=()=>controller===own&&scope()===key&&li.parentNode&&(active||(collapse.open&&historyVisible()));
       try{
         const result=await inspectApproval(id,{signal:own.signal,evaluation});
         if(!live())return;
         if(!result||result.session_id!==session||result[evaluation?'evaluation_id':'approval_id']!==id){
-          setNote('未收到匹配的审批详情，可以重试。');inspect.disabled=false;return;
+          return failed('未收到匹配的审批详情，可以重试。');
         }
         // An automatic load must not publish a snapshot the Core would not
         // allow: another client may have just decided this operation, and the
         // response then carries its history. Keep it for an explicit request
         // only and leave Allow disabled.
-        if(!result.display){setNote('关键操作或目标不可验证，无法允许。');inspect.disabled=false;return;}
-        if(auto&&result.can_allow!==true){setNote('审批状态可能已变化；允许保持禁用。可手动查看本条详情。');inspect.disabled=false;return;}
+        if(!result.display)return failed(active?'关键操作或目标不可验证，无法允许。':'这条记录没有可用的操作详情。');
+        if(auto&&result.can_allow!==true)return failed('审批状态可能已变化；允许保持禁用。可手动查看本条详情。');
         details.hidden=false;
         present(result);
-        render();
+        if(active)render();
       }catch(error){
-        if(!unauthorized(error,key)&&live()){setNote('无法加载详情，可以重试或拒绝。');inspect.disabled=false;}
+        if(!unauthorized(error,key)&&live())failed(active?'无法加载详情，可以重试或拒绝。':'无法加载审批详情。');
       }
     }
-    inspect.onclick=loadDetails;
-    clear.load=()=>loadDetails({auto:true});
+    if(active){
+      inspect.onclick=loadDetails;
+      clear.load=()=>loadDetails({auto:true});
+    }
     return clear;
   }
   function invalidateHistory(){
@@ -453,6 +476,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     const canDecide=state.capabilities.has('approval.decide')&&e.active&&e.settled&&!state.busy.has('action')&&!(pendingCheck&&pendingCheck.result!=='pending');
     const evaluations=d?.approval_state?.evaluations??[];
     $('approvals-note').textContent=pending?'待审批 '+pending:'';
+    $('approvals-count').hidden=!pending;
     $('approvals-count').textContent=pending?'1':'0';
     const attention=$('attention-count');
     attention.textContent=pending?'1':'0';attention.hidden=!pending;

@@ -2,7 +2,59 @@
 use super::approval::{ApprovalOutcome, ApprovalRoute};
 use super::*;
 use crate::permission::PermissionMode;
-use crate::tools::PreparedTool;
+use crate::tools::{PreparedTool, StartFn};
+use crate::workspace_backend::RemoteToolPlan;
+
+pub(super) fn is_file_read(name: &str) -> bool {
+    matches!(name, "file.read" | "file.list" | "file.glob")
+}
+
+/// Bound both outstanding file buffers and the number of admitted calls.
+/// A non-read (including a search process) is an ordering barrier.
+pub(super) fn read_batch_len(slots: &[CallSlot]) -> usize {
+    slots
+        .iter()
+        .take(4)
+        .take_while(|slot| is_file_read(&slot.name))
+        .count()
+        .max(usize::from(!slots.is_empty()))
+}
+
+// Monotonic timings are diagnostics only. The durable admission timestamp
+// remains the recovery boundary even when reads complete out of order.
+pub(super) struct ToolTiming {
+    queued: Instant,
+    started: Instant,
+    finished: Instant,
+}
+
+impl ToolTiming {
+    pub(super) fn finish(queued: Instant, started: Instant) -> Self {
+        Self {
+            queued,
+            started,
+            finished: Instant::now(),
+        }
+    }
+
+    // The commit duration is only known after the append. Keep it in
+    // diagnostics instead of making a second durable write per tool.
+    pub(super) fn log(self, call_id: Uuid, persisting: Instant) {
+        log::debug!(
+            "tool timing call={} queue_ms={} execution_ms={} result_wait_ms={} persist_ms={}",
+            call_id,
+            (self.started - self.queued).as_millis(),
+            (self.finished - self.started).as_millis(),
+            (persisting - self.finished).as_millis(),
+            persisting.elapsed().as_millis()
+        );
+    }
+}
+
+enum ReadPlan {
+    Local(Box<PreparedTool>),
+    Remote(Box<RemoteToolPlan>, PermissionMode),
+}
 
 /// Tool-local resource boundaries replace the retired turn wall clock.
 /// Command execution itself is capped by the tool's own timeout (300s max);
@@ -191,6 +243,196 @@ impl RuntimeService {
             .await
     }
 
+    async fn begin_tool(&self, session: Uuid, run: Uuid, step: &Step) -> Result<(), RpcError> {
+        self.wait_control(session, run, step.id).await?;
+        // Count every attempted tool slot, including malformed/denied calls.
+        // The counter is observational; it no longer gates admission.
+        {
+            let mut c = self.lock();
+            c.sessions
+                .get_mut(&session)
+                .and_then(|s| s.owner.as_mut())
+                .ok_or_else(|| problem("owner ended"))?
+                .tools += 1;
+        }
+        Ok(())
+    }
+
+    /// A batch is optional. Anything needing the normal diagnostic, alternate
+    /// workspace or approval path is handled by the serial dispatcher.
+    async fn prepare_batch_read(
+        &self,
+        session: Uuid,
+        slot: &CallSlot,
+        required: &HashSet<String>,
+    ) -> Option<ReadPlan> {
+        if self.session_team_read_only(session) && !self.team_read_only_tool_allowed(&slot.name) {
+            return None;
+        }
+        let (business, description) = tool_description::split(&slot.raw_arguments);
+        if required.contains(&slot.name) && description.is_none() {
+            return None;
+        }
+        let args = decode_wire_arguments(&slot.name, serde_json::from_str(&business).ok()?).ok()?;
+        if let Some(path) = args["path"].as_str()
+            && (crate::blackboard::is_virtual_path(path)
+                || path.starts_with('~')
+                || std::path::Path::new(path).is_absolute())
+        {
+            return None;
+        }
+        if self.backend.location().is_local() {
+            let tools = self.tools.clone();
+            let name = slot.name.clone();
+            let id = slot.call_id;
+            let plan = tokio::task::spawn_blocking(move || tools.prepare(id, &name, args))
+                .await
+                .ok()?
+                .ok()?;
+            (plan.risk == Risk::Allow).then(|| ReadPlan::Local(Box::new(plan)))
+        } else {
+            let mode = self.session_permission_mode(session);
+            let plan = self
+                .backend
+                .prepare_remote_tool(slot.call_id, &slot.name, args, mode)?
+                .ok()?;
+            (plan.risk == Risk::Allow && !plan.mutating)
+                .then(|| ReadPlan::Remote(Box::new(plan), mode))
+        }
+    }
+
+    async fn run_batch_read(
+        self: &Arc<Self>,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        slot: &CallSlot,
+        plan: ReadPlan,
+    ) -> Result<Option<(ToolOutcome, ToolTiming)>, RpcError> {
+        self.begin_tool(session, run, step).await?;
+        let outcome = match plan {
+            ReadPlan::Local(prepared) => {
+                let Some((start, queued)) = self
+                    .admit_local(
+                        session,
+                        run,
+                        step,
+                        slot,
+                        &self.tools,
+                        &prepared,
+                        false,
+                        None,
+                    )
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let started = Instant::now();
+                let outcome = self
+                    .execute_local_plan(session, run, slot, &self.tools, *prepared, start)
+                    .await?;
+                (outcome, ToolTiming::finish(queued, started))
+            }
+            ReadPlan::Remote(prepared, mode) => {
+                let Some((start, queued)) = self
+                    .admit_remote(session, run, step, slot, &prepared, mode)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let started = Instant::now();
+                let outcome = self
+                    .execute_remote_plan(session, run, *prepared, start)
+                    .await?;
+                (outcome, ToolTiming::finish(queued, started))
+            }
+        };
+        Ok(Some(outcome))
+    }
+
+    /// Admit only as many reads as can run before even a worst-case streak
+    /// of format errors could require the next slot to receive human approval.
+    pub(super) async fn run_read_batch(
+        self: &Arc<Self>,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        slots: &[CallSlot],
+        required: &HashSet<String>,
+    ) -> Result<usize, RpcError> {
+        let count = read_batch_len(slots);
+        if count < 2 {
+            return Ok(0);
+        }
+        let count = {
+            let c = self.lock();
+            let Some(s) = c.sessions.get(&session) else {
+                return Ok(0);
+            };
+            if s.force_manual {
+                return Ok(0);
+            }
+            count.min(
+                super::approval::FORMAT_FAILURE_ESCALATION_THRESHOLD
+                    .saturating_sub(s.format_failures) as usize,
+            )
+        };
+        if count < 2 {
+            return Ok(0);
+        }
+        let batch = &slots[..count];
+        let plans = futures_util::future::join_all(
+            batch
+                .iter()
+                .map(|slot| self.prepare_batch_read(session, slot, required)),
+        )
+        .await;
+        // A rejected plan ends the batch. Execute the already prepared prefix
+        // once, then let the serial dispatcher report that slot's own error.
+        let mut work = Vec::with_capacity(count);
+        for (slot, plan) in batch.iter().zip(plans) {
+            let Some(plan) = plan else { break };
+            work.push(self.run_batch_read(session, run, step, slot, plan));
+        }
+        let count = work.len();
+        // Join all admitted reads even on cancellation. Only the owner settles
+        // them, in manifest order, preserving replay and failure streaks.
+        let outcomes = futures_util::future::join_all(work).await;
+        // All dispatches have ended. Their start records cannot change now.
+        // Share one scan only among failed dispatches in this joined batch.
+        let mut evidence = None;
+        for (slot, result) in batch.iter().zip(outcomes) {
+            let settled = match result {
+                Ok(Some((outcome, timing))) => {
+                    self.settle_executed(session, slot, outcome, timing).await
+                }
+                Ok(None) => continue,
+                Err(error) => {
+                    self.recover_failed_slot(session, slot, error, &mut evidence)
+                        .await?;
+                    continue;
+                }
+            };
+            self.finish_slot(session, slot, settled).await?;
+        }
+        Ok(count)
+    }
+
+    pub(super) async fn finish_slot(
+        &self,
+        session: Uuid,
+        slot: &CallSlot,
+        result: Result<(), RpcError>,
+    ) -> Result<(), RpcError> {
+        // An individual failure must not strand later manifest slots.
+        if let Err(error) = result {
+            // A settlement error may follow a new write, so read fresh evidence.
+            self.recover_failed_slot(session, slot, error, &mut None)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn call_from_snapshot(
         self: &Arc<Self>,
         session: Uuid,
@@ -203,17 +445,7 @@ impl RuntimeService {
         // never execution authority or a session-default policy.
         let (snapshot, description_required) =
             snapshot.map_or((None, false), |(id, required)| (Some(id), required));
-        self.wait_control(session, run, step.id).await?;
-        // Count every attempted tool slot, including malformed/denied calls.
-        // The counter is observational; it no longer gates admission.
-        {
-            let mut c = self.lock();
-            c.sessions
-                .get_mut(&session)
-                .and_then(|s| s.owner.as_mut())
-                .ok_or_else(|| problem("owner ended"))?
-                .tools += 1;
-        }
+        self.begin_tool(session, run, step).await?;
         let read_only = self.session_team_read_only(session);
         if read_only
             && !self.team_read_only_tool_allowed(&slot.name)
@@ -588,6 +820,49 @@ impl RuntimeService {
             }
         };
 
+        let Some((start, queued)) = self
+            .admit_remote(session, run, step, slot, &prepared, mode)
+            .await?
+        else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let outcome = self
+            .execute_remote_plan(session, run, prepared, start)
+            .await?;
+        self.settle_executed(session, slot, outcome, ToolTiming::finish(queued, started))
+            .await
+    }
+
+    async fn execute_remote_plan(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        prepared: RemoteToolPlan,
+        start: StartFn,
+    ) -> Result<ToolOutcome, RpcError> {
+        let cancel = self.token(session, run)?;
+        let not_after = Instant::now() + TOOL_EXECUTION_TIMEOUT;
+        let outcome =
+            match self
+                .backend
+                .execute_remote_tool(prepared, cancel.clone(), start, not_after)
+            {
+                Some(fut) => fut.await,
+                None => synthetic("remote_workspace_not_ready", "none"),
+            };
+        Ok(outcome)
+    }
+
+    async fn admit_remote(
+        self: &Arc<Self>,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        slot: &CallSlot,
+        prepared: &RemoteToolPlan,
+        mode: PermissionMode,
+    ) -> Result<Option<(StartFn, Instant)>, RpcError> {
         let call_id = slot.call_id;
         let read_only_session = self.session_team_read_only(session);
         let hash = prepared.digest.clone();
@@ -635,7 +910,7 @@ impl RuntimeService {
             let c = self.lock();
             c.sessions.get(&session).is_some_and(|s| s.force_manual)
         };
-        let route = remote_approval_route(&prepared, mode, read_only_session, force_manual, || {
+        let route = remote_approval_route(prepared, mode, read_only_session, force_manual, || {
             self.eligible_review(session)
         });
         let ApprovalOutcome {
@@ -661,7 +936,8 @@ impl RuntimeService {
                     format_rejected,
                     false,
                 )
-                .await;
+                .await
+                .map(|()| None);
         }
         let manual = {
             let c = self.lock();
@@ -680,98 +956,54 @@ impl RuntimeService {
             s.format_failures = 0;
         }
         self.wait_control(session, run, step.id).await?;
-        self.append(
-            session,
-            "tool.started",
-            json!({
-                "run_id": run,
-                "step_id": step.id,
-                "call_id": call_id,
-                "generation": self.generation,
-                "plan_hash": hash,
-                "meaning": "durable_admission_may_start_not_effect_proof",
-            }),
-        )
-        .await?;
-        self.wait_control(session, run, step.id).await?;
-        {
-            let mut c = self.lock();
-            c.sessions
-                .get_mut(&session)
-                .unwrap()
-                .owner
-                .as_mut()
-                .unwrap()
-                .permits
-                .insert(call_id, hash.clone());
-        }
-        let start = self.tool_start(
-            session,
-            run,
-            step.id,
-            call_id,
-            hash,
-            slot.name == "job.start",
-        );
-        let cancel = self.token(session, run)?;
-        let not_after = Instant::now() + TOOL_EXECUTION_TIMEOUT;
-        let outcome =
-            match self
-                .backend
-                .execute_remote_tool(prepared, cancel.clone(), start, not_after)
-            {
-                Some(fut) => fut.await,
-                None => synthetic("remote_workspace_not_ready", "none"),
-            };
-        let format_error = outcome.result["format_error"] == true;
-        let layer_failure = outcome.status == "failed";
-        self.settle(session, slot, outcome, layer_failure, format_error)
-            .await
+        self.admit_start(session, run, step, slot, hash).await
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn execute_prepared(
+    async fn admit_local(
         self: &Arc<Self>,
         session: Uuid,
         run: Uuid,
         step: &Step,
         slot: &CallSlot,
-        host: Arc<ToolHost>,
-        prepared: crate::tools::PreparedTool,
-        help_result: Option<super::plan_tools::HelpResult>,
+        host: &ToolHost,
+        prepared: &PreparedTool,
         is_blackboard: bool,
-        external_dir_display: Option<String>,
-    ) -> Result<(), RpcError> {
+        external_dir_display: Option<&str>,
+    ) -> Result<Option<(StartFn, Instant)>, RpcError> {
         let call_id = slot.call_id;
         let read_only = self.session_team_read_only(session);
         // Fail closed before intent or approval when the target introduces a
         // new/changed/removed rule set. This denial has no execution effect.
-        if let Some(outcome) = instructions::write_rejection(self, step, &prepared).await? {
-            return self.settle(session, slot, outcome, false, false).await;
+        if let Some(outcome) = instructions::write_rejection(self, step, prepared).await? {
+            return self
+                .settle(session, slot, outcome, false, false)
+                .await
+                .map(|()| None);
         }
         let hash = prepared.digest.clone();
         let mut display_args = prepared.arguments.clone();
         if is_blackboard && let Some(obj) = display_args.as_object_mut() {
             obj.insert("path".into(), json!(crate::blackboard::VIRTUAL_PATH));
-        } else if let Some(external_dir) = external_dir_display.as_deref()
+        } else if let Some(external_dir) = external_dir_display
             && let Some(obj) = display_args.as_object_mut()
         {
             obj.insert("path".into(), json!(external_dir));
         }
         let mut plan = json!({"call_id":call_id,"name":slot.name,"arguments":display_args,"risk":prepared.risk,"risk_reasons":prepared.risk_reasons,"summary":prepared.summary,"plan_hash":hash});
         let mut intent = json!({"run_id":run,"step_id":step.id,"call_id":call_id,"plan_hash":hash});
-        intent["instruction_scopes"] = json!(instructions::durable_scopes(&prepared));
+        intent["instruction_scopes"] = json!(instructions::durable_scopes(prepared));
         // The prepared command seal already binds these resolved directories and execution boundaries.
-        if let Some(boundaries) = host.approval_command_execution_boundaries(&prepared) {
+        if let Some(boundaries) = host.approval_command_execution_boundaries(prepared) {
             plan["command_execution_boundaries"] = json!(boundaries);
         }
-        if let Some(cwds) = host.approval_command_cwds(&prepared) {
+        if let Some(cwds) = host.approval_command_cwds(prepared) {
             plan["command_cwds"] = json!(cwds.iter().map(|p| p.to_str()).collect::<Vec<_>>());
         }
-        if let Some(escalation) = host.approval_command_escalation(&prepared) {
+        if let Some(escalation) = host.approval_command_escalation(prepared) {
             plan["command_escalation"] = json!(escalation);
         }
-        if let Some(network_access) = host.approval_command_network_access(&prepared) {
+        if let Some(network_access) = host.approval_command_network_access(prepared) {
             plan["command_network_access"] = json!(network_access);
         }
         let mode = self.session_permission_mode(session);
@@ -803,7 +1035,7 @@ impl RuntimeService {
             let c = self.lock();
             c.sessions.get(&session).is_some_and(|s| s.force_manual)
         };
-        let route = prepared_approval_route(&prepared, mode, local, force_manual, || {
+        let route = prepared_approval_route(prepared, mode, local, force_manual, || {
             self.eligible_review(session)
         });
         let ApprovalOutcome {
@@ -830,7 +1062,8 @@ impl RuntimeService {
                     // approval_evaluation already owns the format count.
                     false,
                 )
-                .await;
+                .await
+                .map(|()| None);
         }
         // Automatic approval may have escalated since the initial policy check.
         let manual = {
@@ -854,32 +1087,92 @@ impl RuntimeService {
         // Approval authorizes the frozen plan. A rule can change while the
         // operator or approval model is deciding.
         if (human || prepared.risk != Risk::Allow)
-            && let Some(outcome) = instructions::write_rejection(self, step, &prepared).await?
+            && let Some(outcome) = instructions::write_rejection(self, step, prepared).await?
         {
-            return self.settle(session, slot, outcome, false, false).await;
+            return self
+                .settle(session, slot, outcome, false, false)
+                .await
+                .map(|()| None);
         }
-        self.append(session,"tool.started",json!({"run_id":run,"step_id":step.id,"call_id":call_id,
-            "generation":self.generation,"plan_hash":hash,"meaning":"durable_admission_may_start_not_effect_proof"})).await?;
+        self.admit_start(session, run, step, slot, hash).await
+    }
+
+    async fn admit_start(
+        self: &Arc<Self>,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        slot: &CallSlot,
+        hash: String,
+    ) -> Result<Option<(StartFn, Instant)>, RpcError> {
+        let call_id = slot.call_id;
+        let queued = Instant::now();
+        self.append(
+            session,
+            "tool.started",
+            json!({
+                "run_id": run,
+                "step_id": step.id,
+                "call_id": call_id,
+                "generation": self.generation,
+                "plan_hash": hash,
+                "meaning": "durable_admission_may_start_not_effect_proof",
+            }),
+        )
+        .await?;
         self.wait_control(session, run, step.id).await?;
         {
             let mut c = self.lock();
             c.sessions
                 .get_mut(&session)
-                .unwrap()
-                .owner
-                .as_mut()
-                .unwrap()
+                .and_then(|s| s.owner.as_mut())
+                .ok_or_else(|| problem("owner ended"))?
                 .permits
                 .insert(call_id, hash.clone());
         }
-        let start = self.tool_start(
-            session,
-            run,
-            step.id,
-            call_id,
-            hash,
-            slot.name == "job.start",
-        );
+        Ok(Some((
+            self.tool_start(
+                session,
+                run,
+                step.id,
+                call_id,
+                hash,
+                slot.name == "job.start",
+            ),
+            queued,
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn execute_prepared(
+        self: &Arc<Self>,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        slot: &CallSlot,
+        host: Arc<ToolHost>,
+        prepared: crate::tools::PreparedTool,
+        help_result: Option<super::plan_tools::HelpResult>,
+        is_blackboard: bool,
+        external_dir_display: Option<String>,
+    ) -> Result<(), RpcError> {
+        let read_only = self.session_team_read_only(session);
+        let Some((start, queued)) = self
+            .admit_local(
+                session,
+                run,
+                step,
+                slot,
+                &host,
+                &prepared,
+                is_blackboard,
+                external_dir_display.as_deref(),
+            )
+            .await?
+        else {
+            return Ok(());
+        };
+        let started = Instant::now();
         if slot.name == "job.start" {
             let outcome = match self.jobs() {
                 Some(jobs) => match jobs.start(session, prepared, start).await {
@@ -899,61 +1192,21 @@ impl RuntimeService {
                 },
                 None => synthetic("background_jobs_unavailable", "none"),
             };
-            return self.settle(session, slot, outcome, false, false).await;
+            return self
+                .settle_inner(
+                    session,
+                    slot,
+                    outcome,
+                    false,
+                    false,
+                    Some(ToolTiming::finish(queued, started)),
+                )
+                .await;
         }
-        let tool_cancel = self.token(session, run)?.child_token();
-        // Tool-local deadline: the tool's own timeout remains authoritative;
-        // this only bounds a hung executor or filesystem call without
-        // cancelling the run-wide owner token.
-        let not_after = Instant::now()
-            .checked_add(TOOL_EXECUTION_TIMEOUT)
-            .ok_or_else(|| problem("tool deadline cannot be represented"))?;
-        let execute = async {
-            if slot.name == "command.execute" && self.jobs().is_some() {
-                match self
-                    .jobs()
-                    .unwrap()
-                    .foreground(
-                        session,
-                        prepared,
-                        start,
-                        tool_cancel.clone(),
-                        not_after,
-                        crate::jobs::FOREGROUND_WAIT,
-                    )
-                    .await
-                {
-                    Ok(outcome) => Ok(outcome),
-                    Err(error) if error.code == STORAGE_ERROR => Err(error),
-                    Err(error) => Ok(ToolOutcome {
-                        status: "failed".into(),
-                        effect: "none".into(),
-                        result: json!({"code":"command_start_rejected","reason":error.message}),
-                        artifacts: Vec::new(),
-                    }),
-                }
-            } else {
-                Ok(host
-                    .execute_with_deadline_and_revocation(
-                        prepared,
-                        tool_cancel.clone(),
-                        start,
-                        not_after,
-                        self.storage_poisoned.clone(),
-                    )
-                    .await)
-            }
-        };
-        tokio::pin!(execute);
-        // Do not drop ToolHost on cancellation: collect its factual outcome and
-        // artifacts. The tool owns bounded cancellation/child cleanup.
-        let mut outcome = tokio::select! {
-            result=&mut execute=> result?,
-            _=tokio::time::sleep_until(tokio::time::Instant::from_std(not_after))=>{
-                tool_cancel.cancel();
-                execute.await?
-            }
-        };
+        let mut outcome = self
+            .execute_local_plan(session, run, slot, &host, prepared, start)
+            .await?;
+        let timing = ToolTiming::finish(queued, started);
         if let Some(super::plan_tools::HelpResult::Frozen(frozen)) = help_result {
             if outcome.status == "completed" {
                 outcome = frozen;
@@ -1053,10 +1306,92 @@ impl RuntimeService {
                 }
             }
         }
+        self.settle_executed(session, slot, outcome, timing).await
+    }
+
+    async fn settle_executed(
+        &self,
+        session: Uuid,
+        slot: &CallSlot,
+        outcome: ToolOutcome,
+        timing: ToolTiming,
+    ) -> Result<(), RpcError> {
         let format_error = outcome.result["format_error"] == true;
         let layer_failure = outcome.status == "failed";
-        self.settle(session, slot, outcome, layer_failure, format_error)
-            .await
+        self.settle_inner(
+            session,
+            slot,
+            outcome,
+            layer_failure,
+            format_error,
+            Some(timing),
+        )
+        .await
+    }
+
+    async fn execute_local_plan(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        slot: &CallSlot,
+        host: &ToolHost,
+        prepared: PreparedTool,
+        start: StartFn,
+    ) -> Result<ToolOutcome, RpcError> {
+        let tool_cancel = self.token(session, run)?.child_token();
+        // Tool-local deadline: the tool's own timeout remains authoritative;
+        // this only bounds a hung executor or filesystem call without
+        // cancelling the run-wide owner token.
+        let not_after = Instant::now()
+            .checked_add(TOOL_EXECUTION_TIMEOUT)
+            .ok_or_else(|| problem("tool deadline cannot be represented"))?;
+        let execute = async {
+            if slot.name == "command.execute"
+                && let Some(jobs) = self.jobs()
+            {
+                match jobs
+                    .foreground(
+                        session,
+                        prepared,
+                        start,
+                        tool_cancel.clone(),
+                        not_after,
+                        crate::jobs::FOREGROUND_WAIT,
+                    )
+                    .await
+                {
+                    Ok(outcome) => Ok(outcome),
+                    Err(error) if error.code == STORAGE_ERROR => Err(error),
+                    Err(error) => Ok(ToolOutcome {
+                        status: "failed".into(),
+                        effect: "none".into(),
+                        result: json!({"code":"command_start_rejected","reason":error.message}),
+                        artifacts: Vec::new(),
+                    }),
+                }
+            } else {
+                Ok(host
+                    .execute_with_deadline_and_revocation(
+                        prepared,
+                        tool_cancel.clone(),
+                        start,
+                        not_after,
+                        self.storage_poisoned.clone(),
+                    )
+                    .await)
+            }
+        };
+        tokio::pin!(execute);
+        // Do not drop ToolHost on cancellation: collect its factual outcome and
+        // artifacts. The tool owns bounded cancellation/child cleanup.
+        let outcome = tokio::select! {
+            result=&mut execute=> result?,
+            _=tokio::time::sleep_until(tokio::time::Instant::from_std(not_after))=>{
+                tool_cancel.cancel();
+                execute.await?
+            }
+        };
+        Ok(outcome)
     }
 
     pub(crate) fn foreground_promotion_blocked(&self, session: Uuid) -> bool {
@@ -1192,8 +1527,21 @@ impl RuntimeService {
         layer_failure: bool,
         format_error: bool,
     ) -> Result<(), RpcError> {
+        self.settle_inner(session, slot, outcome, layer_failure, format_error, None)
+            .await
+    }
+
+    async fn settle_inner(
+        &self,
+        session: Uuid,
+        slot: &CallSlot,
+        outcome: ToolOutcome,
+        layer_failure: bool,
+        format_error: bool,
+        timing: Option<ToolTiming>,
+    ) -> Result<(), RpcError> {
+        let persisting = Instant::now();
         let id = slot.primary_result_event_id;
-        let existing = self.db(move |s| s.event_status(session, id)).await?;
         let mut assets = Vec::new();
         for artifact in outcome.artifacts {
             if digest(&artifact.bytes) != artifact.sha256 {
@@ -1223,31 +1571,6 @@ impl RuntimeService {
         let instruction_scopes = normalized
             .pointer("/result/project_instructions/scope_dirs")
             .cloned();
-        if let Some(existing) = existing {
-            if existing.kind != "tool.result"
-                || existing.payload["call_id"] != slot.call_id.to_string()
-            {
-                self.poison();
-                return Err(problem("primary result identity conflict"));
-            }
-            // Late evidence is inline and shares the journal line with the event envelope.
-            if slot.name == "command.execute"
-                && encode(&normalized)?.len() > crate::storage::MAX_LINE_BYTES - 1024
-            {
-                crate::tools::trim_command_output(&mut normalized["result"]);
-                annotate(&mut normalized["result"]);
-            }
-            self.append(
-                session,
-                "tool.late_evidence",
-                json!({"call_id":slot.call_id,"primary_result_event_id":id,"evidence":normalized}),
-            )
-            .await?;
-            if outcome.effect == "unknown" && !replan {
-                self.flag(session, ControlFlag::NeedsReview).await?;
-            }
-            return Ok(());
-        }
         let reset_format_streak = !format_error
             && !approval_format_rejected
             && self
@@ -1274,12 +1597,55 @@ impl RuntimeService {
         if replan {
             payload["requires_review"] = json!(false);
         }
+        if let Some(t) = &timing {
+            payload["timing"] = json!({
+                "queue_ms": (t.started-t.queued).as_millis(),
+                "execution_ms": (t.finished-t.started).as_millis(),
+                "result_wait_ms": (persisting-t.finished).as_millis(),
+            });
+        }
         let requires_review = crate::journal::tool_result_requires_review(&payload);
         if let Some(scopes) = instruction_scopes {
             payload["instruction_scopes"] = scopes;
         }
         self.attach_message(&mut payload, message).await?;
-        self.append_id(session, id, "tool.result", payload).await?;
+        // The journal already enforces primary identity under the writer lock.
+        // Only a conflicting append needs the physical body. Never reinterpret
+        // an indeterminate write as a retry or as evidence of completion.
+        if let Err(error) = self.append_id(session, id, "tool.result", payload).await {
+            if error.code != CONFLICT || self.is_poisoned() {
+                return Err(error);
+            }
+            let Some(existing) = self.db(move |s| s.event_status(session, id)).await? else {
+                return Err(error);
+            };
+            if existing.kind != "tool.result"
+                || existing.payload["call_id"] != slot.call_id.to_string()
+            {
+                self.poison();
+                return Err(problem("primary result identity conflict"));
+            }
+            // Late evidence is inline and shares the journal line with the event envelope.
+            if slot.name == "command.execute"
+                && encode(&normalized)?.len() > crate::storage::MAX_LINE_BYTES - 1024
+            {
+                crate::tools::trim_command_output(&mut normalized["result"]);
+                annotate(&mut normalized["result"]);
+            }
+            self.append(
+                session,
+                "tool.late_evidence",
+                json!({"call_id":slot.call_id,"primary_result_event_id":id,"evidence":normalized}),
+            )
+            .await?;
+            if outcome.effect == "unknown" && !replan {
+                self.flag(session, ControlFlag::NeedsReview).await?;
+            }
+            return Ok(());
+        }
+        if let Some(t) = timing {
+            t.log(slot.call_id, persisting);
+        }
         if slot.name == "job.read" {
             // A receipt, not an in-memory read, acknowledges a terminal job.
             // This also replays during recovery if we crash immediately above.

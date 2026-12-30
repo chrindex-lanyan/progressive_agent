@@ -314,11 +314,20 @@ test('team subagent roster prioritizes running members, folds excess members, an
 
   const list = get('settings-team-members');
   assert.equal(list.children.length, 4);
-  assert.equal(get('settings-team-members-count').textContent, '1 运行中 · 6');
+  assert.equal(get('settings-team-members-count').textContent, '6');
+  assert.equal(get('settings-team-leader').hidden, true);
   // Live Runner is prioritized first, stopped members are folded away.
   assert.match(list.children[0].textContent, /Live Runner/);
   assert.match(list.children[0].className, /is-running/);
-  assert.ok(descendants(list.children[0]).some(n => n.tagName === 'DETAILS' && n.className === 'team-member-meta'));
+  const detail = list.children[0].children[0];
+  assert.equal(detail.tagName, 'DETAILS');
+  assert.equal(detail.className, 'team-member-meta');
+  assert.equal(detail.children[0].tagName, 'SUMMARY');
+  assert.match(detail.children[0].textContent, /Live Runner.*忙碌.*Investigating code/);
+  detail.open = true;
+  view.render();
+  assert.equal(list.children[0].children[0].open, true);
+  assert.equal(list.children[1].children[0].open, false);
 
   const toggle = get('settings-team-members-toggle');
   assert.equal(toggle.hidden, false);

@@ -1007,7 +1007,7 @@ def exercise_send_failure(ui, endpoint, token, fixture, output, report, observe)
     ui.click('#inspector-toggle')
     if ui.js("return document.querySelector('#inspector-space-session').getAttribute('aria-selected')!=='true';"):
         ui.click('#inspector-space-session')
-    ui.check('right sidebar exposes every session tool without a more toggle', "[...document.querySelectorAll('#inspector-nav > [role=tab]')].map(b=>b.textContent).join('、')==='用量与运行、任务、团队、大黑板、会话、搜索'&&[...document.querySelectorAll('#inspector-nav > [role=tab]')].every(b=>b.getClientRects().length>0)&&!document.querySelector('#inspector-more')&&!document.querySelector('#inspector-extra-tabs')")
+    ui.check('right sidebar exposes every session tool without a more toggle', "[...document.querySelectorAll('#inspector-nav > [role=tab]')].map(b=>b.textContent).join('、')==='用量、任务、搜索、团队、大黑板、会话'&&[...document.querySelectorAll('#inspector-nav > [role=tab]')].every(b=>b.getClientRects().length>0)&&!document.querySelector('#inspector-more')&&!document.querySelector('#inspector-extra-tabs')")
     ui.snapshot(output,'session-tools-primary',1440,1000,preserve_scroll=True)
     ui.click('[data-panel-target="management-panel"]')
     ui.check('session management group exposes export and model panels', "!!document.querySelector('#export-panel #audit-export-btn')&&!document.querySelector('#audit-panel')")
@@ -1025,10 +1025,14 @@ def exercise_send_failure(ui, endpoint, token, fixture, output, report, observe)
     ui.check('provider failure is visible without opening activities or audit', selected + "===" + json.dumps(session) +
              "&&document.querySelector('#inspector').hidden&&!document.querySelector('#activity-details').open"
              "&&document.querySelector('#run-failure-notice').getClientRects().length>0"
-             "&&document.querySelector('#run-failure-notice').textContent.includes('HTTP 401')"
+             "&&!document.querySelector('#failure-details').open"
+             "&&document.querySelector('#failure-code').textContent.includes('HTTP 401')"
              "&&document.querySelector('#run-failure-notice').textContent.includes('模型服务商拒绝了认证')"
              "&&document.querySelector('#chat-meta').textContent.includes('最近运行失败')")
-    ui.check('literal provider response body is not exposed in the failure notice', "!document.querySelector('#run-failure-notice').textContent.includes('SYNTHETIC_PROVIDER_BODY_NOT_FOR_UI')")
+    ui.click('#failure-details > summary')
+    ui.check('diagnostic shows the HTTP status without disclosing the response body',
+             "document.querySelector('#failure-code').getClientRects().length>0"
+             "&&!document.querySelector('#run-failure-panel').textContent.includes('SYNTHETIC_PROVIDER_BODY_NOT_FOR_UI')")
     ui.check('failed send has no stale success and no phantom pending input', "!document.querySelector('#chat-status').textContent.includes('已接受')&&document.querySelector('#queue-count').textContent.includes('待处理 0')")
     label = 'this submit produced the current failed run and its terminal HTTP 401 attempt'
     report['stage'] = label

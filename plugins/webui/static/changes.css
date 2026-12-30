@@ -109,3 +109,6 @@
   color:var(--text);white-space:pre;max-height:none;border:none;background:none;
 }
 #wf-shell .wf-toolbar :is(#wf-copy,#wf-download):disabled{display:none}
+
+#wf-shell #changes-pane .change-index{width:auto;min-width:32px;min-height:32px;gap:3px;padding:4px 6px;border:1px solid var(--line-soft);border-radius:8px;font-size:12px}
+#wf-shell #changes-pane .change-index span{white-space:nowrap}

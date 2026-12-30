@@ -325,7 +325,7 @@ test('minimal harness WebUI consolidates usage/run inspector tab and removes dea
   const app = read('app.mjs');
   const styles = read('styles.css');
   const theme = read('theme.css');
-  assert.match(app, /id:'usage-panel',ids:\['usage-panel','activity-details','approvals-panel'\],label:'用量与运行'/);
+  assert.match(app, /id:'usage-panel',ids:\['usage-panel','activity-details','approvals-panel'\],label:'用量'/);
   assert.match(html, /<details id="usage-panel" open>/);
   assert.doesNotMatch(html, /<details id="model-panel" open>/);
   assert.doesNotMatch(styles, /settings-kb|settings-panel-kb|--kb-/);
@@ -559,6 +559,15 @@ test('session tool lists align card padding and keep embedded disclosures inline
   assert.match(styles, /#approvals-panel \.approval-item > \.approval-raw > summary\{\s*padding-top:0;/);
 });
 
+test('About keeps license text and developer instructions behind named disclosures', () => {
+  const card = html.match(/<div class="about-license-card">([\s\S]*?)<\/section>/)[1];
+  const rows = [...card.matchAll(/<details class="about-license-details">\s*<summary><span>([^<]+)<\/span>[\s\S]*?<\/summary>([\s\S]*?)<\/details>/g)];
+  assert.deepEqual(rows.map(row => row[1]), ['Progressive Agent', 'HarmonyOS Sans SC', 'Noto Sans Mono', '第三方组件']);
+  for (const row of rows.slice(0, 3)) assert.match(row[2], /<pre class="about-license-text">[\s\S]*Copyright/);
+  assert.match(rows[3][2], /scripts\/license_inventory\.py/);
+  assert.doesNotMatch(card.replace(/<details[\s\S]*?<\/details>/g, ''), /Copyright|Cargo\.lock|license_inventory/);
+});
+
 test('settings and session tools share a centered measure and consistent disclosure cards', () => {
   assert.match(styles, /\.settings-dialog\[open\]:not\(\.settings-discovery-dialog,\.team-observer\) \.settings-body > \*\{[^}]*max-width:900px/);
   assert.match(styles, /:root\[data-style="material-design"\] \.settings-dialog:not\(\.settings-discovery-dialog,\.team-observer\) details:not\(\.about-license-details\):not\(\.pm-logs-details\),\s*:root\[data-style="material-design"\] #inspector-session-space details\{[^}]*border-radius:12px/);
@@ -698,12 +707,15 @@ test('unified 3-column header reclaims topbar height, About panel ships logo/lic
   assert.match(aboutPanel, /<img class="brand-mark about-logo" src="\/static\/icon\.svg"/);
   assert.match(aboutPanel, /MIT License/);
   assert.match(aboutPanel, /Permission is hereby granted, free of charge/);
-  for (const id of ['settings-about-version', 'settings-about-shell', 'settings-system-ingress', 'settings-system-max-clients', 'settings-system-version']) {
+  for (const id of ['settings-about-version', 'settings-about-shell', 'about-copy']) {
     assert.ok(aboutPanel.includes(`id="${id}"`), `about panel should include #${id}`);
   }
   const sysPanel = html.match(/<section id="settings-panel-system"[\s\S]*?<\/section>/)?.[0] ?? '';
   assert.ok(sysPanel.includes('id="settings-system-source"') && sysPanel.includes('id="settings-system-capabilities"'));
-  assert.ok(!sysPanel.includes('id="settings-system-ingress"'), 'ingress should move to About panel');
+  for (const id of ['settings-system-ingress', 'settings-system-max-clients', 'settings-system-version']) {
+    assert.ok(sysPanel.includes('id="'+id+'"'));
+    assert.ok(!aboutPanel.includes('id="'+id+'"'));
+  }
 
   // 3. Light theme stays crisp warm-white (gentle R > B warmth without yellow cast)
   const light = tokens(':root {');

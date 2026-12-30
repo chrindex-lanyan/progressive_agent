@@ -48,7 +48,8 @@ const REMOTE_FS_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const REMOTE_SSH_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 const REMOTE_STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const REMOTE_STATUS_PROBE_INTERVAL: Duration = Duration::from_secs(2);
-pub(crate) const MAX_REMOTE_EDIT_BYTES: u64 = 512 * 1024;
+pub(crate) const MAX_REMOTE_EDIT_BYTES: u64 =
+    pa_plugin_protocol::workspace::MAX_EDIT_FILE_BYTES as u64;
 const REMOTE_IMAGE_CHUNK_BYTES: usize = 384 * 1024;
 
 /// Live connection state of a workspace backend exposed to the workbench UI.

@@ -633,10 +633,13 @@ test('session row menu exposes fix-title, copy-id, archive, and stop disabled wh
   const menu = descendants(f.doc.body).find(node => node.className.includes('workbench-session-menu'));
   assert.ok(menu && !menu.hidden);
   assert.equal(menu.style.right, 'auto', 'floating session menu must reset inherited .app-menu right:0');
-  const [fixItem, copyItem, archiveItem, stopItem] = menu.childNodes;
+  const [fixItem, forkItem, copyItem, archiveItem, stopItem] = menu.childNodes;
   assert.equal(fixItem.dataset.sessionAction, 'fix-title');
   assert.equal(fixItem.textContent, '修改标题');
   assert.equal(fixItem.disabled, false);
+  assert.equal(forkItem.dataset.sessionAction, 'fork');
+  assert.equal(forkItem.textContent, '分叉会话');
+  assert.equal(forkItem.disabled, false);
   assert.equal(copyItem.dataset.sessionAction, 'copy-id');
   assert.equal(copyItem.title, S);
   assert.equal(archiveItem.dataset.sessionAction, 'archive');
@@ -662,6 +665,34 @@ test('session row menu exposes fix-title, copy-id, archive, and stop disabled wh
   assert.equal(archived[0].sid, S);
 });
 
+test('sidebar forks the chosen session in its workspace without selecting the source', async()=>{
+  const rows=[row(A,'/a'),row(B,'/b')],calls=[],forkId=A.slice(0,-1)+'4';
+  const client=createWorkbenchClient({callAt:async (...args)=>{
+    calls.push(args);
+    if(calls.length===1)throw Object.assign(new Error('no answer'),{data:{reason:'no_completed_answer'}});
+    return {id:forkId,title:'分支 · demo'};
+  }});
+  const f=picker({
+    open:async id=>rows.find(item=>item.id===id),
+    sessions:async id=>({sessions:id===B?[{id:S,title:'demo'}]:[],has_more:false}),
+    forkSession:client.forkSession,
+  },{newOperation:()=>A});
+  f.view.initialize(rows,rows[0]);await settle();
+  const branch=f.get('workbench-list').children[1];
+  descendants(branch).find(n=>'workspaceToggle' in n.dataset).onclick();
+  await settle();
+  const fork=()=>{
+    descendants(branch).find(n=>n.dataset.sessionMenu===S).onclick();
+    return descendants(f.doc.body).find(n=>n.dataset.sessionAction==='fork').onclick();
+  };
+  await fork();
+  assert.match(f.get('workbench-status').textContent,/还没有完整的助手回复/);
+  assert.deepEqual(f.selected,[]);
+  await fork();
+  assert.deepEqual(calls[1],[B,'session.fork',{session_id:S,operation_id:A}]);
+  assert.deepEqual(f.selected,[[B,forkId]]);
+});
+
 test('clicking a workspace heading collapses and expands its sessions independently, closing open menus and auto-expanding on create or switch', async () => {
   const S2 = A.slice(0, -1) + '4';
   const rows = [row(A, '/a/alpha'), row(B, '/b/beta')];
@@ -683,12 +714,11 @@ test('clicking a workspace heading collapses and expands its sessions independen
   const toggleA = control(a, 'workspaceToggle'), panelA = control(a, 'workspaceSessions');
   const toggleB = control(b, 'workspaceToggle'), panelB = control(b, 'workspaceSessions');
 
-  assert.equal(toggleA.getAttribute('aria-expanded'), 'false');
+  assert.equal(toggleA.getAttribute('aria-expanded'), 'true', 'show the owner of the initial session');
   assert.equal(toggleB.getAttribute('aria-expanded'), 'false');
   assert.equal(toggleA.getAttribute('aria-controls'), panelA.id);
-  assert.equal(panelA.hidden, true);
+  assert.equal(panelA.hidden, false);
   assert.equal(panelB.hidden, true);
-  toggleA.onclick();
   toggleB.onclick();
   assert.equal(toggleA.getAttribute('aria-expanded'), 'true');
   assert.equal(panelA.hidden, false);
@@ -707,6 +737,12 @@ test('clicking a workspace heading collapses and expands its sessions independen
   assert.equal(a.className.split(/\s+/).includes('is-collapsed'), true);
   assert.equal(menu.hidden, true, 'collapsing a branch must close its floating session menu');
   assert.equal(panelB.hidden, false, 'collapsing A must not affect B');
+  const locate = descendants(a).find(node => node.title === '定位当前会话');
+  assert.equal(locate.hidden, false);
+  locate.onclick();
+  assert.equal(panelA.hidden, false);
+  assert.equal(locate.hidden, true);
+  toggleA.onclick();
 
   // Running spinner on workspace A heading stays visible even when collapsed.
   const runningSpinnerOnHeading = descendants(toggleA).find(n => n.getAttribute('aria-label') === '运行中');
@@ -950,7 +986,7 @@ test('active workbench search refreshes when async sessions arrive and branch lo
   assert.equal(f.get('workbench-empty').hidden, true);
 });
 
-test('workspace status dots reflect connected, connecting and disconnected states and update via activity polling and reconnect', async () => {
+test('only SSH workspaces show connection dots across activity polling and reconnect', async () => {
   const localOk = {...row(A, '/host/local'), location: 'local', connection_state: 'connected'};
   let remote = {...row(B, 'ssh://u@host:22/srv/app'), status: 'stopped', location: 'remote', connection_state: 'disconnected'};
   let activityConn = 'connecting';
@@ -979,8 +1015,8 @@ test('workspace status dots reflect connected, connecting and disconnected state
 
   const [branchA, branchB] = f.get('workbench-list').children;
   const dotOf = branch => descendants(branch).find(n => n.className === 'workbench-conn-dot');
-  assert.equal(dotOf(branchA).hidden, false);
-  assert.equal(dotOf(branchA).dataset.conn, 'connected');
+  assert.equal(dotOf(branchA).hidden, true);
+  assert.equal(dotOf(branchA).dataset.conn, undefined);
   assert.equal(dotOf(branchB).hidden, false);
   assert.equal(dotOf(branchB).dataset.conn, 'disconnected');
 
@@ -1053,7 +1089,7 @@ test('hanging remote workspace open never freezes sidebar controls or blocks swi
   assert.equal(dotA.dataset.conn, 'disconnected');
 });
 
-test('missing local workspace folder shows red dot and inline notice without spawning a worker or blocking others', async () => {
+test('missing local workspace folder shows a text status and inline notice without spawning a worker or blocking others', async () => {
   const missingLocal = {...row(A, '/host/deleted'), status: 'stopped', location: 'local', connection_state: 'disconnected'};
   const healthyLocal = {...row(B, '/host/alive'), status: 'ready', location: 'local', connection_state: 'connected'};
   const opened = [], errors = [];
@@ -1078,16 +1114,19 @@ test('missing local workspace folder shows red dot and inline notice without spa
   const noteA = descendants(branchA).find(n => n.className === 'workbench-branch-note');
   const retryA = descendants(branchA).find(n => n.tagName === 'BUTTON' && n.textContent === '重试');
   const archiveA = descendants(branchA).find(n => n.tagName === 'BUTTON' && n.textContent === '已归档会话');
-  assert.equal(dotA.dataset.conn, 'disconnected');
+  const statusA = descendants(branchA).find(n => n.className === 'workbench-project-status');
+  assert.equal(dotA.hidden, true);
+  assert.equal(statusA.textContent, '目录不可用');
   assert.match(noteA.textContent, /目录不存在/);
   assert.equal(retryA.hidden, false);
   assert.equal(archiveA.hidden, true, 'archive filter button must stay hidden when local directory is missing');
 
-  // Restoring the folder and clicking Retry turns the dot green and loads sessions.
+  // Restoring the folder and clicking Retry clears the warning and loads sessions.
   dirRestored = true;
   retryA.onclick();
   await settle();
-  assert.equal(dotA.dataset.conn, 'connected');
+  assert.equal(dotA.hidden, true);
+  assert.equal(statusA.textContent, '');
   assert.equal(archiveA.hidden, false);
   assert.equal(descendants(branchA).find(n => n.dataset.sessionId === S)?.textContent, 'Recovered');
 });

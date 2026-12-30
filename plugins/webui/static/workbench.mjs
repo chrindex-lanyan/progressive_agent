@@ -219,6 +219,11 @@ export function createWorkbenchClient(rpc){
       if(!workspaceId(session?.id))throw new Error('宿主返回了无效的会话。');
       return session;
     },
+    async forkSession(row,source,operation){
+      const session=await rpc.callAt(row.id,'session.fork',{session_id:source,operation_id:operation});
+      if(!workspaceId(session?.id))throw new Error('宿主返回了无效的会话。');
+      return session;
+    },
     async verifySession(row,session){
       const id=workspaceId(session),value=id&&await rpc.callAt(row.id,'session.get',{session_id:id});
       if(workspaceId(value?.id)!==id||!id)throw new Error('指定会话不属于这个工作区，或已不可访问。');
@@ -258,6 +263,8 @@ function createNameTooltip(doc,clock){
     if(bounds.bottom<=rail.top||bounds.top>=rail.bottom){close();return;}
     if(content.textContent!==label.textContent){content.textContent=label.textContent;content.scrollTop=0;}
     const {clientWidth:width,clientHeight:height}=doc.documentElement;
+    // Short name hints must not intercept clicks on the next session.
+    panel.style.pointerEvents=content.scrollHeight>content.clientHeight?'auto':'none';
     const box=panel.getBoundingClientRect(),edge=8;
     const boxWidth=panel.offsetWidth||box.width,boxHeight=panel.offsetHeight||box.height;
     // No hover gap between the source and panel. Flip upward near the bottom.
@@ -337,13 +344,14 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   sessionMenu.setAttribute('aria-label','会话操作');
   sessionMenu.hidden=true;
   const menuFixTitle=button('修改标题');menuFixTitle.setAttribute('role','menuitem');menuFixTitle.dataset.sessionAction='fix-title';
+  const menuFork=button('分叉会话');menuFork.setAttribute('role','menuitem');menuFork.dataset.sessionAction='fork';
   const menuCopyId=button('','复制会话 ID');menuCopyId.setAttribute('role','menuitem');menuCopyId.dataset.sessionAction='copy-id';
   const menuCopyLabel=doc.createElement('span');menuCopyLabel.textContent='复制会话 ID';
   const menuCopyHint=doc.createElement('span');menuCopyHint.className='workbench-session-id-hint';
   menuCopyId.append(menuCopyLabel,menuCopyHint);
   const menuArchive=button('归档');menuArchive.setAttribute('role','menuitem');menuArchive.dataset.sessionAction='archive';
   const menuStop=button('停止');menuStop.setAttribute('role','menuitem');menuStop.dataset.sessionAction='stop';
-  sessionMenu.append(menuFixTitle,menuCopyId,menuArchive,menuStop);
+  sessionMenu.append(menuFixTitle,menuFork,menuCopyId,menuArchive,menuStop);
   function sessionPendingApproval(branch,id){
     return branch.pendingApprovalSessions.has(id)||!!isSessionPendingApproval?.(branch.item.id,id);
   }
@@ -417,6 +425,8 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const isCurrent=branch.item.id===selected?.id;
     menuFixTitle.disabled=archived||!isCurrent||pickerSelecting||menuState.busy||!onSessionFixTitle;
     menuFixTitle.title=archived?'会话已归档':(!isCurrent?'请先切换到此工作区再修改标题':'修改会话标题');
+    menuFork.disabled=isArchivedWorkspace(branch.item)||selecting||menuState.busy;
+    menuFork.title=isArchivedWorkspace(branch.item)?'请先恢复工作区':'从最近一条完整的助手回复分叉';
     menuArchive.textContent=archived?'已归档':'归档';
     menuArchive.disabled=archived||pickerSelecting||menuState.busy;
     menuArchive.title=archived?'会话已归档':'归档此会话';
@@ -469,6 +479,12 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const {branch,id}=menuState, session=branch.sessions.get(id);
     closeSessionMenu({restoreFocus:true});
     onSessionFixTitle?.(branch.item.id,id,session);
+  };
+  menuFork.onclick=()=>{
+    if(!menuState||menuFork.disabled)return;
+    const {branch,id}=menuState,workspaceId=branch.item.id;
+    closeSessionMenu({restoreFocus:true});
+    return run(()=>open(workspaceId),null,{create:true,forkFrom:id,workspaceId});
   };
   menuCopyId.onclick=()=>{
     if(!menuState)return;
@@ -547,15 +563,13 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     branch.item=row;
     rows=rows.map(item=>item.id===row.id?row:item);
   }
-  function workspaceConnectionState(branch){
+  function remoteConnectionState(branch){
     const item=branch.item;
+    if(item.location!=='remote')return null;
     if(branch.connecting||item.status==='starting')return 'connecting';
     const raw=item.connection_state;
     if(raw==='connected'||raw==='connecting'||raw==='disconnected')return raw;
-    if(item.status==='failed')return 'disconnected';
-    if(item.location==='remote')return item.status==='ready'?'connected':'disconnected';
-    if(item.location==='local')return 'connected';
-    return null;
+    return item.status==='ready'?'connected':'disconnected';
   }
   function needsHelperInstall(state){
     return state==='helper_missing'||state==='helper_version_mismatch'||state==='helper_upgrade_required';
@@ -1317,15 +1331,14 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     panel.hidden=collapsed;
     toggle.setAttribute('aria-expanded',String(!collapsed));
     toggle.setAttribute('aria-label',(collapsed?'展开':'收起')+' '+item.name+' 会话');
-    const connState=workspaceConnectionState(branch);
+    const connState=remoteConnectionState(branch);
     if(branch.connDot){
       if(connState){
         branch.connDot.hidden=false;
         branch.connDot.dataset.conn=connState;
-        const connLabel=connState==='connected'?'已连接':connState==='connecting'?'连接中':(item.location==='local'?'目录不存在':'已断连');
+        const connLabel=connState==='connected'?'已连接':connState==='connecting'?'连接中':'已断连';
         const connTitle=connState==='connected'?'已连接'
           :connState==='connecting'?'正在连接…'
-          :item.location==='local'?'本地工作区目录不存在或不可访问'
           :needsHelperInstall(branch.remoteState)?(branch.remoteState==='helper_missing'?'远端未安装 pa-helper':'远端 pa-helper 版本不匹配，需升级')
           :'远端工作区已断连，请点击「重新连接」';
         branch.connDot.setAttribute('aria-label',connLabel);
@@ -1338,7 +1351,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       }
     }
     if(branch.reconnect){
-      const showReconnect=item.location==='remote'&&connState==='disconnected'&&typeof client.sshReconnect==='function';
+      const showReconnect=connState==='disconnected'&&typeof client.sshReconnect==='function';
       branch.reconnect.hidden=!showReconnect;
       branch.reconnect.disabled=branch.connecting||branch.installingHelper||pickerSelecting;
     }
@@ -1350,7 +1363,9 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       branch.installHelper.disabled=branch.connecting||branch.installingHelper||pickerSelecting;
       branch.installHelper.title=branch.remoteDetail||'';
     }
-    branch.status.textContent=labels[item.status]??'';
+    const missingLocal=item.location==='local'&&(branch.missingDir||item.connection_state==='disconnected');
+    branch.status.textContent=labels[item.status]??(missingLocal?'目录不可用':'');
+    branch.locate.hidden=!isCurrent||!collapsed||!!filterQuery.trim()||!branch.sessionButtons.has(sessionId);
     add.disabled=pickerSelecting;manage.disabled=pickerSelecting;
     add.setAttribute('aria-label','在 '+item.name+' 新建会话');manage.setAttribute('aria-label','管理 '+item.name);
     add.title='在 '+item.name+' 新建会话';manage.title='管理 '+item.name;
@@ -1393,7 +1408,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     }
     branch.sessionButtons=buttons;items.replaceChildren(...list);
     mark(branch);
-    const helperHint=!branch.installingHelper&&branch.item.location==='remote'&&workspaceConnectionState(branch)==='disconnected'&&needsHelperInstall(branch.remoteState)
+    const helperHint=!branch.installingHelper&&remoteConnectionState(branch)==='disconnected'&&needsHelperInstall(branch.remoteState)
       ?(branch.remoteState==='helper_missing'?'远端未安装 pa-helper，请点击「安装 helper」':'远端 pa-helper 版本不匹配，请点击「升级 helper」')
       :'';
     const isLoadingEmpty=branch.loading&&!branch.sessions.size;
@@ -1577,7 +1592,9 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     status.className='workbench-project-status';
     headingBody.append(name.node);toggle.append(chevron,headingBody);
     const add=iconButton('add'),manage=iconButton('more');add.dataset.workspaceNewSession='';manage.dataset.workspaceManage='';
-    const tools=doc.createElement('div');tools.className='workbench-project-actions';tools.append(add,manage);
+    const locate=iconButton('locate','定位当前会话');
+    locate.hidden=true;
+    const tools=doc.createElement('div');tools.className='workbench-project-actions';tools.append(locate,add,manage);
     manage.setAttribute('aria-haspopup','dialog');manage.setAttribute('aria-controls','workbench-management-dialog');
     const panel=doc.createElement('div');panel.dataset.workspaceSessions='';
     const panelId='workbench-sessions-'+item.id;panel.id=panelId;toggle.setAttribute('aria-controls',panelId);
@@ -1587,9 +1604,16 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const installHelper=button('安装 helper');installHelper.dataset.workspaceInstallHelper='';installHelper.hidden=true;
     const more=button('加载更多'),retry=button('重试'),filter=button('已归档会话');more.hidden=retry.hidden=filter.hidden=true;
     actions.append(reconnect,installHelper,retry,more,filter);panel.append(items,notice,actions);head.append(toggle,status,tools);li.append(head,panel);
-    const branch={item,li,toggle,panel,add,manage,name,connDot,reconnect,installHelper,status,items,notice,more,retry,filter,pass:0,connPass:0,ready:false,connecting:false,installingHelper:false,remoteState:null,remoteDetail:null,missingDir:false,needsOpen:false,loading:false,inFlight:false,loaded:false,error:null,collapsed:collapsedByWorkspace[item.id]??true,
+    const branch={item,li,toggle,panel,add,manage,locate,name,connDot,reconnect,installHelper,status,items,notice,more,retry,filter,pass:0,connPass:0,ready:false,connecting:false,installingHelper:false,remoteState:null,remoteDetail:null,missingDir:false,needsOpen:false,loading:false,inFlight:false,loaded:false,error:null,collapsed:collapsedByWorkspace[item.id]??!(sessionId&&selected?.id===item.id),
       searchAutoExpanded:false,searchToggleOverride:null,
       lifecycle:'active',cursor:null,opened:null,sessions:new Map(),activeSessions:[],sessionButtons:new Map(),runningSessions:new Set(),pendingApprovalSessions:new Set()};
+    locate.onclick=()=>{
+      const current=branch.sessionButtons.get(sessionId)?.open;
+      if(!current)return;
+      setCollapsed(branch,false);
+      current.focus?.();
+      current.scrollIntoView?.({block:'nearest'});
+    };
     toggle.onclick=()=>toggleBranch(branch);
     add.onclick=()=>void run(()=>open(item.id),null,{create:true,replace:true,workspaceId:item.id});
     manage.onclick=()=>{manageTrigger=doc.activeElement??null;void manageWorkspace(item.id);};
@@ -1704,7 +1728,14 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     $('workbench-add').hidden=true;$('workbench-managed').hidden=true;$('workbench-legacy-note').hidden=true;message('');
   }
   function showLegacy(){reset();$('workbench-sessions').hidden=false;$('workbench-legacy-note').hidden=false;}
-  function setSession(id){if(id===sessionId)return;sessionId=id;for(const branch of branches.values())mark(branch);}
+  function setSession(id){
+    if(id===sessionId)return;
+    sessionId=id;
+    const branch=branches.get(selected?.id);
+    // A direct session link should reveal its owner without overwriting an explicit collapse.
+    if(id&&branch&&!Object.hasOwn(collapsedByWorkspace,branch.item.id))branch.collapsed=false;
+    for(const item of branches.values())mark(item);
+  }
   function refreshCurrent(){const branch=branches.get(selected?.id);if(branch)void load(branch,{force:true});}
   function noteCurrentLifecycle(value){
     const row=rows.find(item=>item.id===selected?.id);
@@ -1741,13 +1772,13 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     }}finally{if(pass===browseGeneration&&generation===scopeGeneration){browsing=false;busy();}}
   }
   function close(){if(pickerSelecting)return;dialog.close();}
-  async function run(launch,session,{picker=false,create=false,manage=false,failed=()=>{},wanted=()=>true,replace=false,workspaceId}={}){
+  async function run(launch,session,{picker=false,create=false,forkFrom=null,manage=false,failed=()=>{},wanted=()=>true,replace=false,workspaceId}={}){
     if(selecting&&(!replace||pickerSelecting)){failed();return false;}
     const generation=scopeGeneration,pass=++selectionPass;
     const active=()=>generation===scopeGeneration&&pass===selectionPass&&live();
     selecting=true;pickerSelecting=picker;busy();
     const report=(text,isError)=>picker?pickerMessage(text,isError):message(text,isError);
-    report('正在打开工作区…');
+    report(forkFrom?'正在分叉会话…':'正在打开工作区…');
     let finishOpen;
     try{
       if(!picker)beforeSelect(workspaceId);
@@ -1770,10 +1801,11 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
         beforeSelect(row.id);if(isArchivedWorkspace(row))throw new Error('归档工作区不能新建会话。');
         confirmed=beforeCreate(row);
         if(confirmed===false){report('');return false;}
-        const operation=createOperations.get(row.id)??newOperation();createOperations.set(row.id,operation);
-        created=await client.create(row,operation,defaultTitle());
+        const key=forkFrom?row.id+'/'+forkFrom:row.id;
+        const operation=createOperations.get(key)??newOperation();createOperations.set(key,operation);
+        created=forkFrom?await client.forkSession(row,forkFrom,operation):await client.create(row,operation,defaultTitle());
         if(!active()||!wanted())return false;
-        createOperations.delete(row.id);session=created.id;
+        createOperations.delete(key);session=created.id;
       }else if(session){record=await client.verifySession(row,session);if(!active()||!wanted())return false;}
       renderList();report('');
       const branch=branches.get(row.id);
@@ -1795,7 +1827,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       }
       finally{manageTrigger=null;if(created&&active()&&wanted()&&branch)void load(branch,{force:true});}
       return true;
-    }catch(error){if(active()&&wanted()){failed(error);report((create?'无法新建或打开会话：':picker?'无法添加工作区：':WORKSPACE_OPEN_FAILED)+note(error),true);onError(error);}return false;}
+    }catch(error){if(active()&&wanted()){failed(error);report((forkFrom?'无法分叉会话：':create?'无法新建或打开会话：':picker?'无法添加工作区：':WORKSPACE_OPEN_FAILED)+note(error),true);onError(error);}return false;}
     finally{finishOpen?.();if(active()){selecting=false;pickerSelecting=false;busy();}}
   }
   function switchTo(id,session,failed,wanted){return run(()=>open(id),session,{failed,wanted,replace:true,workspaceId:id});}

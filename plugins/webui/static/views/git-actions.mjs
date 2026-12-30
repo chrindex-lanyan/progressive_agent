@@ -99,7 +99,9 @@ export function createGitActions(state, {rpc, get, doc, onUnauthorized, render, 
     const path = doc.createElementNS('http://www.w3.org/2000/svg','path');
     path.setAttribute('d',staged ? 'M3 8h10' : 'M3 8h10M8 3v10');
     svg.append(path);
-    button.append(svg);
+    const caption = doc.createElement('span');
+    caption.textContent = staged ? '取消暂存' : '暂存';
+    button.append(svg,caption);
     button.onclick = () => {
       if (!review) void write({action:staged?'unstage':'stage',path:file.path},expected);
     };

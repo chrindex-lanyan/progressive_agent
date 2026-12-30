@@ -3,6 +3,72 @@ use super::*;
 use std::mem::size_of;
 use std::time::Instant;
 
+// Exercise the same three durable events as a file read.
+// Generate the prefix once, then recover normally. No model or network I/O.
+#[test]
+#[ignore = "release-mode offline tool storage measurement"]
+fn tool_storage_six_reads() {
+    for count in [10, 2000, 8800] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = open_store(&temp);
+        let session = store
+            .create_session(Uuid::new_v4(), "storage probe")
+            .unwrap()
+            .id;
+        let path = store.journal_path(session);
+        drop(store);
+        let mut writer =
+            std::io::BufWriter::new(OpenOptions::new().append(true).open(&path).unwrap());
+        for i in 2..=count {
+            let mut event = JournalEvent {
+                schema_version: SCHEMA_VERSION,
+                event_id: Uuid::new_v4(),
+                session_id: session,
+                seq: i.to_string(),
+                kind: "audit.note".into(),
+                created_at: now_timestamp(),
+                payload: json!({"action":"sample","value":"x".repeat(4000)}),
+                checksum: None,
+            };
+            event.checksum = Some(event_digest(&event).unwrap());
+            serde_json::to_writer(&mut writer, &event).unwrap();
+            writer.write_all(b"\n").unwrap();
+        }
+        writer.flush().unwrap();
+        drop(writer);
+        let mut store = open_store(&temp);
+        assert_eq!(store.event_count(session).unwrap(), count);
+        for phase in ["cold", "warm"] {
+            let start = Instant::now();
+            for _ in 0..6 {
+                let call = Uuid::new_v4();
+                for kind in ["tool.intent", "tool.started", "tool.result"] {
+                    let event_id = Uuid::new_v4();
+                    let draft = EventDraft {
+                        event_id,
+                        session_id: session,
+                        kind: kind.into(),
+                        created_at: now_timestamp(),
+                        payload: json!({"call_id":call,"status":"completed","effect":"read"}),
+                    };
+                    assert!(matches!(store.append(draft), AppendOutcome::Committed(_)));
+                }
+            }
+            println!(
+                "history={count} phase={phase} elapsed={:?} scans={}",
+                start.elapsed(),
+                store.journal_full_scan_count()
+            );
+            assert_eq!(store.journal_full_scan_count(), 1);
+        }
+        drop(store);
+        assert_eq!(
+            open_store(&temp).verified_journal(session).unwrap().len(),
+            count + 36
+        );
+    }
+}
+
 // A conservative accounting floor: known owned string/vector capacities only.
 // serde_json map nodes, allocator overhead, SQLite, recent events, temporary
 // clones and the rest of Storage are excluded. This is NOT RSS or peak memory.

@@ -253,6 +253,19 @@ test('preview errors expire independently of polling and clear on pane change', 
   assert.equal(node('error').textContent,'');
 });
 
+test('closing the inspector preserves a browser handoff hint only for its owner', async t => {
+  const {state,view,node,calls} = setup(t,{active:true,takeover:true,origin:'https://example.org',image_base64:'jpeg',width:1280,height:720});
+  view.sync(true);
+  await settle();
+  assert.equal(node('resume').hidden,true);
+  view.sync(false);
+  assert.equal(node('resume').hidden,false);
+  assert.deepEqual(calls.map(c=>c.params.action),['frame']);
+  selectSession(state,{id:'session-b'});
+  view.sync(false);
+  assert.equal(node('resume').hidden,true);
+});
+
 test('model views are read-only until takeover, then map coordinates and input to the presented origin', async t => {
   const frame = {active:true,takeover:false,origin:'https://example.org',image_base64:'jpeg',width:1280,height:720};
   const {view,node,calls,drawn,tick,timers} = setup(t,frame);

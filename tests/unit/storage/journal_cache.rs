@@ -1,10 +1,10 @@
 use super::*;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[path = "journal_cache_measurement.rs"]
 mod measurement;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[path = "journal_cache_budget.rs"]
 mod budget;
 
@@ -49,7 +49,7 @@ fn indexed_rows(store: &Storage, session: Uuid) -> i64 {
         .unwrap()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn journal_cache_hit_avoids_full_scan_after_first_append() {
     let temp = tempfile::tempdir().unwrap();
@@ -251,7 +251,7 @@ fn journal_cache_live_windows_keep_title_and_append_index_checks() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn cached_body_addresses(store: &Storage, session: Uuid) -> Vec<(Uuid, usize)> {
     store
         .journal_cache
@@ -349,7 +349,7 @@ fn oversized_append_checks_retry_identity_and_repairs_only_stale_index() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn journal_cache_hot_append_reuses_existing_body_allocations() {
     let temp = tempfile::tempdir().unwrap();
@@ -375,7 +375,7 @@ fn journal_cache_hot_append_reuses_existing_body_allocations() {
     assert_eq!(store.events(session, 0, 1000).unwrap().len(), 18);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn journal_cache_idempotent_retry_returns_prefix_and_conflict_invalidates() {
     let temp = tempfile::tempdir().unwrap();
@@ -426,7 +426,7 @@ fn journal_cache_idempotent_retry_returns_prefix_and_conflict_invalidates() {
     assert_eq!(store.events(session, 0, 1000).unwrap().len(), 5);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn journal_cache_bounds_sessions_and_keeps_interleaved_ones_warm() {
     let temp = tempfile::tempdir().unwrap();
@@ -463,7 +463,7 @@ fn journal_cache_bounds_sessions_and_keeps_interleaved_ones_warm() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn journal_cache_invalidates_on_in_place_journal_change() {
     for budget in [StorageSettings::default().journal_cache_max_bytes, 1] {
@@ -471,7 +471,7 @@ fn journal_cache_invalidates_on_in_place_journal_change() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn check_in_place_journal_change(budget: usize) {
     let temp = tempfile::tempdir().unwrap();
     let mut store = open_store(&temp);
@@ -501,7 +501,14 @@ fn check_in_place_journal_change(budget: usize) {
         .position(|window| window == marker)
         .unwrap();
     bytes[at] = b'T';
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
     fs::write(&path, &bytes).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
     assert_eq!(
         store.event_status(session, missing).unwrap_err().code,
         STORAGE_ERROR
@@ -523,7 +530,7 @@ fn check_in_place_journal_change(budget: usize) {
     assert!(store.journal_cache.is_empty());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn journal_cache_invalidates_on_appended_garbage() {
     let temp = tempfile::tempdir().unwrap();
@@ -559,7 +566,7 @@ fn journal_cache_invalidates_on_appended_garbage() {
     assert!(store.journal_cache.is_empty());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn journal_cache_misses_when_durable_receipt_changes() {
     let temp = tempfile::tempdir().unwrap();

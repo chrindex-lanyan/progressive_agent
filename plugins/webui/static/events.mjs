@@ -24,6 +24,16 @@ function pageRecords(result,field,low,high,limit=TRANSCRIPT_PAGE_LIMIT){
   }
   return records;
 }
+// Retain only positions near visited pages, never their message contents.
+function rememberTurnNeighbors(timeline,page){
+  if(!Array.isArray(page.turn_neighbors))return;
+  const markers=timeline.turnNeighbors;
+  for(const marker of page.turn_neighbors){
+    markers.delete(marker.turn_index);
+    markers.set(marker.turn_index,marker);
+  }
+  while(markers.size>TRANSCRIPT_PAGE_LIMIT)markers.delete(markers.keys().next().value);
+}
 function olderCursor(result,max){
   if(typeof result.has_older!=='boolean')throw new Error('分页响应缺少历史分页状态');
   const more=result.has_older===true;
@@ -64,6 +74,8 @@ export async function readPages({rpc,state,ctx,method,field,map,cursor,maxPages=
     if(transcript){
       if(windowed&&result.late_messages_truncated===true)timeline.lateLimited=true;
       if(tail)timeline.liveBefore=before;
+      if(windowed)rememberTurnNeighbors(timeline,result);
+      if(windowed&&Array.isArray(result.recent_turns))timeline.recentTurns=result.recent_turns;
       if(retained.dropped){
         const nextBoundary=retained.firstSeq??String(high+1n);
         timeline.liveBefore=nextBoundary;
@@ -234,6 +246,30 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     if(!reachedLive&&(typeof result.next_seq!=='string'||result.next_seq===after))throw new Error('分页游标未推进');
     return {messages:trimmed.messages,before,after:reachedLive?null:result.next_seq};
   }
+  // A ruler marker is the exact sequence of a direct user message. No need
+  // to walk intervening pages or disturb the reader's window on hover.
+  async function readTurn(marker,{preview=false,signal}={}){
+    const ctx=readingContext(), timeline=state.timeline;
+    if(!ctx.session_id||!observing(ctx)||!state.capabilities.has(TRANSCRIPT_WINDOW))return;
+    try{
+      const low=decimal(marker.seq)-1n,limit=preview?1:TRANSCRIPT_PAGE_LIMIT;
+      const page=await rpc.call('session.transcript',{session_id:ctx.session_id,after_seq:String(low),limit},undefined,signal);
+      if(signal?.aborted||!observing(ctx)||state.timeline!==timeline)return;
+      const records=pageRecords(page,'messages',low,decimal(page.next_seq),limit);
+      const item=records[0];
+      if(page.session_id!==ctx.session_id||item?.event_id!==marker.event_id||item.seq!==marker.seq||item.turn_index!==marker.turn_index)
+        throw new Error('无法定位此轮消息，请刷新会话。');
+      if(!preview){
+        const archive=applyNewerArchive({before:marker.seq},records,page,timeline.liveBefore,String(low));
+        timeline.archive=archive;
+        rememberTurnNeighbors(timeline,page);
+        timeline.request=null;timeline.requestDirection=null;timeline.error='';timeline.errorDirection=null;
+      }
+      return item;
+    }catch(error){
+      if(!signal?.aborted&&(!preview||error?.status===401))readError(ctx,error);
+    }
+  }
   async function loadOlder(){
     const ctx=readingContext(), timeline=state.timeline;
     if(!ctx.session_id||!observing(ctx)||!state.capabilities.has(TRANSCRIPT_WINDOW)||timeline.request)return;
@@ -250,6 +286,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       const records=pageRecords(result,'messages',0n,boundary-1n);
       const next=olderCursor(result,boundary-1n);
       timeline.archive=applyOlderArchive(timeline.archive,records,next);
+      rememberTurnNeighbors(timeline,result);
       // Live retention may trim the oldest live rows while this first archive
       // page is in flight. Open the refill gap once the archive now exists so
       // the dropped rows are never silently skipped between archive and live.
@@ -276,6 +313,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       if(high<low||(Array.isArray(result.messages)&&result.messages.length&&high===low))throw new Error('分页游标未推进');
       const records=pageRecords(result,'messages',low,high);
       timeline.archive=applyNewerArchive(timeline.archive,records,result,timeline.liveBefore,after);
+      rememberTurnNeighbors(timeline,result);
     }catch(error){
       if(observing(ctx)&&timeline.request===request){
         timeline.error='无法加载较新的消息，请重试。';timeline.errorDirection='newer';
@@ -311,6 +349,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
           continue;
         }
         applied=true;
+        rememberTurnNeighbors(timeline,result);
         if(reachedLive&&!incoming.length&&!timeline.archive){
           timeline.liveBefore=null;
           break;
@@ -656,7 +695,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       scheduleReconnect();
     };
   }
-  return {reconcile,schedule,loadOlder,loadNewer,loadEarliest,showLatest,retryHistory,start(){if(!stopped)return;stopped=false;connect();tick=clock.setInterval(reconcile,POLL_INTERVAL);},
+  return {reconcile,schedule,loadOlder,loadNewer,loadEarliest,readTurn,showLatest,retryHistory,start(){if(!stopped)return;stopped=false;connect();tick=clock.setInterval(reconcile,POLL_INTERVAL);},
     stop(){
       stopped=true;if(tick!==null){clock.clearInterval(tick);tick=null;}
       for(const timer of [reconnect,debounce,statusRetry,backgroundRetry,disconnectNotice])if(timer!==null)clock.clearTimeout(timer);

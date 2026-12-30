@@ -1,6 +1,64 @@
 use super::*;
 
 #[tokio::test]
+async fn session_fork_continues_after_a_complete_tool_exchange_without_replaying_it() {
+    let f = fixture(
+        vec![
+            calls(&[("a", "help", json!({}))]),
+            text("first answer"),
+            text("branch answer"),
+        ],
+        RuntimeSettings {
+            context_budget_tokens: Some(HELP_LOOP_BUDGET_TOKENS),
+            ..RuntimeSettings::default()
+        },
+    )
+    .await;
+    submit(&f).await;
+    done(&f).await;
+    let source = f.session;
+    let end = events(&f)
+        .await
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == "model.response")
+        .unwrap()
+        .event_id;
+    let fork = f
+        .runtime
+        .db(move |s| s.fork_session(Uuid::new_v4(), source, Some(end), false, false))
+        .await
+        .unwrap()
+        .id;
+    let before = f.runtime.state_window(fork).await.unwrap();
+    assert_eq!(before["usage"]["requests"], 0);
+    assert_eq!(f.runtime.state(fork).await.unwrap()["usage"]["requests"], 0);
+    f.runtime
+        .submit(fork, Uuid::new_v4(), "continue the branch".into())
+        .await
+        .unwrap();
+    f.runtime.drain(Duration::from_secs(8)).await;
+    let after = f.runtime.state_window(fork).await.unwrap();
+    assert_eq!(after["usage"]["requests"], 1);
+    let history = f
+        .runtime
+        .db(move |s| s.observed_journal(fork))
+        .await
+        .unwrap();
+    assert_eq!(
+        history.iter().filter(|e| e.kind == "tool.result").count(),
+        1
+    );
+    assert!(!history.iter().any(|e| e.kind == "tool.started"));
+    assert!(
+        history
+            .iter()
+            .any(|e| e.kind == "model.response"
+                && e.payload["message"]["content"] == "branch answer")
+    );
+}
+
+#[tokio::test]
 async fn failed_attempt_usage_reaches_both_state_views() {
     for retry in [0, 1] {
         let (status, mut bad) = malformed_tool_call_reply();

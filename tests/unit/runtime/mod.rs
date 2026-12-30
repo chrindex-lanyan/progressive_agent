@@ -2513,6 +2513,73 @@ async fn command_recovery_returns_uncertainty_once_without_clearing_legacy_revie
 }
 
 #[tokio::test]
+async fn read_batch_recovery_keeps_completed_results_and_interrupts_only_missing_reads() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let message = calls(&[
+        ("a", "file.read", json!({"path":"first"})),
+        ("b", "file.list", json!({"path":"."})),
+        ("c", "file.glob", json!({"pattern":"*"})),
+    ])
+    .1;
+    let slots = call_slots(&message).unwrap();
+    f.runtime
+        .append(
+            f.session,
+            "model.response",
+            json!({"purpose":"main","message":message,"call_slots":slots}),
+        )
+        .await
+        .unwrap();
+    for slot in &slots {
+        f.runtime
+            .append(
+                f.session,
+                "tool.started",
+                json!({"call_id":slot.call_id,"generation":Uuid::new_v4()}),
+            )
+            .await
+            .unwrap();
+    }
+    f.runtime
+        .settle(
+            f.session,
+            &slots[0],
+            ToolOutcome {
+                status: "completed".into(),
+                effect: "read".into(),
+                result: json!({"code":"seen"}),
+                artifacts: Vec::new(),
+            },
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    f.runtime.recover().await.unwrap();
+    f.runtime.reconcile_calls(f.session).await.unwrap();
+    let history = events(&f).await;
+    let results: Vec<_> = history.iter().filter(|e| e.kind == "tool.result").collect();
+    assert_eq!(results.len(), 3);
+    for (i, result) in results.iter().enumerate() {
+        assert_eq!(result.event_id, slots[i].primary_result_event_id);
+        assert_eq!(result.payload["effect"], "read");
+        assert_eq!(
+            result.payload["status"],
+            if i == 0 { "completed" } else { "interrupted" }
+        );
+        let content: Value =
+            serde_json::from_str(result.payload["message"]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            content["result"]["code"],
+            if i == 0 { "seen" } else { "interrupted" }
+        );
+    }
+    assert!(!controls(&f).await.needs_review);
+    assert!(!history.iter().any(|e| e.kind == "tool.late_evidence"));
+    assert!(f.mock.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn recovery_settles_all_slots_without_reexecution_and_preserves_unknown() {
     let f = fixture(vec![], RuntimeSettings::default()).await;
     let message = calls(&[
@@ -2575,6 +2642,14 @@ async fn recovery_settles_all_slots_without_reexecution_and_preserves_unknown() 
     done(&f).await;
     assert!(f.mock.requests.lock().unwrap().is_empty());
     let primary = results[0].event_id;
+    // A missing derived index entry must not hide the durable primary.
+    rusqlite::Connection::open(f._temp.path().join("data/storage.sqlite3"))
+        .unwrap()
+        .execute(
+            "DELETE FROM event_index WHERE event_id=?1",
+            [primary.to_string()],
+        )
+        .unwrap();
     f.runtime
         .settle(
             f.session,
@@ -5647,6 +5722,161 @@ async fn oversized_tool_batch_is_audited_without_executable_slots() {
     assert_eq!(finished.payload["reason"], "tool_call_batch_limit");
     let state = f.runtime.state_window(f.session).await.unwrap();
     assert_eq!(state["usage"]["requests"], 1);
+}
+
+#[tokio::test]
+async fn rejected_result_after_write_preserves_uncertainty_without_reexecution() {
+    let f = fixture(
+        vec![calls(&[(
+            "write",
+            "file.write",
+            json!({"path":"written.txt","content":"saved","create_new":true}),
+        )])],
+        RuntimeSettings::default(),
+    )
+    .await;
+    *f.runtime.append_rejection_gate.lock().unwrap() = Some(Arc::new(AppendRejectionGate {
+        session: f.session,
+        kind: "tool.result",
+    }));
+    submit(&f).await;
+    done(&f).await;
+    assert_eq!(
+        std::fs::read_to_string(f.workspace.join("written.txt")).unwrap(),
+        "saved"
+    );
+    f.runtime.reconcile_calls(f.session).await.unwrap();
+    let journal = events(&f).await;
+    assert_eq!(
+        journal.iter().filter(|e| e.kind == "tool.started").count(),
+        1
+    );
+    let results: Vec<_> = journal.iter().filter(|e| e.kind == "tool.result").collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].payload["effect"], "unknown");
+    assert!(crate::journal::tool_result_requires_review(
+        &results[0].payload
+    ));
+}
+
+#[tokio::test]
+async fn read_batch_preserves_result_order_and_write_barriers() {
+    let f = fixture(
+        vec![
+            calls(&[
+                ("a", "file.read", json!({"path":"source.txt"})),
+                ("b", "file.read", json!({"path":"second.txt"})),
+                ("c", "file.list", json!({"path":"."})),
+                ("d", "file.read", json!({"path":"second.txt"})),
+                ("e", "file.read", json!({"path":"source.txt"})),
+                (
+                    "write",
+                    "file.write",
+                    json!({"path":"new.txt","content":"after","create_new":true}),
+                ),
+                ("f", "file.read", json!({"path":"new.txt"})),
+                ("g", "file.read", json!({"path":"source.txt"})),
+            ]),
+            text("done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    std::fs::write(f.workspace.join("source.txt"), "before").unwrap();
+    std::fs::write(f.workspace.join("second.txt"), "second").unwrap();
+    submit(&f).await;
+    done(&f).await;
+
+    let history = events(&f).await;
+    let mut pending = 0;
+    let mut widths = Vec::new();
+    let mut results = Vec::new();
+    for event in &history {
+        match event.kind.as_str() {
+            "tool.started" => pending += 1,
+            "tool.result" => {
+                widths.push(pending);
+                pending -= 1;
+                assert_eq!(event.payload["status"], "completed");
+                results.push(event.payload["provider_tool_id"].as_str().unwrap());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(widths, [4, 3, 2, 1, 1, 1, 2, 1]);
+    let page = f.runtime.transcript(f.session, 0, 128).await.unwrap();
+    let messages = page["messages"].as_array().unwrap();
+    for result in history.iter().filter(|event| event.kind == "tool.result") {
+        let timing = &result.payload["timing"];
+        for field in ["queue_ms", "execution_ms", "result_wait_ms"] {
+            assert!(timing[field].is_u64(), "missing {field} in {timing}");
+        }
+        let row = messages
+            .iter()
+            .find(|m| m["event_id"] == result.event_id.to_string())
+            .unwrap();
+        assert_eq!(row["duration_ms"], timing["execution_ms"]);
+        assert!(
+            !row["message"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("result_wait_ms")
+        );
+    }
+    assert_eq!(results, ["a", "b", "c", "d", "e", "write", "f", "g"]);
+    let requests = f.mock.requests.lock().unwrap();
+    let tools: Vec<_> = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .collect();
+    assert_eq!(tools.len(), 8);
+    assert!(tools[6]["content"].as_str().unwrap().contains("after"));
+}
+
+#[tokio::test]
+async fn read_batch_does_not_bypass_format_escalation() {
+    let f = fixture(
+        vec![
+            calls(&[
+                ("bad1", "missing", json!({})),
+                ("bad2", "missing", json!({})),
+                ("bad3", "missing", json!({})),
+                ("bad4", "missing", json!({})),
+                ("bad5", "file.read", json!({"path":"source.txt","limit":0})),
+                ("first", "file.read", json!({"path":"source.txt"})),
+                ("second", "file.list", json!({"path":"."})),
+            ]),
+            text("done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    std::fs::write(f.workspace.join("source.txt"), "content").unwrap();
+    submit(&f).await;
+    let request = waiting(&f, None).await;
+    assert!(f.runtime.lock().sessions[&f.session].force_manual);
+    assert!(
+        !events(&f)
+            .await
+            .iter()
+            .any(|event| event.kind == "tool.started")
+    );
+    f.runtime
+        .approve(f.session, request, true, "allow read".into())
+        .await
+        .unwrap();
+    done(&f).await;
+    let history = events(&f).await;
+    assert_eq!(
+        history.iter().filter(|e| e.kind == "tool.started").count(),
+        2
+    );
+    assert_eq!(
+        history.iter().filter(|e| e.kind == "tool.result").count(),
+        7
+    );
 }
 
 #[tokio::test]

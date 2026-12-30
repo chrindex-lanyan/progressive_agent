@@ -5725,6 +5725,41 @@ async fn oversized_tool_batch_is_audited_without_executable_slots() {
 }
 
 #[tokio::test]
+async fn rejected_result_after_write_preserves_uncertainty_without_reexecution() {
+    let f = fixture(
+        vec![calls(&[(
+            "write",
+            "file.write",
+            json!({"path":"written.txt","content":"saved","create_new":true}),
+        )])],
+        RuntimeSettings::default(),
+    )
+    .await;
+    *f.runtime.append_rejection_gate.lock().unwrap() = Some(Arc::new(AppendRejectionGate {
+        session: f.session,
+        kind: "tool.result",
+    }));
+    submit(&f).await;
+    done(&f).await;
+    assert_eq!(
+        std::fs::read_to_string(f.workspace.join("written.txt")).unwrap(),
+        "saved"
+    );
+    f.runtime.reconcile_calls(f.session).await.unwrap();
+    let journal = events(&f).await;
+    assert_eq!(
+        journal.iter().filter(|e| e.kind == "tool.started").count(),
+        1
+    );
+    let results: Vec<_> = journal.iter().filter(|e| e.kind == "tool.result").collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].payload["effect"], "unknown");
+    assert!(crate::journal::tool_result_requires_review(
+        &results[0].payload
+    ));
+}
+
+#[tokio::test]
 async fn read_batch_preserves_result_order_and_write_barriers() {
     let f = fixture(
         vec![

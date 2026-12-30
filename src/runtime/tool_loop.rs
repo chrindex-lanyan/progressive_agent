@@ -388,14 +388,7 @@ impl RuntimeService {
             if self.is_poisoned() {
                 return Err(error);
             }
-            self.settle(
-                session,
-                slot,
-                synthetic("interrupted", "none"),
-                false,
-                false,
-            )
-            .await?;
+            self.recover_failed_slot(session, slot, error).await?;
         }
         Ok(())
     }

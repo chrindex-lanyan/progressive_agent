@@ -220,6 +220,29 @@ impl RuntimeService {
         self.finish_call_recovery(session, actions).await
     }
 
+    // A failed dispatcher may already have run the tool or committed its
+    // primary. Recover just this slot, leaving its siblings to their owner.
+    pub(super) async fn recover_failed_slot(
+        &self,
+        session: Uuid,
+        slot: &CallSlot,
+        error: RpcError,
+    ) -> Result<(), RpcError> {
+        let call = slot.call_id.to_string();
+        let started = self
+            .db(move |store| {
+                let evidence = CallEvidence::read(store, session)?;
+                if evidence.primaries.contains_key(&call) {
+                    // Never turn a post-commit error into synthetic late evidence.
+                    return Err(error);
+                }
+                Ok(evidence.started.contains(&call))
+            })
+            .await?;
+        self.finish_call_recovery(session, vec![CallRecovery::Missing(slot.clone(), started)])
+            .await
+    }
+
     async fn finish_call_recovery(
         &self,
         session: Uuid,

@@ -2575,6 +2575,14 @@ async fn recovery_settles_all_slots_without_reexecution_and_preserves_unknown() 
     done(&f).await;
     assert!(f.mock.requests.lock().unwrap().is_empty());
     let primary = results[0].event_id;
+    // A missing derived index entry must not hide the durable primary.
+    rusqlite::Connection::open(f._temp.path().join("data/storage.sqlite3"))
+        .unwrap()
+        .execute(
+            "DELETE FROM event_index WHERE event_id=?1",
+            [primary.to_string()],
+        )
+        .unwrap();
     f.runtime
         .settle(
             f.session,

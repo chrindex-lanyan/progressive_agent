@@ -1193,7 +1193,6 @@ impl RuntimeService {
         format_error: bool,
     ) -> Result<(), RpcError> {
         let id = slot.primary_result_event_id;
-        let existing = self.db(move |s| s.event_status(session, id)).await?;
         let mut assets = Vec::new();
         for artifact in outcome.artifacts {
             if digest(&artifact.bytes) != artifact.sha256 {
@@ -1223,31 +1222,6 @@ impl RuntimeService {
         let instruction_scopes = normalized
             .pointer("/result/project_instructions/scope_dirs")
             .cloned();
-        if let Some(existing) = existing {
-            if existing.kind != "tool.result"
-                || existing.payload["call_id"] != slot.call_id.to_string()
-            {
-                self.poison();
-                return Err(problem("primary result identity conflict"));
-            }
-            // Late evidence is inline and shares the journal line with the event envelope.
-            if slot.name == "command.execute"
-                && encode(&normalized)?.len() > crate::storage::MAX_LINE_BYTES - 1024
-            {
-                crate::tools::trim_command_output(&mut normalized["result"]);
-                annotate(&mut normalized["result"]);
-            }
-            self.append(
-                session,
-                "tool.late_evidence",
-                json!({"call_id":slot.call_id,"primary_result_event_id":id,"evidence":normalized}),
-            )
-            .await?;
-            if outcome.effect == "unknown" && !replan {
-                self.flag(session, ControlFlag::NeedsReview).await?;
-            }
-            return Ok(());
-        }
         let reset_format_streak = !format_error
             && !approval_format_rejected
             && self
@@ -1279,7 +1253,40 @@ impl RuntimeService {
             payload["instruction_scopes"] = scopes;
         }
         self.attach_message(&mut payload, message).await?;
-        self.append_id(session, id, "tool.result", payload).await?;
+        // The journal already enforces primary identity under the writer lock.
+        // Only a conflicting append needs the physical body. Never reinterpret
+        // an indeterminate write as a retry or as evidence of completion.
+        if let Err(error) = self.append_id(session, id, "tool.result", payload).await {
+            if error.code != CONFLICT || self.is_poisoned() {
+                return Err(error);
+            }
+            let Some(existing) = self.db(move |s| s.event_status(session, id)).await? else {
+                return Err(error);
+            };
+            if existing.kind != "tool.result"
+                || existing.payload["call_id"] != slot.call_id.to_string()
+            {
+                self.poison();
+                return Err(problem("primary result identity conflict"));
+            }
+            // Late evidence is inline and shares the journal line with the event envelope.
+            if slot.name == "command.execute"
+                && encode(&normalized)?.len() > crate::storage::MAX_LINE_BYTES - 1024
+            {
+                crate::tools::trim_command_output(&mut normalized["result"]);
+                annotate(&mut normalized["result"]);
+            }
+            self.append(
+                session,
+                "tool.late_evidence",
+                json!({"call_id":slot.call_id,"primary_result_event_id":id,"evidence":normalized}),
+            )
+            .await?;
+            if outcome.effect == "unknown" && !replan {
+                self.flag(session, ControlFlag::NeedsReview).await?;
+            }
+            return Ok(());
+        }
         if slot.name == "job.read" {
             // A receipt, not an in-memory read, acknowledges a terminal job.
             // This also replays during recovery if we crash immediately above.

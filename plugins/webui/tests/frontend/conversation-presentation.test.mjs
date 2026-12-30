@@ -296,6 +296,42 @@ test('clipped commands use the same process evidence even when the JSON preview 
   assert.equal(title(undefined),'结果未确认');
 });
 
+test('job cards distinguish a successful read or elapsed wait from the actual job outcome',()=>{
+  const row={source:message('s','assistant',{})};
+  let card;
+  function update(name,payload,clipped=false){
+    const args=name.includes('read')?{job_id:'job1'}:{scripts:[{executor:'make'}]};
+    const content=clipped?'{"status":"completed","result":{':JSON.stringify({status:'completed',effect:'read',result:payload});
+    const result={...message('r','tool',{tool_call_id:'t',content}),type:'tool.result',
+      body_truncated:clipped,job_receipt:clipped?payload:undefined};
+    card=toolCard(doc,{...row,call:call('t',name,args),result},{expandTranscript(){}},card);
+    return descendants(card.children[0]).find(node=>node.className?.includes('tool-outcome'))?.textContent;
+  }
+  const pretty=()=>descendants(card).find(node=>node.className==='tool-card-pretty').textContent;
+  const running={id:'job1',status:'running',request:{source:'ssh'}};
+  assert.equal(update('job_start',{code:'job_accepted',job:running}),'已受理');
+  assert.match(pretty(),/job1/);
+  assert.equal(update('job.start',{job:{job_id:'job1',state:'running'}}),'已受理');
+  assert.equal(update('job.read',{job:running,timed_out:true,output:{chunks:[
+    {stream:'stdout',text:'log'},{stream:'stdout',text:' line'}
+  ]}}),'运行中');
+  assert.match(pretty(),/合并输出.*log line/);
+  assert.doesNotMatch(pretty(),/已超时|标准输出/);
+  assert.equal(update('job.read',{state:'failed',reason:'timeout',exit_code:null,output:'partial'}),'执行超时');
+  assert.equal(card.dataset.toolFailed,'true');
+  assert.match(pretty(),/partial/);
+  assert.equal(update('job.read',{job:{status:'failed',reason:'timeout',effect:'unknown'}},true),'执行超时');
+  assert.equal(card.dataset.toolTone,'is-error');
+  assert.equal(update('job_read',{state:'exited',exit_code:1,output:''}),'执行失败');
+  assert.equal(update('job.read',{job:{status:'completed',result:{business_success:false,scripts:[{exit_code:7}]}},
+    output:{chunks:[{stream:'stderr',text:'compile error'}]}}),'执行失败');
+  assert.match(pretty(),/exit 7.*标准错误.*compile error/);
+  assert.equal(update('job.read',{job:{status:'failed',effect:'unknown',reason:'remote_disconnected'}}),'执行结果未知');
+  assert.equal(update('job.read',{state:'cancelled',signal:9}),'已取消');
+  assert.equal(update('job.read',{job:{status:'completed',result:{business_success:true}}}),'已完成');
+  assert.equal(card.dataset.toolFailed,undefined);
+});
+
 test('a clipped tool result uses its own durable effect, without guessing from preview text',()=>{
   const result = {...message('truncated','tool',{content:'{"effect":"unknown","result":{"content":"partial'}),type:'tool.result',truncated:true};
   const row={result};

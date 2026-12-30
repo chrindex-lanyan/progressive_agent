@@ -170,6 +170,43 @@ test('activity timeline keeps review diagnostics and pending inputs accessible a
   assert.equal(get('runs-history').hidden,true);
 });
 
+test('SSH jobs use live activity updates and cannot report a failed job as cancelled', async t => {
+  const {get}=installFakeDom(t);
+  const state=Object.assign(createState(),{authenticated:true,session:{id:'s1'},epoch:1,
+    capabilities:new Set(['job.list','job.wait','job.cancel'])});
+  const running={id:'a',session_id:'s1',status:'running',created_at:'2026-12-14T10:00:00Z',
+    request:{source:'ssh',summary:'make'}};
+  const failed={...running,status:'completed',reason:'nonzero_exit',finished_at:'2026-12-14T10:00:05Z',
+    result:{business_success:false,exit_code:7,reaped:true}};
+  const rpc={async call(method,params){
+    assert.equal(params.session_id,'s1');
+    if(method==='job.list')return {jobs:[running]};
+    assert.equal(params.job_id,'a');
+    if(method==='job.cancel')return {job:failed,cancel_requested:false};
+    assert.equal(method,'job.output');
+    return {job_id:'a',session_id:'s1',next_seq:1,has_more:false,output_bytes:5,output_truncated:false,
+      chunks:params.after_seq?[]:[{seq:1,stream:'stdout',offset:0,data_base64:btoa('error')}]};
+  }};
+  const view=createJobsView(state,{rpc,onChange:()=>view.render(),onError:assert.fail});
+  view.note(running);
+  assert.equal(get('jobs-empty').hidden,true);
+  assert.match(get('jobs-count').textContent,/1 运行中/);
+  const row=get('jobs-list').children[0];
+  row.children[3].open=true;
+  await view.reconcile();
+  assert.match(row.textContent,/合并输出\nerror/);
+  assert.doesNotMatch(row.textContent,/标准输出/);
+  await view.operate(running,'job.cancel');
+  assert.match(get('jobs-status').textContent,/执行失败/);
+  assert.match(row.textContent,/执行失败.*退出码 7/);
+  assert.doesNotMatch(row.textContent,/nonzero_exit/);
+  assert.equal(row.children[2].hidden,true);
+  view.note({...running,id:'b'});
+  view.note({...running,id:'b',status:'failed',effect:'unknown',reason:'timeout'});
+  assert.match(get('jobs-list').textContent,/执行超时/);
+  assert.doesNotMatch(get('jobs-count').textContent,/运行中/);
+});
+
 test('background jobs prioritize active jobs, fold excess finished jobs, and hide disabled actions on finished cards', async t => {
   const {get} = installFakeDom(t);
   const state = createState();

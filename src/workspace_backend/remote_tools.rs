@@ -16,12 +16,12 @@ use pa_plugin_protocol::{
     workspace::{
         FsGlobPage, FsGlobParams, FsGlobResult, FsListParams, FsListResult, FsSearchPage,
         FsSearchParams, FsSearchResult, FsTextParams, FsTextResult, FsTextSelection, FsTextSlice,
-        FsWriteEncoding, FsWriteParams, FsWriteResult, HandshakeResult, JobReadParams,
-        JobReadResult, JobStartParams, JobStartResult, MAX_JOB_TIMEOUT_MS,
+        FsWriteEncoding, FsWriteParams, FsWriteResult, HandshakeResult, JobCancelParams,
+        JobReadParams, JobReadResult, JobStartParams, JobStartResult, MAX_JOB_TIMEOUT_MS,
         MAX_TEXT_FILE_BYTES as MAX_REMOTE_READ_BYTES, MAX_TEXT_SLICE_BYTES, METHOD_FS_GLOB,
-        METHOD_FS_LIST, METHOD_FS_READ_TEXT, METHOD_FS_SEARCH, METHOD_FS_WRITE, METHOD_JOB_READ,
-        METHOD_JOB_START, METHOD_PROC_CANCEL, METHOD_PROC_EXEC, ProcCancelParams, ProcExecParams,
-        ProcExecResult, RemoteEffect,
+        METHOD_FS_LIST, METHOD_FS_READ_TEXT, METHOD_FS_SEARCH, METHOD_FS_WRITE, METHOD_JOB_CANCEL,
+        METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL, METHOD_PROC_EXEC, ProcCancelParams,
+        ProcExecParams, ProcExecResult, RemoteEffect,
     },
 };
 use serde::Deserialize;
@@ -33,7 +33,7 @@ use uuid::Uuid;
 use crate::{
     permission::PermissionMode,
     tools::{
-        GlobKind, Risk, SYSTEM_TIME_TOOL, SearchOutput, StartFn, ToolError, ToolOutcome,
+        GlobKind, OutputFn, Risk, SYSTEM_TIME_TOOL, SearchOutput, StartFn, ToolError, ToolOutcome,
         not_started_rows, scripts_output_complete,
     },
     workspace_backend::{PluginWorkspaceBackend, WorkspaceLocation},
@@ -307,8 +307,8 @@ struct CommandArgs {
 #[serde(deny_unknown_fields)]
 struct JobReadToolArgs {
     job_id: Uuid,
-    #[serde(default, deserialize_with = "present")]
-    after_seq: Option<u64>,
+    #[serde(default, rename = "after_seq", deserialize_with = "present")]
+    _after_seq: Option<u64>,
     #[serde(default, deserialize_with = "present")]
     limit: Option<usize>,
     #[serde(default, deserialize_with = "present")]
@@ -324,6 +324,20 @@ struct PreparedScript {
     cwd: Option<String>,
     env: BTreeMap<String, String>,
     timeout_ms: u64,
+}
+
+impl PreparedScript {
+    fn job_request(self, read_only: bool, allow_network: bool) -> JobStartParams {
+        JobStartParams {
+            program: self.program,
+            args: self.args,
+            cwd: self.cwd,
+            env: self.env,
+            timeout_ms: Some(self.timeout_ms),
+            read_only,
+            allow_network,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -383,12 +397,7 @@ enum RemoteAction {
         read_only: bool,
         allow_network: bool,
     },
-    JobRead {
-        job_id: String,
-        offset: u64,
-        max_bytes: usize,
-        wait_ms: u64,
-    },
+    JobRead,
 }
 
 /// Prepared plan for a remote model tool call executed through `PluginWorkspaceBackend`.
@@ -621,7 +630,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "job.start",
-                "description": "Start one remote job in Bubblewrap. SSH cannot reach its private loopback. For browser preview bind 127.0.0.1 and request one-time approval via top-level escalate=\"network\" with justification. Use the same URL and track job_id via job_read.",
+                "description": "Start one Bubblewrap job. Completion wakes Core; avoid polling job_read. For browser preview outside private loopback bind 127.0.0.1 and request one-time approval via top-level escalate=\"network\" with justification.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -645,26 +654,28 @@ pub fn remote_tool_definitions(
                 }
             }
         }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "job.read",
-                "description": "Read remote background job state and incremental output ring by byte offset (after_seq).",
-                "parameters": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["job_id"],
-                    "properties": {
-                        "job_id": {"type": "string", "format": "uuid"},
-                        "after_seq": {"type": "integer", "minimum": 0, "default": 0},
-                        "limit": {"type": "integer", "minimum": 1, "maximum": 32, "default": 8},
-                        "timeout_ms": {"type": "integer", "minimum": 0, "maximum": MAX_JOB_READ_WAIT_MS, "default": 0},
-                        "inspect_process": {"type": "boolean", "default": false}
-                    }
+    }
+
+    // Session job receipts remain available in Core even while SSH is offline.
+    defs.push(json!({
+        "type": "function",
+        "function": {
+            "name": "job.read",
+            "description": "Read a session job by job.id; resume with after_seq=output.next_seq. SSH process inspection unavailable.",
+            "parameters": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["job_id"],
+                "properties": {
+                    "job_id": {"type": "string", "format": "uuid"},
+                    "after_seq": {"type": "integer", "minimum": 0, "default": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 32, "default": 8},
+                    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": MAX_JOB_READ_WAIT_MS, "default": 0},
+                    "inspect_process": {"type": "boolean", "default": false}
                 }
             }
-        }));
-    }
+        }
+    }));
 
     let mut names: Vec<String> = defs
         .iter()
@@ -1197,22 +1208,15 @@ pub fn prepare_remote_tool(
             )
         }
         "job.read" => {
-            require_exec()?;
             let a: JobReadToolArgs = decode(&arguments)?;
             let limit = a.limit.unwrap_or(8);
             let wait_ms = a.timeout_ms.unwrap_or(0);
             if a.job_id.is_nil() || limit == 0 || limit > 32 || wait_ms > MAX_JOB_READ_WAIT_MS {
                 return Err(format_err("invalid_range"));
             }
-            let max_bytes = limit.saturating_mul(8 * 1024).min(256 * 1024);
             let summary = format!("Read remote background job {}", a.job_id);
             (
-                RemoteAction::JobRead {
-                    job_id: a.job_id.to_string(),
-                    offset: a.after_seq.unwrap_or(0),
-                    max_bytes,
-                    wait_ms,
-                },
+                RemoteAction::JobRead,
                 Risk::Allow,
                 false,
                 false,
@@ -1457,6 +1461,194 @@ async fn read_remote_text(
         _ => return Err(malformed_read()),
     }
     Ok(result)
+}
+
+fn unknown_start(code: &str) -> ToolOutcome {
+    let mut outcome = unknown_job(code);
+    outcome.result["spawned"] = Value::Null;
+    outcome
+}
+
+fn unknown_job(code: &str) -> ToolOutcome {
+    ToolOutcome {
+        status: "unknown".into(),
+        effect: "unknown".into(),
+        result: json!({"code":code, "business_success":false, "output_complete":false, "scripts":[]}),
+        artifacts: Vec::new(),
+    }
+}
+
+fn job_terminal(page: &JobReadResult, truncated: bool) -> ToolOutcome {
+    // pa-helper publishes these states only after waiting for the child and
+    // draining the output pipes. A cancellation acknowledgement alone is not a receipt.
+    let (status, effect, code) = match page.state.as_str() {
+        "exited" => ("completed", "confirmed", None),
+        "cancelled" => ("cancelled", "unknown", Some("cancelled")),
+        "failed" if page.reason.as_deref() == Some("timeout") => {
+            ("unknown", "unknown", Some("timeout"))
+        }
+        "failed" => return unknown_job(page.reason.as_deref().unwrap_or("remote_effect_unknown")),
+        _ => return unknown_job("malformed_remote_response"),
+    };
+    let success = code.is_none() && page.exit_code == Some(0);
+    let mut result = json!({
+        "business_success":success,"output_complete":!truncated && code.is_none(),
+        "scripts":[{"ordinal":0, "exit_code":page.exit_code,"signal":page.signal,
+            "business_success":success, "timed_out":code==Some("timeout"),"cancelled":code==Some("cancelled"),
+            "reaped":true,"stdout_truncated":truncated,"code":code}],
+        "not_started":[]
+    });
+    if let Some(code) = code {
+        result["code"] = json!(code);
+    }
+    ToolOutcome {
+        status: status.into(),
+        effect: effect.into(),
+        result,
+        artifacts: Vec::new(),
+    }
+}
+
+/// A helper job has a volatile, connection-local ID. Dispatch it once and
+/// translate its byte cursor into the same durable output stream as local jobs.
+pub(super) async fn execute_remote_job(
+    backend: &PluginWorkspaceBackend,
+    plan: RemoteToolPlan,
+    cancel: CancellationToken,
+    mut output: OutputFn,
+) -> ToolOutcome {
+    let RemoteAction::JobStart {
+        script,
+        read_only,
+        allow_network,
+    } = plan.action
+    else {
+        return outcome_from_rpc_error(RpcError::invalid_params("expected job.start"), "none");
+    };
+    if cancel.is_cancelled() {
+        return ToolOutcome {
+            status: "cancelled".into(),
+            effect: "none".into(),
+            artifacts: Vec::new(),
+            result: json!({"code":"cancelled","business_success":false,"output_complete":true,"scripts":[]}),
+        };
+    }
+    let timeout = Duration::from_millis(script.timeout_ms);
+    let params = script.job_request(read_only, allow_network);
+    // If stop races the start RPC, finish receiving the ID so the new
+    // process can still be cancelled. Never replay an ambiguous start.
+    let job_id = match backend
+        .call_remote_method(METHOD_JOB_START, json!(params), REMOTE_FS_RPC_TIMEOUT)
+        .await
+    {
+        Ok(raw) => match serde_json::from_value::<JobStartResult>(raw) {
+            Ok(job) if !job.job_id.is_empty() => job.job_id,
+            _ => return unknown_start("malformed_remote_response"),
+        },
+        Err(error) => {
+            if rpc_error_code(&error) == "timeout" {
+                return unknown_start("remote_effect_unknown");
+            }
+            let mut outcome = outcome_from_rpc_error(error, "unknown");
+            if outcome.effect == "unknown" {
+                outcome.status = "unknown".into();
+                outcome.result["spawned"] = Value::Null;
+            }
+            outcome.result["scripts"] = json!([]);
+            outcome.result["output_complete"] = json!(outcome.effect == "none");
+            outcome.result["business_success"] = json!(false);
+            return outcome;
+        }
+    };
+    let mut offset = 0;
+    let mut remaining = backend.job_max_output_bytes;
+    let mut truncated = false;
+    let mut cancelling = false;
+    // The helper owns the execution deadline. Allow bounded time for the
+    // terminal reply and any final output after the child's time has expired.
+    let mut deadline = Instant::now() + timeout + REMOTE_FS_RPC_TIMEOUT;
+    loop {
+        if cancel.is_cancelled() && !cancelling {
+            cancelling = true;
+            deadline = Instant::now() + Duration::from_secs(5);
+            let params = JobCancelParams {
+                job_id: job_id.clone(),
+            };
+            // A normal exit can win the cancellation race. Read the final
+            // receipt even if the cancellation acknowledgement was lost.
+            let _ = backend
+                .call_remote_method(METHOD_JOB_CANCEL, json!(params), REMOTE_CANCEL_RPC_TIMEOUT)
+                .await;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return unknown_job("remote_effect_unknown");
+        }
+        let params = JobReadParams {
+            job_id: job_id.clone(),
+            offset,
+            max_bytes: Some(64 * 1024),
+        };
+        let page = match backend
+            .call_remote_method(
+                METHOD_JOB_READ,
+                json!(params),
+                left.min(REMOTE_FS_RPC_TIMEOUT),
+            )
+            .await
+        {
+            Ok(raw) => match serde_json::from_value::<JobReadResult>(raw) {
+                Ok(page)
+                    if page.job_id == job_id
+                        && page.offset >= offset
+                        && page.next_offset >= page.offset
+                        && (!page.has_more || page.next_offset > offset) =>
+                {
+                    page
+                }
+                _ => return unknown_job("malformed_remote_response"),
+            },
+            Err(e) => {
+                let code = rpc_error_code(&e);
+                return unknown_job(if code == "timeout" {
+                    "remote_effect_unknown"
+                } else {
+                    &code
+                });
+            }
+        };
+        truncated |= page.lossy
+            || page.offset != offset
+            || page.next_offset - page.offset != page.output.len() as u64;
+        offset = page.next_offset;
+        // The remote ring merges stdout/stderr. Split only at character
+        // boundaries and stop forwarding once the configured budget is spent.
+        let mut text = page.output.as_str();
+        while !text.is_empty() {
+            let n = text.floor_char_boundary(remaining.min(8192).min(text.len()));
+            if n == 0 || output(true, &text.as_bytes()[..n]).is_err() {
+                if n != 0 {
+                    cancel.cancel();
+                }
+                remaining = 0;
+                truncated = true;
+                break;
+            }
+            text = &text[n..];
+            remaining -= n;
+        }
+        if page.has_more && remaining != 0 {
+            continue;
+        }
+        truncated |= page.has_more;
+        if page.state != "running" {
+            return job_terminal(&page, truncated);
+        }
+        tokio::select! {
+            _=cancel.cancelled(), if !cancelling=>{},
+            _=tokio::time::sleep(Duration::from_millis(500))=>{},
+        }
+    }
 }
 
 pub async fn execute_remote_tool(
@@ -2199,142 +2391,19 @@ pub async fn execute_remote_tool(
                 artifacts: Vec::new(),
             }
         }
-        RemoteAction::JobStart {
-            script,
-            read_only,
-            allow_network,
-        } => {
-            let params = JobStartParams {
-                program: script.program,
-                args: script.args,
-                cwd: script.cwd,
-                env: script.env,
-                timeout_ms: Some(script.timeout_ms),
-                read_only,
-                allow_network,
-            };
-            match await_remote_rpc(
-                backend,
-                METHOD_JOB_START,
-                json!(params),
-                REMOTE_FS_RPC_TIMEOUT,
-                &cancel,
-                not_after,
-                true,
-            )
-            .await
-            {
-                Ok(raw) => match serde_json::from_value::<JobStartResult>(raw) {
-                    Ok(res) => ToolOutcome {
-                        status: "completed".into(),
-                        effect: map_remote_effect(res.effect),
-                        result: json!({
-                            "code": "job_accepted",
-                            "job": {
-                                "job_id": res.job_id,
-                                "state": res.state,
-                                "sandbox": res.sandbox,
-                            }
-                        }),
-                        artifacts: Vec::new(),
-                    },
-                    Err(_) => ToolOutcome {
-                        status: "failed".into(),
-                        effect: "unknown".into(),
-                        result: json!({"code": "malformed_remote_response", "format_error": false}),
-                        artifacts: Vec::new(),
-                    },
-                },
-                Err(outcome) => outcome,
-            }
-        }
-        RemoteAction::JobRead {
-            job_id,
-            offset,
-            max_bytes,
-            wait_ms,
-        } => {
-            let deadline = not_after.min(Instant::now() + Duration::from_millis(wait_ms));
-            loop {
-                let params = JobReadParams {
-                    job_id: job_id.clone(),
-                    offset,
-                    max_bytes: Some(max_bytes),
-                };
-                match await_remote_rpc(
-                    backend,
-                    METHOD_JOB_READ,
-                    json!(params),
-                    REMOTE_FS_RPC_TIMEOUT,
-                    &cancel,
-                    not_after,
-                    false,
-                )
-                .await
-                {
-                    Ok(raw) => match serde_json::from_value::<JobReadResult>(raw) {
-                        Ok(res) => {
-                            let still_running = res.state == "running";
-                            if still_running
-                                && res.output.is_empty()
-                                && Instant::now() < deadline
-                                && !cancel.is_cancelled()
-                            {
-                                let sleep_for = deadline
-                                    .saturating_duration_since(Instant::now())
-                                    .min(Duration::from_millis(150));
-                                tokio::select! {
-                                    biased;
-                                    _ = cancel.cancelled() => {
-                                        return ToolOutcome {
-                                            status: "interrupted".into(),
-                                            effect: "none".into(),
-                                            result: json!({"code": "cancelled", "format_error": false}),
-                                            artifacts: Vec::new(),
-                                        };
-                                    }
-                                    _ = tokio::time::sleep(sleep_for) => continue,
-                                }
-                            }
-                            let mut result = json!({
-                                "job_id": res.job_id,
-                                "state": res.state,
-                                "exit_code": res.exit_code,
-                                "signal": res.signal,
-                                "offset": res.offset,
-                                "next_offset": res.next_offset,
-                                "lossy": res.lossy,
-                                "output": res.output,
-                                "has_more": res.has_more,
-                            });
-                            if let Some(reason) = res.reason {
-                                result["reason"] = json!(reason);
-                            }
-                            return ToolOutcome {
-                                status: "completed".into(),
-                                effect: "read".into(),
-                                result,
-                                artifacts: Vec::new(),
-                            };
-                        }
-                        Err(_) => {
-                            return ToolOutcome {
-                                status: "failed".into(),
-                                effect: "none".into(),
-                                result: json!({"code": "malformed_remote_response", "format_error": false}),
-                                artifacts: Vec::new(),
-                            };
-                        }
-                    },
-                    Err(outcome) => return outcome,
-                }
-            }
-        }
+        // Job IDs in model calls belong to the session, never the helper.
+        // Only JobService may launch or inspect a managed job.
+        RemoteAction::JobStart { .. } | RemoteAction::JobRead => ToolOutcome {
+            status: "failed".into(),
+            effect: "none".into(),
+            result: json!({"code":"job_service_required","not_executed":true}),
+            artifacts: Vec::new(),
+        },
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[cfg(unix)]
     use crate::plugin_supervisor::PluginSupervisor;
@@ -2396,6 +2465,19 @@ mod tests {
         assert!(fs_names.contains(&"file.read"));
         assert!(!fs_names.contains(&"command.execute"));
         assert!(!fs_names.contains(&"job.start"));
+        assert!(fs_names.contains(&"job.read"));
+        let offline = prepare_remote_tool(
+            &handshake(&[]),
+            &WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap(),
+            Uuid::new_v4(),
+            "job.read",
+            json!({"job_id":Uuid::new_v4(),"after_seq":9,"timeout_ms":1200}),
+            PermissionMode::ReadOnly,
+            DEFAULT_JOB_TIMEOUT_MS,
+        )
+        .unwrap();
+        assert!(!offline.mutating);
+        assert_eq!(offline.arguments["after_seq"], 9);
     }
 
     #[test]
@@ -2643,9 +2725,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn execute_remote_tools_end_to_end_via_workspace_plugin() {
-        let temp = tempfile::tempdir().unwrap();
+    pub(crate) async fn mock_remote_backend(
+        temp: &tempfile::TempDir,
+    ) -> (
+        Arc<dyn crate::workspace_backend::WorkspaceBackend>,
+        Arc<PluginSupervisor>,
+    ) {
         let data_dir = temp.path().join("data");
         let plugins_dir = temp.path().join("plugins");
         let ssh_dir = plugins_dir.join("ssh");
@@ -2845,17 +2930,76 @@ for raw in sys.stdin:
         reply(rid, {"exec_id": p["exec_id"], "cancelled": True})
     elif method == "job.start":
         jid = str(uuid.uuid4())
-        if p["program"] == "timed-out":
+        if p["program"].startswith("managed-"):
+            assert p["timeout_ms"] == 42123 and not p["allow_network"]
+            assert p["program"] != "managed-must-not-start"
+            if p["program"] == "managed-start-lost":
+                reply(rid, error={"code":-32010,"message":"start reply lost","data":{"code":"remote_effect_unknown","effect":"unknown"}})
+                continue
+            jobs[jid] = {"program": p["program"], "reads": 0}
+        elif p["program"] == "timed-out":
             assert p["timeout_ms"] == 150 and p["allow_network"] and not p["read_only"]
             jobs[jid] = {"state": "failed", "reason": "timeout", "exit_code": None, "output": "partial\n"}
         else:
             assert p["timeout_ms"] == 42123 and not p["allow_network"]
             jobs[jid] = {"state": "exited", "exit_code": 0, "output": "job-done\n"}
         reply(rid, {"job_id": jid, "state": "running", "sandbox": "bwrap", "effect": "applied"})
+    elif method == "job.cancel":
+        jid = p["job_id"]
+        j = jobs[jid]
+        assert j["program"] in ("managed-cancel","managed-hang") and not j.get("cancelled")
+        j["cancelled"] = True
+        reply(rid, {"job_id":jid, "cancelled":True, "state":"running"})
     elif method == "job.read":
         jid = p["job_id"]
         j = jobs[jid]
         off = p.get("offset", 0)
+        program = j.get("program", "")
+        if program:
+            j["reads"] += 1
+            assert program == "managed-hang" or j["reads"] <= 3
+            state, out, more, lossy, exit_code = "exited", "", False, False, 0
+            if program == "managed-pages":
+                if j["reads"] == 1:
+                    assert off == 0
+                    # Terminal jobs can still have more output in their ring.
+                    out, more = "a"*8191 + "\u4e2d", True
+                else:
+                    assert off == 8194
+                    out = "done"
+            elif program == "managed-cancel":
+                if j["reads"] == 1:
+                    state, out, exit_code = "running", "started", None
+                else:
+                    assert off == 7 and j.get("cancelled")
+                    state, out, exit_code = "cancelled", "last", None
+            elif program == "managed-lost":
+                reply(rid, error={"code":-32004,"message":"gone","data":{"code":"job_not_found","effect":"none"}})
+                continue
+            elif program == "managed-limit":
+                if j["reads"] == 1:
+                    state, out, exit_code = "running", "a"*65536, None
+                else:
+                    assert off == 65536
+                    out = "over budget"
+            elif program == "managed-lossy":
+                off, out, lossy, exit_code = 99, "partial", True, 1
+            elif program in ("managed-quiet","managed-wake"):
+                if j["reads"] == 1:
+                    state, exit_code = "running", None
+                elif program == "managed-wake":
+                    out = "job-done\n"
+            elif program == "managed-timeout":
+                state, out, exit_code = "failed", "partial\n", None
+            elif program == "managed-hang":
+                state = "cancelled" if j.get("cancelled") else "running"
+                exit_code, out = None, "started"[off:]
+            else:
+                assert False
+            reply(rid, {"job_id":jid,"state":state,"exit_code":exit_code,"signal":None,
+                        "reason":"timeout" if program=="managed-timeout" else None,
+                        "output":out,"offset":off,"next_offset":off+len(out.encode()),"has_more":more,"lossy":lossy})
+            continue
         out = j["output"][off:]
         reply(rid, {
             "job_id": jid,
@@ -2919,11 +3063,20 @@ for raw in sys.stdin:
         let loc = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
         let settings = ToolSettings {
             timeout_ms: 42_123,
+            max_output_bytes: 65_536,
             ..Default::default()
         };
         let backend = BackendResolver::resolve_with_plugins(&loc, settings, &supervisor)
             .await
             .unwrap();
+        (backend, supervisor)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_remote_tools_end_to_end_via_workspace_plugin() {
+        let temp = tempfile::tempdir().unwrap();
+        let (backend, supervisor) = mock_remote_backend(&temp).await;
         let defs = backend.definitions();
         let declared_timeout = |name: &str| {
             let def = defs
@@ -3310,49 +3463,90 @@ for raw in sys.stdin:
         assert_eq!(mid_drop.result["output_complete"], false);
         assert!(mid_drop.result["scripts"].as_array().unwrap().is_empty());
 
-        // 6. job.start + job.read
-        let started = run_tool(
-            "job.start",
-            json!({"description": "bg", "scripts": [{"executor": "sh", "args": ["-c", "echo job-done"]}]}),
-            PermissionMode::WorkspaceWrite,
-        )
-        .await;
-        assert_eq!(started.status, "completed");
-        let job_id = started.result["job"]["job_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        // The generic tool route must not hand out helper IDs or accept one.
+        for (name, args) in [
+            (
+                "job.start",
+                json!({"scripts":[{"executor":"managed-must-not-start","args":[]}]}),
+            ),
+            ("job.read", json!({"job_id":Uuid::new_v4()})),
+        ] {
+            let rejected = run_tool(name, args, PermissionMode::WorkspaceWrite).await;
+            assert_eq!(rejected.result["code"], "job_service_required");
+        }
 
-        let read_job = run_tool(
-            "job.read",
-            json!({"job_id": job_id, "after_seq": 0}),
-            PermissionMode::WorkspaceWrite,
-        )
-        .await;
-        assert_eq!(read_job.status, "completed");
-        assert_eq!(read_job.result["output"], "job-done\n");
-        assert!(read_job.result.get("reason").is_none());
+        // 6. JobService owns the receipt; the adapter alone sees helper IDs.
+        let managed = |args: Value, cancel: CancellationToken, stop_on_output: bool| {
+            let backend = Arc::clone(&backend);
+            async move {
+                let plan = backend
+                    .prepare_remote_tool(
+                        Uuid::new_v4(),
+                        "job.start",
+                        args,
+                        PermissionMode::WorkspaceWrite,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let captured = Arc::new(std::sync::Mutex::new(String::new()));
+                let sink = Arc::clone(&captured);
+                let stop = cancel.clone();
+                let output: OutputFn = Box::new(move |stdout, bytes| {
+                    assert!(stdout && bytes.len() <= 8192);
+                    sink.lock()
+                        .unwrap()
+                        .push_str(std::str::from_utf8(bytes).unwrap());
+                    if stop_on_output {
+                        stop.cancel();
+                    }
+                    Ok(())
+                });
+                let outcome = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    backend.execute_remote_job(plan, cancel, output).unwrap(),
+                )
+                .await
+                .unwrap();
+                let text = captured.lock().unwrap().clone();
+                (outcome, text)
+            }
+        };
+        let args = |name: &str| json!({"scripts":[{"executor":name,"args":[]}]});
+        let token = CancellationToken::new();
+        token.cancel();
+        let (before, _) = managed(args("managed-must-not-start"), token, false).await;
+        assert_eq!(before.status, "cancelled");
+        assert_eq!(before.effect, "none");
+        let (pages, out) = managed(args("managed-pages"), CancellationToken::new(), false).await;
+        assert_eq!(out, "a".repeat(8191) + "中done");
+        assert_eq!(pages.result["output_complete"], true);
+        let (cancelled, out) =
+            managed(args("managed-cancel"), CancellationToken::new(), true).await;
+        assert_eq!(out, "startedlast");
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(cancelled.result["scripts"][0]["reaped"], true);
+        let (lost, _) = managed(args("managed-lost"), CancellationToken::new(), false).await;
+        assert_eq!(lost.status, "unknown");
+        assert_eq!(lost.effect, "unknown");
+        let (limited, out) = managed(args("managed-limit"), CancellationToken::new(), false).await;
+        assert_eq!(out.len(), 65536);
+        assert_eq!(limited.status, "completed");
+        assert_eq!(limited.result["output_complete"], false);
+        let (lossy, out) = managed(args("managed-lossy"), CancellationToken::new(), false).await;
+        assert_eq!(out, "partial");
+        assert_eq!(lossy.result["business_success"], false);
+        assert_eq!(lossy.result["output_complete"], false);
+        let (quiet, out) = managed(args("managed-quiet"), CancellationToken::new(), false).await;
+        assert!(out.is_empty());
+        assert_eq!(quiet.result["business_success"], true);
+        let (expired,out)=managed(json!({"timeout_ms":300, "scripts":[{"executor":"timed-out","args":[],"timeout_ms":150}],
+                "escalate":"network", "justification":"test a preview server"}),CancellationToken::new(),false).await;
+        assert_eq!(out, "partial\n");
+        assert_eq!(expired.result["code"], "timeout");
+        assert_eq!(expired.result["scripts"][0]["timed_out"], true);
+        assert_eq!(expired.result["scripts"][0]["reaped"], true);
 
-        // The background deadline is independent of the read's polling wait.
-        let started = run_tool(
-            "job.start",
-            json!({"timeout_ms":300, "scripts":[{"executor":"timed-out","args":[],"timeout_ms":150}],
-                "escalate":"network", "justification":"test a preview server"}),
-            PermissionMode::WorkspaceWrite,
-        ).await;
-        assert_eq!(started.result["code"], "job_accepted");
-        let read = run_tool(
-            "job.read",
-            json!({"job_id":started.result["job"]["job_id"],"timeout_ms":1}),
-            PermissionMode::WorkspaceWrite,
-        )
-        .await;
-        assert_eq!(read.status, "completed");
-        assert_eq!(read.result["state"], "failed");
-        assert_eq!(read.result["reason"], "timeout");
-        assert_eq!(read.result["output"], "partial\n");
-
-        // 6b. live cancel interrupts in-flight command.execute with unknown effect
+        // 6c. live cancel interrupts in-flight command.execute with unknown effect
         let cancel_plan = backend
             .prepare_remote_tool(
                 Uuid::new_v4(),

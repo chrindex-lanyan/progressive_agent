@@ -960,6 +960,38 @@ test('fork actions follow delayed workspace readiness without needing a new mess
   assert.equal(available(),false);
 });
 
+test('turn ruler keeps ten real positions with only the newest turn loaded and reads older content on demand',async t=>{
+  const reads=[];
+  const f=fixture(t,{readTurn:async(marker,{preview})=>{
+    reads.push([marker.turn_index,preview===true]);
+    const item={...marker,type:'user.message',message:{role:'user',content:'按需显示第'+marker.turn_index+'轮'}};
+    if(!preview)f.state.timeline.archive={messages:new Map([[item.event_id,item]]),before:item.seq,after:item.seq};
+    return item;
+  }});
+  f.state.capabilities.add('session.transcript.window');
+  f.state.timeline.liveBefore='40';
+  f.state.timeline.recentTurns=Array.from({length:10},(_,i)=>({event_id:'u'+(31+i),seq:String(31+i),turn_index:31+i}));
+  f.set('u40','user.message',40,{turn_index:40,message:{role:'user',content:'最新用户输入'}});
+  const transcript=f.render(),ruler=f.node('turn-ruler');
+  assert.deepEqual(ruler.children.map(b=>b.dataset.turnNumber),Array.from({length:10},(_,i)=>String(31+i)));
+  assert.equal(ruler.dataset.fadeTop,'true');
+  assert.equal(ruler.children.at(-1).getAttribute('aria-current'),'location');
+  assert.deepEqual(reads,[]);
+  const first=ruler.children[0];
+  first.onpointerenter({pointerType:'mouse'});
+  first.onpointerleave();
+  ruler.children[1].onfocus();
+  await new Promise(resolve=>setTimeout(resolve,200));
+  assert.deepEqual(reads,[[32,true]]);
+  assert.match(ruler.children[1].textContent,/按需显示第32轮/);
+  assert.doesNotMatch(transcript.textContent,/按需显示/);
+  await first.onclick();
+  assert.match(transcript.textContent,/按需显示第31轮/);
+  assert.equal(ruler.children[0].getAttribute('aria-current'),'location');
+  ruler.children[0].onclick();
+  assert.deepEqual(reads,[[32,true],[31,false]]);
+});
+
 test('turn ruler shows at most the latest ten turns with tooltips, top fade, and click-to-jump', t => {
   const f = fixture(t);
   const scroller = f.node('conversation-scroll');

@@ -183,7 +183,7 @@ function renderUploadSubmission(){
 }
 const artifactViews=createArtifactViews(state,{rpc});
 const workspace=createWorkspaceView(state,choose,imageViews,artifactViews,{loadOlder:()=>events.loadOlder(),loadNewer:()=>events.loadNewer(),loadEarliest:()=>events.loadEarliest(),showLatest:()=>events.showLatest(),retryHistory:()=>events.retryHistory(),
-  forkSession,
+  forkSession,readTurn:(marker,options)=>events.readTurn(marker,options),
   titleRpc:rpc,refreshTitle:()=>{events.schedule();void loadSessions();},onTitleError:onError,previewRpc:rpc,onPreviewUnauthorized:onError,
   openFile:openWorkspacePath,onTurnChanges:turns=>changes.updateTurns(turns),openTurnChange:(turn,file)=>{
     if(!workspaceFiles.syncCapabilities())return;

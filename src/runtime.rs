@@ -2417,6 +2417,9 @@ impl RuntimeService {
             // operator/team inputs do not consume a round number.
             let mut turn_indexes: HashMap<Uuid, u64> = HashMap::new();
             let mut turn_count = 0u64;
+            // Navigation needs positions even when the latest page contains only tool steps.
+            // Keep references here, never read the older message assets for the ruler.
+            let mut recent_turns = std::collections::VecDeque::with_capacity(10);
             for event in journal.iter() {
                 if event.kind == "user.message"
                     && is_effective_history(event, &bound)
@@ -2424,8 +2427,20 @@ impl RuntimeService {
                 {
                     turn_count += 1;
                     turn_indexes.insert(event.event_id, turn_count);
+                    if recent_turns.len() == 10 {
+                        recent_turns.pop_front();
+                    }
+                    recent_turns.push_back((event,turn_count));
                 }
             }
+            let with_turns = |mut page: Value| {
+                if !recent_turns.is_empty() {
+                    page["recent_turns"] = Value::Array(recent_turns.iter().map(|(event, number)|
+                        json!({"event_id":event.event_id,"seq":event.seq,"turn_index":number})
+                    ).collect());
+                }
+                page
+            };
             let (mut scanned, backwards) = match cursor {
                 TranscriptCursor::After(after) => (after.min(size), false),
                 TranscriptCursor::Earlier(before) => (before.unwrap_or(size + 1).min(size + 1).max(1), true),
@@ -2546,8 +2561,9 @@ impl RuntimeService {
                     scanned -= 1;
                 }
                 messages.reverse();
-                return Ok(json!({"session_id":session,"messages":messages,"next_seq":size.to_string(),
-                    "prev_seq":scanned.to_string(),"has_older":scanned>1}));
+                let page = json!({"session_id":session,"messages":messages,"next_seq":size.to_string(),
+                    "prev_seq":scanned.to_string(),"has_older":scanned>1});
+                return Ok(if matches!(cursor, TranscriptCursor::Earlier(None)) { with_turns(page) } else { page });
             }
             let mut scanned_count = 0;
             for event in &events {
@@ -2577,8 +2593,9 @@ impl RuntimeService {
                 late_bytes += encoded;
                 late_messages.push(item);
             }
-            Ok(json!({"session_id":session,"messages":messages,"next_seq":after.max(scanned).to_string(),"has_more":scanned<size,
-                "late_messages":late_messages,"late_messages_truncated":late_truncated}))
+            let page = json!({"session_id":session,"messages":messages,"next_seq":after.max(scanned).to_string(),"has_more":scanned<size,
+                "late_messages":late_messages,"late_messages_truncated":late_truncated});
+            Ok(if scanned == size { with_turns(page) } else { page })
             }),
         }).await
     }

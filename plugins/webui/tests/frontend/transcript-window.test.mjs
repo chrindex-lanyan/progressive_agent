@@ -31,6 +31,48 @@ function fixture(){
 }
 const weight=map=>[...map.values()].reduce((n,row)=>n+JSON.stringify(row).length*3+128,0);
 
+test('indexed turn navigation reads a single preview or a bounded page without advancing live history',async()=>{
+  const state=createState(),errors=[],calls=[];
+  state.authenticated=true;
+  state.capabilities.add(TRANSCRIPT_WINDOW);
+  selectSession(state,{id:'s1'});
+  const marker={seq:seq(45),event_id:'turn',turn_index:31};
+  const row={...marker,type:'user.message',message:{role:'user',content:'问候'}};
+  const delayed=deferred();
+  const rpc={call:async(method,args)=>{
+    if(method==='session.state')return {session:{id:args.session_id},active_run_id:null};
+    if(method==='session.events')return {events:[],next_seq:'0'};
+    calls.push(args);
+    if(args.tail)return {messages:[],has_older:true,prev_seq:seq(400),next_seq:seq(412),recent_turns:[marker]};
+    if(calls.length>3)return delayed.promise;
+    return {session_id:'s1',messages:[row],next_seq:marker.seq,has_more:true};
+  }};
+  const controller=createEvents({state,rpc,onChange(){},onError:e=>errors.push(e)});
+  await controller.reconcile();
+  assert.deepEqual(state.timeline.recentTurns,[marker]);
+  assert.equal(calls.length,1);
+  assert.equal(await controller.readTurn(marker,{preview:true}),row);
+  assert.equal(state.timeline.archive,null);
+  assert.equal(calls[1].limit,1);
+  assert.equal(calls[1].after_seq,seq(44));
+  assert.equal(await controller.readTurn(marker),row);
+  assert.equal(calls[2].after_seq,seq(44));
+  assert.equal(calls[2].limit,128);
+  assert.equal(state.timeline.archive.messages.get('turn'),row);
+  assert.equal(state.timeline.archive.before,marker.seq);
+  assert.equal(state.timeline.archive.after,marker.seq);
+  assert.equal(state.transcriptCursor,seq(412));
+  const stale=controller.readTurn(marker);
+  selectSession(state,{id:'s2'});
+  delayed.resolve({session_id:'s1',messages:[row],next_seq:marker.seq,has_more:true});
+  assert.equal(await stale,undefined);
+  assert.equal(state.timeline.archive,null);
+  assert.deepEqual(state.timeline.recentTurns,[]);
+  selectSession(state,{id:'s1'});
+  assert.deepEqual(state.timeline.recentTurns,[marker]);
+  assert.deepEqual(errors,[]);
+});
+
 test('tail hydration skips 10k records; another 10k live events saturate bytes without losing cursor',async t=>{
   const f=fixture();await f.controller.reconcile();
   assert.equal(f.requests.length,2);assert.ok(f.requests.every(([,p])=>p.tail===true&&!('after_seq' in p)));

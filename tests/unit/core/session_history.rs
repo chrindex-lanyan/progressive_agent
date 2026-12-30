@@ -41,6 +41,57 @@ fn user(core: &Arc<Core>, session: Uuid, text: &str) -> Uuid {
 }
 
 #[tokio::test]
+async fn transcript_tail_indexes_recent_user_turns_outside_the_message_window() {
+    let (temp, core, session) = setup();
+    core.configure_runtime(
+        Arc::new(ToolHost::new(temp.path(), Default::default()).unwrap()),
+        None,
+        None,
+        RuntimeSettings::default(),
+    )
+    .await
+    .unwrap();
+    core.initialized();
+    let ids: Vec<_> = (1..=40)
+        .map(|i| user(&core, session, &format!("prompt {i}")))
+        .collect();
+    let tail = core
+        .business(
+            "session.transcript",
+            json!({"session_id":session,"tail":true,"limit":1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tail["messages"].as_array().unwrap().len(), 1);
+    let turns = tail["recent_turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 10);
+    assert_eq!(
+        turns[0],
+        json!({"turn_index":31,"seq":"32","event_id":ids[30]})
+    );
+    assert_eq!(turns[9]["turn_index"], 40);
+    let preview = core
+        .business(
+            "session.transcript",
+            json!({"session_id":session,"after_seq":"31","limit":1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview["messages"][0]["event_id"], turns[0]["event_id"]);
+    assert_eq!(preview["messages"][0]["display_content"], "prompt 31");
+    let last = user(&core, session, "next");
+    let next = core
+        .business(
+            "session.transcript",
+            json!({"session_id":session,"after_seq":tail["next_seq"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(next["recent_turns"][0]["turn_index"], 32);
+    assert_eq!(next["recent_turns"][9]["event_id"], json!(last));
+}
+
+#[tokio::test]
 async fn transcript_preview_rpc_uses_display_origin_and_business_arguments() {
     let (temp, core, session) = setup();
     core.configure_runtime(

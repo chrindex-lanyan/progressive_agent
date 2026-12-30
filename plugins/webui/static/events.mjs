@@ -64,6 +64,7 @@ export async function readPages({rpc,state,ctx,method,field,map,cursor,maxPages=
     if(transcript){
       if(windowed&&result.late_messages_truncated===true)timeline.lateLimited=true;
       if(tail)timeline.liveBefore=before;
+      if(windowed&&Array.isArray(result.recent_turns))timeline.recentTurns=result.recent_turns;
       if(retained.dropped){
         const nextBoundary=retained.firstSeq??String(high+1n);
         timeline.liveBefore=nextBoundary;
@@ -233,6 +234,29 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     }
     if(!reachedLive&&(typeof result.next_seq!=='string'||result.next_seq===after))throw new Error('分页游标未推进');
     return {messages:trimmed.messages,before,after:reachedLive?null:result.next_seq};
+  }
+  // A ruler marker is the exact sequence of a direct user message. No need
+  // to walk intervening pages or disturb the reader's window on hover.
+  async function readTurn(marker,{preview=false,signal}={}){
+    const ctx=readingContext(), timeline=state.timeline;
+    if(!ctx.session_id||!observing(ctx)||!state.capabilities.has(TRANSCRIPT_WINDOW))return;
+    try{
+      const low=decimal(marker.seq)-1n,limit=preview?1:TRANSCRIPT_PAGE_LIMIT;
+      const page=await rpc.call('session.transcript',{session_id:ctx.session_id,after_seq:String(low),limit},undefined,signal);
+      if(signal?.aborted||!observing(ctx)||state.timeline!==timeline)return;
+      const records=pageRecords(page,'messages',low,decimal(page.next_seq),limit);
+      const item=records[0];
+      if(page.session_id!==ctx.session_id||item?.event_id!==marker.event_id||item.seq!==marker.seq||item.turn_index!==marker.turn_index)
+        throw new Error('无法定位此轮消息，请刷新会话。');
+      if(!preview){
+        const archive=applyNewerArchive({before:marker.seq},records,page,timeline.liveBefore,String(low));
+        timeline.archive=archive;
+        timeline.request=null;timeline.requestDirection=null;timeline.error='';timeline.errorDirection=null;
+      }
+      return item;
+    }catch(error){
+      if(!signal?.aborted&&(!preview||error?.status===401))readError(ctx,error);
+    }
   }
   async function loadOlder(){
     const ctx=readingContext(), timeline=state.timeline;
@@ -656,7 +680,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       scheduleReconnect();
     };
   }
-  return {reconcile,schedule,loadOlder,loadNewer,loadEarliest,showLatest,retryHistory,start(){if(!stopped)return;stopped=false;connect();tick=clock.setInterval(reconcile,POLL_INTERVAL);},
+  return {reconcile,schedule,loadOlder,loadNewer,loadEarliest,readTurn,showLatest,retryHistory,start(){if(!stopped)return;stopped=false;connect();tick=clock.setInterval(reconcile,POLL_INTERVAL);},
     stop(){
       stopped=true;if(tick!==null){clock.clearInterval(tick);tick=null;}
       for(const timer of [reconnect,debounce,statusRetry,backgroundRetry,disconnectNotice])if(timer!==null)clock.clearTimeout(timer);

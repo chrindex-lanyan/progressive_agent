@@ -596,11 +596,11 @@ pub fn remote_tool_definitions(
                 }
             }
         });
-        defs.push(json!({
+        let mut command = json!({
             "type": "function",
             "function": {
                 "name": "command.execute",
-                "description": "Run commands sequentially in the remote workspace inside mandatory Bubblewrap (bwrap) isolation: remote_root mounted at /workspace (read-only in read-only mode), private /tmp, no network. Set escalate=\"network\" with justification only when a command genuinely needs network access (requires one-shot human approval while keeping workspace filesystem isolation and sensitive directory masks). Fails closed with bwrap_required if remote bwrap is absent.",
+                "description": "Use executor + args for one remote command, or scripts for a batch. Never mix forms. Bubblewrap required: workspace mounted at /workspace, private /tmp and no network. Use a workspace-relative cwd. Network escalation requires one-time approval.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -623,7 +623,9 @@ pub fn remote_tool_definitions(
                     }
                 }
             }
-        }));
+        });
+        crate::tools::add_single_command_fields(&mut command);
+        defs.push(command);
         let mut job_script_schema = script_schema;
         job_script_schema["properties"]["timeout_ms"]["maximum"] = json!(MAX_JOB_TIMEOUT_MS);
         defs.push(json!({
@@ -801,7 +803,7 @@ pub fn prepare_remote_tool(
     location: &WorkspaceLocation,
     call_id: Uuid,
     name: &str,
-    arguments: Value,
+    mut arguments: Value,
     mode: PermissionMode,
     job_default_timeout_ms: u64,
 ) -> Result<RemoteToolPlan, ToolError> {
@@ -1116,6 +1118,7 @@ pub fn prepare_remote_tool(
         }
         "command.execute" => {
             require_exec()?;
+            crate::tools::normalize_command_args(&mut arguments);
             let a: CommandArgs = decode(&arguments)?;
             let (scripts, batch_timeout_ms, escalation) = prepare_scripts(a, None)?;
             let read_only = mode == PermissionMode::ReadOnly;
@@ -2481,6 +2484,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn single_remote_command_preserves_batch_boundary_and_network_approval() {
+        let hs = handshake(&["exec", "sandbox"]);
+        let location = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
+        let id = Uuid::new_v4();
+        let prepare = |args| {
+            prepare_remote_tool(
+                &hs,
+                &location,
+                id,
+                "command.execute",
+                args,
+                PermissionMode::WorkspaceWrite,
+                DEFAULT_JOB_TIMEOUT_MS,
+            )
+        };
+        let single = json!({"executor":"bash","args":["-lc","echo ok"],"cwd":"src","env":{}});
+        let mut direct = single.clone();
+        direct["timeout_ms"] = json!(12000);
+        direct["escalate"] = json!("network");
+        assert_eq!(
+            prepare(direct.clone()).unwrap_err().code,
+            "escalation_justification_required"
+        );
+        direct["justification"] = json!("Fetch dependencies");
+        let plan = prepare(direct).unwrap();
+        let batch = json!({"scripts":[single],"timeout_ms":12000,"escalate":"network","justification":"Fetch dependencies"});
+        let previous = prepare(batch.clone()).unwrap();
+        assert_eq!(plan.arguments, batch);
+        assert_eq!(plan.digest, previous.digest);
+        assert_eq!(plan.command_cwds, ["/srv/app/src"]);
+        assert_eq!(plan.command_network_access, [true]);
+        assert_eq!(plan.risk, Risk::Manual);
+        for field in ["executor", "args", "cwd", "env"] {
+            let mut mixed = batch.clone();
+            mixed[field] = single[field].clone();
+            assert_eq!(prepare(mixed).unwrap_err().code, "invalid_arguments");
+        }
+    }
+
+    #[test]
     fn remote_preview_guidance_matches_the_network_approval_boundary() {
         let hs = handshake(&["exec", "job", "sandbox"]);
         let tools = crate::runtime::wire_definitions_with_version(
@@ -3401,7 +3444,7 @@ for raw in sys.stdin:
         // 5. command.execute rw/ro, bwrap_required, and mid-exec unknown effect
         let cmd_ro = run_tool(
             "command.execute",
-            json!({"description": "check", "scripts": [{"executor": "echo", "args": ["ok"]}]}),
+            json!({"description": "check", "executor": "echo", "args": ["ok"]}),
             PermissionMode::ReadOnly,
         )
         .await;

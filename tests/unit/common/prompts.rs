@@ -15,6 +15,7 @@ fn tool_label_layouts_round_trip_without_changing_prior_instructions() {
         ToolExampleLayout::Legacy,
         ToolExampleLayout::SchemaAligned,
         ToolExampleLayout::OptionalActionLabel,
+        ToolExampleLayout::Concise,
     ] {
         let system = compose_system_with_examples("fixture", &json!({}), &tools, layout);
         assert_eq!(
@@ -33,11 +34,53 @@ fn tool_label_layouts_round_trip_without_changing_prior_instructions() {
         );
         assert_eq!(
             system.contains("Use brief call descriptions"),
-            layout == ToolExampleLayout::SchemaAligned
+            matches!(
+                layout,
+                ToolExampleLayout::SchemaAligned | ToolExampleLayout::Concise
+            )
         );
         assert_eq!(
             system.contains("Do not give a rationale."),
             layout == ToolExampleLayout::OptionalActionLabel
+        );
+    }
+}
+
+#[test]
+fn concise_guidance_has_parseable_examples_without_repeating_the_catalog() {
+    use crate::runtime::{tool_description::Version, wire_definitions_with_version};
+    let mut tools = wire_definitions_with_version(
+        crate::tools::definitions_for(&crate::tools::ToolSettings::default()),
+        Version::OptionalV2,
+    );
+    let command = tools
+        .iter_mut()
+        .find(|t| t["function"]["name"] == "command_execute")
+        .unwrap();
+    command["function"]["parameters"]["properties"]["executor"]["enum"] = json!(["bash"]);
+    tools.push(json!({"function":{"name":"auto_continue"}}));
+    let render = |layout| compose_system_with_examples("", &json!({}), &tools, layout);
+    let old = render(ToolExampleLayout::OptionalActionLabel);
+    let new = render(ToolExampleLayout::Concise);
+    assert!(new.len() < old.len() / 2);
+    assert!(!new.contains("auto_continue") && !new.contains("- file_read"));
+    for (name, expected) in [
+        ("file_read", json!({"path":"README.md"})),
+        (
+            "command_execute",
+            json!({"executor":"bash","args":["-c","pwd"]}),
+        ),
+    ] {
+        let args = new
+            .split_once(&format!("{name} "))
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(args.trim_end_matches('.')).unwrap(),
+            expected
         );
     }
 }
@@ -75,6 +118,36 @@ fn foreground_guidance_is_capability_gated_and_only_names_visible_jobs() {
         assert!(!frozen.contains("10-second"));
         assert!(!frozen.contains("Acceptance is handoff"));
     }
+}
+
+#[test]
+fn command_examples_follow_visible_executors_and_the_frozen_schema() {
+    let mut parameters =
+        json!({"properties":{"executor":{"type":"string"},"args":{"type":"array"}}});
+    let sample = |p: &serde_json::Value| {
+        serde_json::from_str::<serde_json::Value>(&command_example(p).unwrap()).unwrap()
+    };
+    assert_eq!(
+        sample(&parameters),
+        json!({"executor":"sh","args":["-c","pwd"]})
+    );
+    for name in ["bash", "pwsh", "cmd", "python3"] {
+        parameters["properties"]["executor"]["enum"] = json!([name]);
+        assert_eq!(sample(&parameters)["executor"], name);
+    }
+    parameters["properties"]["executor"]["enum"] = json!(["custom"]);
+    assert_eq!(command_example(&parameters), None);
+    parameters["properties"]["executor"]["enum"] = json!(["bash"]);
+    let tool = |p| json!({"function":{"name":"command_execute","parameters":p}});
+    let prompt = compose_system("fixture", &json!({}), &[tool(parameters.clone())]);
+    assert!(prompt.contains(&format!("command_execute {}", sample(&parameters))));
+    let legacy =
+        json!({"required":["scripts","description"],"properties":{"scripts":{"items":parameters}}});
+    let old = compose_system("fixture", &json!({}), &[tool(legacy.clone())]);
+    assert!(old.contains(POLICY_COMMAND_EXAMPLE));
+    assert!(!old.contains("Example: command_execute"));
+    assert_eq!(sample(&legacy)["scripts"][0]["executor"], "bash");
+    assert!(sample(&legacy)["description"].is_string());
 }
 
 #[test]

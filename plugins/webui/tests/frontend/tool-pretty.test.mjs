@@ -97,6 +97,22 @@ test('extracted content is inert text with its source and truncation visible', (
   assert.match(allText(root),/example.org\/doc.*deepseek.*文档.*未经验证.*已截断.*<script>external<\/script>/);
 });
 
+test('single command keeps its argv and cwd alongside the normalized process receipt', () => {
+  const root=renderToolPretty(makeDoc(), {
+    call:{function:{name:'command_execute'}},
+    args:{executor:'bash',args:['-lc','echo hi'],cwd:'sub',timeout_ms:60000},
+    hasResult:true,
+    resultValue:{status:'completed',effect:'confirmed',result:{
+      scripts:[{ordinal:0,exit_code:0,stdout:{preview:'hi\n'}}],
+    }},
+  });
+  const text=allText(root);
+  assert.match(text,/bash -lc 'echo hi'/);
+  assert.match(text,/cwd: sub/);
+  assert.match(text,/限时 60s/);
+  assert.match(text,/exit 0/);
+});
+
 test('renderToolPretty renders Core command.execute scripts and stream preview objects', () => {
   const doc = makeDoc();
   const root = renderToolPretty(doc, {

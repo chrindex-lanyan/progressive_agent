@@ -677,6 +677,39 @@ fn edit_protection_and_strict_contract_are_preserved() {
 }
 
 #[test]
+fn single_command_uses_batch_validation_and_approval_plan() {
+    let (_dir, host) = fixture();
+    let id = Uuid::new_v4();
+    let single = json!({"executor":"printf","args":["ok"],"cwd":".","env":{}});
+    let batch = json!({"scripts":[single],"timeout_ms":5000});
+    let mut direct = single.clone();
+    direct["timeout_ms"] = json!(5000);
+    let plan = host.prepare(id, "command.execute", direct).unwrap();
+    let previous = host.prepare(id, "command.execute", batch.clone()).unwrap();
+    assert_eq!(plan.arguments, batch);
+    assert_eq!(plan.digest, previous.digest);
+    assert_eq!(plan.risk, previous.risk);
+    assert_eq!(plan.risk_reasons, previous.risk_reasons);
+    assert!(host.prepare(id, "job.start", single).is_err());
+    for invalid in [
+        json!({"executor":"printf"}),
+        json!({"args":["-lc"]}),
+        json!({"executor":"printf","args":[],"env":null}),
+        json!({"executor":"printf","args":[],"cwd":".."}),
+        json!({"executor":"printf","args":[],"timeout_ms":0}),
+        json!({"executor":"printf","args":[],"env":{"NOT_ALLOWED":"value"}}),
+        json!({"scripts":["-lc"]}),
+        json!({"scripts":batch["scripts"],"cwd":"."}),
+    ] {
+        assert!(
+            host.prepare(id, "command.execute", invalid.clone())
+                .is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn command_description_is_required_on_wire_but_legacy_calls_keep_the_same_plan() {
     let (_dir, host) = fixture();
     for name in ["command.execute", "job.start"] {
@@ -3505,6 +3538,24 @@ fn command_and_job_definitions_explain_linux_bash_boundaries() {
     );
     let mut normalized_cmd = command["parameters"].clone();
     let mut normalized_job = job["parameters"].clone();
+    assert_eq!(normalized_cmd["required"], json!(["description"]));
+    assert_eq!(
+        normalized_job["required"],
+        json!(["description", "scripts"])
+    );
+    normalized_cmd["required"] = normalized_job["required"].clone();
+    for field in ["executor", "args", "cwd", "env"] {
+        let mut expected =
+            normalized_job["properties"]["scripts"]["items"]["properties"][field].clone();
+        expected.as_object_mut().unwrap().remove("default");
+        assert_eq!(
+            normalized_cmd["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field),
+            Some(expected)
+        );
+    }
     normalized_cmd["properties"]
         .as_object_mut()
         .unwrap()

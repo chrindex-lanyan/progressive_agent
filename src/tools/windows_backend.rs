@@ -3902,7 +3902,7 @@ impl ToolHost {
         &self,
         call_id: Uuid,
         name: &str,
-        arguments: Value,
+        mut arguments: Value,
         mode: Option<PermissionMode>,
         cancel: &CancellationToken,
         deadline: std::time::Instant,
@@ -4107,6 +4107,9 @@ impl ToolHost {
                 (Plan::Write { args: a, target }, summary)
             }
             "command.execute" | "job.start" => {
+                if name == "command.execute" {
+                    crate::tools::normalize_command_args(&mut arguments);
+                }
                 let a: CommandArgs = decode(&arguments)?;
                 if a.description.as_ref().is_some_and(|title| {
                     title.trim().is_empty()
@@ -4782,13 +4785,17 @@ mod tests {
             .prepare_with_mode(
                 Uuid::new_v4(),
                 "command.execute",
-                json!({"scripts": [{"executor": "cmd", "args": ["/C", "echo hello-win"]}]}),
+                json!({"executor": "cmd", "args": ["/C", "echo hello-win"]}),
                 PermissionMode::DangerFullAccess,
                 &CancellationToken::new(),
                 std::time::Instant::now() + Duration::from_secs(10),
             )
             .expect("prepare command");
         assert!(plan.allows_full_access_host_command());
+        assert_eq!(
+            plan.arguments,
+            json!({"scripts":[{"executor":"cmd","args":["/C","echo hello-win"]}]})
+        );
         let outcome = host
             .execute(plan, CancellationToken::new(), allow_start())
             .await;

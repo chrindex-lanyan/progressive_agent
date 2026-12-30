@@ -1522,6 +1522,7 @@ fn project_snapshot_inner(
             continuation_reset,
             crate::providers::responses::ProjectionOptions {
                 parallel_tool_calls,
+                omit_repeated_rejections: p["omit_repeated_rejections"] == true,
                 preserve_duplicate_ids,
                 require_existing_carriers: version == 3,
                 checkpoint_history: if crate::providers::continuation::enabled(&config) {

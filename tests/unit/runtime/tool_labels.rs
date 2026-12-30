@@ -309,7 +309,7 @@ async fn tool_label_v2_empty_protected_snapshot_remains_explicit_when_preflighti
         assert_eq!(layout.title_version, tool_description::Version::OptionalV2);
         let defs = wire_definitions_with_version(vec![json!({"function":{"name":"help","parameters":{"type":"object","properties":{}}}})], layout.title_version);
         // Unlike schemas, examples are not bound by an unsent snapshot.
-        assert!(layout.compose("fixture", &json!({}), &defs).contains("Use brief call descriptions"));
+        assert!(layout.compose("fixture", &json!({}), &defs).contains("Use exact tool names and JSON arguments."));
         assert_eq!(tool_description::session_version(store, session)?, tool_description::Version::OptionalV2);
         Ok(())
     }).await.unwrap();

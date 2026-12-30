@@ -93,6 +93,7 @@ mod subscription_v2;
 mod team_wake;
 #[path = "title_tools.rs"]
 mod title_tool_tests;
+mod tool_feedback;
 pub(super) mod tool_labels;
 mod tool_recovery;
 mod wire_help;
@@ -116,7 +117,7 @@ pub(super) const DESCRIPTION_TOOL_SCHEMA_BUDGET_DELTA: usize = 4096;
 const HELP_LOOP_BUDGET_TOKENS: usize = 65536;
 // Compaction thresholds cover the main request only, not a repeated help result.
 pub(super) const R01_MAIN_SCHEMA_BUDGET_DELTA: usize = 1884;
-pub(super) const R02_MAIN_SCHEMA_BUDGET_DELTA: usize = 3103;
+pub(super) const R02_MAIN_SCHEMA_BUDGET_DELTA: usize = 3064;
 
 // Preserve the original raw-vs-L2 boundary when JOB adds read-only diagnostics
 // and completion guidance. Charge the measured main-request byte delta only;
@@ -3167,6 +3168,7 @@ async fn repeated_identical_tool_calls_get_advisory_reminders_without_blocking()
                 .any(|message| message["content"].as_str().is_some_and(|text| {
                     text.contains("source=system_reminder")
                         && text.contains("identical normalized arguments")
+                        && text.contains("file_list")
                         && text.contains("advisory observation")
                 })),
             "request {index} must see the advisory reminder"

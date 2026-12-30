@@ -323,14 +323,23 @@ impl Engine {
         wake_keep: Option<usize>,
     ) -> Result<Value, RpcError> {
         loop {
-            let request = chat::build_request_with_fallback(config, messages, definitions, true)
-                .map_err(|error| {
-                    member_error(
-                        error.code(),
-                        "protocol",
-                        "member tool request configuration is unsupported",
-                    )
-                })?;
+            let request = chat::build_request_for_snapshot(
+                config,
+                messages,
+                definitions,
+                true,
+                crate::providers::responses::ProjectionOptions {
+                    omit_repeated_rejections: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| {
+                member_error(
+                    error.code(),
+                    "protocol",
+                    "member tool request configuration is unsupported",
+                )
+            })?;
             let encoded = encode(&request)?;
             let input_tokens = crate::compaction::estimate_tokens(&encoded);
             let oversized = encoded.len() > MAX_MEMBER_REQUEST_BYTES;
@@ -734,6 +743,11 @@ impl Engine {
         });
         if let Some(hint) = crate::workspace_backend::remote_recovery_hint(code) {
             normalized["result"]["hint"] = json!(hint);
+        } else if format_error
+            && super::tool_loop::has_format_hint(code)
+            && let Some(hint) = super::tool_loop::format_hint(&slot.name, code, &self.definitions)
+        {
+            normalized["result"]["hint"] = json!(hint);
         }
         self.record_result(step_index, slot, &normalized, "none", format_error, true)
             .await?;
@@ -983,53 +997,46 @@ impl Engine {
                 .denied(step_index, slot, "invalid_tool_description", true)
                 .await;
         }
-        let arguments = match decode_wire_arguments(&slot.name, arguments) {
-            Ok(arguments) => arguments,
-            Err(_) => {
-                return self
-                    .denied(step_index, slot, "invalid_arguments", true)
-                    .await;
-            }
-        };
         if encode(&arguments)?.len() > MAX_MEMBER_TOOL_ARGUMENT_BYTES {
             return self
                 .denied(step_index, slot, "member_tool_arguments_too_large", false)
                 .await;
         }
-        if slot.name == "help"
-            && arguments
-                .get("names")
-                .and_then(Value::as_array)
-                .is_some_and(|names| {
-                    names
-                        .iter()
-                        .any(|name| name.as_str().is_none_or(|name| !tool_names.contains(&name)))
-                })
-        {
-            return self
-                .denied(step_index, slot, "member_tool_unsupported", true)
-                .await;
-        }
-
         if slot.name == super::team_messaging::SEND {
             return self.execute_message(step_index, slot, arguments).await;
         }
         let mode = self.runtime.session_permission_mode(self.session);
         let force_manual = self.runtime.session_force_manual(self.session);
         let mutating = MEMBER_MUTATING_TOOL_NAMES.contains(&slot.name.as_str());
-        let help_names = if slot.name == "help" {
-            arguments
-                .get("names")
-                .and_then(Value::as_array)
-                .map(|names| {
-                    names
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(|name| wire_tool_name(name).to_owned())
-                        .collect::<Vec<_>>()
-                })
+        let (arguments, help) = if slot.name == "help" {
+            // Members can query exactly the wire names in their own request.
+            // Runtime tools such as team_message are not ToolHost entries.
+            let mapping = RuntimeService::tool_name_mapping(&self.definitions);
+            if arguments["names"].as_array().is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|name| name.as_str().is_none_or(|n| mapping.get(n).is_none()))
+            }) {
+                return self
+                    .denied(step_index, slot, "member_tool_unsupported", true)
+                    .await;
+            }
+            let selected = match super::plan_tools::select_frozen_help(
+                self.definitions.clone(),
+                &mapping,
+                &arguments,
+                &self.runtime.backend.definitions(),
+            ) {
+                Ok(help) => help,
+                Err(code) => return self.denied(step_index, slot, code, true).await,
+            };
+            // Retain normal help admission for runtime-owned lookups too.
+            (
+                selected.host_args.unwrap_or_else(|| json!({})),
+                Some(selected.outcome),
+            )
         } else {
-            None
+            (arguments, None)
         };
         if !self.runtime.backend.location().is_local() && slot.name != "help" {
             let prepared = match self.runtime.backend.prepare_remote_tool(
@@ -1211,24 +1218,9 @@ impl Engine {
         let start = self.start_fn(step_index, slot, plan_hash);
         let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
         let started = Instant::now();
-        let outcome = if slot.name == "help" {
+        let outcome = if let Some(help) = help {
             match start() {
-                Ok(()) => ToolOutcome {
-                    status: "completed".into(),
-                    effect: "none".into(),
-                    result: if help_names.is_none() {
-                        crate::tools::help_index(&self.definitions)
-                    } else {
-                        json!({"tools":self.definitions.iter().filter(|definition| {
-                            help_names.as_ref().is_none_or(|names| {
-                                names.iter().any(|name| {
-                                    definition["function"]["name"].as_str() == Some(name.as_str())
-                                })
-                            })
-                        }).collect::<Vec<_>>()})
-                    },
-                    artifacts: Vec::new(),
-                },
+                Ok(()) => help,
                 Err(error) => ToolOutcome {
                     status: "failed".into(),
                     effect: "none".into(),
@@ -1863,6 +1855,29 @@ mod tests {
         assert_eq!(row["exit_code"], 7);
         assert_eq!(row["reaped"], true);
         assert_eq!(result["output_complete"], false);
+    }
+
+    #[test]
+    fn member_projects_duplicate_format_errors_without_changing_history() {
+        let config = ProviderConfig {
+            profile: chat::Profile::OpenAi,
+            ..Default::default()
+        };
+        let mut history = vec![json!({"role":"user","content":"inspect"})];
+        for id in ["first", "same", "current"] {
+            history.push(json!({"role":"assistant","tool_calls":[
+                {"id":id,"type":"function","function":{"name":"execute","arguments":r#"{"scripts":["-lc"]}"#}}
+            ]}));
+            history.push(json!({"role":"tool","tool_call_id":id,
+                "content":json!({"effect":"none","status":"failed","result":{"format_error":true,"code":"member_tool_unsupported"}}).to_string()}));
+        }
+        let original = history.clone();
+        let budget = crate::compaction::ContextBudget::new(100_000, 128, None);
+        let request = Engine::fitting_request(&mut history, &config, &[], budget, None).unwrap();
+        assert_eq!(history, original);
+        assert_eq!(request["messages"].as_array().unwrap().len(), 5);
+        assert_eq!(request["messages"][2]["tool_call_id"], "first");
+        assert_eq!(request["messages"][4]["tool_call_id"], "current");
     }
 
     #[test]

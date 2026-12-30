@@ -660,7 +660,8 @@ fn message_from(store: &Storage, event: &JournalEvent) -> Result<Value, RpcError
     message_from_reader(&|reference| store.read_asset(reference), event)
 }
 fn presentation_message(message: &Value, operator_model_response: bool) -> (Value, bool) {
-    let (value, truncated, _) = presentation_message_sections(message, operator_model_response);
+    let (value, truncated, _) =
+        presentation_message_sections(message, operator_model_response, None);
     (value, truncated)
 }
 
@@ -751,6 +752,7 @@ fn transcript_user_display(original: &str, origin: Option<&str>) -> Value {
 fn presentation_message_sections(
     message: &Value,
     operator_model_response: bool,
+    version: Option<tool_description::Version>,
 ) -> (Value, bool, bool) {
     let (thinking, mut thinking_truncated) = if operator_model_response {
         crate::providers::anthropic::presentation_thinking(message)
@@ -808,7 +810,11 @@ fn presentation_message_sections(
             if let Some(args) = call.pointer("/function/arguments").and_then(Value::as_str) {
                 // Compute the title from the persisted full arguments before
                 // producing a bounded, business-only argument preview.
-                let (business, title) = tool_description::split(args);
+                let (business, title) = tool_description::split_call(
+                    call["function"]["name"].as_str().unwrap_or_default(),
+                    args,
+                    version != Some(tool_description::Version::OptionalV2),
+                );
                 let arguments_truncated = business.len() > TRANSCRIPT_TOOL_ARGS_BYTES;
                 // Large writes often put content before path. Index the file without
                 // requiring the operator's change list to fetch every argument page.
@@ -2252,13 +2258,23 @@ impl RuntimeService {
             return Err(preview_not_found());
         }
         let lease = self.workspace_gate.observe()?;
-        let (event, version, assets) = self
+        let (event, version, assets, labels) = self
             .db(move |store| {
                 let (event, version) = store.transcript_event(session, event_id)?;
                 let event = event
                     .filter(|event| crate::projection::is_history(event))
                     .ok_or_else(preview_not_found)?;
-                Ok((event, version, store.workspace_assets()))
+                let labels = if matches!(section, TranscriptPreviewSection::ToolArguments(_))
+                    && let Some(id) = event.payload["snapshot_event_id"]
+                        .as_str()
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                    && let Some(snapshot) = store.event_status(session, id)?
+                {
+                    tool_description::Version::from_marker(&snapshot.payload)?
+                } else {
+                    None
+                };
+                Ok((event, version, store.workspace_assets(), labels))
             })
             .await?;
         let cache = self.transcript_preview_cache.clone();
@@ -2288,7 +2304,7 @@ impl RuntimeService {
                     }
                     Ok(bytes)
                 };
-                let text = decode_transcript_preview(&read, &event, section)?;
+                let text = decode_transcript_preview(&read, &event, section, labels)?;
                 let preview = Arc::new(DecodedTranscriptPreview {
                     event,
                     section,
@@ -2466,13 +2482,15 @@ impl RuntimeService {
                     {
                         message.remove("reasoning_content");
                     }
-                    let (mut message, truncated, thinking_truncated) = presentation_message_sections(
-                        &original_message, operator && event.kind == "model.response",
-                    );
-                    if event.kind == "model.response" && let Some(snapshot) = event.payload["snapshot_event_id"]
+                    let labels = if event.kind == "model.response" && let Some(snapshot) = event.payload["snapshot_event_id"]
                         .as_str().and_then(|id| Uuid::parse_str(id).ok()).and_then(|id| snapshots.get(&id))
-                        && let Some(version) = tool_description::Version::from_marker(snapshot)?
                     {
+                        tool_description::Version::from_marker(snapshot)?
+                    } else { None };
+                    let (mut message, truncated, thinking_truncated) = presentation_message_sections(
+                        &original_message, operator && event.kind == "model.response", labels,
+                    );
+                    if let Some(version) = labels {
                         tool_description::restrict_display(&mut message, version);
                     }
                     let mut item = json!({"event_id":event.event_id,"seq":event.seq,"type":event.kind,"created_at":event.created_at,"message":message,"truncated":truncated,"message_asset":event.payload.get("message_asset")});
@@ -2852,6 +2870,7 @@ fn decode_transcript_preview(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     event: &JournalEvent,
     section: TranscriptPreviewSection,
+    labels: Option<tool_description::Version>,
 ) -> Result<String, RpcError> {
     let (mut message, original) = crate::projection::message_and_original_from_reader(read, event)?;
     let text = match (section, event.kind.as_str()) {
@@ -2885,7 +2904,16 @@ fn decode_transcript_preview(
                 .and_then(|call| call.pointer("/function/arguments"))
                 .and_then(Value::as_str)
                 .ok_or_else(preview_not_found)?;
-            return Ok(tool_description::business_arguments(raw).into_owned());
+            let name = message["tool_calls"][index]["function"]["name"]
+                .as_str()
+                .unwrap_or_default();
+            return Ok(tool_description::split_call(
+                name,
+                raw,
+                labels != Some(tool_description::Version::OptionalV2),
+            )
+            .0
+            .into_owned());
         }
         _ => return Err(preview_not_found()),
     };
@@ -3336,9 +3364,10 @@ fn legacy_wire_definitions(mut definitions: Vec<Value>) -> Vec<Value> {
             definition["function"]["name"] = json!(name);
         }
         // help's name enum is part of the public schema, not arbitrary user data.
-        if let Some(names) = definition
-            .pointer_mut("/function/parameters/properties/names/items/enum")
-            .and_then(Value::as_array_mut)
+        if definition["function"]["name"] == "help"
+            && let Some(names) = definition
+                .pointer_mut("/function/parameters/properties/names/items/enum")
+                .and_then(Value::as_array_mut)
         {
             for name in names {
                 if let Some(text) = name.as_str() {

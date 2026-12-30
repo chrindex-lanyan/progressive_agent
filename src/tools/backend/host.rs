@@ -436,7 +436,7 @@ impl ToolHost {
         &self,
         call_id: Uuid,
         name: &str,
-        arguments: Value,
+        mut arguments: Value,
         mode: Option<PermissionMode>,
         cancel: &CancellationToken,
         deadline: std::time::Instant,
@@ -648,6 +648,9 @@ impl ToolHost {
                 (Plan::Write { args: a, target }, Risk::Ask, summary)
             }
             "command.execute" | "job.start" => {
+                if name == "command.execute" {
+                    crate::tools::normalize_command_args(&mut arguments);
+                }
                 let a: CommandArgs = decode(&arguments)?;
                 if a.description.as_ref().is_some_and(|title| {
                     title.trim().is_empty()

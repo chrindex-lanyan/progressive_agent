@@ -32,7 +32,7 @@ tool = params.get("tool")
 args = params.get("arguments", {})
 ws = params.get("workspace_dir")
 if tool == "ping":
-    out = {"pong": True, "workspace_dir": ws, "echo": args.get("note")}
+    out = {"pong": True, "workspace_dir": ws, "echo": args.get("note"), "description": args.get("description")}
 elif tool == "write_marker":
     marker = Path(ws) / args["file"]
     marker.write_text(args["text"], encoding="utf-8")
@@ -63,7 +63,7 @@ print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": out}), flush=True
                     "read_only": true,
                     "parameters": {
                         "type": "object",
-                        "properties": {"note": {"type": "string"}}
+                        "properties": {"note": {"type": "string"},"description":{"type":"string"}}
                     }
                 },
                 {
@@ -115,7 +115,10 @@ async fn plugin_write_tool_enforces_approval_inspection_denial_and_readonly_audi
     let (run, step) = admission_owner(&f).await;
 
     // 1. Read-only plugin tool auto-allows under plugin_readonly_policy with audited tool_source.
-    let ping_slot = make_plugin_slot("plugin_demo_tool__ping", json!({"note": "hello"}));
+    let ping_slot = make_plugin_slot(
+        "plugin_demo_tool__ping",
+        json!({"note": "hello","description":"plugin input"}),
+    );
     let ping_snap = offer_and_record_plugin_call(&f, run, &step, &ping_slot).await;
     f.runtime
         .call_from_snapshot(f.session, run, &step, &ping_slot, Some((ping_snap, false)))
@@ -124,6 +127,27 @@ async fn plugin_write_tool_enforces_approval_inspection_denial_and_readonly_audi
     let ping_res = result(&events(&f).await, ping_slot.call_id);
     assert_eq!(ping_res["status"], "completed", "ping_res={ping_res}");
     assert_eq!(ping_res["result"]["result"]["pong"], true);
+    assert_eq!(ping_res["result"]["result"]["description"], "plugin input");
+    let snapshot = f
+        .runtime
+        .store
+        .lock()
+        .unwrap()
+        .event_status(f.session, ping_snap)
+        .unwrap()
+        .unwrap();
+    let tools =
+        tool_description::frozen_tools(&f.runtime.store.lock().unwrap(), &snapshot).unwrap();
+    let help = tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == "help")
+        .unwrap();
+    assert!(
+        help["function"]["parameters"]["properties"]["names"]["items"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("plugin_demo_tool__ping"))
+    );
     let evals = approval::approval_evaluations(&events(&f).await);
     assert_eq!(evals.len(), 1);
     assert_eq!(evals[0]["category"], "plugin_readonly_policy");

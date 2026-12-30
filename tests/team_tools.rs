@@ -1108,7 +1108,7 @@ async fn member_workspace_write_and_sandboxed_command_are_confirmed() {
         call(
             "command-1",
             "command_execute",
-            json!({"scripts":[{"executor":"printf","args":["member-command"]}]}),
+            json!({"executor":"printf","args":["member-command"]}),
         ),
     ]));
     fixture.mock.push(text_message("mutations done"));
@@ -1395,6 +1395,46 @@ async fn member_generic_help_is_a_bounded_index() {
         ]
     );
     assert!(cards.iter().all(|card| card.get("function").is_none()));
+}
+
+#[tokio::test]
+async fn member_help_resolves_runtime_and_file_tools_from_its_own_request() {
+    let f = fixture_with_large_context().await;
+    f.start_team().await;
+    let session = f.session().await;
+    let member = f.member(session, "alpha", "tools", "alpha").await;
+    Connection::open(f.data.join("storage.sqlite3"))
+        .unwrap()
+        .execute(
+            "INSERT INTO session_team_modes(session_id,enabled) VALUES (?1,1)",
+            [session.to_string()],
+        )
+        .unwrap();
+    f.mock.push(calls_message(vec![
+        call(
+            "visible",
+            "help",
+            json!({"names":["file_read","team_message"]}),
+        ),
+        call("hidden", "help", json!({"names":["team_spawn"]})),
+    ]));
+    f.mock.push(text_message("done"));
+    f.call(
+        "team.member.invoke",
+        json!({"session_id":session,"member_id":member,"input":"help","tools":true}),
+    )
+    .await
+    .unwrap();
+    let request = f.mock.request(1);
+    let visible = chat_tool_result(&request, "visible");
+    assert_eq!(
+        tool_names(&visible["result"]["tools"]),
+        vec!["file_read", "team_message"]
+    );
+    assert_eq!(
+        chat_tool_result(&request, "hidden")["result"]["code"],
+        "member_tool_unsupported"
+    );
 }
 
 #[tokio::test]
@@ -2633,6 +2673,40 @@ async fn help_names_return_only_the_requested_member_schema() {
     let tools = result["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["function"]["name"], "file_read");
+}
+
+#[tokio::test]
+async fn member_short_name_gets_visible_tool_hint_without_dispatch() {
+    let fixture = fixture().await;
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let member = fixture.member(session, "alpha", "tools", "alpha").await;
+    fixture.mock.push(calls_message(vec![call(
+        "short",
+        "read",
+        json!({"path":"sample.txt"}),
+    )]));
+    fixture.mock.push(text_message("done"));
+    fixture
+        .call(
+            "team.member.invoke",
+            json!({"session_id":session,"member_id":member,"input":"inspect","tools":true}),
+        )
+        .await
+        .unwrap();
+    let sent = fixture.mock.request(1);
+    let message = sent["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    let receipt: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["effect"], "none");
+    assert_eq!(receipt["result"]["not_executed"], true);
+    let hint = receipt["result"]["hint"].as_str().unwrap();
+    assert!(hint.contains("file_read"), "{hint}");
+    assert!(!hint.contains("web_read") && !hint.contains("job_read"));
 }
 
 #[tokio::test]

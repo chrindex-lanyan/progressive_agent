@@ -70,8 +70,9 @@ impl PrefixLayout {
             follow_user_language: version != TitleVersion::Legacy,
             tool_examples: match version {
                 TitleVersion::Legacy => prompts::ToolExampleLayout::Legacy,
-                TitleVersion::RequiredV1 => prompts::ToolExampleLayout::SchemaAligned,
-                TitleVersion::OptionalV2 => prompts::ToolExampleLayout::OptionalActionLabel,
+                TitleVersion::RequiredV1 | TitleVersion::OptionalV2 => {
+                    prompts::ToolExampleLayout::Concise
+                }
             },
         }
     }
@@ -371,33 +372,24 @@ impl RuntimeService {
         if !read_only && super::title_tools::visible_for_prefix(self, session, step).await? {
             registry.push(super::title_tools::definition());
         }
-        let (creation, help, team_communication) = if step.model.capabilities.tools {
-            self.team_prefix(session, &step.model.config, read_only)
-                .await?
+        let (creation, team_communication) = if step.model.capabilities.tools {
+            self.team_prefix(session, read_only).await?
         } else {
-            (false, false, false)
+            (false, false)
         };
         if creation {
             let max_members = self.live_settings().max_team_members as usize;
             let models = self.available_team_models();
             registry.push(super::team::spawn_definition(max_members, &models));
         }
-        if help {
-            super::extend_help_names(&mut registry, &[super::team::SPAWN_TOOL]);
-        }
         if team_communication {
             registry.extend([
                 super::team_messaging::send_definition(true),
                 super::team_messaging::wait_definition(),
             ]);
-            // Dynamic Responses cannot rewrite a previously anchored help enum.
-            if !read_only && !super::team::dynamic_team_tools(&step.model.config) {
-                super::extend_help_names(&mut registry, &super::team_messaging::LEADER_NAMES);
-            }
         }
         if !read_only && super::web_read_tools::visible_for_prefix(self, session, step).await? {
             registry.extend(super::web_read_tools::definitions());
-            super::extend_help_names(&mut registry, &[super::web_read_tools::NAME]);
         }
         if read_only {
             let mut allowed = self.read_only_tool_names();
@@ -414,20 +406,6 @@ impl RuntimeService {
             });
             if step.model.capabilities.tools {
                 super::restrict_help_names(&mut registry, &allowed);
-            }
-        } else if step.model.capabilities.tools {
-            // Help's schema enum gets a copy that names the leader-visible set.
-            super::plan_tools::extend_help_schema(&mut registry);
-            if super::search_tools::available(self) {
-                super::extend_help_names(&mut registry, super::search_tools::names(self));
-            }
-            super::questions::extend_help_schema(&mut registry);
-            // Periodic progress help retired alongside tool registration.
-            if step.settings.compaction.enabled {
-                super::extend_help_names(&mut registry, &crate::recall::NAMES);
-            }
-            if step.skills.available() {
-                super::skills::extend_help_schema(&mut registry);
             }
         }
         let layout = if crate::providers::continuation::enabled(&step.model.config) {
@@ -454,26 +432,34 @@ impl RuntimeService {
             .is_some_and(|s| s.noninteractive);
         if !read_only && !noninteractive && step.model.capabilities.tools {
             registry.push(auto_continue_tools::definition());
-            super::extend_help_names(&mut registry, &[auto_continue_tools::TOOL_NAME]);
         }
         if !read_only && step.model.capabilities.tools {
             if creation {
                 registry.push(super::team::archive_definition());
                 registry.push(super::team::stop_definition());
             }
-            if help {
-                super::extend_help_names(
-                    &mut registry,
-                    &[super::team::ARCHIVE_TOOL, super::team::STOP_TOOL],
-                );
-            }
-        }
-        if !read_only && step.model.capabilities.tools {
-            for (_wire_name, definition) in super::plugin_tools::definitions(self) {
-                registry.push(definition);
-            }
-            for (_wire_name, definition) in super::mcp_tools::definitions(self) {
-                registry.push(definition);
+            registry.extend(
+                super::plugin_tools::definitions(self)
+                    .into_iter()
+                    .chain(super::mcp_tools::definitions(self))
+                    .map(|(_, tool)| tool),
+            );
+            // Build named help from the same registry as dispatch. Dynamic
+            // Responses keeps transient messaging tools out of the pinned enum.
+            let dynamic = super::team::dynamic_team_tools(&step.model.config);
+            let names: Vec<_> = registry
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str())
+                .filter(|name| !dynamic || !super::team_messaging::LEADER_NAMES.contains(name))
+                .map(serde_json::Value::from)
+                .collect();
+            if let Some(help) = registry
+                .iter_mut()
+                .find(|tool| tool["function"]["name"] == "help")
+            {
+                let field = &mut help["function"]["parameters"]["properties"]["names"];
+                field["maxItems"] = json!(names.len());
+                field["items"]["enum"] = Value::Array(names);
             }
         }
         let tools = layout.wire_tools(registry.clone());
@@ -518,7 +504,9 @@ impl RuntimeService {
             .first()
             .ok_or_else(|| problem("missing session creation"))?;
         let mut layout = PrefixLayout::for_version(TitleVersion::from_creation(creation)?);
-        if !continuation::enabled(current) {
+        // PA v2 binds continuation blocks to the route and model, not the
+        // tool catalog. New requests can pick up current schemas immediately.
+        if current.provider_v2.is_some() || !continuation::enabled(current) {
             return Ok(layout);
         }
         // Unmarked empty snapshots contain no evidence of the old schema. A
@@ -770,20 +758,12 @@ impl RuntimeService {
             return Err(problem("cannot rebase a restored preview prefix"));
         }
         let rebased = checkpoint_history > 0 && crate::providers::continuation::enabled(config);
-        let built = if rebased {
-            chat::build_request_for_snapshot(
-                config,
-                messages,
-                tools,
-                true,
-                crate::providers::responses::ProjectionOptions {
-                    checkpoint_history,
-                    ..Default::default()
-                },
-            )
-        } else {
-            chat::build_request(config, messages, tools)
+        let options = crate::providers::responses::ProjectionOptions {
+            checkpoint_history: if rebased { checkpoint_history } else { 0 },
+            omit_repeated_rejections: true,
+            ..Default::default()
         };
+        let built = chat::build_request_for_snapshot(config, messages, tools, rebased, options);
         let (body, continuation_reset) = match built {
             Ok(body) => (body, rebased),
             Err(error)
@@ -801,7 +781,7 @@ impl RuntimeService {
                     true,
                     crate::providers::responses::ProjectionOptions {
                         require_existing_carriers,
-                        ..Default::default()
+                        ..options
                     },
                 )
                 .map_err(|fallback_error| {
@@ -4244,6 +4224,12 @@ impl RuntimeService {
         }
         payload["request_body_asset"] = json!(request_asset);
         if purpose == "main" {
+            if matches!(
+                config.profile,
+                chat::Profile::OpenAi | chat::Profile::DeepSeek
+            ) {
+                payload["omit_repeated_rejections"] = json!(true);
+            }
             if prefix.title_version == TitleVersion::OptionalV2 {
                 payload[tool_description::VERSION_FIELD] = json!(prefix.title_version as u8);
             }
@@ -4678,7 +4664,8 @@ pub(super) mod legacy_prefix_fixture {
         BeforeSystemClock,
         UnalignedExamples,
         PollingJobs,
-        BeforeCommandPolicyExample,
+        BatchCommands(CommandExample),
+        BeforeConcise,
     }
 
     static SESSIONS: LazyLock<Mutex<HashMap<Uuid, Version>>> = LazyLock::new(Default::default);
@@ -4704,8 +4691,12 @@ pub(super) mod legacy_prefix_fixture {
             Self::with_version(session, Version::PollingJobs)
         }
 
-        pub(in crate::runtime) fn before_command_policy_example(session: Uuid) -> Self {
-            Self::with_version(session, Version::BeforeCommandPolicyExample)
+        pub(in crate::runtime) fn before_concise(session: Uuid) -> Self {
+            Self::with_version(session, Version::BeforeConcise)
+        }
+
+        pub(in crate::runtime) fn batch_commands(session: Uuid, example: CommandExample) -> Self {
+            Self::with_version(session, Version::BatchCommands(example))
         }
 
         fn with_version(session: Uuid, version: Version) -> Self {
@@ -4729,8 +4720,13 @@ pub(super) mod legacy_prefix_fixture {
                 Version::UnalignedExamples | Version::PollingJobs => {
                     PrefixLayout::for_version(TitleVersion::RequiredV1)
                 }
-                Version::BeforeCommandPolicyExample => {
-                    layout.command_example = CommandExample::Legacy;
+                Version::BeforeConcise => {
+                    layout.tool_examples = ToolExampleLayout::OptionalActionLabel;
+                    return layout;
+                }
+                Version::BatchCommands(example) => {
+                    layout.tool_examples = ToolExampleLayout::OptionalActionLabel;
+                    layout.command_example = example;
                     return layout;
                 }
             };
@@ -4746,6 +4742,26 @@ pub(super) mod legacy_prefix_fixture {
         mut tools: Vec<serde_json::Value>,
     ) -> Vec<serde_json::Value> {
         let version = SESSIONS.lock().unwrap().get(&session).copied();
+        if matches!(version, Some(Version::BatchCommands(_))) {
+            for tool in &mut tools {
+                if tool["function"]["name"] == "command_execute" {
+                    let params = &mut tool["function"]["parameters"];
+                    params["properties"]
+                        .as_object_mut()
+                        .unwrap()
+                        .retain(|key, _| {
+                            !matches!(key.as_str(), "executor" | "args" | "env" | "cwd")
+                        });
+                    params["required"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(serde_json::json!("scripts"));
+                    tool["function"]["description"] = serde_json::json!(
+                        "Run registered executors sequentially. 10-second foreground wait."
+                    );
+                }
+            }
+        }
         if matches!(version, Some(Version::BeforeSystemClock)) {
             let added_later = [
                 crate::tools::SYSTEM_TIME_TOOL,

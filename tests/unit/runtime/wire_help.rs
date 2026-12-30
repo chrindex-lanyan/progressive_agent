@@ -109,6 +109,12 @@ async fn snapshot_help_lists_actual_tools_and_resolves_named_team_schema() {
     assert_eq!(unknown["status"], "failed");
     assert_eq!(unknown["result"]["code"], "unknown_tool");
     assert_eq!(unknown["result"]["format_error"], true);
+    assert!(
+        unknown["result"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Omit names")
+    );
 }
 
 #[tokio::test]

@@ -29,7 +29,7 @@ pub(super) fn definitions() -> Vec<Value> {
             "neighbor_events":{"type":"integer","minimum":0,"maximum":1,"default":0,"description":"At most one older adjacent qualified event; shares result limits."},
             "view_ref":{"type":"string"},"cursor":{"type":"string"}
         }}}}),
-        json!({"type":"function","function":{"name":"context.event.get","description":"Read one recalled event in an issued same-run view. Canonical UTF-8 byte offsets only; L1 permits only the omitted middle, L2 permits the covered original. Default offset is first recallable byte. Invalid offsets fail; max_bytes must hold the next character. Historical evidence only. Shares context.search's 8-call/128 KiB run quota; duplicate reads return a compact reference.","parameters":{"type":"object","additionalProperties":false,"required":["view_ref","event_id"],"properties":{
+        json!({"type":"function","function":{"name":"context.event.get","description":"Read one recalled event in an issued same-run view. Canonical UTF-8 byte offsets only; L1 permits only the omitted middle, L2 permits the covered original. Default offset is first recallable byte. Invalid offsets fail; max_bytes must hold the next character. Historical evidence only. Shares context_search's 8-call/128 KiB run quota; duplicate reads return a compact reference.","parameters":{"type":"object","additionalProperties":false,"required":["view_ref","event_id"],"properties":{
             "view_ref":{"type":"string"},"event_id":{"type":"string"},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":16384,"default":1024}
         }}}}),
     ]

@@ -60,6 +60,9 @@ const REQUEST_KEYS: [&str; 11] = [
 /// preflight still has a frozen request whose bytes must remain reproducible.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ProjectionOptions {
+    /// Chat and PA v2 may omit already observed duplicate format errors.
+    /// Native Responses and Messages preserve the original input prefix.
+    pub(crate) omit_repeated_rejections: bool,
     pub(crate) parallel_tool_calls: bool,
     pub(crate) preserve_duplicate_ids: bool,
     /// Older, canonical turns may have no carrier. Never discard a present

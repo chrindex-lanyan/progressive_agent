@@ -100,6 +100,47 @@ fn assistant(body: &Value, cursor: &str, call: bool) -> Value {
     response.message
 }
 
+#[test]
+fn repeated_rejections_preserve_v2_blocks_and_the_legacy_wire_view() {
+    let config = subscription("demo");
+    let mut history = vec![json!({"role":"user","content":"inspect"})];
+    let body = build_request(&config, &history, &tools()).unwrap();
+    let result = json!({"status":"failed","effect":"none","result":{"code":"unknown_tool","format_error":true}});
+    let receipt = json!({"role":"tool","tool_call_id":"call1","content":result.to_string()});
+    for cursor in ["first", "duplicate", "current"] {
+        history.push(assistant(&body, cursor, true));
+        history.push(receipt.clone());
+    }
+    let project = |messages: &[Value]| {
+        build_request_for_snapshot(
+            &config,
+            messages,
+            &tools(),
+            false,
+            crate::providers::responses::ProjectionOptions {
+                omit_repeated_rejections: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let legacy = build_request(&config, &history, &tools()).unwrap();
+    let current = project(&history);
+    let full = legacy["messages"].as_array().unwrap();
+    assert_eq!(full.len(), 7);
+    assert_eq!(
+        current["messages"],
+        json!([full[0], full[1], full[2], full[5], full[6]])
+    );
+    assert_eq!(build_request(&config, &history, &tools()).unwrap(), legacy);
+    // A denial or an uncertain outcome must not disappear from history.
+    for (status, effect) in [("denied", "none"), ("failed", "unknown")] {
+        history[4]["content"] =
+            json!(json!({"status":status,"effect":effect,"result":result["result"]}).to_string());
+        assert_eq!(project(&history)["messages"].as_array().unwrap().len(), 7);
+    }
+}
+
 fn follow_up(config: &ProviderConfig, mut history: Vec<Value>, checkpoint_history: usize) {
     let project = |messages: &[Value]| {
         build_request_for_snapshot(

@@ -1175,6 +1175,7 @@ pub(crate) fn build_request_for_snapshot(
         effective_messages,
         config,
         !tools.is_empty(),
+        responses_options.omit_repeated_rejections,
         Some(&mut projected),
     )?;
     if config.provider_v2.is_some() {
@@ -1838,7 +1839,7 @@ impl ChatClient {
         self.config.validate()?;
         validate_tools(tools)?;
         let has_tools = !tools.is_empty();
-        project_messages(messages, &self.config, has_tools, None)?;
+        project_messages(messages, &self.config, has_tools, false, None)?;
         let envelope = chat_envelope(&self.config, Value::Null, has_tools.then_some(Value::Null));
         if object.len() != envelope.len()
             || envelope.iter().any(|(key, value)| {
@@ -1941,12 +1942,46 @@ fn reject_content_extensions(
     Ok(())
 }
 
+/// Match only standalone, text-free calls with an explicit no-effect format
+/// rejection. Compare the complete receipt too: a new hint is new information.
+fn rejected_call<'a>(assistant: &'a Value, tool: &'a Value) -> Option<(&'a str, &'a str, &'a str)> {
+    let [call] = assistant["tool_calls"].as_array()?.as_slice() else {
+        return None;
+    };
+    if assistant["content"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty())
+        || call["id"] != tool["tool_call_id"]
+    {
+        return None;
+    }
+    let raw = tool["content"].as_str()?;
+    // Ordinary command output and file reads can be very large.
+    if raw.len() > 4096 || !raw.contains("format_error") {
+        return None;
+    }
+    let receipt: Value = serde_json::from_str(raw).ok()?;
+    if receipt["status"] != "failed"
+        || receipt["effect"] != "none"
+        || receipt["result"]["format_error"] != true
+    {
+        return None;
+    }
+    let function = &call["function"];
+    Some((
+        function["name"].as_str()?,
+        function["arguments"].as_str()?,
+        raw,
+    ))
+}
+
 /// With a destination, emit the canonical request messages. Without one,
 /// require that same shape while borrowing the supplied payloads throughout.
 fn project_messages(
     messages: &[Value],
     config: &ProviderConfig,
     has_tools: bool,
+    omit_repeated_rejections: bool,
     mut projected: Option<&mut Vec<Value>>,
 ) -> Result<(), ProviderError> {
     if messages.is_empty() {
@@ -1957,7 +1992,18 @@ fn project_messages(
     let mut image_budget = super::images::ImageBudget::default();
     let projection = config.deepseek_projection();
     let mut canonical = true;
-    for original in messages {
+    let mut rejected = HashSet::new();
+    // The latest call's correction must reach the model. Once an assistant
+    // has responded, only the first identical pair remains in the wire view.
+    let observed_end = if omit_repeated_rejections {
+        messages
+            .iter()
+            .rposition(|m| m["role"] == "assistant")
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    for (index, original) in messages.iter().enumerate() {
         let message = object(original)?;
         reject_content_extensions(message, config.provider_v2.is_some())?;
         let role = nonempty_string(message.get("role"), "missing_message_role")?;
@@ -2063,6 +2109,18 @@ fn project_messages(
             _ => None,
         };
         if let Some(projected) = projected.as_deref_mut() {
+            if index < observed_end
+                && role == "tool"
+                && images.is_empty()
+                && original.get(super::continuation::FIELD).is_none()
+                && let Some(key) = rejected_call(&messages[index - 1], original)
+                && !rejected.insert(key)
+            {
+                // Pairing and the assistant's carrier have already been checked.
+                // Never rewrite a tool name, reconstruct arguments or split a batch.
+                projected.pop();
+                continue;
+            }
             if config.provider_v2.is_some() {
                 projected.push(semantic_v2::message(config, original, role, images)?);
                 continue;

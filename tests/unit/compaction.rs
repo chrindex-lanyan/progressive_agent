@@ -32,6 +32,25 @@ fn summary_forms_preserve_identity_unknown_results_and_utf8_without_mutating_his
 }
 
 #[test]
+fn recovery_input_keeps_outcome_references_and_binds_omitted_text() {
+    let mut view = selectable_view("received");
+    view.messages[2]["tool_calls"][0]["function"]["arguments"] = json!("大段数据".repeat(2000));
+    let mut entries = l2_summary_entries(&view.messages[1..], &view.sources);
+    entries[2]["outcome"] = json!("unknown");
+    let form = SummaryInputForm::ExcerptsV1 { bytes: 512 };
+    let original = form.encode(&entries, None).unwrap();
+    let json: Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(json["unknown_tool_outcomes"][0], entries[2]["event_id"]);
+    assert!(json["omitted_messages"].as_u64().unwrap() > 0);
+    assert!(json["messages"].to_string().contains("next"));
+    entries[1]["message"]["tool_calls"][0]["function"]["arguments"] = json!("changed");
+    let changed: Value = serde_json::from_slice(&form.encode(&entries, None).unwrap()).unwrap();
+    assert_eq!(changed["messages"], json["messages"]);
+    assert_ne!(changed["source_sha256"], json["source_sha256"]);
+    assert!(form.encode(&entries, Some("prior")).is_err());
+}
+
+#[test]
 fn unmarked_summary_candidate_replays_full_input_and_original_output_budget() {
     use crate::{journal::JournalEvent, projection, providers::chat};
     let config = chat::ProviderConfig::default();

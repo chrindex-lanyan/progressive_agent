@@ -849,7 +849,7 @@ test('compaction history splits visible L1 previews only when both counts are kn
     {l1_transforms: 54, l1_added: 3, l1_reused: 51, reused_steps: 5},
     {l1_transforms: 8, l1_added: 2, l1_reused: 0, l2_covered_count: 12},
     {projection_version: 3, l1_transforms: 9, l1_added: 0, l1_reused: 9},
-    {l1_transforms: 4, l1_added: 0, l1_reused: 0, l2_covered_count: 18},
+    {l1_transforms: 4, l1_added: 0, l1_reused: 0, l2_covered_count: 18, l2_excerpted: true},
     {l1_transforms: 10, l1_added: null, l1_reused: 4},
   ].map((row, i) => ({seq: String(5 - i), mode: 'automatic', outcome: 'applied', ...row}));
   const f = fixture(t, {usage: {compaction: {history}}});
@@ -859,7 +859,7 @@ test('compaction history splits visible L1 previews only when both counts are kn
     'L1 新增 3 · 沿用 51 · 后续沿用 5 步',
     'L1 新增 2 · L2 12 条',
     'L1 沿用 9',
-    'L2 18 条',
+    'L2 18 条 · 超限摘录 · 部分细节已省略',
     'L1 10',
   ]);
 });

@@ -687,6 +687,7 @@ export function createUsageView(state) {
             if (previews) detailParts.push(previews);
             const l2 = firstInteger(row.l2_covered_count);
             if (l2 !== null && l2 > 0) detailParts.push(`L2 ${l2} 条`);
+            if (row.l2_excerpted === true) detailParts.push('超限摘录 · 部分细节已省略');
             const reusedSteps = firstInteger(row.reused_steps);
             if (reusedSteps !== null && reusedSteps > 0) detailParts.push(`后续沿用 ${reusedSteps} 步`);
             const skips = firstInteger(row.skip_count);

@@ -169,6 +169,7 @@ pub(super) struct PendingCompaction {
     /// Belongs to the summary even when this request hides the hint.
     retain_blackboard_note: bool,
     next_segment: bool,
+    checkpoint_only: bool,
     manual_l1_reuse: bool,
     pub(super) prefix: MainPrefix,
 }
@@ -200,6 +201,7 @@ struct L2Input {
 
 /// One validated, persisted summary candidate produced during this L2 attempt.
 struct L2SummaryRequest {
+    excerpted: bool,
     summary: String,
     candidate_id: Uuid,
     snapshot_id: Uuid,
@@ -1307,7 +1309,7 @@ impl RuntimeService {
         let step = self.begin_step(session, run).await?;
         let mut manual = false;
         while let Some(plan) = self
-            .prepare_main_request_plan(session, run, &step, &[], &mut manual, None)
+            .prepare_main_request_plan(session, run, &step, &[], &mut manual, None, false)
             .await?
         {
             self.snapshot_with(
@@ -1381,6 +1383,7 @@ impl RuntimeService {
 
     /// Try compaction under soft pressure or hard admission failure. A queued
     /// manual request still forces L2, independently of pressure.
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_main_request_plan(
         &self,
         session: Uuid,
@@ -1389,6 +1392,7 @@ impl RuntimeService {
         auxiliary: &[Value],
         manual_consumed: &mut bool,
         overflow_failed_bytes: Option<u64>,
+        second_segment: bool,
     ) -> Result<Option<PendingCompaction>, RpcError> {
         let overflow_recovery = overflow_failed_bytes.is_some();
         let meets_recovery_target =
@@ -1407,7 +1411,10 @@ impl RuntimeService {
         // A rejected precheck must not consume a queued /compact. In
         // particular, a second racing selection can end the bounded retry.
         let standalone = self.is_standalone_compaction(session, run);
-        let manual = if standalone {
+        let call_limit = if second_segment { 1u8 } else { 2 };
+        let manual = if second_segment {
+            *manual_consumed
+        } else if standalone {
             true
         } else if overflow_recovery {
             false
@@ -1609,7 +1616,7 @@ impl RuntimeService {
                     non_blocking,
                     reuse_only,
                     overflow_recovery,
-                    if reuse_only { 0 } else { 2 },
+                    if reuse_only { 0 } else { call_limit },
                     Some(&mut None),
                 )
                 .await;
@@ -1812,7 +1819,7 @@ impl RuntimeService {
                 .get(&session)
                 .and_then(|state| state.owner.as_ref())
                 .map_or(0, |owner| owner.requests.saturating_sub(requests_before));
-            let max_new_summaries = 2u8.saturating_sub(u8::try_from(spent).unwrap_or(2));
+            let max_new_summaries = call_limit.saturating_sub(u8::try_from(spent).unwrap_or(2));
             let l1 = &draft;
             let mut transformed = pass_view;
             let mut pass_pending: Option<PendingCompaction> = None;
@@ -2093,6 +2100,40 @@ impl RuntimeService {
             }
         }
         Ok(best)
+    }
+
+    /// Shrink data *inside* a structurally valid interval. Reducing a boundary
+    /// cannot help when even the first complete group is too large.
+    fn fit_recovery_input(
+        context: &SummaryContext<'_>,
+        view: &[Value],
+        coverage: crate::compaction::L2Coverage,
+        ceiling: usize,
+    ) -> Result<Option<L2Input>, &'static str> {
+        use crate::compaction;
+        let start = coverage.insertion_index as usize;
+        let end = start + coverage.len();
+        let entries =
+            compaction::l2_summary_entries(&view[start + 1..=end], &context.sources[start..end]);
+        let mut bytes = Self::summary_budget(context.step)
+            .summary_input_budget()
+            .min(ceiling);
+        while bytes >= 256 {
+            let form = compaction::SummaryInputForm::ExcerptsV1 {
+                bytes: bytes as u32,
+            };
+            let input = form
+                .encode(&entries, None)
+                .map_err(|_| "l2_summary_input_failed")?;
+            if input.len() <= ceiling
+                && let Some(fit) =
+                    Self::l2_input(context.step, coverage.clone(), input, form, None)?
+            {
+                return Ok(Some(fit));
+            }
+            bytes /= 2;
+        }
+        Ok(None)
     }
 
     // A compacted plan must fit both the frozen replay estimate and the
@@ -2439,6 +2480,10 @@ impl RuntimeService {
             )
             .await?;
         Ok(Ok(L2SummaryRequest {
+            excerpted: matches!(
+                input_form,
+                crate::compaction::SummaryInputForm::ExcerptsV1 { .. }
+            ),
             summary,
             candidate_id: event.event_id,
             snapshot_id: summary_snapshot.0,
@@ -2488,8 +2533,8 @@ impl RuntimeService {
 
     /// One L2 attempt at a pressure, admission, or manual boundary. It freezes
     /// the step model/settings, sends at most two tool-free summary requests
-    /// (one format retry, extension or later segment). Only standalone
-    /// compaction can save intermediate progress without sending a main request.
+    /// (one retry, extension or later segment). A checkpoint across a
+    /// protected gap never authorizes sending an oversized main body.
     #[allow(clippy::too_many_arguments)]
     async fn prepare_l2(
         &self,
@@ -2619,8 +2664,52 @@ impl RuntimeService {
             .filter(|offset| *offset > 0)
             .map(|offset| end + offset)
         };
+        let recover_range = |start: usize, min_count: usize| {
+            let mut range = crate::compaction::recovery_coverage(
+                &l1_view[start..],
+                &sources[start..],
+                keep,
+                &l1.skipped,
+                &step.model.config,
+            )
+            .ok()??;
+            if range.len() <= min_count {
+                return None;
+            }
+            range.insertion_index = start as u32;
+            Self::fit_recovery_input(context, &l1_view, range, max_summary_input).ok()?
+        };
+        // The regular reader may skip an oversized group and find a shorter
+        // suffix. Only widen back across that gap if it is safe to summarize.
+        let mut wider = if start > 0
+            && start < sources.len()
+            && (manual || overflow_recovery || !fallback_raw)
+            && !(start == 1 && sources[0].kind == crate::projection::CHECKPOINT_KIND)
+        {
+            recover_range(0, start)
+        } else {
+            None
+        };
         let (mut coverage, result, mut after_bytes, mut after_estimate, pressure, needs_extension) = loop {
-            let initial = match Self::initial_l2_input(context, &l1_view, l1, start, skip_reason) {
+            let initial = if let Some(input) = wider.take() {
+                start = 0;
+                Ok(input)
+            } else {
+                Self::initial_l2_input(context, &l1_view, l1, start, skip_reason)
+            };
+            let initial = initial.or_else(|reason| {
+                if matches!(reason, "l2_input_limit" | "l2_summary_wire_limit") {
+                    // A size-only rejection can leave the cursor past the last
+                    // group. Re-evaluate from the beginning with the same guards.
+                    let from = if start == sources.len() { 0 } else { start };
+                    if let Some(input) = recover_range(from, 0) {
+                        start = from;
+                        return Ok(input);
+                    }
+                }
+                Err(reason)
+            });
+            let initial = match initial {
                 Ok(input) => input,
                 Err(reason) => {
                     if reason == "l2_summary_wire_limit" {
@@ -2777,6 +2866,10 @@ impl RuntimeService {
                     .await?;
                 self.wait_control(session, run, step.id).await?;
                 L2SummaryRequest {
+                    excerpted: matches!(
+                        candidate.input_form,
+                        crate::compaction::SummaryInputForm::ExcerptsV1 { .. }
+                    ),
                     summary,
                     candidate_id,
                     snapshot_id: candidate.snapshot_event_id,
@@ -2809,6 +2902,39 @@ impl RuntimeService {
                             self.wait_control(session, run, step.id).await?;
                             remaining -= 1;
                             send(summary_user).await?
+                        }
+                        Err(failed)
+                            if failed
+                                .provider
+                                .as_ref()
+                                .is_some_and(|p| p["code"] == "context_window_exceeded") =>
+                        {
+                            let ceiling = summary_user["content"].as_str().map_or(0, str::len) / 2;
+                            if let Some(smaller) = Self::fit_recovery_input(
+                                context,
+                                &l1_view,
+                                coverage.clone(),
+                                ceiling,
+                            )
+                            .ok()
+                            .flatten()
+                            {
+                                self.wait_control(session, run, step.id).await?;
+                                remaining -= 1;
+                                self.request_l2_summary(
+                                    session,
+                                    run,
+                                    step,
+                                    smaller.user,
+                                    smaller.input_form,
+                                    &smaller.request_sha256,
+                                    None,
+                                    transport_instance_id,
+                                )
+                                .await?
+                            } else {
+                                Err(failed)
+                            }
                         }
                         result => result,
                     }
@@ -2891,6 +3017,7 @@ impl RuntimeService {
         };
         drop(history);
         let L2SummaryRequest {
+            mut excerpted,
             mut summary,
             mut candidate_id,
             snapshot_id: mut summary_snapshot_id,
@@ -2909,7 +3036,7 @@ impl RuntimeService {
             } else {
                 !fallback_raw && (manual || pressure || needs_extension)
             };
-        if try_extension && after_bytes < before_body_bytes {
+        if try_extension && (after_bytes < before_body_bytes || needs_extension) {
             let prior_count = coverage.len();
             let prior_summary = summary.as_str();
             let extension_plan = crate::compaction::plan_l2_coverage_for_model(
@@ -2923,21 +3050,59 @@ impl RuntimeService {
             )
             .ok()
             .flatten();
-            if let Some((extension_coverage, extension_ends)) =
-                extension_plan.map(|(mut next, ends)| {
-                    next.insertion_index = start as u32;
-                    (next, ends)
-                })
-                && extension_coverage.len() > prior_count
-                && let Ok(Some(next)) = Self::fit_l2_input(
+            let mut next = extension_plan.and_then(|(mut range, ends)| {
+                range.insertion_index = start as u32;
+                Self::fit_l2_input(
                     step,
                     &l1_view,
                     sources,
-                    &extension_coverage,
-                    &extension_ends,
+                    &range,
+                    &ends,
                     Some((candidate_id, prior_count, prior_summary)),
                 )
-            {
+                .ok()
+                .flatten()
+            });
+            // The second call is the last slot. If the ordinary extension would
+            // still strand the main request, use a broader bounded reading.
+            let blocked = Self::l2_admission(
+                step,
+                after_bytes,
+                Self::body_input_tokens(&step.model.config, after_estimate),
+                anchor,
+            )
+            .is_err();
+            if blocked {
+                let still_blocked = if let Some(proposed) = &next {
+                    let mut probe = crate::compaction::view_with_l2_summary(
+                        &l1_view,
+                        start..start + proposed.coverage.len(),
+                        prior_summary,
+                        blackboard_hint(candidate_id),
+                        &step.model.config,
+                    );
+                    let reset = chat::semantic_v2::checkpoint_prefix(&probe, &step.model.config);
+                    let (bytes, estimate) = self
+                        .measure_main_body(step, &mut probe, &prefix.tools, auxiliary, reset, false)
+                        .await?;
+                    Self::l2_admission(
+                        step,
+                        bytes,
+                        Self::body_input_tokens(&step.model.config, estimate),
+                        anchor,
+                    )
+                    .is_err()
+                } else {
+                    true
+                };
+                let planned = next
+                    .as_ref()
+                    .map_or(prior_count, |input| input.coverage.len());
+                if still_blocked && let Some(wider) = recover_range(start, planned) {
+                    next = Some(wider);
+                }
+            }
+            if let Some(next) = next {
                 let L2Input {
                     input_form: next_form,
                     coverage: next_coverage,
@@ -2989,6 +3154,8 @@ impl RuntimeService {
                                     )
                                     .is_ok() =>
                             {
+                                excerpted =
+                                    second.excerpted || (next_extension.is_some() && excerpted);
                                 summary = second.summary;
                                 candidate_id = second.candidate_id;
                                 summary_snapshot_id = second.snapshot_id;
@@ -3040,19 +3207,25 @@ impl RuntimeService {
         let end = start + coverage.len();
         let final_after_input = Self::body_input_tokens(&step.model.config, after_estimate);
         let admission = Self::l2_admission(step, after_bytes, final_after_input, anchor);
-        let next_segment = ((!manual && start == 0)
-            || (standalone
-                && after_bytes as u64 <= crate::compaction::MAX_MAIN_REQUEST_WIRE_BYTES
-                && remaining > 0
-                && extension_retry.is_none()
-                && candidate_id == summary_event_candidate
-                && ((first_was_new && pressure) || admission.is_err())))
-            && next_interval(end).is_some();
-        // The retry is decided; the original full view is no longer needed.
+        let can_continue = after_bytes as u64 <= crate::compaction::MAX_MAIN_REQUEST_WIRE_BYTES
+            && remaining > 0
+            && extension_retry.is_none()
+            && candidate_id == summary_event_candidate;
+        // The first interval alone may not fit. Commit it without delivering
+        // inputs, then spend at most one remaining call beyond the protected gap.
+        let continue_now = can_continue
+            && if standalone {
+                (first_was_new && pressure) || admission.is_err()
+            } else {
+                admission.is_err()
+                    && !fail_non_blocking
+                    && max_new_summaries == 2
+                    && auxiliary.is_empty()
+            };
+        let next_segment =
+            ((!manual && start == 0) || continue_now) && next_interval(end).is_some();
         drop(l1_view);
-        // This intermediate projection is never sent. Each summary request
-        // and the final main projection still need their own admission.
-        let intermediate = standalone && next_segment;
+        let intermediate = continue_now && next_segment;
         if let Err(after_failure) = admission
             && !intermediate
         {
@@ -3217,6 +3390,9 @@ impl RuntimeService {
             "covered_count": coverage.covered.len(),
             "selection": step.model.selection,
         });
+        if excerpted {
+            summary_event["excerpted"] = json!(true);
+        }
         if let Some((finish_reason, usage)) = completion_audit {
             summary_event["finish_reason"] = json!(finish_reason);
             if let Some(usage) = usage.filter(Value::is_object) {
@@ -3231,6 +3407,7 @@ impl RuntimeService {
             summary_audit: Some(summary_event),
             retain_blackboard_note: retain_note(candidate_id),
             next_segment,
+            checkpoint_only: intermediate,
             manual_l1_reuse: false,
             prefix: prefix.clone(),
         }))
@@ -3394,6 +3571,7 @@ impl RuntimeService {
             summary_audit: None,
             retain_blackboard_note: false,
             next_segment: false,
+            checkpoint_only: false,
             manual_l1_reuse: false,
             prefix,
         })
@@ -3612,6 +3790,7 @@ impl RuntimeService {
                 &[],
                 &mut manual_consumed,
                 Some(failed_body_bytes),
+                false,
             )
             .await
         {
@@ -3677,9 +3856,46 @@ impl RuntimeService {
         auxiliary: &[Value],
         manual_started: &mut bool,
     ) -> Result<Option<PendingCompaction>, RpcError> {
-        let result = self
-            .prepare_main_request_plan(session, run, step, auxiliary, manual_started, None)
-            .await;
+        let result = async {
+            let first = self
+                .prepare_main_request_plan(
+                    session,
+                    run,
+                    step,
+                    auxiliary,
+                    manual_started,
+                    None,
+                    false,
+                )
+                .await?;
+            let Some(plan) = first.as_ref().filter(|p| p.checkpoint_only) else {
+                return Ok(first);
+            };
+            self.snapshot_with(
+                session,
+                run,
+                step,
+                "main",
+                Vec::new(),
+                None,
+                None,
+                Some(plan),
+            )
+            .await?;
+            self.wait_control(session, run, step.id).await?;
+            drop(first);
+            self.prepare_main_request_plan(
+                session,
+                run,
+                step,
+                auxiliary,
+                manual_started,
+                None,
+                true,
+            )
+            .await
+        }
+        .await;
         if *manual_started
             && let Some(state) = self.lock().sessions.get_mut(&session)
             && state.manual_compact == ManualCompact::InStep
@@ -4106,12 +4322,16 @@ impl RuntimeService {
             }
             if let Some(audit) = &pending.summary_audit {
                 payload["context_summary_candidate_event_id"] = audit["candidate_event_id"].clone();
+                if audit["excerpted"] == true {
+                    payload["context_summary_excerpted"] = json!(true);
+                }
                 if pending.retain_blackboard_note {
                     payload[crate::projection::RETAIN_NOTE_FIELD] = json!(true);
                 }
                 if audit["mode"] == "manual" {
                     payload["manual_compact"] = json!(true);
-                } else if pending.next_segment {
+                }
+                if pending.next_segment && (audit["mode"] != "manual" || pending.checkpoint_only) {
                     payload["context_summary_segmented"] = json!(true);
                 }
             }
@@ -4135,7 +4355,10 @@ impl RuntimeService {
         if config.provider_v2.is_some() && flags.pre_stripped_continuation {
             payload["context_v2_strip_stale"] = json!(true);
         }
-        let snapshot = if purpose == "main" && self.is_standalone_compaction(session, run) {
+        let snapshot = if purpose == "main"
+            && (self.is_standalone_compaction(session, run)
+                || compaction.is_some_and(|c| c.checkpoint_only))
+        {
             self.wait_control(session, run, step.id).await?;
             self.append_id_guarded(
                 session,

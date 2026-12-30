@@ -310,6 +310,63 @@ async fn check_lower_pressure(l1_enabled: bool) {
 }
 
 #[tokio::test]
+async fn automatic_compaction_crosses_a_protected_gap_before_sending_once() {
+    let mut f = fixture(
+        vec![
+            l2_reply("FIRST RANGE"),
+            l2_reply("SECOND RANGE"),
+            text("done"),
+        ],
+        RuntimeSettings {
+            context_budget_tokens: Some(64_000),
+            compaction: crate::compaction::CompactionSettings {
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime.activate();
+    append_text(&f, &"a".repeat(170_000)).await;
+    append_acknowledged_gap(&mut f).await;
+    append_text(&f, &"b".repeat(170_000)).await;
+    append_text(&f, &"c".repeat(80_000)).await;
+    submit(&f).await;
+    f.runtime.resume(f.session, false).await.unwrap();
+    done(&f).await;
+    let history = events(&f).await;
+    let requests = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3, "{:?}", history.last().unwrap().payload);
+    let checkpoint = history
+        .iter()
+        .find(|e| e.kind == "context.checkpoint")
+        .unwrap();
+    assert_eq!(checkpoint.payload["input_ids"], json!([]));
+    assert_ne!(checkpoint.payload["manual_compact"], true);
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+            .count(),
+        1
+    );
+    for req in &requests[..2] {
+        assert!(!req.to_string().contains("outcome_unknown"));
+    }
+    let messages = requests[2]["messages"].to_string();
+    assert!(messages.find("FIRST RANGE").unwrap() < messages.find("outcome_unknown").unwrap());
+    assert!(messages.find("outcome_unknown").unwrap() < messages.find("SECOND RANGE").unwrap());
+    assert!(messages.contains(&"c".repeat(80_000)));
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
 async fn manual_compaction_can_need_both_intervals_to_fit() {
     check_both_required(false).await;
     check_both_required(true).await;

@@ -1060,7 +1060,7 @@ async fn responses_protected_checkpoint_resumes_at_the_local_limit_and_replays()
 
 #[tokio::test]
 async fn responses_compact_inside_one_tool_loop_preserves_only_the_retained_pair() {
-    for manual in [false, true] {
+    for (manual, oversized) in [(false, false), (true, false), (false, true)] {
         let summary = json!({"goal":"finish inspection","constraints":[],"completed":[],"open":[],"risks":[],"next":[]});
         let mut frames = vec![
             continuation_reply("old", true, "OLD_CIPHERTEXT"),
@@ -1080,6 +1080,7 @@ async fn responses_compact_inside_one_tool_loop_preserves_only_the_retained_pair
         let mut f = fixture_with_effort(
             frames,
             RuntimeSettings {
+                context_budget_tokens: oversized.then_some(64_000),
                 compaction: crate::compaction::CompactionSettings {
                     l1_keep_recent_messages: 2,
                     ..Default::default()
@@ -1091,7 +1092,14 @@ async fn responses_compact_inside_one_tool_loop_preserves_only_the_retained_pair
         .await;
         million_token_model(&f, "high");
         std::fs::write(f.workspace.join("source.txt"), "test content").unwrap();
-        submit(&f, &"old context ".repeat(900)).await;
+        // A quote-heavy user message fits in the main wire request, but
+        // escaping its first complete tool group again exceeds the summary cap.
+        let prompt = if oversized {
+            "\"".repeat(60_000)
+        } else {
+            "old context ".repeat(900)
+        };
+        submit(&f, &prompt).await;
         done(&f).await;
         if manual {
             f.runtime.request_compact(f.session).await.unwrap();
@@ -1100,6 +1108,7 @@ async fn responses_compact_inside_one_tool_loop_preserves_only_the_retained_pair
         let requests = f.mock.requests.lock().unwrap().clone();
         assert_eq!(requests.len(), 4, "manual={manual}");
         let summary_input = requests[if manual { 3 } else { 2 }]["input"].to_string();
+        assert_eq!(summary_input.contains("Partial excerpts"), oversized);
         assert!(summary_input.contains("call_old"));
         assert!(!summary_input.contains("call_live"));
         assert!(!summary_input.contains("CIPHERTEXT"));

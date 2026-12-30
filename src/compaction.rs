@@ -1700,6 +1700,42 @@ pub(crate) fn plan_l2_coverage_for_model(
     prior: Option<(usize, &str)>,
     config: Option<&crate::providers::chat::ProviderConfig>,
 ) -> Result<Option<(L2Coverage, Vec<usize>)>, PlanError> {
+    plan_l2_range(
+        messages,
+        sources,
+        keep_recent_messages,
+        l1_skipped,
+        Some(max_input_bytes),
+        prior,
+        config,
+    )
+}
+
+/// The recovery reader can excerpt a whole interval. Only size is deferred
+/// to the encoder. Pairing, outcome and continuation checks stay identical.
+pub(crate) fn recovery_coverage(
+    messages: &[Value],
+    sources: &[MessageSource],
+    keep: usize,
+    skipped: &[PlanSkipped],
+    config: &crate::providers::chat::ProviderConfig,
+) -> Result<Option<L2Coverage>, PlanError> {
+    Ok(
+        plan_l2_range(messages, sources, keep, skipped, None, None, Some(config))?
+            .map(|(range, _)| range),
+    )
+}
+
+fn plan_l2_range(
+    messages: &[Value],
+    sources: &[MessageSource],
+    keep_recent_messages: usize,
+    l1_skipped: &[PlanSkipped],
+    input_bound: Option<usize>,
+    prior: Option<(usize, &str)>,
+    config: Option<&crate::providers::chat::ProviderConfig>,
+) -> Result<Option<(L2Coverage, Vec<usize>)>, PlanError> {
+    let max_input_bytes = input_bound.unwrap_or(L2_SUMMARY_INPUT_MAX_BYTES);
     let continuation = has_prefix_bound_continuation(messages);
     if continuation && has_image_input(messages) {
         return Ok(None);
@@ -1781,6 +1817,12 @@ pub(crate) fn plan_l2_coverage_for_model(
             }
         }
         if index < limit && index >= prior_count {
+            if input_bound.is_none() {
+                if unresolved_calls.is_empty() && can_end(index + 1) {
+                    selected_end = index + 1;
+                }
+                continue;
+            }
             let mut entry = summary_entry_for_source(message, source);
             // Find all reachable boundaries before trying richer representations
             // against the actual encoded request. Legacy full-only planners have no model.
@@ -1869,6 +1911,9 @@ pub(crate) enum SummaryInputForm {
     Full,
     PreviewV1,
     BriefV1,
+    ExcerptsV1 {
+        bytes: u32,
+    },
 }
 
 impl SummaryInputForm {
@@ -1876,7 +1921,7 @@ impl SummaryInputForm {
 
     fn project(self, entry: &mut Value) {
         let limit = match self {
-            Self::Full => return,
+            Self::Full | Self::ExcerptsV1 { .. } => return,
             Self::PreviewV1 => 8192,
             Self::BriefV1 => 1024,
         };
@@ -1905,6 +1950,12 @@ impl SummaryInputForm {
         entries: &[Value],
         prior: Option<&str>,
     ) -> Result<Vec<u8>, PlanError> {
+        if let Self::ExcerptsV1 { bytes } = self {
+            if prior.is_some() {
+                return Err(PlanError::InvalidPlan);
+            }
+            return recovery_excerpts(entries, bytes as usize);
+        }
         if self == Self::Full {
             return encode_l2_summary_entries(entries, prior);
         }
@@ -1914,6 +1965,72 @@ impl SummaryInputForm {
         }
         encode_l2_summary_entries(&projected, prior)
     }
+}
+
+/// Last-resort input to the same summary model. Bind the request to *all*
+/// entries, even when the budget can only show the task and recent work.
+/// Each excerpt is data in a valid JSON envelope, never a live tool call.
+fn recovery_excerpts(entries: &[Value], budget: usize) -> Result<Vec<u8>, PlanError> {
+    if !(256..=L2_SUMMARY_INPUT_MAX_BYTES).contains(&budget) || entries.is_empty() {
+        return Err(PlanError::Limits);
+    }
+    let mut hash = Sha256::new();
+    for entry in entries {
+        serde_json::to_writer(&mut hash, entry).map_err(|_| PlanError::InvalidPlan)?;
+    }
+    let last_task = entries.iter().rposition(|e| e["kind"] == "user.message");
+    let mut remaining = budget;
+    let mut selected = BTreeMap::new();
+    let priority = last_task
+        .into_iter()
+        .chain([0])
+        .chain((0..entries.len()).rev());
+    for i in priority {
+        if remaining < 128 || selected.contains_key(&i) {
+            continue;
+        }
+        let entry = &entries[i];
+        let message = &entry["message"];
+        let limit = if Some(i) == last_task || i == 0 {
+            (budget / 4).max(128)
+        } else {
+            (budget / entries.len()).clamp(256, 8192)
+        }
+        .min(remaining);
+        let serialized;
+        let text = if let Some(content) = message["content"].as_str()
+            && message.get("tool_calls").is_none()
+        {
+            content
+        } else {
+            serialized = message.to_string();
+            &serialized
+        };
+        let excerpt = if text.len() > limit {
+            let head = floor_char_boundary(text, limit * 3 / 4);
+            let tail = ceil_char_boundary(text, text.len() - limit / 4);
+            format!("{} …[omitted]… {}", &text[..head], &text[tail..])
+        } else {
+            text.to_owned()
+        };
+        remaining = remaining.saturating_sub(excerpt.len() + 96);
+        selected.insert(
+            i,
+            json!({"seq":entry["seq"],"kind":entry["kind"],"excerpt":excerpt}),
+        );
+    }
+    let unknown = entries
+        .iter()
+        .filter(|e| e["outcome"] == "unknown")
+        .map(|e| &e["event_id"])
+        .collect::<Vec<_>>();
+    serde_json::to_vec(&json!({
+        "version": 3, "history": "Partial excerpts only. Missing details are unknown. Check original events before acting.",
+        "source_sha256": format!("{:x}", hash.finalize()),
+        "omitted_messages": entries.len() - selected.len(),
+        "unknown_tool_outcomes":unknown,
+        "messages":selected.into_values().collect::<Vec<_>>(),
+    })).map_err(|_| PlanError::InvalidPlan)
 }
 
 pub(crate) fn encode_l2_summary_entries(
@@ -1987,6 +2104,12 @@ pub(crate) fn l2_summary_input_after(
         return Err(PlanError::Structure);
     }
     let start = start + prior_count;
+    if matches!(form, SummaryInputForm::ExcerptsV1 { .. }) {
+        return form.encode(
+            &l2_summary_entries(&messages[start + 1..=end], &sources[start..end]),
+            prior.map(|(_, s)| s),
+        );
+    }
     // Bound scratch memory even if a large number of tool results can fit
     // only as short excerpts. Never clone the entire expanded segment here.
     let mut entries = Vec::new();

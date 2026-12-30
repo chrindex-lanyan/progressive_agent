@@ -103,7 +103,6 @@ function render(){
       const modelFailure=$('run-failure-panel').dataset.provider==='true';
       $('failure-settings').hidden=!modelFailure||!settingsSupported(state);
       $('failure-model').hidden=!modelFailure||$('composer-model-bar').hidden||$('composer-model-trigger').disabled;
-      $('failure-resume').hidden=$('resume-btn').disabled||$('reset-budget').checked;
     }
     if(typeof ResizeObserver!=='function')fitComposerTextarea($('composer-input'));
     syncTeam();syncInspectorHint();workspaceFiles.syncCapabilities({visible:filesPaneVisible()});changes.sync();
@@ -675,6 +674,12 @@ $('browser-resume').onclick=()=>{
 const termMore=$('term-options');
 if(termMore){
   termMore.addEventListener('click',event=>{if(event.target.closest('button'))termMore.open=false;});
+  termMore.addEventListener('keydown',event=>{
+    if(event.key!=='Escape'||!termMore.open||event.isComposing)return;
+    event.preventDefault();
+    termMore.open=false;
+    termMore.querySelector('summary').focus();
+  });
   termMore.addEventListener('focusout',event=>{if(!termMore.contains(event.relatedTarget))termMore.open=false;});
 }
 $('inspector-back').onclick=closeInspector;
@@ -823,7 +828,6 @@ $('workbench-management').ontoggle=event=>{if(!state.workbench&&event.currentTar
 $('workbench-management-close').onclick=()=>$('workbench-management-dialog').close();
 $('failure-resume').onclick=()=>{if(!$('reset-budget').checked)$('resume-btn').click();};
 $('failure-settings').onclick=()=>settings.open('provider',{from:'failure-settings'});
-$('failure-model').onclick=()=>{$('composer-model-trigger').focus();$('composer-model-trigger').click();};
 $('failure-copy').onclick=async()=>{
   const detail=$('failure-code').textContent;
   const message=$('run-failure-notice').textContent;

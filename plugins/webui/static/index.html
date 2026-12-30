@@ -87,7 +87,7 @@
   <p id="run-failure-notice" role="status" hidden></p>
   <div class="actions">
     <button type="button" id="failure-resume" hidden>恢复运行</button>
-    <button type="button" id="failure-model" hidden>切换模型</button>
+    <button type="button" id="failure-model" aria-haspopup="listbox" aria-controls="composer-model-menu" aria-expanded="false" hidden>切换模型</button>
     <button type="button" id="failure-settings" hidden>服务商设置</button>
   </div>
   <details id="failure-details" hidden><summary>错误详情</summary><code id="failure-code"></code><button type="button" id="failure-copy">复制详情</button><span role="status" id="failure-copy-status"></span></details>

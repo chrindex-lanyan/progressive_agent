@@ -2503,7 +2503,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const stopDisabled=!state.capabilities.has('session.stop')||!e.active||!e.settled||state.busy.has('stop');
     for(const id of ['stop-boundary-btn','stop-immediate-btn']){const node=$(id);if(node)node.disabled=stopDisabled||reset;}
     const resumeNode=$('resume-btn');
-    if(resumeNode)resumeNode.disabled=!state.capabilities.has('session.resume')||!e.resume||blocked;
+    const canResume=state.capabilities.has('session.resume')&&e.resume&&!blocked;
+    if(resumeNode)resumeNode.disabled=!canResume;
+    const shortcut=$('failure-resume');
+    if(shortcut)shortcut.hidden=!canResume||reset;
   }
   function render({beforeTail}={}){
     capabilityControls(state);

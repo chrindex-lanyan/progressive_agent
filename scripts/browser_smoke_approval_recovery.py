@@ -58,18 +58,16 @@ def _inspect_approval_history(ui, session_id, decision_mark, reason):
       return selected?.dataset.sessionId===""" + json.dumps(session_id) + """ && d?.open===false
         && summary?.getClientRects().length>0 && getComputedStyle(summary).visibility==='visible'
         && summary.textContent==='运行命令 · 人工审批 · 已允许'
-        && !document.querySelector('#approvals-list').textContent.includes(""" + json.dumps(reason) + """);
+        && !document.querySelector('#approvals-list').textContent.includes(""" + json.dumps(reason) + """)
+        && !d.querySelector(':scope > button');
     })()""")
     ui.click(history_review + ' > summary')
-    ui.check('native approval history disclosure shows public facts without inspecting', '(() => {' + history_record + history_reads + """
+    ui.check('opening an approval shows its public facts without another button', '(() => {' + history_record + """
       const facts=[...(d?.querySelectorAll(':scope > .approval-facts')??[])];
       return d?.open===true && facts.some(row=>row.getClientRects().length>0 && getComputedStyle(row).visibility==='visible'
           && row.textContent==='风险：仅人工 · 来源：人工审批 · 状态：已允许 · 工具：command.execute')
-        && d.querySelector('.approval-operation')?.childElementCount===0
-        && !d.querySelector('pre,textarea,[data-decision]') && !document.querySelector('#approvals-list .approval-json')
-        && !calls.some(c=>c.method==='approval.inspect'||c.method==='approval.decide');
+        && !d.querySelector(':scope > button,textarea,[data-decision]');
     })()""")
-    ui.click(history_review + ' > button')
     ui.check('explicit history inspection only reads the matching decision note', '(() => {' + history_record + history_reads + """
       const ids=""" + json.dumps({'session_id': session_id, 'approval_id': approved_id}) + """;
       const reads=calls.filter(c=>c.method==='approval.inspect');

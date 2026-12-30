@@ -1897,6 +1897,7 @@ impl RuntimeService {
                         "purpose",
                         "snapshot_event_id",
                         "usage",
+                        "forked",
                         "inspection_candidate",
                     ],
                 ),

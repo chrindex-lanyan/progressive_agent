@@ -32,6 +32,7 @@ async fn session_fork_continues_after_a_complete_tool_exchange_without_replaying
         .id;
     let before = f.runtime.state_window(fork).await.unwrap();
     assert_eq!(before["usage"]["requests"], 0);
+    assert_eq!(f.runtime.state(fork).await.unwrap()["usage"]["requests"], 0);
     f.runtime
         .submit(fork, Uuid::new_v4(), "continue the branch".into())
         .await

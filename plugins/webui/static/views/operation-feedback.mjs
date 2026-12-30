@@ -1,5 +1,8 @@
 import {approvalChecks} from '../state.mjs';
 import {clipped,el} from '../renderers/safe.mjs';
+import {userMessageBody} from '../renderers/messages.mjs';
+
+const FEEDBACK_CHARS=6000;
 
 // Transport feedback lives outside the durable transcript. Only a receipt
 // or a verified durable row can move a local item out of the pending state.
@@ -13,7 +16,7 @@ export function createOperationFeedback(state,document,root){
     if(scopes.size>12)scopes.delete(scopes.keys().next().value);
     const entry=kind+':'+id;
     // An upload retry checks the same operation; its original receipt may still arrive.
-    const handle=(kind==='input'&&attachments&&entries.get(entry))||{kind,id,text:clipped(text,6000),attachments,verb};
+    const handle=(kind==='input'&&attachments&&entries.get(entry))||{kind,id,text:clipped(text,FEEDBACK_CHARS),attachments,verb};
     handle.stage='sending';
     // Only the most recent locally submitted decision stays in the chat.
     if(kind==='approval')for(const [old,item] of entries)if(item.kind===kind&&item.stage!=='unknown')entries.delete(old);
@@ -56,7 +59,7 @@ export function createOperationFeedback(state,document,root){
       if(stage==='sending'){const spinner=el(document,'span','operation-spinner');spinner.setAttribute('aria-hidden','true');header.append(spinner);}
       header.append(el(document,'span','',label));row.append(header);
       if(kind==='input'){
-        if(text)row.append(el(document,'pre','message-text',text));
+        if(text)row.append(userMessageBody(document,text,{truncated:text.length>FEEDBACK_CHARS}));
         if(attachments)row.append(el(document,'small','hint',`附件 ${attachments} 项`));
       }
       return row;

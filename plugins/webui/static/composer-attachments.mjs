@@ -1,9 +1,11 @@
 import {imageSources} from './images.mjs';
 import {imageInputProblem} from './image-uploads.mjs';
-import {context,current} from './state.mjs';
+import {context,current,composerText,INPUT_LIMIT,pasteName} from './state.mjs';
+import {el,formatBytes} from './renderers/safe.mjs';
+import {downloadFile} from './exports.mjs';
 
 const PICK_FILE='剪贴板仅提供了文件路径，请点「+」选择本机文件。';
-const INPUT_LIMIT=128*1024;
+const PASTE_CHARS=2000,PASTE_LINES=20;
 const isImage=file=>file.type.startsWith('image/')||/\.(?:png|jpe?g)$/i.test(file.name);
 
 function transferredFiles(data){
@@ -52,6 +54,42 @@ async function textBlock(files,plain){
 
 export function bindComposerFiles($,{state,imageUploads,render,notify,clipboard=globalThis.navigator?.clipboard}){
   const input=$('composer-input'),picker=$('composer-image-files'),textPicker=$('composer-text-files');
+  const list=$('composer-pastes'),doc=input.ownerDocument;
+  let shown,disabled;
+  function update(files){
+    const id=state.session.id;
+    if(files.length)state.pasteDrafts.set(id,files);
+    else state.pasteDrafts.delete(id);
+    notify('');sync();input.focus();
+  }
+  function sync(){
+    const files=state.pasteDrafts.get(state.session?.id);
+    if(files===shown&&disabled===input.disabled)return;
+    shown=files;disabled=input.disabled;
+    list.hidden=!files?.length;
+    list.replaceChildren(...(files??[]).map(entry=>{
+      const file=new File([entry.text],pasteName(entry),{type:'text/plain;charset=utf-8'});
+      const row=el(doc,'div','paste-file'),fold=el(doc,'details'),head=el(doc,'summary');
+      head.append(el(doc,'span','',file.name),el(doc,'small','',formatBytes(file.size)));
+      const remove=el(doc,'button','paste-remove','×'),insert=el(doc,'button','','转为正文'),save=el(doc,'button','','下载');
+      remove.type=insert.type=save.type='button';
+      insert.disabled=remove.disabled=disabled;
+      remove.setAttribute('aria-label','移除'+file.name);
+      const detach=()=>update(files.filter(item=>item!==entry));
+      remove.onclick=detach;
+      insert.onclick=()=>{
+        input.setRangeText(entry.text,input.selectionStart,input.selectionEnd,'end');
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+        detach();
+      };
+      save.onclick=()=>downloadFile(file,file.name,()=>true);
+      const actions=el(doc,'div','paste-actions');
+      actions.append(insert,save);
+      fold.append(head,el(doc,'pre','',entry.text),actions);
+      row.append(fold,remove);
+      return row;
+    }));
+  }
   async function add(files,plain='',readClipboard=false){
     if(input.disabled||!state.session||state.busy.has('composer-import'))return;
     const ctx=context(state),busy=state.busy;
@@ -69,8 +107,7 @@ export function bindComposerFiles($,{state,imageUploads,render,notify,clipboard=
       if(block){
         const start=input.selectionStart,end=input.selectionEnd;
         const insert=(start?'\n':'')+block+'\n';
-        if(new TextEncoder().encode(input.value.slice(0,start)+insert+input.value.slice(end)).length>INPUT_LIMIT)
-          throw Error('插入后正文将超过 128 KiB，请缩短正文或选择更小的文本文件。');
+        composerText(input.value.slice(0,start)+insert+input.value.slice(end),state.pasteDrafts.get(ctx.session_id));
         input.setRangeText(insert,start,end,'end');
         input.dispatchEvent(new Event('input',{bubbles:true}));
         input.focus();
@@ -121,6 +158,17 @@ export function bindComposerFiles($,{state,imageUploads,render,notify,clipboard=
     if(event.isTrusted&&!types.length&&clipboard?.read){
       event.preventDefault();return add([],'',true);
     }
+    // A replacement or insertion in the middle is an edit. Keep native
+    // caret placement and undo in that case, even for a very long paste.
+    if(!state.session||!types.includes('text/plain')||input.selectionStart!==input.value.length)return;
+    const text=data.getData?.('text/plain');
+    if(!text?.trim()||(text.length<PASTE_CHARS&&text.split(/\r\n?|\n/,PASTE_LINES).length<PASTE_LINES))return;
+    event.preventDefault();
+    const previous=state.pasteDrafts.get(state.session.id)??[];
+    const next=[...previous,{number:(previous.at(-1)?.number??0)+1,text}];
+    try{composerText(input.value,next);}
+    catch(error){return notify(error.message);}
+    update(next);
   });
   input.addEventListener('dragover',event=>{
     if(event.dataTransfer?.types.includes('Files'))event.preventDefault();
@@ -130,6 +178,7 @@ export function bindComposerFiles($,{state,imageUploads,render,notify,clipboard=
     const files=transferredFiles(event.dataTransfer);
     if(files.length){event.preventDefault();return add(files);}
   });
+  return {sync};
 }
 
 export function bindComposerAttachments($){

@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {bindComposerAttachments,bindComposerFiles} from '../../static/composer-attachments.mjs';
 import {createState,selectSession} from '../../static/state.mjs';
+import {Node,doc,descendants} from './fake-dom.mjs';
 
 const html=fs.readFileSync(new URL('../../static/index.html',import.meta.url),'utf8');
 const formHtml=html.match(/<form id="composer-form"[\s\S]*?<\/form>/)?.[0]??'';
 const ids=[...formHtml.matchAll(/id="([^"]+)"/g)].map(match=>match[1]);
 
 function fixture(){
-  const document={activeElement:null};
+  const document={...doc,activeElement:null,defaultView:null};
   const listeners=new Map();
   const keys=['image'];
   const innerIds=['composer-attachment-area','composer-image-options','composer-images','composer-clear-image-paths',
@@ -41,12 +42,47 @@ function filesFixture(clipboard){
   state.authenticated=true;selectSession(state,{id:'s'});
   const input=$('composer-input');
   input.oninput=()=>state.drafts.set(state.session.id,input.value);
-  bindComposerFiles($,{state,clipboard,notify:message=>notices.push(message),render(){},
+  const list=Object.assign(new Node('div'),{hidden:true});
+  const {sync}=bindComposerFiles(id=>id==='composer-pastes'?list:$(id),{state,clipboard,notify:message=>notices.push(message),render(){},
     imageUploads:{select:(files,count)=>batches.push({files,count})}});
   const send=(type,data,isTrusted=true)=>listeners.get('composer-input:'+type)({
     clipboardData:data,dataTransfer:data,isTrusted,preventDefault(){data.prevented=true;}});
-  return {$,input,state,batches,notices,send};
+  return {$,input,state,batches,notices,send,sync,list};
 }
+
+const plain=text=>({types:['text/plain'],getData:()=>text});
+test('long plain pastes stay attached per session, with stable previews and editable original text',()=>{
+  const f=filesFixture(),{list}=f;
+  const first=plain('a'.repeat(2000)),content=Array(20).fill('<b>示例</b>').join('\r\n'),second=plain(content);
+  f.send('paste',first);f.send('paste',second);
+  assert.ok(first.prevented&&second.prevented);
+  assert.equal(f.input.value,'');assert.equal(list.children.length,2);
+  const disclosure=list.children[1].children[0];
+  disclosure.open=true;f.sync();assert.equal(list.children[1].children[0],disclosure);
+  assert.equal(disclosure.children[1].textContent,content);
+  list.children[0].children[1].click();
+  assert.equal(list.children.length,1);assert.match(list.textContent,/粘贴文本 2\.txt/);
+  selectSession(f.state,{id:'other'});f.sync();
+  assert.equal(list.hidden,true);assert.equal(list.children.length,0);
+  selectSession(f.state,{id:'s'});f.sync();
+  descendants(list).find(n=>n.textContent==='转为正文').click();
+  assert.equal(f.state.drafts.get('s'),content);
+  assert.ok(list.hidden);assert.equal(f.state.pasteDrafts.size,0);
+});
+
+test('short pastes and inline replacements stay native, oversized UTF-8 pastes keep earlier attachments',()=>{
+  const f=filesFixture(),short=plain('a'.repeat(1999)),few=plain(Array(19).fill('abc').join('\r\n'));
+  f.send('paste',short);f.send('paste',few);
+  assert.ok(!short.prevented&&!few.prevented);
+  f.input.value='请分析这个';
+  const long=plain('x'.repeat(2000));
+  f.input.selectionStart=1;f.input.selectionEnd=3;f.send('paste',long);
+  assert.equal(long.prevented,undefined);
+  f.input.selectionStart=f.input.selectionEnd=f.input.value.length;f.send('paste',long);
+  const oversize=plain('字'.repeat(43500));f.send('paste',oversize);
+  assert.ok(oversize.prevented);assert.match(f.notices.at(-1),/128 KiB/);
+  assert.equal(f.input.value,'请分析这个');assert.equal(f.state.pasteDrafts.get('s').length,1);
+});
 
 test('file paste, drop and picker share image intake, ordinary text stays native',async()=>{
   const f=filesFixture({read(){assert.fail('must not read ambient clipboard');}});

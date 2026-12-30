@@ -463,6 +463,14 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 }
 
 .transcript-long-body{margin:.35rem 0}
+.user-message-fold>summary{display:block;list-style:none;font:inherit;color:inherit;text-align:start}
+.user-message-fold>summary::-webkit-details-marker{display:none}
+.user-message-preview{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;white-space:pre-wrap;overflow-wrap:anywhere;overflow:hidden;max-height:6.48em}
+.user-message-expand,.user-message-collapse{display:inline-flex;align-items:center;gap:.45em;color:var(--blue);font-size:var(--text-sm);font-weight:550}
+.user-message-expand::after,.user-message-collapse::after{content:'';width:.45em;height:.45em;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-.1em) rotate(45deg)}
+.user-message-collapse::after{transform:translateY(.1em) rotate(225deg)}
+.user-message-fold:not([open]) .user-message-collapse,.user-message-fold[open] .user-message-expand,.user-message-fold[open] .user-message-preview{display:none}
+.user-message-fold>.message-text{max-height:min(45vh,30rem);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 .transcript-expanded-text{max-height:16rem;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;white-space:pre-wrap;overflow-wrap:anywhere}
 /* Tool arguments and results must remain monospace after the single-card
    content wrapper changes how the text inherits from its ancestors. */
@@ -663,6 +671,20 @@ button[aria-busy="true"]:not(.wf-new-submit)::after{
 .composer{flex:none;padding:10px var(--pad-x) max(11px,env(safe-area-inset-bottom));border-top:1px solid var(--line-soft);background:var(--paper)}
 #composer-form{display:flex;flex-direction:column;align-items:stretch;gap:7px;min-width:0}
 .composer-entry-row{min-width:0}
+#composer-pastes:not([hidden]){display:flex;align-items:flex-start;flex-wrap:wrap;gap:6px;max-height:min(32vh,16rem);overflow:auto}
+.paste-file{display:flex;align-items:flex-start;gap:4px;min-width:0;padding:3px 5px 3px 10px;border:1px solid var(--line-soft);border-radius:10px;background:var(--soft)}
+.paste-file:has(details[open]){flex-basis:100%}
+.paste-file details{min-width:0;flex:1}
+.paste-file summary{display:flex;align-items:center;gap:7px;min-height:28px;font-size:var(--text-sm);color:var(--blue);list-style:none}
+.paste-file summary::-webkit-details-marker{display:none}
+.paste-file summary::before{content:'';width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);flex:none}
+.paste-file details[open]>summary::before{transform:rotate(45deg)}
+.paste-file small{font-size:var(--text-xs);font-weight:400;color:var(--muted)}
+.paste-file pre{margin:0;max-height:8rem;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto}
+.paste-actions{display:flex;gap:6px;margin-top:5px}
+#composer-pastes button{min-height:28px;padding:2px 8px;font-size:var(--text-sm)}
+#composer-pastes .paste-remove{background:transparent;border:none;box-shadow:none;font-size:18px;line-height:1;color:var(--muted)}
+#composer-pastes .paste-remove:hover{color:var(--danger)}
 .composer #composer-input{display:block;min-height:58px;height:auto;max-height:24dvh;background:var(--field-bg);border:1px solid var(--field-line);border-radius:11px;box-shadow:var(--shadow-sm);padding:9px 12px;font-size:14.5px;line-height:1.55;resize:vertical}
 .composer-toolbar{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:5px 8px;margin-top:5px}
 .composer-toolbar:has(.composer-attachments details[open],#session-documents > .artifact-actions){grid-template-columns:minmax(0,1fr)}

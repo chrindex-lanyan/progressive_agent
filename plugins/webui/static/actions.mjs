@@ -14,7 +14,7 @@ function attachmentAckMatches(result,session,pending){
   const images=input?.images===undefined?[]:input.images;
   if(result?.session_id!==session||input?.session_id!==session||input?.operation_id!==pending.operation
     ||typeof input.id!=='string'||!UUID.test(input.id)||typeof result.queued!=='boolean'
-    ||input.content!==pending.text||!Array.isArray(images)||images.length!==expected.length)return false;
+    ||input.content!==pending.params.text||!Array.isArray(images)||images.length!==expected.length)return false;
   return images.every((image,index)=>{
     const source=expected[index],actual=image?.source,asset=image?.asset;
     const key=Object.hasOwn(source,'upload_id')?'upload_id':'path';
@@ -100,16 +100,31 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
     }
     finally{if(current(state,ctx)){state.busy.delete(busy);if(lifecycleChange)state.busy.delete('lifecycle');render();}}
   }
+  function clearSentDraft(session,pending){
+    if(state.session?.id===session){
+      const input=$('composer-input'),paths=$('composer-images');
+      if(input.value===pending.text){input.value='';state.drafts.set(session,'');fitComposerTextarea(input,undefined,{force:true});}
+      if(paths?.value===pending.paths){paths.value='';state.imageDrafts.set(session,'');}
+    }else{
+      if(state.drafts.get(session)===pending.text)state.drafts.delete(session);
+      if(state.imageDrafts.get(session)===pending.paths)state.imageDrafts.delete(session);
+    }
+    const files=state.pasteDrafts.get(session);
+    if(!files||!pending.pastes?.length)return;
+    // Pasting again while a request is in flight creates a new draft entry,
+    // even when the text happens to be identical.
+    const remaining=files.filter(file=>!pending.pastes.includes(file));
+    if(remaining.length)state.pasteDrafts.set(session,remaining);
+    else state.pasteDrafts.delete(session);
+  }
   function submitDraft(pending,retry=false){
     const ctx=context(state),session=ctx.session_id;
     let superseded=false;
     function clearAcceptedDraft(){
       imageUploads?.accept(pending.params.images);
-      const input=$('composer-input'),paths=$('composer-images');
-      if(input.value===pending.text){input.value='';state.drafts.set(session,'');fitComposerTextarea(input,undefined,{force:true});}
-      if(paths?.value===pending.paths){paths.value='';state.imageDrafts.set(session,'');}
+      clearSentDraft(session,pending);
     }
-    const local=feedback?.start('input',pending.operation,{text:pending.text,attachments:pending.params.images?.length??0});
+    const local=feedback?.start('input',pending.operation,{text:pending.params.text,attachments:pending.params.images?.length??0});
     const matches=result=>result?.session_id===session&&result.input?.session_id===session&&
       result.input.operation_id===pending.operation&&typeof result.input.id==='string';
     const definitivelyRejected=error=>['image_upload_unavailable','image_upload_submit_rejected'].includes(error?.data?.code);
@@ -126,16 +141,14 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
         const rejected=pending.hasUploads?(!retry&&definitivelyRejected(error)):error?.code===-32602;
         if(accepted)feedback?.update(local,result.queued===true?'queued':'accepted',{inputId:result.input.id});
         else feedback?.update(local,rejected?'failed':'unknown');
-        if(!pending.hasUploads||(!accepted&&!rejected))return;
+        if(!pending.hasUploads&&(!accepted||latest!==pending||current(state,ctx)))return;
+        if(!accepted&&!rejected)return;
         state.pendingSubmissions.delete(session);
         if(accepted&&inputTimeout?.operation===pending.operation){
           clearInputBanner(inputTimeout.node);inputTimeout=null;
         }
         if(rejected)imageUploads?.reject?.(session,pending.uploadMetadata);
-        else if(state.session?.id!==session){
-          if(state.drafts.get(session)===pending.text)state.drafts.delete(session);
-          if(state.imageDrafts.get(session)===pending.paths)state.imageDrafts.delete(session);
-        }
+        else if(state.session?.id!==session)clearSentDraft(session,pending);
         if(state.authenticated&&state.session?.id===session&&!current(state,ctx)){
           if(accepted)clearAcceptedDraft();
           render();
@@ -170,23 +183,31 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       },
     });
   }
+  function captureDraft(uploadSources=[]){
+    const text=$('composer-input').value,paths=$('composer-images')?.value??'';
+    const pastes=state.pasteDrafts.get(state.session.id);
+    const images=[...imageSources(paths),...uploadSources];
+    if(images.length&&!text.trim()&&!pastes?.length)throw Error('请补充图片说明后发送。');
+    const spec=submission(text,pastes);
+    if(images.length){
+      if(spec.method!=='session.submit')throw Error('控制命令不能携带图片');
+      spec.params.images=Object.freeze(images.map(source=>Object.freeze(source)));
+    }
+    return {text,paths,pastes,spec};
+  }
   async function send(){
     if($('send-btn').disabled||!state.session||!eligibility(state).send||state.busy.has('action'))return;
-    const text=$('composer-input').value,paths=$('composer-images')?.value??'';
     try{
       const previous=state.pendingSubmissions.get(state.session.id);
       if(previous?.hasUploads)throw Error('请先核对上次附件发送结果');
-      const pathSources=imageSources(paths),uploadSources=imageUploads?.readySources()??[];
-      const images=[...pathSources,...uploadSources];
-      if(images.length&&!text.trim())throw Error('请补充图片说明后发送。');
-      const spec=submission(text);
-      if(images.length){
-        if(spec.method!=='session.submit')throw Error('控制命令不能携带图片');
+      const uploadSources=imageUploads?.readySources()??[];
+      const {text,paths,pastes,spec}=captureDraft(uploadSources);
+      const images=spec.params.images;
+      if(images){
         const issue=imageInputProblem(state);
         if(issue)throw Error(issue);
-        if(pathSources.length&&!imageInputAvailable(state))throw Error('当前 Core 未提供图片输入，请先移除图片路径');
+        if(images.some(image=>image.path)&&!imageInputAvailable(state))throw Error('当前 Core 未提供图片输入，请先移除图片路径');
         if(images.length>4)throw Error('工作区路径和上传图片合计最多 4 张');
-        spec.params.images=Object.freeze(images.map(source=>Object.freeze(source)));
       }
       if(spec.method==='session.command'){
         return action(spec.method,spec.params,{message:result=>{
@@ -208,7 +229,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       const operation=previous?.signature===signature?previous.operation:operationId();
       const uploadMetadata=Object.freeze(uploadSources.length?imageUploads.readyMetadata(uploadSources):[]);
       const documentMetadata=Object.freeze([]);
-      const pending=Object.freeze({signature,operation,params:Object.freeze(spec.params),text,paths,
+      const pending=Object.freeze({signature,operation,params:Object.freeze(spec.params),text,paths,pastes,
         hasUploads:uploadSources.length>0,uploadMetadata,documentMetadata});
       state.pendingSubmissions.set(state.session.id,pending);
       return submitDraft(pending);
@@ -473,8 +494,14 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       if(inputTimeout?.operation===pending.operation){
         clearInputBanner(inputTimeout.node);inputTimeout=null;
       }
-      if($('composer-input').value===pending.text){$('composer-input').value='';state.drafts.set(session,'');fitComposerTextarea($('composer-input'),undefined,{force:true});}
-      if($('composer-images')?.value===pending.paths){$('composer-images').value='';state.imageDrafts.set(session,'');}
+      if(pending.params)clearSentDraft(session,pending);
+      else{
+        // Tab restoration retains only the operation and request signature.
+        // A new draft, including a partially edited one, must survive a late receipt.
+        let draft;
+        try{draft=captureDraft();}catch{return;}
+        if(JSON.stringify(draft.spec.params)===pending.signature)clearSentDraft(session,draft);
+      }
       return;
     }
   }

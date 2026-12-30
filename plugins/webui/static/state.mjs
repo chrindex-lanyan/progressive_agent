@@ -11,7 +11,7 @@ export function createState() {
   return {session:null, epoch:0, connectionEpoch:0, sessionStateStale:false, sessionLifecycleRevocation:null, authenticated:false, workbench:false, workspaceId:null, workbenchArchived:false, coreVersion:null, protocolVersion:null, capabilities:new Set(), hostCapabilities:new Set(), info:null, workspaceLifecycle:null, workspaceLifecycleLoading:false,
     catalog:null, sessions:[], sessionQuery:'', filter:'active', listRequest:0, data:null,
     events:new Map(), eventCursor:'0', messages:new Map(), transcriptCursor:'0', timeline:timeline(), recentTranscripts:new Map(),
-    preview:null, retiredPreviewKeys:new Set(), interruptedPreviews:[], drafts:new Map(), imageDrafts:new Map(), pendingSubmissions:new Map(), permissionUpdates:new Map(), promptDirty:false,
+    preview:null, retiredPreviewKeys:new Set(), interruptedPreviews:[], drafts:new Map(), imageDrafts:new Map(), pasteDrafts:new Map(), pendingSubmissions:new Map(), permissionUpdates:new Map(), promptDirty:false,
     modelDirty:false, modelOptimistic:null, approvals:[], approvalMutation:0, approvalChecks:new Map(), questions:[], questionMutation:0, exportContext:null, busy:new Set()};
 }
 // Display the chosen binding immediately while its write is in flight or its
@@ -230,10 +230,22 @@ function retirePreview(s,key){
   if(s.retiredPreviewKeys.size>RETIRED_PREVIEW_LIMIT)s.retiredPreviewKeys.delete(s.retiredPreviewKeys.values().next().value);
 }
 
-export function submission(text) {
-  if (!text.trim()) throw new Error('请输入消息内容');
-  if (/^\/[A-Za-z][A-Za-z0-9_-]*(?:\s|$)/.test(text.trim())) return {method:'session.command',params:{command:text}};
-  return {method:'session.submit',params:{text}};
+export const INPUT_LIMIT=128*1024;
+export const pasteName=file=>'粘贴文本 '+file.number+'.txt';
+// Text files use the same wire format as the text picker. Keep the draft
+// separate until submission so the visible textarea stays editable.
+export function composerText(text,pastes=[]){
+  const content=[text,...pastes.map(file=>'【'+pasteName(file)+'】\n'+file.text)].filter(Boolean).join('\n\n');
+  if(new TextEncoder().encode(content).length>INPUT_LIMIT)throw Error('正文和文本附件合计不能超过 128 KiB。');
+  return content;
+}
+export function submission(text,pastes=[]) {
+  if (!text.trim()&&!pastes.length) throw new Error('请输入消息内容');
+  if (/^\/[A-Za-z][A-Za-z0-9_-]*(?:\s|$)/.test(text.trim())) {
+    if(pastes.length)throw Error('控制命令不能携带文本附件。');
+    return {method:'session.command',params:{command:text}};
+  }
+  return {method:'session.submit',params:{text:composerText(text,pastes)}};
 }
 export function hasUnconfirmedUploadSubmit(s) {
   return [...s.pendingSubmissions.values()].some(pending=>pending.hasUploads);

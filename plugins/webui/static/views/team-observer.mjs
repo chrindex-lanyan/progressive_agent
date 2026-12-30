@@ -1,5 +1,5 @@
-import {el,markdown,boundedPre} from '../renderers/safe.mjs';
-import {TURN_LIVE_TAIL,selectLiveTailRange,messageCopyButton,messageNode,transcriptRows,toolCard} from '../renderers/messages.mjs';
+import {el,markdown} from '../renderers/safe.mjs';
+import {TURN_LIVE_TAIL,selectLiveTailRange,messageCopyButton,messageNode,transcriptRows,toolCard,userMessageBody} from '../renderers/messages.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
 import {context,current} from '../state.mjs';
 import {humanizeError} from '../rpc.mjs';
@@ -570,7 +570,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       }
       item.append(head);
       if (isUser) {
-        item.append(boundedPre(document, message.content, 'message-text team-observer-message'));
+        item.append(userMessageBody(document, message.content, {truncated: message.truncated, cls: 'message-text team-observer-message'}));
       } else {
         item.append(markdown(document, message.content));
         if (copyable) {

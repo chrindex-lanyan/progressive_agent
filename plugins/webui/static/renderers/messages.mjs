@@ -305,6 +305,23 @@ export function messageReasoningNode(doc,item,options) {
   const stamp=transcriptStamp(doc,item);
   return reasoningDetails(doc,item,options,{roleLabel:messageRoleLabels.assistant,stamp});
 }
+export function userMessageBody(doc,value,{eventId=null,truncated=false,expandTranscript=null,cls='message-text'}={}) {
+  const text=clipped(value);
+  const lazy=truncated&&expandTranscript;
+  if(!lazy&&text.length<=200&&text.split(/\r\n?|\n/,5).length<=4)return boundedPre(doc,text,cls);
+  const fold=el(doc,'details','user-message-fold'+(lazy?' transcript-long-body':''));
+  if(eventId!=null)fold.dataset.foldKey=JSON.stringify([eventId,'body']);
+  const summary=el(doc,'summary');
+  const preview=text.slice(0,512).split(/\r\n?|\n/,4).join('\n');
+  summary.append(el(doc,'span','user-message-preview',preview),
+    el(doc,'span','user-message-expand',truncated&&!lazy?'展开预览':'展开全文'),el(doc,'span','user-message-collapse','收起'));
+  const body=lazy?el(doc,'pre','transcript-expanded-text'):boundedPre(doc,text,cls);
+  fold.append(summary,body);
+  body.setAttribute('tabindex','0');body.setAttribute('aria-label','消息正文');
+  if(lazy)expandTranscript(doc,fold,body,{event_id:eventId,section:'body'});
+  return fold;
+}
+
 export function messageNode(doc,item,options) {
   const message=item.message??{};
   const reminderLabel={'progress.reminder':'进展提醒','kb.wrapup.reminder':'资料整理提醒','goal.round':'目标续跑','team.mode.changed':'团队工具变更'}[item.type];
@@ -374,7 +391,9 @@ export function messageNode(doc,item,options) {
     bodyHost=noticeBody;
   }
   if(!parsedNotice){
-    if(canExpand&&bodyClipped){
+    if(role==='user'){
+      bodyHost.append(userMessageBody(doc,value,{eventId:item.event_id,truncated:bodyClipped,expandTranscript:options?.expandTranscript}));
+    }else if(canExpand&&bodyClipped){
       const fold=el(doc,'details','transcript-long-body'),body=el(doc,'pre','transcript-expanded-text');
       fold.dataset.foldKey=JSON.stringify([item.event_id,'body']);
       body.setAttribute('tabindex','0');body.setAttribute('aria-label','消息正文，可滚动');

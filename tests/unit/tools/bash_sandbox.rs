@@ -493,47 +493,19 @@ fn bash_writable_preflights_keep_git_builds_and_private_paths_separate() {
             boundaries
         );
     }
-    // A nested repository is not a writable Bash checkout root. Native
-    // executors still use their existing explicitly human-only route.
     std::fs::create_dir_all(root.path().join("module/.git")).unwrap();
-    let denied = permission_prepare(
-        &host,
-        "command.execute",
-        PermissionMode::WorkspaceWrite,
-        json!([bash_view_item("-c", "printf child", "src"), bash]),
-    )
-    .unwrap_err();
-    assert_eq!(
-        denied.code,
-        "workspace_sandbox_bash_git_metadata_unsupported"
-    );
-    assert_eq!(denied.rejection_result()["preflight"]["ordinal"], 1);
-    let narrower = permission_prepare(
-        &host,
-        "job.start",
-        PermissionMode::WorkspaceWrite,
-        json!([bash_view_item("-c", "printf child", "src")]),
-    )
-    .unwrap();
-    assert_eq!(
-        host.approval_command_execution_boundaries(&narrower)
-            .unwrap(),
-        [BASH_CWD_BOUNDARY]
-    );
-    let native = permission_prepare(
-        &host,
-        "command.execute",
-        PermissionMode::WorkspaceWrite,
-        json!([build]),
-    )
-    .unwrap();
-    assert_eq!(native.risk, Risk::Manual);
-    assert!(
-        native
-            .risk_reasons
-            .iter()
-            .any(|value| value == "workspace_sandbox_git_metadata_requires_approval")
-    );
+    let nested = permission_prepare(
+        &host, "command.execute", PermissionMode::WorkspaceWrite,
+        json!([bash_view_item("-c", "printf child", "src"), bash, build]),
+    ).unwrap();
+    assert_eq!(nested.risk, Risk::Ask);
+    assert_eq!(nested.workspace_command_rule_reason(), Some("workspace_sandbox_git_metadata_requires_approval"));
+    assert_eq!(host.approval_command_execution_boundaries(&nested).unwrap(), [
+        "bubblewrap_bash_workspace_repositories", "bubblewrap_bash_workspace_repositories", "bubblewrap_workspace_repositories",
+    ]);
+    std::fs::write(root.path().join("module/.git/.env"), "private").unwrap();
+    assert_eq!(permission_prepare(&host, "command.execute", PermissionMode::WorkspaceWrite, json!([bash]))
+        .unwrap_err().code, "workspace_sandbox_sensitive_workspace_path");
 
     let private = root.path().join(".git/private");
     std::fs::write(&private, "protected synthetic data").unwrap();
@@ -653,7 +625,7 @@ async fn workspace_build_links_keep_git_and_manifest_visible_only_when_all_links
 }
 
 #[tokio::test]
-async fn git_branch_from_child_reports_root_rejection_and_requires_explicit_host_approval() {
+async fn git_branch_from_child_keeps_workspace_root_and_nested_repositories_sandboxed() {
     if !available() {
         eprintln!("Bubblewrap runtime unavailable: skipping live Git branch test");
         return;
@@ -697,26 +669,13 @@ async fn git_branch_from_child_reports_root_rejection_and_requires_explicit_host
     bash_view_git(root, &["rev-parse", "--verify", "refs/heads/normal"]);
 
     std::fs::create_dir_all(root.join("vendor/.git")).unwrap();
-    let narrowed = execute(prepare(branch("requested", "src")).unwrap()).await;
-    let row = &narrowed.result["scripts"][0];
-    assert_eq!(row["execution_boundary"], BASH_CWD_BOUNDARY);
-    assert_eq!(row["business_success"], false);
-    assert_eq!(
-        row["workspace_root_rejection"],
-        BASH_GIT_METADATA_UNSUPPORTED
-    );
-    assert!(row["hint"].as_str().unwrap().contains("escalate=\"host\""));
+    let nested = prepare(branch("sandboxed", "src")).unwrap();
+    assert_eq!(nested.risk, Risk::Ask);
+    let outcome = execute(nested).await;
+    assert_eq!(outcome.result["business_success"], true, "{}", outcome.result);
+    assert_eq!(outcome.result["scripts"][0]["execution_boundary"], "bubblewrap_bash_workspace_repositories");
+    bash_view_git(root, &["rev-parse", "--verify", "refs/heads/sandboxed"]);
     let item = branch("requested", ".");
-    let denied = prepare(item.clone()).unwrap_err();
-    assert_eq!(denied.code, BASH_GIT_METADATA_UNSUPPORTED);
-    assert!(
-        denied.rejection_result()["preflight"]["hint"]
-            .as_str()
-            .unwrap()
-            .contains("escalate=\"host\"")
-    );
-    assert!(!root.join(".git/refs/heads/requested").exists());
-
     let request = |permission| {
         host.prepare_with_mode(
             Uuid::new_v4(),

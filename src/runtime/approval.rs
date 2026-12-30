@@ -132,6 +132,22 @@ fn session_grant_key_for_plan(plan: &Value) -> Option<super::state::SessionGrant
     let source_kind = source["kind"].as_str()?;
     let source_id = source["id"].as_str()?;
     match tool_name {
+        "command.execute" | "job.start"
+            if source_kind == "workspace"
+                && source_id == "local"
+                && source["location"] == "local"
+                && plan["permission_mode"] == "workspace-write"
+                && plan["risk"] == "ask"
+                && plan["command_escalation"].is_null()
+                && plan["workspace_git_grant"] == true =>
+        {
+            // Only the local planner may mark a fully sandboxed, offline batch.
+            Some(super::state::SessionGrantKey {
+                source_kind: source_kind.to_owned(),
+                source_id: source_id.to_owned(),
+                tool_name: "workspace.nested_git".into(),
+            })
+        }
         "plugin_browser__browser" if source_kind == "plugin" && source_id == "browser" => {
             let origin = super::plugin_tools::browser_origin(&plan["arguments"])?;
             if plan["origin_grant"] != origin {
@@ -335,6 +351,8 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
                             | "bubblewrap_writable_workspace"
                             | "bubblewrap_writable_cwd_only"
                             | "bubblewrap_writable_bash_workspace"
+                            | "bubblewrap_workspace_repositories"
+                            | "bubblewrap_bash_workspace_repositories"
                             | "bubblewrap_writable_bash_cwd_only"
                             | "bubblewrap_masked_host"
                     )
@@ -1368,6 +1386,33 @@ impl RuntimeService {
 mod escalation_inspection_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn nested_repository_grant_is_local_and_excludes_escalations() {
+        let plan = json!({
+            "name":"command.execute", "risk":"ask", "permission_mode":"workspace-write",
+            "workspace_git_grant":true, "tool_source":tool_source_value("workspace","local","local")
+        });
+        let key = session_grant_key_for_plan(&plan).unwrap();
+        let mut job = plan.clone();
+        job["name"] = json!("job.start");
+        assert!(session_grant_key_for_plan(&job).unwrap() == key);
+        for (field, value) in [
+            ("workspace_git_grant", Value::Null),
+            (
+                "tool_source",
+                tool_source_value("workspace", "remote", "remote"),
+            ),
+            ("permission_mode", json!("read-only")),
+            ("risk", json!("manual")),
+            ("command_escalation", json!({"scope":"network"})),
+            ("command_escalation", json!({"scope":"host"})),
+        ] {
+            let mut changed = plan.clone();
+            changed[field] = value;
+            assert!(session_grant_key_for_plan(&changed).is_none());
+        }
+    }
 
     #[test]
     fn browser_grant_is_bound_to_the_exact_http_origin() {

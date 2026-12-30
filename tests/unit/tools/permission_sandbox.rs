@@ -642,7 +642,7 @@ async fn frozen_read_only_mount_rejects_a_write_while_the_writable_control_succe
 }
 
 #[test]
-fn workspace_write_sandboxes_root_git_and_rejects_nested_git() {
+fn workspace_write_sandboxes_root_git_and_requests_nested_git_access() {
     let (project, host) = permission_host_with_probe(true);
     let make = json!([{"executor":"make","args":["--just-print"]}]);
 
@@ -655,10 +655,16 @@ fn workspace_write_sandboxes_root_git_and_rejects_nested_git() {
         ["bubblewrap_writable_workspace"]
     );
 
-    // Nested repository metadata (sub/.git) still requires manual approval.
+    let git = json!([{"executor":"git","args":["status","--short"]}]);
+    let status = permission_prepare(&host,"command.execute",PermissionMode::WorkspaceWrite,git.clone()).unwrap();
+    assert_eq!(host.approval_command_execution_boundaries(&status).unwrap(), ["bubblewrap_writable_workspace"]);
+    // Nested repositories stay inside the sandbox and need a separate grant.
     std::fs::create_dir_all(project.path().join("sub/.git")).unwrap();
+    let status = permission_prepare(&host, "command.execute", PermissionMode::WorkspaceWrite, git).unwrap();
+    assert_eq!(status.workspace_command_rule_reason(), Some("workspace_sandbox_git_metadata_requires_approval"));
     let nested = permission_prepare(&host, "command.execute", PermissionMode::WorkspaceWrite, make).unwrap();
-    assert_eq!(nested.risk, Risk::Manual);
+    assert_eq!(nested.risk, Risk::Ask);
+    assert_eq!(host.approval_command_execution_boundaries(&nested).unwrap(), ["bubblewrap_workspace_repositories"]);
     assert!(
         nested
             .risk_reasons

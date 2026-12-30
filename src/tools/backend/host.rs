@@ -793,9 +793,21 @@ impl ToolHost {
                                 workspace_sandbox::Scope::BashWorkspace
                             })
                         } else if sandboxed_workspace {
+                            use workspace_sandbox::Scope;
+                            // Native Git and Git invoked from Bash must see the same
+                            // checkout. The filtered read-only profile excludes .git.
                             Some(
-                                workspace_sandbox::scope(&program_path, &script.args, &env)
-                                    .unwrap_or(workspace_sandbox::Scope::Workspace),
+                                match workspace_sandbox::scope(&program_path, &script.args, &env) {
+                                    Some(Scope::ReadOnlyWorkspace)
+                                        if program_path
+                                            .file_name()
+                                            .is_some_and(|name| name == "git") =>
+                                    {
+                                        Scope::Workspace
+                                    }
+                                    Some(scope) => scope,
+                                    None => Scope::Workspace,
+                                },
                             )
                         } else {
                             workspace_sandbox::scope(&program_path, &script.args, &env)

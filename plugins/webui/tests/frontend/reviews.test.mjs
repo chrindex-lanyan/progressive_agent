@@ -162,7 +162,8 @@ test('operator details distinguish the selected cwd from each execution mount', 
     'host_no_os_sandbox', 'bubblewrap_runtime_only', 'bubblewrap_read_only_workspace',
     'bubblewrap_writable_workspace', 'bubblewrap_writable_cwd_only',
     'bubblewrap_read_only_workspace_view', 'bubblewrap_writable_bash_workspace',
-    'bubblewrap_writable_bash_cwd_only', 'future_scope', undefined,
+    'bubblewrap_writable_bash_cwd_only', 'bubblewrap_workspace_repositories',
+    'bubblewrap_bash_workspace_repositories', 'future_scope', undefined,
   ].map(execution_boundary => ({executor:'fixture',argv:['sample'],
     cwd:execution_boundary==='bubblewrap_runtime_only'?'/':cwd,execution_boundary}));
   const f = fixture(t,{inspectApproval:async approval_id => ({session_id:'session-1',approval_id,
@@ -184,11 +185,12 @@ test('operator details distinguish the selected cwd from each execution mount', 
   assert.match(boundaries[5].textContent, /\/workspace.*过滤后的只读工作区视图.*受保护路径/);
   assert.match(boundaries[6].textContent, /Bash 可写入.*主工作区.*Git 元数据/);
   assert.match(boundaries[7].textContent, /Bash 仅可写入.*所选工作目录.*不挂载父目录或同级目录/);
-  for (const unknown of boundaries.slice(8)) assert.match(unknown.textContent, /执行边界：未知.*无法确认/);
+  for (const scoped of boundaries.slice(8,10)) assert.match(scoped.textContent, /读写工作区.*子仓库.*不开放网络/);
+  for (const unknown of boundaries.slice(10)) assert.match(unknown.textContent, /执行边界：未知.*无法确认/);
   const dirs = facts.filter(node => node.textContent.startsWith('工作目录（cwd')).map(node => node.textContent);
   const hostCwd = '工作目录（cwd，宿主路径）：' + JSON.stringify(cwd);
   const unknownCwd = '工作目录（cwd）：' + JSON.stringify(cwd);
-  assert.deepEqual(dirs, [hostCwd, '工作目录（cwd，沙箱内）："/"', ...Array(6).fill(hostCwd), unknownCwd, unknownCwd]);
+  assert.deepEqual(dirs, [hostCwd, '工作目录（cwd，沙箱内）："/"', ...Array(8).fill(hostCwd), unknownCwd, unknownCwd]);
 });
 
 test('only explicit operator details disclose the URL and warn on its query', async t => {
@@ -912,5 +914,19 @@ test('escalated command approval renders scope badge, masked-host boundary, netw
   assert.match(text, /模型申请理由（仅供参考）：需要访问宿主机缓存目录并联网下载依赖/);
   assert.match(text, /Bubblewrap 宿主机提权隔离/);
   assert.equal(row.querySelector('[data-decision="allow_session"]'), null, 'escalated approval must never offer remember_session');
+});
+
+test('nested Git approval describes the session mount rather than a generic tool grant', async t => {
+  const f = fixture(t, {inspectApproval: async approval_id => ({
+    session_id:'session-1',approval_id,can_allow:true,can_remember_session:true,
+    display:{commands:[{executor:'bash',argv:['-c','git status'],cwd:'/repo',
+      execution_boundary:'bubblewrap_bash_workspace_repositories',network_access:false}]},
+  })});
+  f.state.capabilities.add('approval.inspect');
+  f.state.capabilities.add('approval.session_grant');
+  f.view();
+  for (let n=0;n<4;n++) await Promise.resolve();
+  const row = firstApproval(f);
+  assert.ok(descendants(row).some(node => node.textContent === '本会话允许读写子仓库'));
 });
 

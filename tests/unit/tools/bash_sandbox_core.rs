@@ -35,10 +35,7 @@ async fn bash_writable_preflight_names_the_rejected_script_without_approving_or_
             "command.execute",
             "workspace_sandbox_protected_workspace_overlap",
         ),
-        (
-            "job.start",
-            "workspace_sandbox_bash_git_metadata_unsupported",
-        ),
+        ("job.start", "workspace_sandbox_sensitive_workspace_path"),
     ] {
         let mut f = fixture(Vec::new(), RuntimeSettings::default()).await;
         if f.runtime.tools.context_info()["local_command_os_sandbox_available"] != true {
@@ -53,6 +50,7 @@ async fn bash_writable_preflight_names_the_rejected_script_without_approving_or_
             host.protect(&protected).unwrap();
         } else {
             std::fs::create_dir_all(f.workspace.join("nested/.git")).unwrap();
+            std::fs::write(f.workspace.join("nested/.git/.env"), "private").unwrap();
         }
         install_bash_host(&mut f, host).await;
         let config = f.runtime.session_configuration(f.session).await.unwrap();
@@ -112,6 +110,87 @@ async fn bash_writable_preflight_names_the_rejected_script_without_approving_or_
         assert!(!f.workspace.join("src/child.txt").exists());
         assert!(!f.workspace.join("root.txt").exists());
     }
+}
+
+#[tokio::test]
+async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
+    let mut f = fixture(Vec::new(), RuntimeSettings::default()).await;
+    if f.runtime.tools.context_info()["local_command_os_sandbox_available"] != true {
+        eprintln!("Bubblewrap unavailable");
+        return;
+    }
+    std::fs::create_dir_all(f.workspace.join("module/.git")).unwrap();
+    let host = fixture_bash_host(&f.workspace);
+    install_bash_host(&mut f, host).await;
+    let session = f.session;
+    let (run, step) = admission_owner(&f).await;
+    for (i, script) in [
+        "git init -q && git status --short",
+        "git switch -c topic && git branch --show-current",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let slot = CallSlot {
+            index: 0,
+            provider_tool_id: format!("git-{i}"),
+            call_id: Uuid::new_v4(),
+            primary_result_event_id: Uuid::new_v4(),
+            name: "command.execute".into(),
+            provider_tool_name: wire_tool_name("command.execute").into(),
+            raw_arguments: json!({"description":"Inspect repository and create a branch",
+                "scripts":[{"executor":"bash-fixture","args":["-c",script]}]})
+            .to_string(),
+        };
+        record_artifact_call(&f, run, &step, &slot).await;
+        let rt = f.runtime.clone();
+        let step = step.clone();
+        let id = slot.call_id;
+        let call = tokio::spawn(async move { rt.call(session, run, &step, &slot).await });
+        if i == 0 {
+            let pending = waiting(&f, None).await;
+            let detail = f.runtime.inspect_approval(session, pending).await.unwrap();
+            assert_eq!(detail["can_remember_session"], true, "{detail}");
+            assert!(!f.workspace.join(".git").exists());
+            let decision = f
+                .runtime
+                .approve_with_options(session, pending, true, "workspace repos".into(), true, true)
+                .await
+                .unwrap();
+            assert_eq!(decision["remembered"], true);
+        }
+        tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let history = events(&f).await;
+        let outcome = result(&history, id);
+        assert_eq!(outcome["result"]["business_success"], true, "{outcome}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(f.workspace.join(".git/HEAD"))
+            .unwrap()
+            .trim(),
+        "ref: refs/heads/topic"
+    );
+    assert_eq!(
+        events(&f)
+            .await
+            .iter()
+            .filter(|e| e.kind == "approval.requested")
+            .count(),
+        1
+    );
+    let other = f
+        .runtime
+        .db(|store| Ok(store.create_session(Uuid::new_v4(), "other scope")?.id))
+        .await
+        .unwrap();
+    f.runtime.hydrate(other).await.unwrap();
+    let state = f.runtime.lock();
+    assert_eq!(state.sessions[&session].session_grants.len(), 1);
+    assert!(state.sessions[&other].session_grants.is_empty());
 }
 
 #[tokio::test]

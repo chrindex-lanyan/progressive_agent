@@ -176,6 +176,12 @@ test('operator details distinguish the selected cwd from each execution mount', 
   const facts = detail.querySelectorAll('.approval-facts');
   const boundaries = facts.filter(node => node.textContent.startsWith('执行边界：'));
   assert.equal(boundaries.length, commands.length);
+  const order = Array.from(detail.children);
+  const firstCommand = detail.querySelector('.approval-command');
+  const firstDirectory = facts.find(node=>node.textContent.startsWith('工作目录'));
+  assert.equal(firstCommand.textContent, JSON.stringify(commands[0].argv));
+  assert.ok(order.indexOf(boundaries[0]) < order.indexOf(firstCommand));
+  assert.ok(order.indexOf(firstCommand) < order.indexOf(firstDirectory));
   assert.match(boundaries[0].textContent, /未隔离的宿主机执行/);
   assert.equal(detail.querySelector('.is-error'), boundaries[0], 'host execution retains the red warning');
   assert.match(boundaries[1].textContent, /仅系统运行时.*不挂载工作区/);
@@ -283,7 +289,7 @@ test('remaining time is a countdown, past deadline is explicit, absent is unavai
   assert.equal(remainingText('2026-11-01T23:59:59Z', now), '已超时/等待调度');
   assert.equal(remainingText(null, now), '剩余时间不可得');
   assert.equal(remainingText('not-a-date', now), '剩余时间不可得');
-  assert.match(remainingText('2026-11-03T02:03:04Z', now), /^剩余 1 天 2 小时 3 分 4 秒$/);
+  assert.match(remainingText('2026-11-03T02:03:04Z', now), /^剩余 1 天 2 小时$/);
 });
 test('approval card and action status sit above the composer outside transcript and inspector', () => {
   const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');

@@ -325,7 +325,7 @@ test('minimal harness WebUI consolidates usage/run inspector tab and removes dea
   const app = read('app.mjs');
   const styles = read('styles.css');
   const theme = read('theme.css');
-  assert.match(app, /id:'usage-panel',ids:\['usage-panel','activity-details','approvals-panel'\],label:'用量与运行'/);
+  assert.match(app, /id:'usage-panel',ids:\['usage-panel','activity-details','approvals-panel'\],label:'用量'/);
   assert.match(html, /<details id="usage-panel" open>/);
   assert.doesNotMatch(html, /<details id="model-panel" open>/);
   assert.doesNotMatch(styles, /settings-kb|settings-panel-kb|--kb-/);
@@ -707,12 +707,15 @@ test('unified 3-column header reclaims topbar height, About panel ships logo/lic
   assert.match(aboutPanel, /<img class="brand-mark about-logo" src="\/static\/icon\.svg"/);
   assert.match(aboutPanel, /MIT License/);
   assert.match(aboutPanel, /Permission is hereby granted, free of charge/);
-  for (const id of ['settings-about-version', 'settings-about-shell', 'settings-system-ingress', 'settings-system-max-clients', 'settings-system-version']) {
+  for (const id of ['settings-about-version', 'settings-about-shell', 'about-copy']) {
     assert.ok(aboutPanel.includes(`id="${id}"`), `about panel should include #${id}`);
   }
   const sysPanel = html.match(/<section id="settings-panel-system"[\s\S]*?<\/section>/)?.[0] ?? '';
   assert.ok(sysPanel.includes('id="settings-system-source"') && sysPanel.includes('id="settings-system-capabilities"'));
-  assert.ok(!sysPanel.includes('id="settings-system-ingress"'), 'ingress should move to About panel');
+  for (const id of ['settings-system-ingress', 'settings-system-max-clients', 'settings-system-version']) {
+    assert.ok(sysPanel.includes('id="'+id+'"'));
+    assert.ok(!aboutPanel.includes('id="'+id+'"'));
+  }
 
   // 3. Light theme stays crisp warm-white (gentle R > B warmth without yellow cast)
   const light = tokens(':root {');

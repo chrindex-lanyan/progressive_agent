@@ -1,7 +1,7 @@
 import {context,current,decimal} from './state.mjs';
 import {$,status,setText,markBusy} from './views/dom.mjs';
 import {el} from './renderers/safe.mjs';
-import {formatLocalTime} from './time.mjs';
+import {formatLocalTime,formatRelativeTime} from './time.mjs';
 
 const PAGE_LIMIT=50,SNIPPET_BYTES=1024,EXCERPT_LIMIT=SNIPPET_BYTES,READ_MAX_BYTES=4096;
 const integer=value=>Number.isSafeInteger(value)&&value>=0;
@@ -76,8 +76,10 @@ export function createSessionHistory(state,{rpc,onError}) {
       if(scope()==='workspace')item.append(el(document,'p','history-reference',(row.session_title||row.session_id)+(row.session_title_truncated?'…':'')));
       const details=el(document,'details'),head=el(document,'summary');
       head.title='引用与位置';
-      head.append(el(document,'strong','',labels[row.role]+' · #'+row.seq),el(document,'span','history-time',formatLocalTime(row.created_at)?.slice(5,16)??''));
-      details.append(head,el(document,'p','history-reference',row.session_id+' / '+row.event_id+' · UTF-8 '+row.match_start+'–'+row.match_end));
+      const time=el(document,'span','history-time',formatRelativeTime(row.created_at)??'');
+      time.title=formatLocalTime(row.created_at)??'';
+      head.append(el(document,'strong','',labels[row.role]),time);
+      details.append(head,el(document,'p','history-reference','#'+row.seq+' · '+row.session_id+' / '+row.event_id+' · UTF-8 '+row.match_start+'–'+row.match_end));
       const button=el(document,'button','','查看原文');button.type='button';button.dataset.historyEvent=row.event_id;
       button.onclick=()=>void read(row,row.excerpt_start);
       item.append(details,button,matchPreview(row));return item;
@@ -146,12 +148,15 @@ export function createSessionHistory(state,{rpc,onError}) {
         ||typeof result.end_of_event!=='boolean'||result.end_of_event!==(result.next_offset===result.text_bytes)
         ||(!result.end_of_event&&result.next_offset===offset))throw Error('历史原文响应无效');
       moveFocus=!selected&&$('history-results').contains(document.activeElement);
+      if(selected!==row&&$('history-citation'))$('history-citation').open=false;
       selected=row;nextOffset=result.end_of_event?null:result.next_offset;
+      const sourceLabel=$('history-source');
+      if(sourceLabel)sourceLabel.textContent=(row.session_title||'事件原文')+' · '+({user:'用户',assistant:'助手',tool:'工具'}[row.role]??'消息');
       $('history-read-start').hidden=offset===0;
       $('history-read-text').textContent=result.text;
       $('history-read-text').scrollTop=0;
       $('history-read-reference').textContent=(mode==='workspace'?source+' · ':'')+'序号 '+result.seq+' · '+(formatLocalTime(result.created_at)??'')+' · '+result.event_id+' · UTF-8 '+offset+'–'+result.next_offset+' / '+result.text_bytes;
-      status('history-read-status',result.end_of_event?'已到原文末尾。':'当前显示一段原文，可继续读取。');
+      status('history-read-status',result.end_of_event?'':'当前显示一段原文，可继续读取。');
     }catch(error){if(valid()){if(mode==='workspace')clearResults();else clearReader();onError(error,'history-read-status');}}
     finally{if(valid())reading=false;render();if(moveFocus)$('history-back').focus();}
   }

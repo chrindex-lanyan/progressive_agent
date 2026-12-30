@@ -580,7 +580,7 @@ test('provider-only capabilities hide every harness panel and never call harness
   assert.equal(f.calls.length, 1, 'opening about without harness capability must never call harness RPC');
 });
 
-test('about tab renders version, protocol, runtime mode, hides footer writes and lazily loads harness env facts', async t => {
+test('about tab renders version, protocol, runtime mode, hides footer writes without fetching harness settings', async t => {
   const f = fixture(t, [...SETTINGS_CAPABILITIES, ...HARNESS_CAPABILITIES]);
   f.state.coreVersion = '0.2.4';
   f.state.protocolVersion = {major: 1, minor: 0};
@@ -592,9 +592,7 @@ test('about tab renders version, protocol, runtime mode, hides footer writes and
   assert.equal(f.view.activeTab(), 'about');
   assert.equal(f.node('settings-panel-about').hidden, false);
   assert.equal(f.node('settings-about-version').textContent, 'Core v0.2.4');
-  assert.equal(f.node('settings-about-core-version').textContent, 'v0.2.4');
   assert.equal(f.node('settings-about-protocol').textContent, '协议 v1.0');
-  assert.equal(f.node('settings-about-protocol-detail').textContent, 'v1.0');
   assert.equal(f.node('settings-about-shell').textContent, '桌面应用 · 多工作区工作台');
   assert.equal(f.node('settings-save').hidden, true);
   assert.equal(f.node('settings-reset').hidden, true);
@@ -602,7 +600,8 @@ test('about tab renders version, protocol, runtime mode, hides footer writes and
   assert.equal(f.node('settings-collapse-all').hidden, true);
   assert.equal(await f.view.save(), false);
   assert.equal(await f.view.reset(), false);
-  assert.ok(f.calls.some(c => c.method === 'harness.settings.get'), 'about tab loads moved harness environment facts');
+  assert.ok(!f.calls.some(c => c.method === 'harness.settings.get'));
+  await f.view.selectTab('system');
   assert.equal(f.node('settings-system-ingress').textContent, 'loopback');
 });
 test('a single provider needs no switcher and the settings navigation stays visible', async t => {
@@ -648,10 +647,40 @@ test('successful load and tab switch leave footer status clear while keeping the
   assert.equal(f.node('settings-status').textContent, '');
   f.node('settings-prompt-global-mode').value = 'empty';
   f.node('settings-prompt-global-mode').onchange();
-  assert.match(f.node('settings-dirty').textContent, /有未保存修改/);
+  assert.match(f.node('settings-dirty').textContent, /待保存 · 提示词/);
   await f.view.selectTab('system');
   assert.equal(f.node('settings-status').textContent, '');
-  assert.match(f.node('settings-dirty').textContent, /有未保存修改/);
+  assert.match(f.node('settings-dirty').textContent, /待保存 · 提示词/);
+});
+
+test('collapsing runtime details leaves provider editing open', async t => {
+  const f = fixture(t, [...SETTINGS_CAPABILITIES, ...HARNESS_CAPABILITIES]);
+  await f.view.open('provider');
+  const toggle = () => descendants(f.node('settings-providers')).find(node => node.className === 'settings-provider-toggle');
+  if (toggle().getAttribute('aria-expanded') !== 'true') toggle().onclick();
+  await f.view.selectTab('runtime');
+  f.view.collapseAll();
+  await f.view.selectTab('provider');
+  assert.equal(toggle().getAttribute('aria-expanded'), 'true');
+  f.view.collapseAll();
+  assert.equal(toggle().getAttribute('aria-expanded'), 'false');
+});
+
+test('only mark edited settings tabs and name the shared save scope', async t => {
+  const f = fixture(t, [...SETTINGS_CAPABILITIES, ...HARNESS_CAPABILITIES]);
+  await f.view.open('tools');
+  const input = f.node('settings-tools-timeout-ms');
+  const initial = input.value;
+  input.value = String(Number(initial) + 1000);
+  input.oninput();
+  await f.view.selectTab('prompts');
+  const dirty = tab => f.node('settings-tab-' + tab).getAttribute('data-dirty');
+  assert.deepEqual(['runtime','prompts','tools'].map(dirty), ['false','false','true']);
+  assert.equal(f.node('settings-dirty').textContent, '待保存 · 工具');
+  assert.equal(f.node('settings-save').textContent, '保存更改');
+  input.value = initial;
+  input.oninput();
+  assert.equal(f.node('settings-save').disabled, true);
 });
 
 test('dirty line tracks the active tab and clear resets both drafts', async t => {
@@ -662,7 +691,7 @@ test('dirty line tracks the active tab and clear resets both drafts', async t =>
   assert.match(f.node('settings-dirty').textContent, /已同步/);
   f.node('settings-prompt-global-mode').value = 'empty';
   f.node('settings-prompt-global-mode').onchange();
-  assert.match(f.node('settings-dirty').textContent, /有未保存修改/);
+  assert.match(f.node('settings-dirty').textContent, /待保存 · 提示词/);
   f.view.clear();
   assert.equal(f.node('settings-dirty').textContent, '');
   assert.equal(f.view.harnessDraft(), null);
@@ -742,7 +771,7 @@ test('dirty tab navigation preserves drafts without prompting or saving', async 
   answer = true;
   await f.view.selectTab('runtime');
   assert.equal(f.view.activeTab(), 'runtime');
-  assert.equal(f.node('settings-save').textContent, '保存运行参数');
+  assert.equal(f.node('settings-save').textContent, '保存更改');
   assert.equal(f.calls.filter(call => call.method === 'harness.settings.get').length, 1);
   assert.equal(f.view.draft().providers[0].name, 'Changed provider');
   await f.view.selectTab('system');

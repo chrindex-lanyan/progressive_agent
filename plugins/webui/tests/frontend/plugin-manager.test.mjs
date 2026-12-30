@@ -289,7 +289,7 @@ test('workbench manages on-demand tools per workspace without exposing host proc
   assert.ok(find('pluginStop','host'));
   assert.ok(find('pluginRestart','host'));
   assert.equal(doc.getElementById('pm-reload-all-btn').textContent,'重载宿主插件');
-  assert.match(find('pluginId','browser').textContent,/按工作区调用已启用/);
+  assert.match(find('pluginId','browser').textContent,/已启用.*按工作区调用/);
   assert.doesNotMatch(find('pluginId','browser').textContent,/未运行/);
   assert.equal(await view.openDetail('another'),true);
   assert.equal(doc.getElementById('pm-logs-details').hidden,true);

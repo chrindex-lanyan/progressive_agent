@@ -683,12 +683,11 @@ test('clicking a workspace heading collapses and expands its sessions independen
   const toggleA = control(a, 'workspaceToggle'), panelA = control(a, 'workspaceSessions');
   const toggleB = control(b, 'workspaceToggle'), panelB = control(b, 'workspaceSessions');
 
-  assert.equal(toggleA.getAttribute('aria-expanded'), 'false');
+  assert.equal(toggleA.getAttribute('aria-expanded'), 'true', 'show the owner of the initial session');
   assert.equal(toggleB.getAttribute('aria-expanded'), 'false');
   assert.equal(toggleA.getAttribute('aria-controls'), panelA.id);
-  assert.equal(panelA.hidden, true);
+  assert.equal(panelA.hidden, false);
   assert.equal(panelB.hidden, true);
-  toggleA.onclick();
   toggleB.onclick();
   assert.equal(toggleA.getAttribute('aria-expanded'), 'true');
   assert.equal(panelA.hidden, false);
@@ -707,6 +706,12 @@ test('clicking a workspace heading collapses and expands its sessions independen
   assert.equal(a.className.split(/\s+/).includes('is-collapsed'), true);
   assert.equal(menu.hidden, true, 'collapsing a branch must close its floating session menu');
   assert.equal(panelB.hidden, false, 'collapsing A must not affect B');
+  const locate = descendants(a).find(node => node.title === '定位当前会话');
+  assert.equal(locate.hidden, false);
+  locate.onclick();
+  assert.equal(panelA.hidden, false);
+  assert.equal(locate.hidden, true);
+  toggleA.onclick();
 
   // Running spinner on workspace A heading stays visible even when collapsed.
   const runningSpinnerOnHeading = descendants(toggleA).find(n => n.getAttribute('aria-label') === '运行中');

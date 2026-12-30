@@ -3,6 +3,10 @@
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = Object.freeze({
   add: [['path', {d: 'M8 3v10M3 8h10'}]],
+  locate: [
+    ['circle', {cx: '8', cy: '8', r: '5'}],
+    ['path', {d: 'M8 1v3M8 12v3M1 8h3M12 8h3M7.5 8h1'}],
+  ],
   close: [['path', {d: 'M4 4l8 8M12 4l-8 8'}]],
   more: [
     ['circle', {cx: '4', cy: '8', r: '1', fill: 'currentColor', stroke: 'none'}],

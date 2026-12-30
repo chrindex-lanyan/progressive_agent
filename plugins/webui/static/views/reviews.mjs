@@ -150,12 +150,12 @@ function appendApprovalOperation(document, body, a, state) {
     if (typeof command.command==='string') {
       body.append(el(document,'pre','approval-command',JSON.stringify(command.command)));
     } else if (argvCommand) {
+      body.append(el(document,'pre','approval-command',JSON.stringify(command.argv)));
       fact('执行器',JSON.stringify(command.executor));
       // Only runtime-only reports a sandbox cwd; the other known values use a host path.
       const cwdScope=boundary==='bubblewrap_runtime_only'?'，沙箱内':(host||boundaryLabel?'，宿主路径':'');
       fact('工作目录（cwd'+cwdScope+'）',JSON.stringify(command.cwd));
       if(command.env_overrides)fact('环境','包含显式覆盖（值不显示）');
-      body.append(el(document,'pre','approval-command',JSON.stringify(command.argv)));
     }
   }
   if(display.execution_boundary==='host_plugin_no_os_sandbox') {
@@ -213,8 +213,8 @@ export function remainingText(deadline, now = Date.now()) {
   if (days) parts.push(days + ' 天');
   if (hours) parts.push(hours + ' 小时');
   if (minutes) parts.push(minutes + ' 分');
-  parts.push(seconds + ' 秒');
-  return '剩余 ' + parts.join(' ');
+  if(!days&&!hours)parts.push(seconds + ' 秒');
+  return '剩余 ' + parts.slice(0,2).join(' ');
 }
 function approvalStatus(a) {
   const value = a?.status;
@@ -376,6 +376,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
         if(result.can_remember_session===true && (origin || result.display.origin_grant==null))li.dataset.canRememberSession='true';
         else delete li.dataset.canRememberSession;
       }
+      if(active&&!isEditableFocus(currentFocus()))$('pending-approval-dock').scrollTop=0;
       if(active){inspect.textContent=details.hidden?'展开操作详情':'收起操作详情';inspect.disabled=false;inspect.onclick=toggle;}
     }
     function clear(){
@@ -453,6 +454,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     const canDecide=state.capabilities.has('approval.decide')&&e.active&&e.settled&&!state.busy.has('action')&&!(pendingCheck&&pendingCheck.result!=='pending');
     const evaluations=d?.approval_state?.evaluations??[];
     $('approvals-note').textContent=pending?'待审批 '+pending:'';
+    $('approvals-count').hidden=!pending;
     $('approvals-count').textContent=pending?'1':'0';
     const attention=$('attention-count');
     attention.textContent=pending?'1':'0';attention.hidden=!pending;

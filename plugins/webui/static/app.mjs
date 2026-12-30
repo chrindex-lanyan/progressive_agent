@@ -22,7 +22,7 @@ import {createPermissionControls,createThinkingControls,createWorkspaceView} fro
 import {createJobsView} from './jobs.mjs';
 import {createUsageView} from './views/usage.mjs';
 import {createSessionNavigation,createSessionSidebar} from './views/navigation.mjs';
-import {createSettingsView,createAppMenu} from './views/settings.mjs';
+import {createSettingsView,createAppMenu,settingsSupported} from './views/settings.mjs';
 import {createAuditExport} from './audit-export.mjs';
 import {createReviewsView} from './views/reviews.mjs';
 import {createOperationFeedback} from './views/operation-feedback.mjs';
@@ -99,6 +99,12 @@ function render(){
     composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id),state.busy.has('composer-import'));
     imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();
     autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();
+    if(!$('run-failure-panel').hidden){
+      const modelFailure=$('run-failure-panel').dataset.provider==='true';
+      $('failure-settings').hidden=!modelFailure||!settingsSupported(state);
+      $('failure-model').hidden=!modelFailure||$('composer-model-bar').hidden||$('composer-model-trigger').disabled;
+      $('failure-resume').hidden=$('resume-btn').disabled||$('reset-budget').checked;
+    }
     if(typeof ResizeObserver!=='function')fitComposerTextarea($('composer-input'));
     syncTeam();syncInspectorHint();workspaceFiles.syncCapabilities({visible:filesPaneVisible()});changes.sync();
     terminalView.sync({visible:terminalPaneVisible()});syncBrowser();reviews();navigation.sync();
@@ -661,6 +667,18 @@ async function openWorkspacePath(path){
   changes.select('tree');
   return workspaceFiles.openEntry(path);
 }
+$('browser-resume').onclick=()=>{
+  toggleInspector(true);
+  inspectorSpace.select('browser');
+  syncBrowser();
+};
+const termMore=$('term-options');
+if(termMore){
+  termMore.addEventListener('click',event=>{if(event.target.closest('button'))termMore.open=false;});
+  termMore.addEventListener('focusout',event=>{if(!termMore.contains(event.relatedTarget))termMore.open=false;});
+}
+$('inspector-back').onclick=closeInspector;
+$('inspector-shade').onclick=closeInspector;
 $('inspector-toggle').onclick=()=>{
   if(!$('inspector').hidden){closeInspector();return;}
   inspectorTrigger=$('inspector-toggle');toggleInspector(true);
@@ -671,7 +689,7 @@ $('inspector-toggle').onclick=()=>{
   syncTeam();
 };
 const inspectorTabs=createPanelTabs($('inspector-nav'), [
-  {id:'usage-panel',ids:['usage-panel','activity-details','approvals-panel'],label:'用量与运行'},
+  {id:'usage-panel',ids:['usage-panel','activity-details','approvals-panel'],label:'用量'},
   {id:'task-panel',label:'任务'},
   {id:'history-panel',label:'搜索'},
   {id:'session-team-panel',label:'团队'},
@@ -733,6 +751,10 @@ function syncSessionManagement(){
   if(node.textContent!==shown){node.textContent=shown;status('copy-session-id-status','');}
   $('copy-session-id').disabled=!id;
   const hidden=!id||!state.capabilities.has('session.disk_usage');
+  if(diskUsageEpoch!==state.epoch){
+    $('session-identity').open=false;
+    $('session-lifecycle-actions').open=false;
+  }
   if(diskUsageEpoch!==state.epoch||diskUsagePanel.hidden!==hidden){
     diskUsageEpoch=state.epoch;
     diskUsageRequest=null;
@@ -799,6 +821,28 @@ $('copy-session-id').onclick=async()=>{
 $('handle-approval').onclick=()=>{$('pending-approval-dock').focus();};
 $('workbench-management').ontoggle=event=>{if(!state.workbench&&event.currentTarget.open)void settings.workspaceLifecycle.refresh({list:true});};
 $('workbench-management-close').onclick=()=>$('workbench-management-dialog').close();
+$('failure-resume').onclick=()=>{if(!$('reset-budget').checked)$('resume-btn').click();};
+$('failure-settings').onclick=()=>settings.open('provider',{from:'failure-settings'});
+$('failure-model').onclick=()=>{$('composer-model-trigger').focus();$('composer-model-trigger').click();};
+$('failure-copy').onclick=async()=>{
+  const detail=$('failure-code').textContent;
+  const message=$('run-failure-notice').textContent;
+  if(!detail)return;
+  const ok=await copyPlainText(document,message+' · '+detail);
+  if($('failure-code').textContent===detail)status('failure-copy-status',ok?'已复制':'复制失败，请手动选择详情',ok?'is-ok':'is-error');
+};
+$('about-copy').onclick=async()=>{
+  const value=['settings-about-version','settings-about-protocol','settings-about-shell'].map(id=>$(id).textContent).join(' · ');
+  const ok=await copyPlainText(document,value);
+  status('about-copy-status',ok?'已复制':'复制失败，请手动选择版本信息',ok?'is-ok':'is-error');
+};
+$('history-copy').onclick=async()=>{
+  const ref=$('history-read-reference').textContent;
+  if(!ref)return;
+  const ok=await copyPlainText(document,ref);
+  if($('history-read-reference').textContent===ref)status('history-read-status',ok?'已复制引用':'复制失败，请手动选择引用',ok?'is-ok':'is-error');
+};
+$('settings-narrow-tab').onchange=event=>settings.selectTab(event.target.value);
 $('settings-collapse-all').onclick=()=>settings.collapseAll();
 document.addEventListener('keydown',event=>{
   if(event.defaultPrevented||event.isComposing||event.keyCode===229||event.key!=='Escape'||composerSlash.isOpen()||appMenu.isOpen()||settings.isOpen()||workbench.isOpen()||$('workbench-management-dialog').open||$('team-member-observer').open)return;

@@ -461,7 +461,14 @@ function contextBlockMessage(run, events, block) {
   else if (reason === 'l2_summary_request_failed' || reason === 'l2_summary_invalid_output') next = '请查看压缩记录，核对模型和服务状态后恢复。也可在同一工作区新建会话，查询原会话继续。';
   return `Core 未发送本次主请求。${explanation}。${detail}${next}`;
 }
-export function explainRunFailure(run, events, block=null) {
+export function explainRunFailure(run, events, block=null, reportDetails=null) {
+  function describe(message,tags,provider=true) {
+    if (reportDetails) {
+      reportDetails(tags,provider);
+      return message;
+    }
+    return tags ? message+'（'+tags+'）' : message;
+  }
   const reason=run?.reason??latestRunFinished(events,run?.id)?.reason;
   if (block || ['context_window_exceeded', 'context_input_budget_exceeded', 'l2_summary_insufficient'].includes(reason)) {
     const message = contextBlockMessage(run, events, block);
@@ -488,7 +495,7 @@ export function explainRunFailure(run, events, block=null) {
     const message = reasons[reason];
     if (reason === 'invalid_model_request' || reason === 'provider_continuation_incompatible') {
       const tags = runFinishedProviderTags(events, run?.id);
-      return tags ? message + '（' + tags + '）' : message;
+      return describe(message,tags);
     }
     return message;
   }
@@ -539,11 +546,12 @@ export function explainRunFailure(run, events, block=null) {
     else if (failure.kind==='protocol') message='模型响应未通过协议校验，Core 已丢弃该响应，未提交其中的助手消息或工具调用。请重试；若持续出现，请检查服务商或网关是否完整转发响应流。';
     else if (failure.kind==='transport') message='未能完成与模型服务商的连接或响应读取。请检查网络、Base URL 和超时设置。';
     else message='模型请求失败。服务商未提供更具体的可安全展示的原因。';
-    return tags ? message+'（'+tags+'）' : message;
+    return describe(message,tags);
   }
-  const tags=runFinishedProviderTags(events,run?.id)||modelFailureTags({code:reason});
+  const providerTags=runFinishedProviderTags(events,run?.id);
+  const tags=providerTags||modelFailureTags({code:reason});
   const message=run?.requests===0 ? '运行在发出模型请求前失败。' : '运行未完成。';
-  return tags ? message+'（'+tags+'）' : message+'Core 没有记录更具体的原因。';
+  return tags ? describe(message,tags,!!providerTags) : message+'Core 没有记录更具体的原因。';
 }
 const zonedMillis = value => {
   const match=typeof value==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.(\d{1,9}))?(?:Z|[+-]\d{2}:\d{2})$/.exec(value);
@@ -1129,8 +1137,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   }
   const titles=titleRpc&&createTitleControls(state,{document,rpc:titleRpc,refresh:refreshTitle,render,onError:onTitleError});
   if(titles){
-    const panel=$('management-panel'),copyStatus=panel.querySelector('#copy-session-id-status');
-    if(copyStatus)copyStatus.after(titles.form);else panel.append(titles.form);
+    const panel=$('management-panel'),heading=panel.querySelector('summary');
+    if(heading)heading.after(titles.form);else panel.append(titles.form);
   }
   const bottom=()=>Math.max(0,(scroller.scrollHeight??0)-(scroller.clientHeight??0));
   const atBottom=()=>bottom()-scroller.scrollTop<=1; // scrollTop can be fractional
@@ -1711,7 +1719,21 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const {notices,summaryRunId,retry,failureRetries,failureBlock}=runNotices(state,showFailure?lastRun.id:null);
     if(failure){
       failure.hidden=!showFailure;
-      setText(failure,showFailure?['本轮运行失败',failureRetries,explainRunFailure(lastRun,state.events,failureBlock)].filter(Boolean).join(' · '):'');
+      const panel=$('run-failure-panel'), details=$('failure-details');
+      let tags='',providerFailure=false;
+      const cause=showFailure?explainRunFailure(lastRun,state.events,failureBlock,(value,provider)=>{
+        tags=value;providerFailure=provider;
+      }):'';
+      setText(failure,showFailure?'本轮运行失败 · '+cause:'');
+      if(panel){
+        panel.hidden=!showFailure;
+        panel.dataset.provider=String(providerFailure);
+        if(!showFailure||details.dataset.run!==lastRun.id)details.open=false;
+        details.dataset.run=showFailure?lastRun.id:'';
+        const info=[failureRetries,tags].filter(Boolean).join(' · ');
+        details.hidden=!info;
+        setText($('failure-code'),info);
+      }
     }
     runActivity.render(summaryRunId,retry);
     const liveRecords=mergeRecords(state.messages,[]);

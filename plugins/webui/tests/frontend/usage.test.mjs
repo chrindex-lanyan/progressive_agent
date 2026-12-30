@@ -48,7 +48,7 @@ test('inspection advisory uses frozen byte counts and clears on session changes'
   usage.steps = [{purpose:'main',inspection_candidate:{version:1,reason:'canonical_reasoning_bytes_threshold',reasoning_bytes:9000,threshold_bytes:1024,advisory_only:true}}];
   const f = fixture(t, {usage});
   assert.equal(f.node('usage-inspection').hidden, false);
-  assert.match(f.node('usage-inspection').textContent, /9000 \/ 1024 B/);
+  assert.match(f.node('usage-inspection').textContent, /9,000 \/ 1,024 B/);
   f.state.data = null;
   f.view.render();
   assert.equal(f.node('usage-inspection').hidden, true);
@@ -93,7 +93,7 @@ test('full usage renders actual, estimated, budget and aggregate values', t => {
   assert.equal(f.node('usage-reasoning').textContent, '7');
   assert.match(f.node('usage-requests').textContent, /3/);
   assert.match(f.node('usage-missing').textContent, /1/);
-  assert.match(f.node('usage-source').textContent, /人工上限 1000/);
+  assert.match(f.node('usage-source').textContent, /人工上限 1,000/);
   assert.match(f.node('usage-source').textContent, /窗口 模型声明/);
   assert.doesNotMatch(f.node('usage-source').textContent, /declared|operator_cap|model_window/);
   assert.equal(f.node('usage-warning').hidden, true);
@@ -256,10 +256,10 @@ test('local input headroom, window balance and recent main estimates stay distin
   usage.steps = [{purpose:'main',estimated_input_tokens:792_519},usage.last];
   usage.compaction = {history:[{seq:'8',mode:'automatic',outcome:'blocked',trigger:'hard_gate',reason:'l2_recent_window'}]};
   const f = fixture(t, {usage});
-  assert.equal(f.node('usage-input-limit').textContent,'80万（800,000）');
+  assert.equal(f.node('usage-input-limit').textContent,'800,000');
   assert.equal(f.node('usage-input-remaining').textContent,'882');
-  assert.equal(f.node('usage-remaining').textContent,'20.09万（200,882）');
-  assert.equal(f.node('usage-estimated-input').textContent,'79.25万（792,519）');
+  assert.equal(f.node('usage-remaining').textContent,'200,882');
+  assert.equal(f.node('usage-estimated-input').textContent,'792,519');
   assert.equal(f.node('usage-budget-card').hidden,true);
   assert.match(f.node('usage-warning').textContent,/本地发送余量不足/);
   assert.doesNotMatch(f.node('usage-warning').textContent,/compact/);
@@ -340,7 +340,7 @@ test('compaction projection renders automatic flat fields without summary body',
   assert.equal(f.node('usage-compaction').hidden, false);
   assert.equal(f.node('usage-compaction-mode').textContent, '自动');
   assert.equal(f.node('usage-compaction-covered').textContent, '3 条');
-  assert.equal(f.node('usage-compaction-before').textContent, '1200');
+  assert.equal(f.node('usage-compaction-before').textContent, '1,200');
   assert.equal(f.node('usage-compaction-after').textContent, '400');
   assert.equal(f.node('usage-compaction-l1').textContent, '2');
   assert.equal(f.node('usage-compaction-l2').textContent, '1');
@@ -577,7 +577,7 @@ test('usage source distinguishes model following, fallback and optional output c
   const f = fixture(t, {usage});
   const text = f.node('usage-source').textContent;
   assert.match(text, /窗口 通用回退（非模型声明）/);
-  assert.match(text, /最大输出 12\.8万（128,000）/);
+  assert.match(text, /最大输出 128,000/);
   assert.doesNotMatch(text, /来源 跟随模型/);
   assert.doesNotMatch(text, /model_window|default_fallback/);
   delete usage.budget.max_output_tokens;
@@ -594,7 +594,7 @@ test('configured input cap distinguishes unset, numeric, absent and invalid audi
   const f = fixture(t, {usage});
   assert.match(f.node('usage-source').textContent, /人工上限 未设置/);
   assert.equal(f.node('usage-budget').textContent, '800');
-  for (const [value, expected] of [[64000, '6.4万（64,000）'], [undefined, '不可用'], [-1, '不可用'], [1.5, '不可用'], ['64000', '不可用']]) {
+  for (const [value, expected] of [[64000, '64,000'], [undefined, '不可用'], [-1, '不可用'], [1.5, '不可用'], ['64000', '不可用']]) {
     if (value === undefined) delete usage.budget.configured_context_budget_tokens;
     else usage.budget.configured_context_budget_tokens = value;
     f.state.data = {usage};
@@ -610,32 +610,31 @@ test('configured input cap distinguishes unset, numeric, absent and invalid audi
 });
 
 
-test('large usage amounts show compact Chinese units with exact text-only annotations', t => {
+test('large usage amounts use compact totals and a single exact figure in details', t => {
   const usage = clone(fullUsage);
   usage.totals.total_tokens = 39736008;
   usage.totals.prompt_tokens = 100000000;
   usage.last.estimated_input_tokens = 195704.123456;
   usage.compaction = {mode:'automatic',covered_count:142,before:{tokens:1632684},after:{bytes:914147},l1:64,l2:142,keep:8,summary_requests:10000,summary_asset_ref:'<img src=123456789>'};
   const f = fixture(t, {usage});
-  assert.equal(f.node('usage-total').textContent, '3973.6万（39,736,008）');
+  assert.equal(f.node('usage-total').textContent, '39,736,008');
   assert.equal(f.node('usage-prompt-total').textContent, '100M');
-  assert.equal(f.node('usage-prompt-total-detail').textContent, '1亿（100,000,000）');
-  assert.equal(f.node('usage-estimated-input').textContent, '19.57万（195,704.123456）');
-  assert.equal(f.node('usage-compaction-before').textContent, '163.27万（1,632,684） 词元');
-  assert.equal(f.node('usage-compaction-after').textContent, '91.41万（914,147） 字节');
+  assert.equal(f.node('usage-prompt-total-detail').textContent, '100,000,000');
+  assert.equal(f.node('usage-estimated-input').textContent, '195,704.123456');
+  assert.equal(f.node('usage-compaction-before').textContent, '1,632,684 词元');
+  assert.equal(f.node('usage-compaction-after').textContent, '914,147 字节');
   assert.equal(f.node('usage-compaction-covered').textContent, '142 条');
   assert.equal(f.node('usage-compaction-keep').textContent, '8 条');
-  assert.equal(f.node('usage-compaction-requests').textContent, '摘要请求：1万（10,000） 次');
+  assert.equal(f.node('usage-compaction-requests').textContent, '摘要请求：10,000 次');
   assert.equal(f.node('usage-compaction-summary').textContent, '摘要引用：<img src=123456789>');
   assert.equal(f.node('usage-compaction-summary').childNodes.length, 0, 'references stay literal');
   const exact = f.node('usage-total').childNodes.filter(node => node.className === 'usage-exact');
-  assert.equal(exact.length, 1);assert.equal(exact[0].tagName, 'SMALL');
-  assert.equal(exact[0].textContent, '（39,736,008）');
+  assert.equal(exact.length, 0, 'details present the exact number once');
   assert.equal(f.node('pulse-total-tokens').textContent, '39.7M', 'composer quick total uses compact unit');
   assert.equal(f.node('pulse-total-metric').getAttribute?.('title') ?? null, null, 'composer pulse omits hover tooltips');
   f.view.render();
-  assert.equal(f.node('usage-total').textContent, '3973.6万（39,736,008）', 'rerenders do not accumulate annotations');
-  for (const [value, expected] of [[9999,'9999'],[10000,'1万（10,000）'],[0,'0'],[null,'不可得'],[-1,'不可得'],[Number.MAX_SAFE_INTEGER+1,'不可得']]) {
+  assert.equal(f.node('usage-total').textContent, '39,736,008', 'rerenders do not accumulate annotations');
+  for (const [value, expected] of [[9999,'9,999'],[10000,'10,000'],[0,'0'],[null,'不可得'],[-1,'不可得'],[Number.MAX_SAFE_INTEGER+1,'不可得']]) {
     usage.totals.total_tokens=value;f.view.render();assert.equal(f.node('usage-total').textContent,expected);
   }
   for (const value of [1e-7,1e21,Number.MAX_VALUE]) {
@@ -652,15 +651,15 @@ test('large usage counts and cumulative budgets preserve all exact values and cu
   const f=fixture(t,{usage});
   assert.equal(f.node('usage-requests').hidden,true,'hides duplicate request count when cumulative card matches');
   assert.equal(f.node('usage-missing').hidden,false);
-  assert.equal(f.node('usage-missing').textContent,'缺用量响应 1万（10,001）');
-  assert.ok(f.node('usage-source').textContent.includes('人工上限 100万（1,000,000）'));
-  assert.equal(f.node('usage-cumulative-requests').textContent,'1.2万（12,000） / 2万（20,000）');
-  assert.equal(f.node('usage-cumulative-tokens-value').textContent,'3974.8万（39,748,008） / 1亿（100,000,000）');
+  assert.equal(f.node('usage-missing').textContent,'缺用量响应 10,001');
+  assert.ok(f.node('usage-source').textContent.includes('人工上限 1,000,000'));
+  assert.equal(f.node('usage-cumulative-requests').textContent,'12,000 / 20,000');
+  assert.equal(f.node('usage-cumulative-tokens-value').textContent,'39,748,008 / 100,000,000');
   assert.equal(f.node('usage-cumulative-counts').hidden,false);
-  assert.match(f.node('usage-cumulative-counts').textContent,/主模型 8 · 自动标题 1 · 团队成员 2.*未结算 2.*失败 4.*未发出 2.*重试 6.*预算前结转 1\.2万（11,989）/);
+  assert.match(f.node('usage-cumulative-counts').textContent,/主模型 8 · 自动标题 1 · 团队成员 2.*未结算 2.*失败 4.*未发出 2.*重试 6.*预算前结转 11,989/);
   assert.equal(f.node('usage-cumulative-tokens').hidden,false);
   assert.match(f.node('usage-cumulative-tokens').textContent,/预算前：已报告 37，缺用量 1 次/);
-  for(const exact of ['39,736,008','12,000'])assert.ok(f.node('usage-cumulative-tokens').textContent.includes('（'+exact+'）'));
+  for(const exact of ['39,736,008','12,000'])assert.ok(f.node('usage-cumulative-tokens').textContent.includes(exact));
   assert.equal(f.node('usage-cumulative-cost-value').textContent,'USD 12345.123456');
   assert.equal(f.node('usage-cumulative-cost').hidden,true);
 });

@@ -141,13 +141,15 @@ export function createChangesView(state, {rpc, onUnauthorized, isVisible = () =>
     const count = items => new Set(items.map(file=>file.path)).size;
     const label = visibleFiles === files ? count(files) : count(visibleFiles)+' / '+count(files);
     summary.replaceChildren(make('span','',label+' 个文件'));
+    const untracked = visibleFiles.filter(file=>file.group === 'untracked').length;
+    if (untracked) summary.append(make('span','',untracked+' 个未跟踪'));
     const counted = visibleFiles.filter(file=>file.lines);
     if (counted.length) {
       const total = counted.reduce((sum,{lines})=>({
         added:sum.added+lines.added,removed:sum.removed+lines.removed,
       }),{added:0,removed:0});
       summary.append(lineCounts(total));
-      if (counted.length < visibleFiles.length || partial) summary.append(make('span','','部分统计'));
+      if (counted.length + untracked < visibleFiles.length || partial) summary.append(make('span','','部分统计'));
     }
     summary.title = scope.value === 'worktree'
       ? '文件按路径去重，行数分别累加已暂存和未暂存的文本改动，不含未跟踪文件。'

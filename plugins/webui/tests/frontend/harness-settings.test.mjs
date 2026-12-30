@@ -619,9 +619,9 @@ test('default prompt actions remain draft-only and save null rather than an empt
   });
   await f.view.load();
   f.node('settings-prompt-global-builtin').onclick();
-  assert.match(f.node('settings-status').textContent, /全局使用内置提示.*保存提示词/);
+  assert.match(f.node('settings-status').textContent, /全局使用内置提示.*保存更改/);
   f.node('settings-prompt-workspace-builtin').onclick();
-  assert.match(f.node('settings-status').textContent, /工作区跟随全局提示.*保存提示词/);
+  assert.match(f.node('settings-status').textContent, /工作区跟随全局提示.*保存更改/);
   assert.equal(f.view.isDirty(), true);
   assert.equal(f.calls.length, 1, 'choosing defaults must not write settings');
   for (const level of ['global', 'workspace']) {

@@ -575,6 +575,11 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
   }
   function own(object, key) { return plain(object) && Object.hasOwn(object, key); }
   function renderMetrics() {
+    const inactive = modeKnown() && !data.enabled;
+    const empty = inactive && !members().some(member=>member.role !== 'leader')
+      && !activity?.active_runs?.length && !activity?.recent_completions?.length && !completionRows.length;
+    setHidden('settings-team-members-details',empty);
+    setHidden('session-team-metrics',empty);
     if (!data) {
       setText('session-team-metrics', busy === 'load' ? '加载中…' : '');
       return;
@@ -601,7 +606,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const note = block === 'legacy_active' ? '运行期间不可切换'
       : block === 'inactive' || block === 'workspace' ? '当前不可写'
       : block === 'busy' ? '请稍候'
-      : '';
+      : known && !data.enabled ? '启用后可让子智能体分工处理任务。' : '';
     setText('settings-team-mode-note', note);
     setHidden('settings-team-mode-note', !modeSupported() || !note);
   }

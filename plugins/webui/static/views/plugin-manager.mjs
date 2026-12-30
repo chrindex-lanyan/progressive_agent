@@ -811,12 +811,16 @@ export function createPluginManagerView(state, {
       const body = el(document, 'div', 'pm-card-body');
       const head = el(document, 'div', 'pm-card-head');
       head.append(el(document, 'strong', '', text(plugin.title, plugin.name)));
-      head.append(el(document, 'span', 'badge', 'v' + text(plugin.version)));
-      if (plugin.origin === 'preset') head.append(el(document, 'span', 'badge pm-badge-builtin', '内置'));
-      head.append(el(document, 'span', 'badge', kindLabel(plugin.kind)));
+      const more = el(document, 'details', 'plugin-options');
+      more.append(el(document, 'summary', '', '版本与管理'));
+      const meta = el(document, 'div', 'pm-card-head');
+      meta.append(el(document, 'span', 'badge', 'v' + text(plugin.version)));
+      if (plugin.origin === 'preset') meta.append(el(document, 'span', 'badge pm-badge-builtin', '内置'));
+      meta.append(el(document, 'span', 'badge', kindLabel(plugin.kind)));
       if (!plugin.protected && plugin.lifecycle) {
-        head.append(el(document, 'span', 'badge', perWorkspace ? '按工作区调用' : lifecycleLabel(plugin)));
+        meta.append(el(document, 'span', 'badge', perWorkspace ? '按工作区调用' : lifecycleLabel(plugin)));
       }
+      more.append(meta);
       if (perWorkspace && !plugin.source_missing) {
         head.append(el(document, 'span', 'badge', plugin.enabled ? '已启用' : '已禁用'));
       } else {
@@ -830,7 +834,7 @@ export function createPluginManagerView(state, {
         head.append(el(document, 'span', 'badge pm-badge-restart', '待重启'));
       }
       body.append(head);
-      if (plugin.description) body.append(el(document, 'p', 'hint pm-card-desc', plugin.description));
+      if (plugin.description) more.append(el(document, 'p', 'hint pm-card-desc', plugin.description));
 
       renderBrowserDependency(plugin, body);
 
@@ -897,16 +901,17 @@ export function createPluginManagerView(state, {
         updBtn.dataset.pluginUpdate = plugin.id;
         updBtn.disabled = !canUpdate || busy !== null;
         updBtn.onclick = () => updatePlugin(plugin.id);
-        controls.append(updBtn);
+        meta.append(updBtn);
 
         const rmBtn = el(document, 'button', 'danger', '卸载');
         rmBtn.type = 'button';
         rmBtn.dataset.pluginUninstall = plugin.id;
         rmBtn.disabled = !canUninstall || busy !== null;
         rmBtn.onclick = () => uninstallPlugin(plugin);
-        controls.append(rmBtn);
+        meta.append(rmBtn);
       }
 
+      body.append(more);
       li.append(body, controls);
       list.append(li);
     }

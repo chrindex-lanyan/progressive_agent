@@ -1351,6 +1351,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       branch.installHelper.title=branch.remoteDetail||'';
     }
     branch.status.textContent=labels[item.status]??'';
+    branch.locate.hidden=!isCurrent||!collapsed||!!filterQuery.trim()||!branch.sessionButtons.has(sessionId);
     add.disabled=pickerSelecting;manage.disabled=pickerSelecting;
     add.setAttribute('aria-label','在 '+item.name+' 新建会话');manage.setAttribute('aria-label','管理 '+item.name);
     add.title='在 '+item.name+' 新建会话';manage.title='管理 '+item.name;
@@ -1577,7 +1578,9 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     status.className='workbench-project-status';
     headingBody.append(name.node);toggle.append(chevron,headingBody);
     const add=iconButton('add'),manage=iconButton('more');add.dataset.workspaceNewSession='';manage.dataset.workspaceManage='';
-    const tools=doc.createElement('div');tools.className='workbench-project-actions';tools.append(add,manage);
+    const locate=iconButton('locate','定位当前会话');
+    locate.hidden=true;
+    const tools=doc.createElement('div');tools.className='workbench-project-actions';tools.append(locate,add,manage);
     manage.setAttribute('aria-haspopup','dialog');manage.setAttribute('aria-controls','workbench-management-dialog');
     const panel=doc.createElement('div');panel.dataset.workspaceSessions='';
     const panelId='workbench-sessions-'+item.id;panel.id=panelId;toggle.setAttribute('aria-controls',panelId);
@@ -1587,9 +1590,16 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const installHelper=button('安装 helper');installHelper.dataset.workspaceInstallHelper='';installHelper.hidden=true;
     const more=button('加载更多'),retry=button('重试'),filter=button('已归档会话');more.hidden=retry.hidden=filter.hidden=true;
     actions.append(reconnect,installHelper,retry,more,filter);panel.append(items,notice,actions);head.append(toggle,status,tools);li.append(head,panel);
-    const branch={item,li,toggle,panel,add,manage,name,connDot,reconnect,installHelper,status,items,notice,more,retry,filter,pass:0,connPass:0,ready:false,connecting:false,installingHelper:false,remoteState:null,remoteDetail:null,missingDir:false,needsOpen:false,loading:false,inFlight:false,loaded:false,error:null,collapsed:collapsedByWorkspace[item.id]??true,
+    const branch={item,li,toggle,panel,add,manage,locate,name,connDot,reconnect,installHelper,status,items,notice,more,retry,filter,pass:0,connPass:0,ready:false,connecting:false,installingHelper:false,remoteState:null,remoteDetail:null,missingDir:false,needsOpen:false,loading:false,inFlight:false,loaded:false,error:null,collapsed:collapsedByWorkspace[item.id]??!(sessionId&&selected?.id===item.id),
       searchAutoExpanded:false,searchToggleOverride:null,
       lifecycle:'active',cursor:null,opened:null,sessions:new Map(),activeSessions:[],sessionButtons:new Map(),runningSessions:new Set(),pendingApprovalSessions:new Set()};
+    locate.onclick=()=>{
+      const current=branch.sessionButtons.get(sessionId)?.open;
+      if(!current)return;
+      setCollapsed(branch,false);
+      current.focus?.();
+      current.scrollIntoView?.({block:'nearest'});
+    };
     toggle.onclick=()=>toggleBranch(branch);
     add.onclick=()=>void run(()=>open(item.id),null,{create:true,replace:true,workspaceId:item.id});
     manage.onclick=()=>{manageTrigger=doc.activeElement??null;void manageWorkspace(item.id);};
@@ -1704,7 +1714,14 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     $('workbench-add').hidden=true;$('workbench-managed').hidden=true;$('workbench-legacy-note').hidden=true;message('');
   }
   function showLegacy(){reset();$('workbench-sessions').hidden=false;$('workbench-legacy-note').hidden=false;}
-  function setSession(id){if(id===sessionId)return;sessionId=id;for(const branch of branches.values())mark(branch);}
+  function setSession(id){
+    if(id===sessionId)return;
+    sessionId=id;
+    const branch=branches.get(selected?.id);
+    // A direct session link should reveal its owner without overwriting an explicit collapse.
+    if(id&&branch&&!Object.hasOwn(collapsedByWorkspace,branch.item.id))branch.collapsed=false;
+    for(const item of branches.values())mark(item);
+  }
   function refreshCurrent(){const branch=branches.get(selected?.id);if(branch)void load(branch,{force:true});}
   function noteCurrentLifecycle(value){
     const row=rows.find(item=>item.id===selected?.id);

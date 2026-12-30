@@ -108,7 +108,10 @@ test('current failure is shown once with retry count and becomes history on resu
   f.emit(3,'run.finished',{status:'failed',model_failure_attempt_id:'a'});
   assert.deepEqual(f.notices(),[]);
   assert.equal(f.node('run-activity').hidden,true);
-  assert.match(f.node('run-failure-notice').textContent,/已重试 2 次.*检查网络.*http_transport/);
+  assert.match(f.node('run-failure-notice').textContent,/检查网络/);
+  assert.doesNotMatch(f.node('run-failure-notice').textContent,/http_transport/);
+  assert.match(f.node('failure-code').textContent,/已重试 2 次.*http_transport/);
+  assert.equal(f.node('failure-details').hidden,false);
   f.state.data.active_run_id='next';
   assert.deepEqual(f.notices(),['本轮运行失败 · 已重试 2 次 · transport · http_transport']);
   assert.equal(f.node('run-activity').hidden,false);
@@ -222,7 +225,7 @@ for(const {reason,requests,pattern} of [
     f.emit(2,'run.finished',{status:'failed',reason,model_failure_attempt_id:null});
     assert.deepEqual(f.notices(),[]);
     const message=f.node('run-failure-notice').textContent;
-    assert.match(message,pattern);
+    assert.match(message+' '+f.node('failure-code').textContent,pattern);
     assert.doesNotMatch(message,/没有记录/);
     f.state.data.runs=[{id:'r',status:'failed',requests}];
     f.render();
@@ -240,11 +243,12 @@ test('current failures retain terminal provider tags when no model.failed event 
   f.emit(2,'run.finished',{status:'failed',reason:'runtime_step_failed',provider_kind:'protocol',provider_code:'invalid_request',body:'private'});
   assert.deepEqual(f.notices(),[]);
   const message=f.node('run-failure-notice').textContent;
-  assert.match(message,/发出模型请求前.*protocol · invalid_request/);
+  assert.match(message,/发出模型请求前/);
+  assert.equal(f.node('failure-code').textContent,'protocol · invalid_request');
   assert.doesNotMatch(message,/private|runtime_step_failed/);
   f.emit(3,'run.finished',{status:'failed',reason:'private error details'});
   f.render();
-  assert.doesNotMatch(f.node('run-failure-notice').textContent,/private|invalid_request/);
+  assert.doesNotMatch(f.node('run-failure-notice').textContent+f.node('failure-code').textContent,/private|invalid_request/);
 });
 
 test('a current summary block keeps its diagnostic and recovery action together across pages',t=>{

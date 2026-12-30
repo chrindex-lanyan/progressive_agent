@@ -24,6 +24,7 @@ const OVERLAY_FILE: &str = "mcp-servers.json";
 const KEYS_DIR: &str = "mcp-keys";
 const MAX_OVERLAY_BYTES: u64 = 1024 * 1024;
 const MAX_SERVER_ID_LEN: usize = 48;
+pub(super) const MAX_DISPLAY_NAME_CHARS: usize = 80;
 const MAX_COMMAND_BYTES: usize = 4_096;
 const MAX_ARGS: usize = 64;
 const MAX_ARG_BYTES: usize = 4_096;
@@ -97,6 +98,9 @@ impl McpSettings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpServerConfig {
+    /// Operator-facing only. Tool names and credentials use the server ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     /// Transport type (`stdio` or `http`). If omitted, inferred from `url` vs `command`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<McpTransportKind>,
@@ -133,6 +137,7 @@ pub struct McpServerConfig {
 impl Default for McpServerConfig {
     fn default() -> Self {
         Self {
+            display_name: None,
             transport: None,
             enabled: true,
             command: None,
@@ -163,8 +168,26 @@ impl McpServerConfig {
         Duration::from_millis(self.timeout_ms.unwrap_or(DEFAULT_MCP_TIMEOUT_MS))
     }
 
+    pub(super) fn same_connection(&self, other: &Self) -> bool {
+        // The editor writes resolved values even when the TOML used implicit defaults.
+        let normalized = |cfg: &Self| Self {
+            display_name: None,
+            transport: Some(cfg.resolved_transport()),
+            timeout_ms: Some(cfg.timeout_ms.unwrap_or(DEFAULT_MCP_TIMEOUT_MS)),
+            ..cfg.clone()
+        };
+        self == other || normalized(self) == normalized(other)
+    }
+
     pub fn validate(&self, id: &str) -> Result<(), String> {
         validate_server_id(id)?;
+        if self
+            .display_name
+            .as_deref()
+            .is_some_and(|name| has_ctrl(name) || name.chars().count() > MAX_DISPLAY_NAME_CHARS)
+        {
+            return Err(format!("mcp server '{id}': invalid display_name"));
+        }
         if let Some(ms) = self.timeout_ms
             && !(MIN_MCP_TIMEOUT_MS..=MAX_MCP_TIMEOUT_MS).contains(&ms)
         {
@@ -328,6 +351,7 @@ impl McpServerConfig {
         let token_source = self.bearer_token_source();
         json!({
             "id": id,
+            "display_name": self.display_name,
             "transport": transport.as_str(),
             "enabled": self.enabled,
             "command": self.command,
@@ -349,6 +373,8 @@ impl McpServerConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct McpServerSaveInput {
     pub id: String,
+    /// Omission preserves the existing label for older clients. Empty clears it.
+    pub display_name: Option<String>,
     pub transport: Option<McpTransportKind>,
     pub enabled: Option<bool>,
     pub command: Option<String>,
@@ -482,6 +508,10 @@ impl McpSettingsStore {
         let timeout_ms = input.timeout_ms.filter(|&ms| ms != DEFAULT_MCP_TIMEOUT_MS);
 
         let mut cfg = McpServerConfig {
+            display_name: match input.display_name.as_deref() {
+                Some(value) => clean_opt(Some(value)),
+                None => prev.and_then(|server| server.display_name.clone()),
+            },
             transport,
             enabled,
             timeout_ms,

@@ -220,6 +220,7 @@ impl McpManager {
             "servers": servers,
             "limits": {
                 "max_servers": MAX_MCP_SERVERS,
+                "max_display_name_chars": settings::MAX_DISPLAY_NAME_CHARS,
                 "default_timeout_ms": DEFAULT_MCP_TIMEOUT_MS,
                 "min_timeout_ms": MIN_MCP_TIMEOUT_MS,
                 "max_timeout_ms": MAX_MCP_TIMEOUT_MS,
@@ -462,6 +463,7 @@ impl McpManager {
         let mut to_close: Vec<Arc<McpClient>> = Vec::new();
         let mut to_cancel: Vec<String> = Vec::new();
         let mut removed_ids: Vec<String> = Vec::new();
+        let mut to_connect = Vec::new();
         {
             let mut rt = self.runtime.write().await;
             rt.retain(|id, state| {
@@ -476,7 +478,10 @@ impl McpManager {
                 true
             });
             for (id, next_cfg) in next {
-                let changed = prev.get(id) != Some(next_cfg) || force_reconnect.contains(id);
+                let changed = force_reconnect.contains(id)
+                    || prev
+                        .get(id)
+                        .is_none_or(|old| !old.same_connection(next_cfg));
                 let state = rt
                     .entry(id.clone())
                     .or_insert_with(|| ServerRuntime::new(next_cfg.enabled));
@@ -489,6 +494,7 @@ impl McpManager {
                     state.last_error = None;
                     state.tools.clear();
                 } else if changed {
+                    to_connect.push(id.clone());
                     to_cancel.push(id.clone());
                     if let Some(c) = state.client.take() {
                         to_close.push(c);
@@ -520,13 +526,6 @@ impl McpManager {
         // Reconnect newly enabled or changed servers in background tasks, waiting briefly
         // so fast local/DevBox servers immediately return Ready + tools without blocking Save
         // on unreachable endpoints.
-        let to_connect: Vec<String> = next
-            .iter()
-            .filter(|(id, cfg)| {
-                cfg.enabled && (prev.get(*id) != Some(*cfg) || force_reconnect.contains(*id))
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
         if to_connect.is_empty() {
             return;
         }
@@ -563,7 +562,7 @@ impl McpManager {
                 .lock()
                 .ok()
                 .and_then(|store| store.effective().servers.get(server_id).cloned())
-                .is_some_and(|cur| cur.enabled && cur == *expected_cfg)
+                .is_some_and(|cur| cur.enabled && cur.same_connection(expected_cfg))
     }
 
     async fn reconnect_saved_inner(

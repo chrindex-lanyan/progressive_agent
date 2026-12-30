@@ -2,6 +2,7 @@
 // the same geometry and .ui-icon styling in index.html and styles.css.
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ICONS = Object.freeze({
+  edit: [['path', {d: 'M2.5 13.5l3.5-.8 7.3-7.3a1.9 1.9 0 0 0-2.7-2.7L3.3 10l-.8 3.5ZM9 4.5l2.5 2.5'}]],
   add: [['path', {d: 'M8 3v10M3 8h10'}]],
   locate: [
     ['circle', {cx: '8', cy: '8', r: '5'}],

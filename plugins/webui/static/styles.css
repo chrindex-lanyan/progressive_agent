@@ -8041,8 +8041,23 @@ button.list-fold-toggle.list-fold-toggle-inline{
 .mcp-servers{display:flex;flex-direction:column;gap:12px;margin-top:8px}
 .mcp-server-card{display:flex;flex-direction:column;gap:10px;padding:12px 14px}
 .mcp-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
-.mcp-card-title{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+.mcp-card-title{display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 auto;flex-wrap:wrap}
 .mcp-card-title h4{margin:0;font-size:14px;font-weight:650;color:var(--text-strong)}
+#settings-dialog .mcp-name{
+  display:inline-flex;align-items:center;gap:4px;margin:0;min-width:0;
+  max-width:min(100%,24rem);cursor:text;color:var(--muted);
+}
+#settings-dialog .mcp-name input{
+  field-sizing:content;width:auto;min-width:7.5em;max-width:calc(100% - 22px);
+  height:32px;min-height:32px;padding:3px 6px;border:1px solid transparent;
+  background:transparent;box-shadow:none;border-radius:7px;
+  font-size:14px;font-weight:650;color:var(--text-strong);text-overflow:ellipsis;
+}
+#settings-dialog .mcp-name input::placeholder{color:var(--text-strong);opacity:1}
+#settings-dialog .mcp-name:hover input{background:var(--soft);border-color:var(--line-soft)}
+#settings-dialog .mcp-name:focus-within{color:var(--blue)}
+#settings-dialog .mcp-name input:focus{border-color:var(--blue);background:var(--field-bg)}
+.mcp-name .ui-icon{flex:none}
 .mcp-card-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .mcp-enable-check,.settings-dialog .check.mcp-enable-check{margin:0;white-space:nowrap}
 .mcp-status-dot{width:8px;height:8px;border-radius:999px;flex:none;background:var(--muted)}

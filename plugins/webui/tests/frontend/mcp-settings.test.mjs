@@ -351,6 +351,38 @@ test('MCP multiline values stay editable without silently splitting variables', 
   assert.deepEqual(f.calls.at(-1).params.servers[0].env, {OPTIONS:'a\nb=c',OTHER:'1'});
 });
 
+test('MCP display names are independent of service IDs, probes and upstream server names', async t => {
+  const limits = {max_display_name_chars:80};
+  let server = {id:'devbox', transport:'http', url:'https://example.test/mcp', server_name:'upstream'};
+  const f = setup(t, {workbench:true, handler: async (method, params) => {
+    if (method === 'workbench.mcp.server.refresh') return {ok:true, server};
+    if (method === 'workbench.mcp.settings.save') server = {...server,...params.servers[0]};
+    return {revision:1, limits, servers:[server]};
+  }});
+  await f.view.load();
+  const row = () => f.view.draft()[0];
+  const name = () => f.doc.getElementById(row().key + '-display-name');
+  const edit = value => { name().value = value; name().oninput(); };
+  assert.equal(name().placeholder, 'devbox');
+  edit(' 项目文档 ');
+  assert.equal(f.view.isDirty(), true);
+  assert.equal(await f.view.probeServer(row()), true);
+  assert.deepEqual(f.calls.at(-1).params, {server_id:'devbox'});
+  assert.equal(await f.view.save(), true);
+  assert.equal(server.display_name, '项目文档');
+  assert.equal(server.id, 'devbox');
+  assert.equal(server.server_name, 'upstream');
+  await f.view.load();
+  assert.equal(name().value, '项目文档');
+  edit('名'.repeat(81));
+  assert.equal(await f.view.save(), false);
+  edit('');
+  assert.equal(await f.view.save(), true);
+  assert.equal(server.display_name, '');
+  assert.equal(name().placeholder, 'devbox');
+  assert.equal(f.view.isDirty(), false);
+});
+
 test('toolTitle formats mcp__<server>__<tool> cleanly', () => {
   assert.equal(toolTitle({function: {name: 'mcp__devbox__run_make'}}), 'MCP（devbox）：run_make');
   assert.equal(toolTitle({function: {name: 'mcp__ohos__list_devices'}}), 'MCP（ohos）：list_devices');

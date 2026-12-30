@@ -377,7 +377,7 @@ impl RuntimeService {
                     .saturating_sub(s.format_failures) as usize,
             )
         };
-        if count < 2 || self.wait_control(session, run, step.id).await.is_err() {
+        if count < 2 {
             return Ok(0);
         }
         let batch = &slots[..count];
@@ -398,13 +398,20 @@ impl RuntimeService {
         // Join all admitted reads even on cancellation. Only the owner settles
         // them, in manifest order, preserving replay and failure streaks.
         let outcomes = futures_util::future::join_all(work).await;
+        // All dispatches have ended. Their start records cannot change now.
+        // Share one scan only among failed dispatches in this joined batch.
+        let mut evidence = None;
         for (slot, result) in batch.iter().zip(outcomes) {
             let settled = match result {
                 Ok(Some((outcome, timing))) => {
                     self.settle_executed(session, slot, outcome, timing).await
                 }
                 Ok(None) => continue,
-                Err(error) => Err(error),
+                Err(error) => {
+                    self.recover_failed_slot(session, slot, error, &mut evidence)
+                        .await?;
+                    continue;
+                }
             };
             self.finish_slot(session, slot, settled).await?;
         }
@@ -419,10 +426,9 @@ impl RuntimeService {
     ) -> Result<(), RpcError> {
         // An individual failure must not strand later manifest slots.
         if let Err(error) = result {
-            if self.is_poisoned() {
-                return Err(error);
-            }
-            self.recover_failed_slot(session, slot, error).await?;
+            // A settlement error may follow a new write, so read fresh evidence.
+            self.recover_failed_slot(session, slot, error, &mut None)
+                .await?;
         }
         Ok(())
     }

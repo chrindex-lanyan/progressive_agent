@@ -227,18 +227,24 @@ impl RuntimeService {
         session: Uuid,
         slot: &CallSlot,
         error: RpcError,
+        snapshot: &mut Option<CallEvidence>,
     ) -> Result<(), RpcError> {
+        if self.is_poisoned() {
+            return Err(error);
+        }
+        let evidence = match snapshot {
+            Some(evidence) => evidence,
+            None => snapshot.insert(
+                self.db(move |store| CallEvidence::read(store, session))
+                    .await?,
+            ),
+        };
         let call = slot.call_id.to_string();
-        let started = self
-            .db(move |store| {
-                let evidence = CallEvidence::read(store, session)?;
-                if evidence.primaries.contains_key(&call) {
-                    // Never turn a post-commit error into synthetic late evidence.
-                    return Err(error);
-                }
-                Ok(evidence.started.contains(&call))
-            })
-            .await?;
+        if evidence.primaries.contains_key(&call) {
+            // Never turn a post-commit error into synthetic late evidence.
+            return Err(error);
+        }
+        let started = evidence.started.contains(&call);
         self.finish_call_recovery(session, vec![CallRecovery::Missing(slot.clone(), started)])
             .await
     }
@@ -331,7 +337,7 @@ struct PrimaryResult {
 }
 
 #[derive(Default)]
-struct CallEvidence {
+pub(super) struct CallEvidence {
     primaries: HashMap<String, PrimaryResult>,
     started: HashSet<String>,
     has_response: bool,

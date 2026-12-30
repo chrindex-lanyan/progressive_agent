@@ -93,6 +93,113 @@ async fn stop_during_second_approval_then_reopen_and_resume() {
 }
 
 #[tokio::test]
+async fn immediate_stop_closes_unstarted_batch_suffix_without_dispatch() {
+    let batch = calls(&[
+        (
+            "first",
+            "file.write",
+            json!({"path":"first.txt","content":"a","create_new":true}),
+        ),
+        ("read1", "file.list", json!({"path":"."})),
+        ("read2", "file.list", json!({"path":"."})),
+        ("read3", "file.list", json!({"path":"."})),
+        (
+            "last",
+            "file.write",
+            json!({"path":"last.txt","content":"b","create_new":true}),
+        ),
+    ]);
+    let mut f = fixture(vec![batch], RuntimeSettings::default()).await;
+    set_fixture_read_only(&f).await;
+    submit(&f).await;
+    let _approval = waiting(&f, None).await;
+    f.runtime
+        .stop(f.session, StopMode::Immediate)
+        .await
+        .unwrap();
+    done(&f).await;
+    reopen_fixture(&mut f).await;
+    let history = events(&f).await;
+    let results: Vec<_> = history.iter().filter(|e| e.kind == "tool.result").collect();
+    assert_eq!(results.len(), 5);
+    for (row, id) in results[1..].iter().zip(["read1", "read2", "read3", "last"]) {
+        assert_eq!(row.payload["provider_tool_id"], id);
+        assert_eq!(row.payload["status"], "interrupted");
+        assert_eq!(row.payload["effect"], "none");
+    }
+    assert!(
+        !history
+            .iter()
+            .any(|e| matches!(e.kind.as_str(), "tool.started" | "tool.late_evidence"))
+    );
+    assert!(!exists(f.workspace.join("last.txt")).await);
+    assert!(!controls(&f).await.needs_review);
+}
+
+#[tokio::test]
+async fn joined_read_failures_share_evidence_and_keep_real_results() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let message = calls(&[
+        ("a", "file.read", json!({"path":"a"})),
+        ("b", "file.read", json!({"path":"b"})),
+        ("c", "file.read", json!({"path":"c"})),
+    ])
+    .1;
+    let slots = call_slots(&message).unwrap();
+    f.runtime
+        .append(
+            f.session,
+            "model.response",
+            json!({"purpose":"main","message":message,"call_slots":slots}),
+        )
+        .await
+        .unwrap();
+    for slot in &slots[..2] {
+        f.runtime
+            .append(
+                f.session,
+                "tool.started",
+                json!({"call_id":slot.call_id,"generation":Uuid::new_v4()}),
+            )
+            .await
+            .unwrap();
+    }
+    let mut evidence = None;
+    f.runtime
+        .recover_failed_slot(f.session, &slots[0], problem("cancelled"), &mut evidence)
+        .await
+        .unwrap();
+    assert!(evidence.is_some());
+    f.runtime
+        .settle(
+            f.session,
+            &slots[1],
+            ToolOutcome {
+                status: "completed".into(),
+                effect: "read".into(),
+                result: json!({"content":"kept"}),
+                artifacts: Vec::new(),
+            },
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    f.runtime
+        .recover_failed_slot(f.session, &slots[2], problem("cancelled"), &mut evidence)
+        .await
+        .unwrap();
+    f.runtime.reconcile_calls(f.session).await.unwrap();
+    let history = events(&f).await;
+    let results: Vec<_> = history.iter().filter(|e| e.kind == "tool.result").collect();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].payload["effect"], "read");
+    assert_eq!(results[1].payload["status"], "completed");
+    assert_eq!(results[2].payload["effect"], "none");
+    assert!(!history.iter().any(|e| e.kind == "tool.late_evidence"));
+}
+
+#[tokio::test]
 async fn written_file_without_result_requires_review_across_restarts() {
     let mut f = fixture(vec![text("done")], RuntimeSettings::default()).await;
     f.runtime.hydrate(f.session).await.unwrap();

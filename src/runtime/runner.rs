@@ -1259,6 +1259,9 @@ impl RuntimeService {
                 let mut pending = slots.as_slice();
                 while let Some((slot, rest)) = pending.split_first() {
                     if !replan {
+                        // Once stopped, let the runner's single reconciliation close
+                        // the untouched suffix instead of dispatching each slot.
+                        self.wait_control(session, run, step.id).await?;
                         let count = self
                             .run_read_batch(session, run, &step, pending, &required_descriptions)
                             .await?;

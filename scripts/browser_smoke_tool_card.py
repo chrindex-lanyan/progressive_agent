@@ -33,9 +33,11 @@ def _exercise_width(ui, output, name, width, height):
       if(!card||!details||!summary||!content)return null;
       const folds=[...card.querySelectorAll('.tool-card-controls > details')];
       const sr=summary.getBoundingClientRect(), cr=card.getBoundingClientRect(),
+        hr=card.querySelector(':scope > header').getBoundingClientRect(),
         title=card.querySelector('header h3'), tr=title?.getBoundingClientRect();
       return {{
         open:details.open, fold_count:folds.length,
+        header_inset:Math.max(hr.left-cr.left,cr.right-hr.right,hr.top-cr.top,cr.bottom-hr.bottom),
         summary_count:details.querySelectorAll(':scope > summary').length,
         summary_text:summary.textContent.trim(), aria:summary.getAttribute('aria-label'),
         title:summary.getAttribute('title'), summary_box:[sr.width,sr.height],
@@ -57,7 +59,7 @@ def _exercise_width(ui, output, name, width, height):
         && m.summary_right_gap>=0 && m.summary_right_gap<=20
         && m.summary_top_gap>=0 && m.summary_top_gap<=20
         && m.call_count===1 && m.result_count===1
-        && m.card_overflow<=1 && m.page_overflow<=1 && !m.overlaps_title;
+        && m.header_inset<=1.5 && m.card_overflow<=1 && m.page_overflow<=1 && !m.overlaps_title;
     })()""")
     ui.snapshot(output, 'tool-card-' + name + '-collapsed', width, height, preserve_scroll=True)
 

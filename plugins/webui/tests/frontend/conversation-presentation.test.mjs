@@ -214,6 +214,36 @@ test('V2 command and job titles retain approved short Chinese and English text w
   }
 });
 
+test('tool cards mark failed calls before expansion and clear the mark when reused',()=>{
+  const row={call:call('t','execute',{}),source:message('s','assistant',{})};
+  const card=toolCard(doc,row);
+  assert.equal(card.dataset.toolFailed,undefined);
+  const update=(value,name='execute')=>toolCard(doc,{...row,call:call('t',name,{}),
+    result:{...message('r','tool',{tool_call_id:'t',content:JSON.stringify(value)}),type:'tool.result'}},undefined,card);
+  update({status:'failed',result:{code:'unknown_tool',format_error:true}});
+  assert.equal(card.dataset.toolFailed,'true');
+  assert.equal(card.children[1].children[0].open,false);
+  assert.match(card.textContent,/失败.*unknown_tool/);
+  update({ok:true,result:{status:'blocked',stderr:'error'}});
+  assert.equal(card.dataset.toolFailed,undefined);
+  const clipped={event_id:'clipped',type:'tool.result',tool_failed:true,body_truncated:true,
+    message:{role:'tool',tool_call_id:'t',content:'{"status":"completed","result":{'}};
+  toolCard(doc,{...row,result:clipped},{expandTranscript(){}},card);
+  assert.equal(card.dataset.toolFailed,'true');
+  toolCard(doc,{...row,result:{...clipped,tool_failed:undefined}},undefined,card);
+  assert.equal(card.dataset.toolFailed,undefined);
+  update({ok:false});
+  assert.equal(card.dataset.toolFailed,'true');
+  toolCard(doc,row,undefined,card);
+  assert.equal(card.dataset.toolFailed,undefined);
+  for(const result of [{business_success:false},{exit_code:2},{scripts:[{exit_code:0},{exit_code:1}]}]){
+    update({status:'completed',result},'command.execute');
+    assert.equal(card.dataset.toolFailed,'true');
+  }
+  update({status:'completed',result:{output_complete:false,exit_code:0}},'command.execute');
+  assert.equal(card.dataset.toolFailed,undefined);
+});
+
 test('a clipped tool result uses its own durable effect, without guessing from preview text',()=>{
   const result = {...message('truncated','tool',{content:'{"effect":"unknown","result":{"content":"partial'}),type:'tool.result',truncated:true};
   const row={result};

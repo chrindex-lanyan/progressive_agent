@@ -2489,10 +2489,11 @@ impl RuntimeService {
                     }
                     if event.kind == "tool.result" {
                         item["tool_effect"] = event.payload["effect"].clone();
-                        if operator && truncated
-                            && let Some(receipt) = file_receipt_summary(&original_message)
-                        {
-                            item["file_receipt"] = receipt;
+                        if matches!(event.payload["status"].as_str(), Some("failed" | "error")) {
+                            item["tool_failed"] = json!(true);
+                        }
+                        if truncated {
+                            summarize_clipped_tool(&original_message, &mut item, operator);
                         }
                         if let Some(id) = event.payload["call_id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) {
                             item["call_id"] = json!(id);
@@ -2582,28 +2583,45 @@ impl RuntimeService {
     }
 }
 
-// Keep evidence of a successful file change even if its replacement preview
-// was too large for the transcript. Skip the preview during deserialization.
-fn file_receipt_summary(message: &Value) -> Option<Value> {
+// Keep the outcome visible even when the JSON preview ends inside stdout.
+// Read only the small receipt fields, not the command output or file preview.
+fn summarize_clipped_tool(message: &Value, item: &mut Value, operator: bool) {
     #[derive(serde::Deserialize)]
     struct Receipt<'a> {
         status: &'a str,
-        effect: &'a str,
+        effect: Option<&'a str>,
         #[serde(borrow)]
-        result: FileVersion<'a>,
+        result: Option<Summary<'a>>,
     }
     #[derive(serde::Deserialize)]
-    struct FileVersion<'a> {
-        sha256: &'a str,
+    struct Summary<'a> {
+        sha256: Option<&'a str>,
         created: Option<bool>,
+        business_success: Option<bool>,
     }
-    let receipt: Receipt<'_> = serde_json::from_str(message["content"].as_str()?).ok()?;
-    let hash = receipt.result.sha256;
-    if receipt.status != "completed" || receipt.effect != "confirmed" || hash.len() != 64 {
-        return None;
+    let Some(receipt) = message["content"]
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Receipt<'_>>(text).ok())
+    else {
+        return;
+    };
+    if matches!(receipt.status, "failed" | "error")
+        || receipt
+            .result
+            .as_ref()
+            .is_some_and(|r| r.business_success == Some(false))
+    {
+        item["tool_failed"] = json!(true);
     }
-    Some(json!({"status":receipt.status,"effect":receipt.effect,
-        "result":{"sha256":hash,"created":receipt.result.created}}))
+    if operator
+        && receipt.status == "completed"
+        && receipt.effect == Some("confirmed")
+        && let Some(result) = receipt.result
+        && let Some(hash) = result.sha256.filter(|hash| hash.len() == 64)
+    {
+        item["file_receipt"] = json!({"status":"completed","effect":"confirmed",
+            "result":{"sha256":hash,"created":result.created}});
+    }
 }
 
 const TRANSCRIPT_PAGE_BYTES: usize = {
@@ -2632,6 +2650,7 @@ fn bounded_transcript_row(item: &Value, budget: usize, operator: bool) -> Result
         "turn_index",
         "windows_paths",
         "tool_effect",
+        "tool_failed",
         "file_receipt",
     ] {
         if let Some(value) = item.get(key) {

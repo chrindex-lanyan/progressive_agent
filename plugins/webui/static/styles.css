@@ -308,11 +308,16 @@ body[data-resizing="true"]{cursor:col-resize;-webkit-user-select:none;user-selec
 .system-notice-fold[open] .system-notice-chevron{background:var(--tint);border-color:var(--line)}
 .system-notice-summary{font-size:12.5px;line-height:1.55;color:var(--text)}
 .system-notice-summary>:last-child{margin-bottom:0}
-.msg-row.msg-tool,.msg-row.tool-card{position:relative;width:100%;max-width:var(--measure-chat);margin:0 auto 7px;padding:7px 14px;border:1px solid var(--line-soft);border-radius:9px;background:var(--soft);box-shadow:inset 3px 0 0 var(--tool-accent);font-size:12.5px;text-align:start}
-.msg-row.msg-tool>header,.msg-row.tool-card>header{display:flex;align-items:baseline;align-content:center;flex-wrap:wrap;gap:3px 10px;min-height:24px;padding-inline-end:36px;cursor:pointer;border-radius:5px}
-.msg-row.msg-tool>header:focus-visible,.msg-row.tool-card>header:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
-.msg-row.msg-tool>header:hover,.msg-row.tool-card>header:hover{background:var(--state-hover)}
-.msg-row.msg-tool>header .tool-card-title,.msg-row.tool-card>header .tool-card-title{cursor:pointer}
+.msg-row.msg-tool,.msg-row.tool-card{position:relative;width:100%;max-width:var(--measure-chat);margin:0 auto 7px;--tool-pad-y:7px;--tool-pad-x:14px;padding:var(--tool-pad-y) var(--tool-pad-x);border:1px solid var(--line-soft);border-radius:9px;background:var(--soft);box-shadow:inset 3px 0 0 var(--tool-accent);font-size:12.5px;text-align:start}
+.msg-row.tool-card[data-tool-failed="true"]{--tool-accent:var(--danger)}
+/* Extend the header through the card padding without covering the disclosure body. */
+.msg-row.tool-card>header{
+  display:flex;align-items:baseline;align-content:center;flex-wrap:wrap;gap:3px 10px;
+  box-sizing:content-box;min-height:24px;cursor:pointer;border-radius:inherit;
+  margin:calc(-1 * var(--tool-pad-y)) calc(-1 * var(--tool-pad-x));
+  padding:var(--tool-pad-y) calc(var(--tool-pad-x) + 36px) var(--tool-pad-y) var(--tool-pad-x);
+}
+.msg-row.tool-card>header:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px}
 .msg-head{display:flex;gap:4px 10px;align-items:baseline;margin-bottom:6px;font-size:12.5px;line-height:1.4;color:var(--muted);flex-wrap:wrap}
 .msg-head strong,.reasoning-summary .msg-role{text-transform:capitalize;font-size:12.5px;font-weight:600;line-height:1.4;color:var(--text-strong);flex:none;cursor:text;-webkit-user-select:text;user-select:text}
 .msg-head .badge:not(.source),.msg-head-inline .badge:not(.source){border:0;background:transparent;padding:0;font-size:var(--text-xs);font-weight:450;color:var(--muted);font-variant-numeric:tabular-nums}
@@ -436,7 +441,6 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 /* The timeline gap already separates the thinking card from adjacent tools. */
 .turn-work :is(.turn-work-body,.turn-work-tail)>.msg-row.msg-assistant.has-reasoning,
 .subagent-session-page .team-observer-run-steps-timeline>.msg-row.msg-assistant.has-reasoning{margin:0;padding:0}
-.turn-work-body>.msg-row.msg-tool,.turn-work-body>.msg-row.tool-card{padding:7px 14px}
 .turn-work-body>.message-reasoning{margin:0}
 .turn-work-body>.msg-row.msg-system{padding:9px 12px}
 .turn-work-tail{display:flex;flex-direction:column;gap:8px;min-width:0;margin:2px 0 0 6px;padding:2px 0 4px 14px;border-left:2px solid var(--line-soft)}
@@ -451,7 +455,6 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 .turn-work-tail>.msg-row,.turn-work-tail>.msg-row.msg-assistant,.turn-work-tail>.msg-row.msg-tool,.turn-work-tail>.msg-row.tool-card,.turn-work-tail>.msg-row.msg-system,.turn-work-tail>.message-reasoning,.turn-work-tail>#preview-box[data-reasoning-only="true"]{width:100%;max-width:100%;margin:0}
 .turn-work-tail>.msg-row.msg-assistant{padding:2px 0}
 .turn-work-tail>.msg-row.msg-assistant>:not(.message-reasoning){margin-inline:0}
-.turn-work-tail>.msg-row.msg-tool,.turn-work-tail>.msg-row.tool-card{padding:7px 14px}
 .turn-work-tail>.message-reasoning{margin:0}
 .turn-work-tail>.msg-row.msg-system{padding:9px 12px}
 @media (max-width:720px){
@@ -2203,7 +2206,6 @@ div.settings-toggle-row{cursor:default}
   width:100%;
   max-width:var(--measure-chat);
   margin:0 auto 7px;
-  padding:7px 14px;
   border:1px solid var(--line-soft);
   border-radius:var(--radius-md);
   background:var(--card-bg);
@@ -2372,16 +2374,6 @@ div.settings-toggle-row{cursor:default}
 :root[data-style="material-design"] .msg-row.msg-tool{
   position:relative;
 }
-:root[data-style="material-design"] .msg-row.tool-card>header,
-:root[data-style="material-design"] .msg-row.msg-tool>header{
-  display:flex;
-  align-items:baseline;
-  align-content:center;
-  flex-wrap:wrap;
-  gap:3px 10px;
-  min-height:24px;
-  padding-inline-end:36px;
-}
 :root[data-style="material-design"] .tool-card-controls{
   position:static;
   display:block;
@@ -2428,6 +2420,7 @@ div.settings-toggle-row{cursor:default}
   border-color:var(--line);
 }
 :root[data-style="material-design"] .tool-card-fold[open]>summary.fold-icon::before,
+:root[data-style="material-design"] .tool-card>header:hover + .tool-card-controls .tool-card-fold>summary.fold-icon::before,
 :root[data-style="material-design"] .tool-card-fold>summary.fold-icon:hover::before{
   color:var(--blue);
 }
@@ -7480,7 +7473,8 @@ button.list-fold-toggle.list-fold-toggle-inline{
 :root[data-style="material-design"] .msg-row.tool-card,
 :root[data-style="material-design"] .msg-row.msg-tool{
   margin:0 auto 5px;
-  padding:5px 11px;
+  --tool-pad-y:5px;
+  --tool-pad-x:11px;
   border-radius:10px;
   font-size:12px;
 }

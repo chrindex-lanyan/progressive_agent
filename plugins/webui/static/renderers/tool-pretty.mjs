@@ -36,6 +36,19 @@ function shellQuote(part){
 function chip(doc,text,tone=''){
   return el(doc,'span','tool-pretty-chip'+(tone?' '+tone:''),text);
 }
+const commandTools=new Set(['command_execute','root_command_execute','job_start','job_read','ssh_exec']);
+
+export function toolResultFailed(call,parsed){
+  if(!isObject(parsed))return false;
+  const {ok,payload}=unwrapResult(parsed);
+  if(ok===false)return true;
+  if(!commandTools.has(toolKey(call)))return false;
+  if(typeof payload.business_success==='boolean')return !payload.business_success;
+  const exit=payload.exit_code??payload.status_code;
+  return (Number.isSafeInteger(exit)&&exit!==0)||
+    (Array.isArray(payload.scripts)&&payload.scripts.some(s=>Number.isSafeInteger(s?.exit_code)&&s.exit_code!==0));
+}
+
 function unwrapResult(raw){
   const obj=parseObject(raw);
   if(!obj)return {obj:null,payload:null,ok:null,error:null,effect:null};
@@ -343,7 +356,7 @@ export function renderToolPretty(doc,{call,args,resultValue,hasResult,callLazy,r
     const code=env.payload.code;
     env.error={code,message:remoteConnectionErrors.get(code)};
   }
-  if(['command_execute','root_command_execute','job_start','job_read','ssh_exec'].includes(key)){
+  if(commandTools.has(key)){
     renderCommand(doc,box,key,activeArgs,env);
   }else if(['file_read','root_file_read','ssh_read'].includes(key)){
     renderFileRead(doc,box,activeArgs,env);

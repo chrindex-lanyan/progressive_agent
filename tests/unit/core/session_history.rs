@@ -189,6 +189,44 @@ async fn transcript_preview_rpc_uses_display_origin_and_business_arguments() {
 }
 
 #[tokio::test]
+async fn transcript_keeps_outcome_separate_from_tool_output_clipping() {
+    let (temp, core, session) = setup();
+    core.configure_runtime(
+        Arc::new(ToolHost::new(temp.path(), Default::default()).unwrap()),
+        None,
+        None,
+        RuntimeSettings::default(),
+    )
+    .await
+    .unwrap();
+    core.initialized();
+    for (status, business) in [
+        ("failed", None),
+        ("completed", Some(false)),
+        ("completed", Some(true)),
+    ] {
+        let body = json!({"status":status,"effect":"none","result":{"stdout":"x".repeat(100_000),"business_success":business}});
+        append(
+            &core,
+            session,
+            "tool.result",
+            json!({"status":status,"effect":"none",
+            "message":{"role":"tool","tool_call_id":"test","content":body.to_string()}}),
+        );
+    }
+    let page = core
+        .business("session.transcript", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let rows = page["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|item| item["body_truncated"] == true));
+    assert_eq!(rows[0]["tool_failed"], true);
+    assert_eq!(rows[1]["tool_failed"], true);
+    assert!(rows[2].get("tool_failed").is_none());
+}
+
+#[tokio::test]
 async fn transcript_preserves_file_evidence_when_both_previews_are_clipped() {
     let (temp, core, session) = setup();
     core.configure_runtime(

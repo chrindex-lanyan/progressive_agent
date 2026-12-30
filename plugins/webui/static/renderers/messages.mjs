@@ -1,6 +1,6 @@
 import {el,clipped,markdown,boundedPre,codePreview,patchChildren,MAX_CHARS} from './safe.mjs';
 const MESSAGE_PREVIEW_CHARS=64*1024;
-import {canRenderPretty,renderToolPretty} from './tool-pretty.mjs';
+import {canRenderPretty,renderToolPretty,toolResultFailed} from './tool-pretty.mjs';
 import {formatLocalTime,formatDuration} from '../time.mjs';
 
 function transcriptTime(doc,raw) {
@@ -677,10 +677,11 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
   const callParams=expand&&call?.arguments_truncated===true&&source
     ?{event_id:source.event_id,section:'tool_arguments',tool_call_index:index}:null;
   const resultParams=expand&&result?.body_truncated===true?{event_id:result.event_id,section:'body'}:null;
-  let resultValue,unknown=null,outcomeLabel=null;
+  let resultValue,unknown=null,outcomeLabel=null,failed=false;
   if(result){
     const raw=result.display_content??result.message?.content;
     const parsed=jsonOrText(raw);
+    failed=result.tool_failed===true||toolResultFailed(call,parsed);
     // Indenting a fully available JSON string can make it exceed the visual
     // character budget. Prefer the complete compact text over another cut.
     resultValue=typeof raw==='string'&&raw.length<=MAX_CHARS&&typeof parsed==='object'&&JSON.stringify(parsed,null,2).length>MAX_CHARS?raw:parsed;
@@ -696,6 +697,8 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
         :'结果未确认';
     }
   }
+  if(failed)node.dataset.toolFailed='true';
+  else delete node.dataset.toolFailed;
   const heading=[label];
   if(outcomeLabel)heading.push(el(doc,'span','badge is-warn tool-outcome',outcomeLabel));
   if(summaryMeta)heading.push(summaryMeta);

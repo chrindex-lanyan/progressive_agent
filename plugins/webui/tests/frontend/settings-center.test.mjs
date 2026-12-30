@@ -4,6 +4,13 @@ import {createState,HARNESS_CAPABILITIES,harnessSupported,INGRESS_CAPABILITIES,i
 import {createSettingsView, renderGraphicsDiagnostics, settingsSupported, SETTINGS_CAPABILITIES} from '../../static/views/settings.mjs';
 import {Node, descendants} from './fake-dom.mjs';
 
+function graphicsWindow(graphics,actions) {
+  return Object.assign(new Node('window'),{
+    __PA_WEBKIT_GRAPHICS__:graphics,
+    webkit:{messageHandlers:{paDesktopWindow:{postMessage:action=>actions.push(action)}}},
+  });
+}
+
 test('graphics diagnostics separate WebKit policy from WebGL without retaining a context', () => {
   const grid=new Node('dl');
   let renderer='llvmpipe (LLVM 17)', released=0;
@@ -17,21 +24,20 @@ test('graphics diagnostics separate WebKit policy from WebGL without retaining a
   const doc={getElementById:()=>grid,createElement:tag=>tag==='canvas'?{getContext:()=>gl}:new Node(tag)};
   const win={__PA_WEBKIT_GRAPHICS__:{policy:'always',backend:'GdkWaylandDisplay',dmabufDisabled:true}};
   renderGraphicsDiagnostics(doc,win);
-  assert.match(grid.textContent,/WebKitGTK · Wayland.*始终启用.*DMA-BUF 渲染器已禁用.*软件渲染.*llvmpipe/);
+  assert.match(grid.textContent,/WebKitGTK · Wayland.*始终启用.*传输设置DMA-BUF 已禁用.*WebGL 探测软件渲染.*llvmpipe/);
   renderer='Mesa Intel(R) UHD Graphics';
   renderGraphicsDiagnostics(doc,win);
   assert.match(grid.textContent,/检测到 GPU 渲染/);
   assert.doesNotMatch(grid.textContent,/llvmpipe/);
   const actions=[];
-  win.webkit={messageHandlers:{paDesktopWindow:{postMessage:action=>actions.push(action)}}};
   renderer='Apple GPU';
-  win.__PA_WEBKIT_GRAPHICS__.policy='never';
-  renderGraphicsDiagnostics(doc,win);
+  const detach=renderGraphicsDiagnostics(doc,graphicsWindow({policy:'never'},actions));
   assert.match(grid.textContent,/硬件加速策略已禁用.*无法确认/);
   assert.doesNotMatch(grid.textContent,/Apple GPU|检测到 GPU 渲染|图形模式/);
   assert.deepEqual(actions,[]);
   descendants(grid).find(node=>node.tagName==='BUTTON').dispatch('click');
   assert.deepEqual(actions,['graphics-info']);
+  detach();
   renderer='';
   renderGraphicsDiagnostics(doc,{});
   assert.match(grid.textContent,/无法确认/);
@@ -41,17 +47,56 @@ test('graphics diagnostics separate WebKit policy from WebGL without retaining a
   assert.match(grid.textContent,/WebGL 不可用/);
 });
 
+test('native offscreen GL results stay separate from masked WebGL, SHM and saved mode',()=>{
+  const grid=new Node('dl'),actions=[];
+  let probes=0;
+  const gl={
+    getExtension:name=>name==='WEBGL_debug_renderer_info'?{UNMASKED_RENDERER_WEBGL:1}:null,
+    getParameter:()=>'Apple GPU',
+  };
+  const doc={getElementById:()=>grid,createElement:tag=>tag==='canvas'?{getContext(){probes++;return gl;}}:new Node(tag)};
+  const win=graphicsWindow({mode:'auto',startupMode:'auto',profile:'shm',forceShm:true,
+    policy:'always',nvidia:true,backend:'GdkX11Display'},actions);
+  const detach=renderGraphicsDiagnostics(doc,win);
+  assert.match(grid.textContent,/传输设置指定共享内存（SHM）.*WebGL 探测无法确认.*原生离屏 GL.*查看 WebKit 图形详情/);
+  assert.doesNotMatch(grid.textContent,/Apple GPU|检测到 GPU 渲染/);
+  assert.deepEqual(actions,[]);
+  const button=descendants(grid).find(node=>node.tagName==='BUTTON'&&node.textContent.includes('图形详情'));
+  button.dispatch('click');
+  assert.deepEqual(actions,['graphics-info']);
+  function update(change) {
+    Object.assign(win.__PA_WEBKIT_GRAPHICS__,change);
+    win.dispatch('pa-graphics-changed');
+  }
+  update({nativeRenderer:'llvmpipe (LLVM 19.1.7, 256 bits)'});
+  assert.match(grid.textContent,/WebGL 探测无法确认.*原生离屏 GL软件渲染.*llvmpipe \(LLVM 19\.1\.7, 256 bits\)/);
+  assert.ok(descendants(grid).some(node=>node.dataset.rendering==='software'));
+  update({error:'无法写入 PA 配置。'});
+  update({nativeRenderer:'Mesa Intel(R) UHD Graphics'});
+  assert.match(grid.textContent,/无法写入 PA 配置.*原生离屏 GL检测到 GPU 渲染.*Intel/);
+  assert.doesNotMatch(grid.textContent,/llvmpipe/);
+  update({nativeRenderer:null});
+  assert.match(grid.textContent,/原生离屏 GL无法确认/);
+  assert.ok(!descendants(grid).some(node=>node.dataset.rendering));
+  assert.ok(grid.contains(button));
+  assert.equal(probes,1);
+  detach();
+  update({nativeRenderer:'llvmpipe'});
+  assert.doesNotMatch(grid.textContent,/llvmpipe/);
+  const leave=renderGraphicsDiagnostics(doc,win);
+  assert.match(grid.textContent,/原生离屏 GL软件渲染.*llvmpipe/);
+  leave();
+});
+
 test('Linux graphics settings follow saved window and tray changes independently of startup and WebGL',()=>{
-  const grid=new Node('dl'),win=new Node('window'),actions=[];
+  const grid=new Node('dl'),actions=[];
   let probes=0;
   const doc={getElementById:()=>grid,createElement:tag=>{
     if (tag==='canvas') probes++;
     return new Node(tag);
   }};
-  win.webkit={messageHandlers:{paDesktopWindow:{postMessage:action=>actions.push(action)}}};
-  const initial={mode:'auto',startupMode:'auto',profile:'shm',forceShm:true,webkitVersion:'2.50.6',
-    backend:'GdkX11Display',policy:'always',nvidia:true};
-  win.__PA_WEBKIT_GRAPHICS__=initial;
+  const win=graphicsWindow({mode:'auto',startupMode:'auto',profile:'shm',forceShm:true,webkitVersion:'2.50.6',
+    backend:'GdkX11Display',policy:'always',nvidia:true},actions);
   const detach=renderGraphicsDiagnostics(doc,win);
   assert.match(grid.textContent,/WebKitGTK 2.50.6 · X11 · 检测到 NVIDIA.*本次启动自动 · 兼容加速（SHM）.*指定共享内存.*WebGL 不可用/);
   const buttons=descendants(grid).filter(node=>node.getAttribute('aria-pressed')!==null);

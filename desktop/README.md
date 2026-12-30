@@ -69,7 +69,7 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
     到原生窗口标题。
   - 无边框窗口（`decorations(false)`，Linux 与 Windows 均启用）：WebUI 顶栏与启动/错误页（`frontend/index.html`）均充当自定义标题栏，提供
     拖拽与最小化/最大化/关闭按钮。Linux 通过 WebKit 脚本消息处理器、Windows 通过 WebView2 `WebMessageReceived` 接收 `minimize`、`toggle-maximize`、`close`、`drag` 四个窗口动作，不向页面开放 Tauri IPC。Linux 脚本处理器挂载失败时自动回退原生标题栏。
-    Linux 桌面版还可从「设置 → 系统」发送无参数的 `graphics-info`，在独立窗口打开 WebKitGTK 自带的 `webkit://gpu`。WebGL 可能隐藏显卡型号。排查卡顿时可核对加速策略、DMA-BUF 和诊断页中的 `GL_RENDERER`。例如 `llvmpipe` 表示该渲染器使用 CPU。
+    Linux 桌面版可在「设置 → 系统」查看 WebGL 探测结果。点击「查看 WebKit 图形详情」时，桌面壳通过无参数的 `graphics-info` 打开独立的 `webkit://gpu` 窗口。设置页只读取渲染进程诊断表中的 `GL_RENDERER`，不会发送给 Core。该值来自独立的离屏探测，例如 `llvmpipe` 表示此次探测使用 CPU。WebGL、离屏探测和窗口合成可能使用不同设备。
 - Linux 图形、图标与字体渲染：
   - AppImage 窗口与任务栏图标：Linux 启动时固定 GLib `prgname` / Wayland `app_id` 为 `progressive-agent-desktop`，并在 AppImage 环境（`APPDIR`/`APPIMAGE` 非空）自动在 `$XDG_DATA_HOME/applications/progressive-agent-desktop.desktop`（默认 `~/.local/share/applications/`）写入 `NoDisplay=true` 托管条目与 128×128 图标，使 GNOME / KDE Wayland 的任务栏、Dock 与 Alt-Tab 能正确匹配窗口图标（同时把 `tauri.conf.json` 默认窗口图标提升为 `128x128.png` 供 X11 使用）。若用户或 Gear Lever / AppImageLauncher 等工具已存在同名或含 `StartupWMClass=progressive-agent-desktop` 的外部 `.desktop` 条目，会自动避让不覆盖（并清理旧的托管隐藏条目）；可通过 `PA_DESKTOP_NO_DESKTOP_ENTRY=1` 关闭自动同步。
   - Linux 桌面沿用系统的 GTK 抗锯齿、字体微调与子像素顺序，保留 GNOME 的灰度设置，无需再设置 `PA_DESKTOP_PRESERVE_GTK_XFT=1`。可在 `desktop.log` 的 `linux font/display` 行查看启动时的显示器、Xft 和 FreeType 参数。

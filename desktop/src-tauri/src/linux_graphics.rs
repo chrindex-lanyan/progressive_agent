@@ -1,4 +1,4 @@
-//! A single desktop preference shared by the WebUI and the native recovery menu.
+//! Linux rendering diagnostics and the preference shared with the recovery menu.
 
 use super::{ShellState, dialog, shell};
 use shell::GraphicsMode;
@@ -15,13 +15,85 @@ pub(super) fn saved(state: &ShellState) -> ModeResult {
 }
 
 pub(super) fn update_script(result: ModeResult) -> String {
-    let patch = match result {
+    patch_script(match result {
         Ok(mode) => serde_json::json!({"mode": mode, "error": null}),
         Err(error) => serde_json::json!({"error": error}),
-    };
+    })
+}
+
+fn patch_script(patch: serde_json::Value) -> String {
     format!(
         "if(window.__PA_WEBKIT_GRAPHICS__){{Object.assign(window.__PA_WEBKIT_GRAPHICS__, {patch});window.dispatchEvent(new Event('pa-graphics-changed'));}}"
     )
+}
+
+// WebKit's built-in page may show both UI and render process contexts. Read
+// only the offscreen GL probe. The table is absent when compositing is off.
+const READ_RENDERER: &str = r#"(() => {
+    for (const table of document.querySelectorAll('table')) {
+        if (!/\(render process\)/i.test(table.previousElementSibling?.textContent)) continue;
+        for (const row of table.rows) {
+            if (row.cells[0]?.textContent.trim() === 'GL_RENDERER')
+                return row.cells[1]?.textContent.trim() || '';
+        }
+    }
+    return '';
+})()"#;
+
+/// Keep the native diagnostics isolated from the desktop script handlers.
+pub(super) fn show_report(view: &webkit2gtk::WebView) {
+    use gtk::prelude::*;
+    use javascriptcore::ValueExt;
+    use webkit2gtk::{LoadEvent, WebViewExt};
+
+    let Some(parent) = view
+        .toplevel()
+        .and_then(|w| w.downcast::<gtk::Window>().ok())
+    else {
+        return;
+    };
+    let dialog = gtk::Window::builder()
+        .title("WebKitGTK 图形诊断")
+        .transient_for(&parent)
+        .destroy_with_parent(true)
+        .modal(true)
+        .default_width(800)
+        .default_height(600)
+        .build();
+    let report = webkit2gtk::WebView::new();
+    let owner = view.downgrade();
+    let page = view.uri();
+    report.connect_load_changed(move |report, event| {
+        if event != LoadEvent::Finished
+            || !matches!(
+                report.uri().as_deref(),
+                Some("webkit://gpu" | "webkit://gpu/")
+            )
+        {
+            return;
+        }
+        let owner = owner.clone();
+        let page = page.clone();
+        let probe = report.evaluate_javascript_future(READ_RENDERER, None, None);
+        gtk::glib::spawn_future_local(async move {
+            let renderer = probe
+                .await
+                .ok()
+                .filter(|value| value.is_string())
+                .map(|value| value.to_str())
+                .filter(|name| !name.is_empty());
+            if let Some(view) = owner.upgrade()
+                && view.uri() == page
+            {
+                let script =
+                    patch_script(serde_json::json!({"nativeRenderer":renderer.as_deref()}));
+                let _ = view.evaluate_javascript_future(&script, None, None).await;
+            }
+        });
+    });
+    dialog.add(&report);
+    report.load_uri("webkit://gpu");
+    dialog.show_all();
 }
 
 pub(super) fn save(
@@ -95,6 +167,26 @@ pub(super) fn choose(state: &ShellState, window: Option<&WebviewWindow>) {
     {
         dialog::show_error(window, "图形模式", error, None, None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn native_probe_only_reads_the_render_process() {
+    use javascriptcore::{Context, ContextExt, ValueExt};
+
+    let context = Context::new();
+    context.evaluate(
+        r#"const table = (process, renderer) => ({
+            previousElementSibling: {textContent:'Hardware Acceleration Information (' + process + ')'},
+            rows: [{cells: [{textContent:'GL_RENDERER'}, {textContent:renderer}]}]
+        });
+        const tables = [table('UI process', 'NVIDIA')];
+        const document = {querySelectorAll: () => tables};"#,
+    );
+    let probe = || context.evaluate(READ_RENDERER).unwrap().to_str();
+    assert_eq!(probe(), "");
+    context.evaluate("tables.push(table('Render process', ' llvmpipe '))");
+    assert_eq!(probe(), "llvmpipe");
 }
 
 #[cfg(test)]

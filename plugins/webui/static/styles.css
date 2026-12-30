@@ -1239,6 +1239,8 @@ div.settings-toggle-row{cursor:default}
 .settings-system-grid dd{margin:3px 0 0;overflow-wrap:anywhere;font-size:12.5px}
 #settings-system-graphics [data-rendering="hardware"]{color:var(--ok)}
 #settings-system-graphics [data-rendering="software"]{color:var(--warn)}
+.settings-graphics-probe:not(:empty){margin-bottom:6px}
+.settings-graphics-renderer{color:var(--muted);font-size:var(--text-xs);font-weight:400}
 .settings-graphics-mode{grid-column:1/-1}
 .settings-graphics-mode dd{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
 #settings-system-graphics .settings-graphics-mode button{font-size:12px;padding:4px 10px;min-height:30px}

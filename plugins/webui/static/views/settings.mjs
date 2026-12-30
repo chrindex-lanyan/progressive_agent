@@ -43,10 +43,19 @@ function bindGraphicsMode(doc,win,handler,field) {
       ?'已保存，完全退出 PA 并重新启动后生效。'
       :'更改自动保存，完全退出 PA 并重新启动后生效。');
   }
-  const refresh=()=>update();
-  refresh();
-  win.addEventListener('pa-graphics-changed',refresh);
-  return ()=>win.removeEventListener('pa-graphics-changed',refresh);
+  return update;
+}
+
+// Classify only what this context reports. The startup policy and the
+// system's display driver cannot tell us which device renders a page.
+function showRenderer(doc, field, value, fallback='无法确认') {
+  const renderer=typeof value==='string'?value.trim():'';
+  const software=/llvmpipe|softpipe|swiftshader|software rasterizer|microsoft basic render|lavapipe|\bwarp\b/i.test(renderer);
+  const hardware=!software&&/nvidia|geforce|radeon|intel|adreno|mali|apple m\d|videocore|powervr/i.test(renderer);
+  field.textContent=software?'软件渲染':hardware?'检测到 GPU 渲染':fallback;
+  if (renderer) field.append(el(doc,'div','settings-graphics-renderer',renderer));
+  if (software||hardware) field.dataset.rendering=software?'software':'hardware';
+  else delete field.dataset.rendering;
 }
 
 // Probe only on entry to System. The renderer belongs to this client, even
@@ -64,10 +73,10 @@ export function renderGraphicsDiagnostics(doc, win) {
   };
   const webkit=win?.__PA_WEBKIT_GRAPHICS__;
   const handler=win?.webkit?.messageHandlers?.paDesktopWindow;
-  let detach;
+  let updateMode;
   if (webkit) {
     if (handler?.postMessage && Object.hasOwn(graphicsModes,webkit.mode)) {
-      detach=bindGraphicsMode(doc,win,handler,metric('图形模式','','usage-metric settings-graphics-mode'));
+      updateMode=bindGraphicsMode(doc,win,handler,metric('图形模式','','usage-metric settings-graphics-mode'));
     }
     const backend=webkit.backend==='GdkWaylandDisplay'?'Wayland':webkit.backend==='GdkX11Display'?'X11':'';
     const engine=['WebKitGTK',webkit.webkitVersion].filter(Boolean).join(' ');
@@ -78,7 +87,7 @@ export function renderGraphicsDiagnostics(doc, win) {
       metric('本次启动',automatic?'自动 · '+profile:profile);
     }
     metric('硬件加速策略',({always:'请求始终启用','on-demand':'按需启用',never:'已禁用'})[webkit.policy]??'未知');
-    metric('DMA-BUF 渲染器',webkit.dmabufDisabled?'已禁用':webkit.forceShm?'指定共享内存（SHM）':'沿用系统设置');
+    metric('传输设置',webkit.dmabufDisabled?'DMA-BUF 已禁用':webkit.forceShm?'指定共享内存（SHM）':'沿用系统设置');
   }
   let gl, release, renderer='';
   try {
@@ -95,18 +104,23 @@ export function renderGraphicsDiagnostics(doc, win) {
   }
   // WebKitGTK reports "Apple GPU" even with llvmpipe on Linux.
   if (/^(Apple GPU|WebKit WebGL)$/i.test(renderer)) renderer='';
-  const software=/llvmpipe|softpipe|swiftshader|software rasterizer|microsoft basic render|lavapipe|\bwarp\b/i.test(renderer);
-  const hardware=!software&&/nvidia|geforce|radeon|intel|adreno|mali|apple m\d|videocore|powervr/i.test(renderer);
-  const status=metric('WebGL 硬件加速',software?'软件渲染':hardware?'检测到 GPU 渲染':gl?'无法确认':'WebGL 不可用');
-  if (software||hardware) status.dataset.rendering=software?'software':'hardware';
-  if (renderer) metric('WebGL 渲染器',renderer);
+  showRenderer(doc,metric('WebGL 探测',''),renderer,gl?'无法确认':'WebGL 不可用');
   if (webkit && handler?.postMessage) {
+    const native=el(doc,'div','settings-graphics-probe');
+    native.setAttribute('role','status');
     const button=el(doc,'button','', '查看 WebKit 图形详情');
     button.type='button';
     button.addEventListener('click',()=>handler.postMessage('graphics-info'));
-    metric('原生诊断','').append(button);
+    metric('原生离屏 GL','').append(native,button);
+    const refresh=()=>{
+      updateMode?.();
+      const {nativeRenderer}=win.__PA_WEBKIT_GRAPHICS__;
+      if (nativeRenderer!==undefined) showRenderer(doc,native,nativeRenderer);
+    };
+    refresh();
+    win.addEventListener('pa-graphics-changed',refresh);
+    return ()=>win.removeEventListener('pa-graphics-changed',refresh);
   }
-  return detach;
 }
 
 export const SETTINGS_CAPABILITIES = Object.freeze([

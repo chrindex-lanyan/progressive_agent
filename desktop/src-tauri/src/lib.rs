@@ -695,33 +695,6 @@ fn linux_graphics_script(
     )
 }
 
-/// WebKit can mask the WebGL renderer even on software-only machines. Keep
-/// the native diagnostic page separate from WebUI and its script handlers.
-#[cfg(target_os = "linux")]
-fn show_linux_graphics(view: &webkit2gtk::WebView) {
-    use gtk::prelude::*;
-    use webkit2gtk::WebViewExt;
-
-    let Some(parent) = view
-        .toplevel()
-        .and_then(|w| w.downcast::<gtk::Window>().ok())
-    else {
-        return;
-    };
-    let dialog = gtk::Window::builder()
-        .title("WebKitGTK 图形诊断")
-        .transient_for(&parent)
-        .destroy_with_parent(true)
-        .modal(true)
-        .default_width(800)
-        .default_height(600)
-        .build();
-    let report = webkit2gtk::WebView::new();
-    dialog.add(&report);
-    report.load_uri("webkit://gpu");
-    dialog.show_all();
-}
-
 /// Window controls and the native clipboard file chooser for the Linux shell.
 ///
 /// The WebUI is served from the loopback origin and has no Tauri IPC access.
@@ -766,7 +739,7 @@ fn attach_linux_webview(window: &tauri::WebviewWindow, state: Arc<ShellState>) {
                         && state.origin().as_deref() == Some(&url.origin().ascii_serialization())
                     {
                         let mode = match action {
-                            "graphics-info" => return show_linux_graphics(&view),
+                            "graphics-info" => return linux_graphics::show_report(&view),
                             "graphics-mode-auto" => shell::GraphicsMode::Auto,
                             "graphics-mode-shm" => shell::GraphicsMode::Shm,
                             "graphics-mode-software" => shell::GraphicsMode::Software,

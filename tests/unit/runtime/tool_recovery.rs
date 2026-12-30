@@ -271,6 +271,97 @@ async fn recorded_job_admission_survives_receipt_loss_without_respawn_or_reread(
 }
 
 #[tokio::test]
+async fn promoted_job_recovers_missing_command_receipt_and_wakes_once() {
+    let mut f = fixture(vec![], RuntimeSettings::default()).await;
+    let session = f.session;
+    // A real command always has earlier user history.
+    submit(&f).await;
+    done(&f).await;
+    let before = f.mock.requests.lock().unwrap().len();
+    let message = calls(&[(
+        "build",
+        "command.execute",
+        json!({"scripts":[{"executor":"sh","args":["-c","echo done"]}]}),
+    )])
+    .1;
+    let slots = call_slots(&message).unwrap();
+    let id = slots[0].call_id;
+    f.runtime
+        .append(
+            session,
+            "model.response",
+            json!({"purpose":"main","message":message,"call_slots":slots}),
+        )
+        .await
+        .unwrap();
+    f.runtime
+        .append(
+            session,
+            "tool.started",
+            json!({"call_id":id,"generation":f.runtime.generation}),
+        )
+        .await
+        .unwrap();
+    f.runtime
+        .db(move |store| {
+            store.create_background_job(
+                id,
+                session,
+                json!({"call_id":id,"name":"command.execute"}),
+            )?;
+            store.mark_background_running(id)?;
+            store.append_background_output(id, "stdout", 0, b"done")?;
+            store.finish_background_job(
+                id,
+                "completed",
+                "confirmed",
+                None,
+                json!({"business_success":true,"reaped":true,"output_complete":true}),
+                false,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // Crash after terminal persistence, before handoff receipt and wake.
+    for _ in 0..2 {
+        reopen_fixture(&mut f).await;
+        let history = events(&f).await;
+        let results: Vec<_> = history.iter().filter(|e| e.kind == "tool.result").collect();
+        assert_eq!(results.len(), 1);
+        let message = message_from(&f.runtime.store.lock().unwrap(), results[0]).unwrap();
+        let receipt: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+        assert_eq!(receipt["result"]["promoted_from_foreground"], true);
+        assert_eq!(receipt["result"]["job"]["id"], json!(id));
+        assert_eq!(receipt["result"]["job"]["status"], "completed");
+        assert!(!controls(&f).await.needs_review);
+        f.runtime.activate();
+        done(&f).await;
+        let history = events(&f).await;
+        assert_eq!(
+            f.mock.requests.lock().unwrap().len(),
+            before + 1,
+            "{:?}",
+            history
+                .iter()
+                .map(|e| (&e.kind, &e.payload["reason"], &e.payload["code"]))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            history
+                .iter()
+                .filter(|e| e.kind == "user.message" && e.event_id == id)
+                .count(),
+            1
+        );
+        assert_eq!(
+            history.iter().filter(|e| e.kind == "tool.started").count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn legacy_job_with_no_bound_row_still_requires_review_after_restart() {
     let mut f = fixture(vec![], RuntimeSettings::default()).await;
     let message = calls(&[("launch", "job.start", json!({}))]).1;

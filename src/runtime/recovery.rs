@@ -262,8 +262,10 @@ impl RuntimeService {
                         super::questions::reconcile(self, session, &slot).await?
                     {
                         outcome
-                    } else if started && slot.name == "job.start" {
-                        super::job_tools::recover_start(self, session, slot.call_id).await?
+                    } else if started
+                        && matches!(slot.name.as_str(), "job.start" | "command.execute")
+                    {
+                        super::job_tools::recover_start(self, session, &slot).await?
                     } else if started
                         && (super::tool_loop::is_file_read(&slot.name) || slot.name == "job.read")
                     {

@@ -4442,6 +4442,8 @@ fn background_jobs_v18_output_cursor_limits_cancel_and_recovery() {
     assert_eq!(recovered.reason.as_deref(), Some("core_restarted"));
     assert_eq!(recovered.result.as_ref().unwrap()["reaped"], false);
     assert_eq!(recovered.output_bytes, 13);
+    assert!(recovered.output_truncated);
+    assert_eq!(recovered.result.as_ref().unwrap()["output_complete"], false);
     let events = storage.events(session, 0, 1000).unwrap();
     assert_eq!(
         events
@@ -4658,6 +4660,63 @@ fn background_cancelling_job_cannot_be_rewritten_as_completed() {
     assert_eq!(job.status, "cancelled");
     assert_eq!(job.reason.as_deref(), Some("user_cancelled"));
     assert_eq!(job.result.as_ref().unwrap()["business_success"], true);
+}
+
+#[test]
+fn background_natural_exit_racing_cancel_keeps_the_process_receipt() {
+    let (_root, data, workspace) = setup();
+    let mut storage = Storage::open(&data, &workspace).unwrap();
+    let session = storage
+        .create_session(Uuid::new_v4(), "exit wins")
+        .unwrap()
+        .id;
+    for exit in [0, 7] {
+        let id = Uuid::new_v4();
+        storage
+            .create_background_job(id, session, json!({"name":"job.start","call_id":id}))
+            .unwrap();
+        storage.mark_background_running(id).unwrap();
+        storage
+            .request_background_cancel(id, "user_cancelled")
+            .unwrap();
+        let reason = (exit != 0).then_some("nonzero_exit");
+        let job = storage
+            .finish_background_job(
+                id,
+                "completed",
+                "confirmed",
+                reason,
+                json!({"business_success":exit==0,"spawned":true,"reaped":true,
+                "scripts":[{"exit_code":exit,"reaped":true}],"output_complete":true}),
+                false,
+            )
+            .unwrap();
+        assert_eq!(job.status, "completed");
+        assert_eq!(job.reason.as_deref(), reason);
+        let notice: Value =
+            serde_json::from_str(&storage.background_job_notice(session, id).unwrap().1).unwrap();
+        assert_eq!(notice["status"], "completed");
+        assert_eq!(notice["reason"], json!(reason));
+    }
+}
+
+#[test]
+fn background_oversized_request_cannot_leave_a_job_without_a_start_event() {
+    let (_root, data, workspace) = setup();
+    let mut storage = Storage::open(&data, &workspace).unwrap();
+    let session = storage
+        .create_session(Uuid::new_v4(), "large start")
+        .unwrap()
+        .id;
+    let request = json!({"name":"job.start","args":"x".repeat(MAX_LINE_BYTES-100)});
+    assert!(
+        storage
+            .create_background_job(Uuid::new_v4(), session, request)
+            .is_err()
+    );
+    assert!(storage.list_background_jobs(session).unwrap().is_empty());
+    drop(storage);
+    Storage::open(&data, &workspace).unwrap();
 }
 
 #[test]

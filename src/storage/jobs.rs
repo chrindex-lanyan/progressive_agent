@@ -271,9 +271,11 @@ impl Storage {
             ));
         }
         let request_json = serde_json::to_string(&request).map_err(storage_error)?;
-        if request_json.len() > MAX_LINE_BYTES {
+        // Leave room for the job.started envelope, IDs and checksum. A row
+        // whose audit line can never fit would also fail on every reopen.
+        if request_json.len() > MAX_LINE_BYTES - 1024 {
             return Err(RpcError::invalid_params(
-                "background job request exceeds 1 MiB",
+                "background job request exceeds journal capacity",
             ));
         }
         let now = now_timestamp();
@@ -476,6 +478,17 @@ impl Storage {
         after_seq: u64,
         limit: usize,
     ) -> std::result::Result<BackgroundJobOutputPage, RpcError> {
+        self.background_job_snapshot(session, id, after_seq, limit)
+            .map(|(_, page)| page)
+    }
+
+    pub(crate) fn background_job_snapshot(
+        &self,
+        session: Uuid,
+        id: Uuid,
+        after_seq: u64,
+        limit: usize,
+    ) -> std::result::Result<(BackgroundJob, BackgroundJobOutputPage), RpcError> {
         if limit == 0 || limit > MAX_OUTPUT_CHUNKS_PER_PAGE {
             return Err(RpcError::invalid_params(
                 "background output limit must be 1..32",
@@ -536,7 +549,7 @@ impl Storage {
                 |row| row.get::<_, bool>(0),
             )
             .map_err(storage_error)?;
-        Ok(BackgroundJobOutputPage {
+        let page = BackgroundJobOutputPage {
             session_id: session,
             job_id: id,
             next_seq: chunks.last().map_or(after_seq, |chunk| chunk.seq),
@@ -544,7 +557,8 @@ impl Storage {
             chunks,
             output_bytes: job.output_bytes,
             output_truncated: job.output_truncated,
-        })
+        };
+        Ok((job, page))
     }
 
     pub fn finish_background_job(
@@ -583,10 +597,15 @@ impl Storage {
         if !active(&existing.status) {
             return Err(storage_error("invalid background job status"));
         }
-        // A successful command racing a durable cancellation is reported as
-        // cancelled only when its reaping evidence satisfies that terminal
-        // invariant. Unknown/failed reaping must never be rewritten as safe.
-        let mut status = if existing.status == "cancelling" && status == "completed" {
+        // The process can exit before a cancellation request reaches it.
+        // Preserve a confirmed exit even if cancellation was persisted first.
+        let exited = status == "completed"
+            && result["reaped"] == true
+            && result["scripts"]
+                .as_array()
+                .and_then(|rows| rows.last())
+                .is_some_and(|row| row["exit_code"].is_number() || row["signal"].is_number());
+        let mut status = if existing.status == "cancelling" && status == "completed" && !exited {
             "cancelled"
         } else {
             status
@@ -598,7 +617,7 @@ impl Storage {
         }
         let now = now_timestamp();
         let reason = reason
-            .or(existing.reason.as_deref())
+            .or(existing.reason.as_deref().filter(|_| !exited))
             .or_else(|| (status == "cancelled").then_some("cancelled"));
         let result_json = serde_json::to_string(&result).map_err(storage_error)?;
         let mut finished = existing.clone();
@@ -870,8 +889,8 @@ impl Storage {
                 }
                 self.finish_background_job_inner(
                     job.id,"interrupted","unknown",Some("core_restarted"),
-                    json!({"code":"core_restarted","business_success":false,"spawned":null,"reaped":false}),
-                    job.output_truncated, false,
+                    json!({"code":"core_restarted","business_success":false,"spawned":null,"reaped":false,"output_complete":false}),
+                    true, false,
                 ).map_err(|error| anyhow::anyhow!(error))?;
                 continue;
             }

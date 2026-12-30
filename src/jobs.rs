@@ -885,10 +885,15 @@ impl JobService {
                 "background output limit must be 1..32",
             ));
         }
-        let waited = self.wait(session, id, timeout).await?;
-        let page = self
-            .db(move |store| store.background_job_output(session, id, after_seq, limit))
+        if !timeout.is_zero() {
+            self.wait(session, id, timeout).await?;
+        }
+        // A job can finish between waiting and reading. Observe status and
+        // bytes under the same storage lock so this receipt can acknowledge it.
+        let (job, page) = self
+            .db(move |store| store.background_job_snapshot(session, id, after_seq, limit))
             .await?;
+        let timed_out = !timeout.is_zero() && !terminal(&job);
         let mut page = serde_json::to_value(page).map_err(|_| {
             self.storage_failed();
             RpcError::new(STORAGE_ERROR, "background output encoding failed")
@@ -927,7 +932,7 @@ impl JobService {
             };
             chunk["text"] = json!(decoded);
         }
-        let mut result = json!({"job":waited["job"],"timed_out":waited["timed_out"],"output":page});
+        let mut result = json!({"job":job,"timed_out":timed_out,"output":page});
         if inspect_process {
             // wait/status checked session ownership before consulting Core-local
             // references. Historical status is deliberately left unchanged.

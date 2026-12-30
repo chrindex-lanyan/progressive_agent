@@ -122,11 +122,17 @@ pub(super) fn start_result(
 pub(super) async fn recover_start(
     runtime: &RuntimeService,
     session: Uuid,
-    id: Uuid,
+    slot: &CallSlot,
 ) -> Result<ToolOutcome, RpcError> {
+    let id = slot.call_id;
     match runtime.db(move |s| s.background_job(session, id)).await {
-        Ok(job) if job.request["name"] == "job.start" && job.request["call_id"] == json!(id) => {
-            Ok(accepted(job))
+        Ok(job) if job.request["name"] == slot.name && job.request["call_id"] == json!(id) => {
+            let mut outcome = accepted(job);
+            if slot.name == "command.execute" {
+                outcome.result["promoted_from_foreground"] = json!(true);
+                outcome.result["business_success"] = Value::Null;
+            }
+            Ok(outcome)
         }
         Ok(_) => Err(problem("background job admission does not match tool call")),
         Err(error) if error.code == crate::wire::NOT_FOUND => {

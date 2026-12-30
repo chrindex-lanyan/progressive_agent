@@ -1,7 +1,7 @@
 import {el,boundedPre,clipped,patchChildren} from '../renderers/safe.mjs';
 import {TURN_LIVE_TAIL,selectLiveTailRange,messageNode,messageReasoningNode,renderPreview,followReasoningOnOpen,syncReasoningSummary,transcriptRows,toolCard} from '../renderers/messages.mjs';
 import {decimal,mergeRecords,TRANSCRIPT_WINDOW,eligibility,workspaceWritable,context,current,operationId,activeSession,pendingApprovalId,permissionScope,outcomeAcknowledgementSupported,outcomeAcknowledgementEligible,sessionSettingBlock,LIVE_SESSION_SETTINGS,SESSION_PERMISSION_SET,currentModelSelection,settleModelOptimistic} from '../state.mjs';
-import {$,status,option,capabilityControls,STATUS_AUTO_CLEAR_MS} from './dom.mjs';
+import {$,status,setText,option,capabilityControls,STATUS_AUTO_CLEAR_MS} from './dom.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
 import {matchesSession} from '../search-match.mjs';
 import {imageInputAvailable,imageMetadataNodes} from '../images.mjs';
@@ -775,9 +775,8 @@ export function createRunActivityView(state,{clock=globalThis.window,now=()=>Dat
     'needs-review':'工具结果待确认，请先核对',failed:'运行失败，请查看错误提示',
     idle:'空闲',loading:'正在读取运行状态…',confirming:'正在确认运行状态…'};
   let timer=null,scope='',observedAt=null,summaryRunId=null,retry=null;
-  const text=(node,value)=>{if(node.textContent!==value)node.textContent=value;};
   function stopTimer(){if(timer!==null){clock.clearInterval(timer);timer=null;}}
-  function clear(){stopTimer();scope='';observedAt=null;if(root)root.hidden=true;if(sync)sync.hidden=true;if(label)text(label,'');if(elapsed){elapsed.hidden=true;text(elapsed,'');}}
+  function clear(){stopTimer();scope='';observedAt=null;if(root)root.hidden=true;if(sync)sync.hidden=true;setText(label,'');if(elapsed){elapsed.hidden=true;setText(elapsed,'');}}
   function update(){
     if(!root||!icon||!label||!elapsed)return;
     const d=state.data,session=state.session,life=observedLife(state);
@@ -792,12 +791,15 @@ export function createRunActivityView(state,{clock=globalThis.window,now=()=>Dat
     // A stale read must not turn a previously running turn into the paused glyph.
     // Keep the last stable mode glyph and show the separate "状态待同步" marker.
     const kind=['running','compacting'].includes(mode)?'running':['stopped','failed'].includes(mode)?'stopped':'paused';
-    root.hidden=false;root.dataset.state=mode;root.dataset.stale=String(stale);
+    root.hidden=false;
+    if(root.dataset.state!==mode)root.dataset.state=mode;
+    if(root.dataset.stale!==String(stale))root.dataset.stale=String(stale);
     if(sync)sync.hidden=!stale;
     const retrying=running&&mode==='running'&&retry?.runId===d.active_run_id;
     const title=retrying?'正在重试':(stale&&d?'上次确认：':'')+labels[mode];
     renderActivitySignal(icon,label,title,running,retrying?retry.detail:'');
-    icon.dataset.kind=kind;icon.hidden=['idle','loading','confirming'].includes(mode);
+    if(icon.dataset.kind!==kind)icon.dataset.kind=kind;
+    icon.hidden=['idle','loading','confirming'].includes(mode);
     elapsed.hidden=!running;
     if(running){
       const run=Array.isArray(d.runs)?d.runs.find(row=>row.id===runId&&(!row.session_id||row.session_id===session.id)):null;
@@ -807,10 +809,10 @@ export function createRunActivityView(state,{clock=globalThis.window,now=()=>Dat
       const seconds=Math.max(0,Math.floor((time-(durable?started:observedAt))/1000));
       const hours=Math.floor(seconds/3600),minutes=Math.floor(seconds%3600/60);
       const duration=(hours?hours+' 小时 ':'')+(hours||minutes?minutes+' 分 ':'')+seconds%60+' 秒';
-      text(elapsed,'· '+(durable?'用时 ':'本页已观察 ')+duration);
+      setText(elapsed,'· '+(durable?'用时 ':'本页已观察 ')+duration);
       elapsed.title=durable?'自本轮运行创建起的墙钟时间，包含工具执行和等待；不是模型纯推理时长。'
         :'Core 未提供可用的本轮开始时间；仅从本页首次观察该运行起计时，不代表完整运行时长。';
-    }else text(elapsed,'');
+    }else setText(elapsed,'');
     // Keep checking connection/selection while an active run is observed, even
     // when approval pauses the animation. Only the elapsed span changes per second.
     if(runId&&typeof clock?.setInterval==='function'&&timer===null)timer=clock.setInterval(update,1000);
@@ -1703,7 +1705,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     runActivity.render(summaryRunId,retry);
     const liveRecords=mergeRecords(state.messages,[]);
     const gap=!!(archive&&archive.after!==null);
-    const records=gap?[...archiveRecords,...liveRecords]:mergeRecords(new Map([...(archive?.messages??[]),...state.messages]),[]);
+    const records=!archive?liveRecords:gap?[...archiveRecords,...liveRecords]:mergeRecords(new Map([...archive.messages,...state.messages]),[]);
     const effects=new Map();
     for(const record of records)if(record.type==='tool.result'){
       const event=state.events.get(record.event_id);
@@ -2471,7 +2473,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;runsExpanded=false;lastRunsState=null;switchTranscriptView();const resetNode=$('reset-budget');if(resetNode)resetNode.checked=false;activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('model-probe-result').hidden=true;$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
     const title=d?.session?.title??session?.title??'选择或新建会话',titleNode=$('chat-title');
     if(titleNode.textContent!==title){titleNode.textContent=title;titleNode.title=title;}
-    $('manage-lifecycle').textContent=session?lifecycleText(e.life):'—';
+    setText($('manage-lifecycle'),session?lifecycleText(e.life):'—');
     if(session&&e.life==='deleted'&&deletedNoticeEpoch!==state.epoch){
       deletedNoticeEpoch=state.epoch;
       status('chat-status','该会话在回收站（已删除），仅可查看历史；可在右侧「会话工具 → 会话管理」中恢复。','is-error');
@@ -2480,40 +2482,52 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const binding=currentModelSelection(state);
     const bindingProvider=binding?state.catalog?.providers?.[binding.provider_id]:null;
     const bindingModel=bindingProvider?.models?.[binding.model_id];
-    const bindingScope=d?.active_run_id?'后续步骤模型：':'';
+    const bindingScope=binding&&d?.active_run_id?'后续步骤模型：':'';
     const bindingDisplay=modelBindingDisplay(binding,bindingProvider,bindingModel);
-    $('model-binding').textContent=binding?bindingScope+bindingDisplay.text:bindingDisplay.text;
+    setText($('model-binding'),bindingScope+bindingDisplay.text);
     $('model-binding').title=bindingDisplay.title
       +(binding&&bindingScope?'；不代表当前步骤已冻结的模型。':'');
     const readiness=$('model-readiness-chip');
-    if(readiness){readiness.hidden=!session;readiness.textContent=!session?'':(c?.ready?'模型就绪':c?.configured?'模型待就绪':'模型未配置');
+    if(readiness){readiness.hidden=!session;setText(readiness,!session?'':(c?.ready?'模型就绪':c?.configured?'模型待就绪':'模型未配置'));
       readiness.className='badge status-chip '+(c?.ready?'is-ok':'is-warn');
       readiness.title=modelStateText(c);}
     const pending=!!pendingApprovalId(state);
     const approvalChip=$('approval-chip');
-    if(approvalChip){approvalChip.hidden=!session;approvalChip.textContent=!session?'':(pending?'待审批':'无待审批');
+    if(approvalChip){approvalChip.hidden=!session;setText(approvalChip,!session?'':(pending?'待审批':'无待审批'));
       approvalChip.className='badge status-chip '+(pending?'is-warn':'is-ok');
       approvalChip.title=pending?'有审批请求待处理；可从聊天顶部跳转到输入框上方的审批卡。':'当前会话没有待审批请求。';}
-    $('model-workspace').textContent=d?.session?.workspace_id??'—';
+    setText($('model-workspace'),d?.session?.workspace_id??'—');
     const legacyBudget=c?.capabilities?.context_window_source==='legacy_harness_budget';
     $('model-context-note').hidden=!legacyBudget;
-    $('model-context-note').textContent=legacyBudget?'上下文窗口沿用旧版运行预算，不是模型的真实上下文能力。':'';
-    if(!state.modelDirty&&binding){$('model-provider').value=binding.provider_id;models();$('model-select').value=binding.model_id;}
+    setText($('model-context-note'),legacyBudget?'上下文窗口沿用旧版运行预算，模型实际窗口可能不同。':'');
+    if(!state.modelDirty&&binding){
+      const provider=$('model-provider'),model=$('model-select');
+      const previous=provider.value;
+      if(previous!==binding.provider_id)provider.value=binding.provider_id;
+      if(previous!==provider.value)models();
+      if(model.value!==binding.model_id)model.value=binding.model_id;
+    }
     const appendOption=$('prompt-mode').querySelector?.('option[value="append"]'),appendSupported=!!d?.metadata&&Object.hasOwn(d.metadata,'prompt_mode');
     if(appendOption)appendOption.disabled=!appendSupported;
     $('prompt-mode').title=appendSupported?'选择覆盖，或继承并追加；合并后的提示由 Core 固定':'当前 Core 的追加不可用；仍可覆盖或清除会话提示';
     if(!state.promptDirty){const mode=d?.metadata?.prompt_mode==='append'?'append':'override',missing=d?.metadata?.system_prompt===null||d?.metadata?.system_prompt===undefined;$('prompt-mode').value=mode;$('prompt-override').value=d?.metadata?.system_prompt??'';$('prompt-dirty').textContent=missing?'继承服务端系统提示':mode==='append'?'已保存：继承服务端提示并追加会话原文':'已保存会话覆盖（包括有效空串）';}
-    $('runtime-notice').hidden=!session||!!(c?.configured&&c?.ready&&!c?.storage_poisoned);
-    $('runtime-notice').textContent=c?.storage_poisoned?'存储需要恢复，写入操作已禁用':c?.selection_required?'请选择模型并保存；界面不会自动探测或调用推理':'模型配置未就绪，请检查服务端配置；模型服务商密钥可直接填写或通过高级设置引用，保存后不回显';
+    let notice='';
+    if(session){
+      if(c?.storage_poisoned)notice='存储需要恢复，写入操作已禁用';
+      else if(c?.selection_required)notice='请选择模型并保存';
+      else if(!c?.configured||!c.ready)notice='模型未就绪，请检查「设置 → 服务商与模型」';
+    }
     if(state.capabilities.has('workspace.get')&&!workspaceWritable(state)) {
       if(state.workspaceLifecycle?.lifecycle==='archived') {
-        $('runtime-notice').hidden=false;
-        $('runtime-notice').textContent='当前工作区已归档，仍可查看历史和导出。可在设置的“已归档工作区”中恢复；恢复后会话仍保持停止。';
+        notice='当前工作区已归档，仍可查看历史和导出。可在「设置 → 已归档工作区」中恢复。';
       } else if(!state.workspaceLifecycleLoading) {
-        $('runtime-notice').hidden=false;
-        $('runtime-notice').textContent='工作区执行状态尚未就绪，请从左栏的工作区管理刷新状态。';
+        notice='工作区执行状态尚未就绪，请从左栏的工作区管理刷新状态。';
       }
     }
+    // Replacing this sibling's text invalidates styles across the transcript.
+    const banner=$('runtime-notice');
+    setText(banner,notice);
+    if(banner.hidden!==!notice)banner.hidden=!notice;
     const chips=$('control-chips');
     chips.replaceChildren();
     if(d){
@@ -2675,7 +2689,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         // durable reason to show a warning below the composer; flashing one
         // also shifts the composer layout during normal saves/requests.
       }
-      composerBlocked.textContent=noteText;composerBlocked.hidden=!noteText;
+      setText(composerBlocked,noteText);composerBlocked.hidden=!noteText;
       const sendNode=$('send-btn');
       if(sendNode)sendNode.title=noteText||(d?.controls?.needs_review?'请先核对工具结果':e.modelPending?'模型切换确认后可发送':'Ctrl / ⌘ + Enter 发送');
     }

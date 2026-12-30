@@ -244,6 +244,7 @@ test('initial workspace.get loading suppresses unready runtime notice until load
   const workspace=createWorkspaceView(state,()=>{});
   workspace.render();
   assert.equal(node('runtime-notice').hidden,true,'loading must suppress the misleading unready banner');
+  assert.equal(node('runtime-notice').textContent,'');
 
   const pending=deferred();
   const lifecycle=createWorkspaceLifecycle(state,{
@@ -258,6 +259,10 @@ test('initial workspace.get loading suppresses unready runtime notice until load
   assert.equal(state.workspaceLifecycleLoading,false);
   assert.equal(node('runtime-notice').hidden,false);
   assert.match(node('runtime-notice').textContent,/工作区执行状态尚未就绪/);
+  const banner = node('runtime-notice');
+  const text = banner.textContent;
+  Object.defineProperty(banner,'textContent',{get:()=>text,set:()=>assert.fail('unchanged banner should not be rewritten')});
+  workspace.render();
 });
 
 test('websocket open and reconnect retain the confirmed workspace until the baseline read settles',async t=>{

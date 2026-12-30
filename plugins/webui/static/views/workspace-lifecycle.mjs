@@ -1,4 +1,4 @@
-import {$,status} from './dom.mjs';
+import {$,setText,status} from './dom.mjs';
 import {el} from '../renderers/safe.mjs';
 import {operationId} from '../state.mjs';
 import {humanizeError} from '../rpc.mjs';
@@ -64,7 +64,7 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
       'workspace-lifecycle-path': workspace?.workspace_dir ?? '—',
       'workspace-lifecycle-state': workspace ? stateLabel(workspace) + (stale ? '（待核对）' : '') : '—',
       'workspace-lifecycle-revision': workspace?.revision ?? '—',
-    })) { const node = $(id); if (node) node.textContent = String(value); }
+    })) setText($(id),String(value));
     const disabled = !canManage || stale || !!reading || !!mutation || !workspace;
     const archive = $('workspace-lifecycle-archive'), restore = $('workspace-lifecycle-restore');
     if (archive) archive.disabled = disabled || workspace?.lifecycle !== 'active' || !workspace?.execution_available;

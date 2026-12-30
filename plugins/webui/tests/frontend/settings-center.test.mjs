@@ -205,6 +205,21 @@ test('closing during first runtime activation does not read settings until reope
   assert.deepEqual(f.calls.map(call => call.method), ['harness.settings.get']);
 });
 
+test('closed settings skip unchanged navigation but still react to capability changes', t => {
+  const f = fixture(t, [...SETTINGS_CAPABILITIES, ...HARNESS_CAPABILITIES]);
+  f.view.sync();
+  const tab = f.node('settings-tab-runtime');
+  const write = tab.setAttribute.bind(tab);
+  let paints = 0;
+  tab.setAttribute = (...args) => { paints++; write(...args); };
+  f.view.sync();
+  assert.equal(paints,0);
+  f.state.capabilities = new Set(SETTINGS_CAPABILITIES);
+  f.view.sync();
+  assert.equal(tab.hidden,true);
+  assert.ok(paints>0);
+});
+
 test('both capability groups expose tabs and route provider/harness operations', async t => {
   const f = fixture(t, [...SETTINGS_CAPABILITIES, ...HARNESS_CAPABILITIES]);
   f.view.sync();

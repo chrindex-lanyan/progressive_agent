@@ -3741,14 +3741,20 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     archive: 'settings-panel-archive', about: 'settings-panel-about'};
   const TAB_TITLES = {global: '通用设置', provider: '服务商与模型', ingress: '插件管理', mcp: 'MCP 服务', runtime: '运行参数',
     prompts: '提示词', tools: '工具', system: '系统', archive: '已归档工作区', about: '关于'};
+  let closedNavigation = '';
   function renderTabs(tabs = availableTabs()) {
     if (!tabs.includes(activeTab)) activeTab = tabs.includes('provider') ? 'provider' : tabs[0] ?? 'provider';
+    // Keep host/workspace capability changes visible while closed. Ordinary
+    // chat updates do not need to repaint a hidden settings dialog.
+    const locked = tabs.includes('global') && needsWorkspace();
+    const navigation = isOpen() ? '' : JSON.stringify([tabs,activeTab,locked]);
+    if (navigation && navigation === closedNavigation) return;
+    closedNavigation = navigation;
     if (activeTab !== 'runtime') harness?.lockRuntime();
     const entry = $('settings-btn');
     if (entry) { entry.hidden = !tabs.length; entry.disabled = !tabs.length; }
     const hostGroup = $('settings-nav-host');
     if (hostGroup) hostGroup.hidden = !tabs.includes('global');
-    const locked = tabs.includes('global') && needsWorkspace();
     const nav = $('settings-tabs'); if (nav) nav.hidden = !locked && tabs.length <= 1;
     const sidebar = $('settings-sidebar'); if (sidebar) sidebar.hidden = !nav || nav.hidden;
     if (!draft) syncProviderRail();

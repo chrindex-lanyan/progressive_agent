@@ -21,6 +21,29 @@ function renderBinding(t, {selection, catalog, activeRun = false}) {
   return node('model-binding');
 }
 
+test('ordinary events preserve the model options and a provider switch still replaces them', t => {
+  const {node,state}=documentFixture(t);
+  state.session={id:'a'};
+  state.catalog={providers:{a:{models:{first:{}}},b:{models:{second:{}}}}};
+  state.data={session:state.session,metadata:{lifecycle:'active',selection:{provider_id:'a',model_id:'first'}},
+    configuration:{configured:true,ready:true},controls:{}};
+  const view=createWorkspaceView(state,()=>{});
+  view.catalog();
+  view.render();
+  const select=node('model-select'),first=select.children[1];
+  assert.equal(first.value,'first');
+  view.render();
+  assert.equal(select.children[1],first);
+  state.data.metadata.selection={provider_id:'b',model_id:'second'};
+  view.render();
+  assert.equal(select.children[1].value,'second');
+  assert.equal(select.value,'second');
+  state.catalog.providers.b.models.extra={};
+  view.catalog();
+  view.render();
+  assert.equal(select.children[2].value,'extra');
+});
+
 test('model binding display prefers label, then wire model, then internal id', () => {
   const provider = {name: 'Legacy Gateway', models: {
     labelled: {wire_model: 'deepseek-chat', label: 'DeepSeek Chat'},

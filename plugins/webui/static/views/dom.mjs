@@ -1,5 +1,9 @@
 import {el} from '../renderers/safe.mjs';
 export const $=id=>document.getElementById(id);
+// Avoid replacing text nodes on every event, especially in live regions.
+export function setText(node,value) {
+  if(node&&node.textContent!==value)node.textContent=value;
+}
 export const STATUS_AUTO_CLEAR_MS=4000;
 const statusTimers=new WeakMap();
 export function cancelStatusAutoClear(node){

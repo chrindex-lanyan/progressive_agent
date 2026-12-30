@@ -85,7 +85,23 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   isSessionPendingApproval:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!pendingApprovalId(state)}).bind();
 let rendering=false,lastWorkbenchRunId,lastWorkbenchPendingApprovalId;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id),state.busy.has('composer-import'));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();if(typeof ResizeObserver!=='function')fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();workspaceFiles.syncCapabilities({visible:filesPaneVisible()});changes.sync();terminalView.sync({visible:terminalPaneVisible()});syncBrowser();reviews();navigation.sync();
+function render(){
+  if(rendering)return;
+  rendering=true;
+  try{
+    // Settings also synchronizes the workspace lifecycle used by the composer.
+    settings.sync();
+    if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);
+    $('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;
+    imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});
+    runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();
+    renderImageUploads();renderUploadSubmission();
+    composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id),state.busy.has('composer-import'));
+    imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();
+    autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();
+    if(typeof ResizeObserver!=='function')fitComposerTextarea($('composer-input'));
+    syncTeam();syncInspectorHint();workspaceFiles.syncCapabilities({visible:filesPaneVisible()});changes.sync();
+    terminalView.sync({visible:terminalPaneVisible()});syncBrowser();reviews();navigation.sync();
     const workbenchRunId=state.data?.active_run_id??null;
     const workbenchPendingApprovalId=pendingApprovalId(state)??null;
     if(workbenchRunId!==lastWorkbenchRunId||workbenchPendingApprovalId!==lastWorkbenchPendingApprovalId){

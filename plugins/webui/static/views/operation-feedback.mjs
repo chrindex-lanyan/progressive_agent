@@ -25,8 +25,12 @@ export function createOperationFeedback(state,document,root){
   function render(){
     if(!state.authenticated)scopes.clear();
     const list=selected();
-    const operations=new Set([...state.messages.values()].filter(row=>row.type==='user.message').map(row=>row.input_operation_id).filter(Boolean));
-    const inputs=new Set([...state.messages.values()].filter(row=>row.type==='user.message').map(row=>row.input_id).filter(Boolean));
+    const operations=new Set(),inputs=new Set();
+    if(list?.size)for(const row of state.messages.values()){
+      if(row.type!=='user.message')continue;
+      if(row.input_operation_id)operations.add(row.input_operation_id);
+      if(row.input_id)inputs.add(row.input_id);
+    }
     const checks=approvalChecks(state);
     const nodes=[];
     for(const [key,item] of list??[]){

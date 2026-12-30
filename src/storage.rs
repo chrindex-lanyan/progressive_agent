@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS team_leader_message_wakes (
 );
 ";
 mod blackboard;
+mod fork;
 
 #[derive(Clone, Debug, Default)]
 pub struct VersionedControls {
@@ -445,7 +446,8 @@ impl Storage {
                     "operation_id was used with a different interaction mode",
                 ));
             }
-            if operation.digest != digest
+            if operation.event.payload.get("fork").is_some()
+                || operation.digest != digest
                 || operation.workspace_id != self.workspace_id
                 // Older operations did not distinguish omitted and explicit
                 // default-valued titles; retry them without opting them in.
@@ -472,6 +474,41 @@ impl Storage {
         }
         self.check_noncreation_operation(operation_id)?;
         self.require_workspace_active()?;
+        let (session, operation) = self.new_session_operation(
+            operation_id,
+            title,
+            selection,
+            interactive,
+            automatic_title,
+            digest,
+        )?;
+        // Even a failed COMMIT can have an uncertain durable outcome.
+        if let Err(error) = self.prepare(&session, &operation, team_enabled, blackboard_enabled) {
+            self.poisoned.store(true, Ordering::Release);
+            return Err(operation_error(operation_id, "unknown", error));
+        }
+        match self.finish_operation(&operation) {
+            Ok(session) => Ok(session),
+            Err(error) => {
+                self.poisoned.store(true, Ordering::Release);
+                Err(operation_error(
+                    operation_id,
+                    "prepared_or_committed",
+                    error,
+                ))
+            }
+        }
+    }
+
+    fn new_session_operation(
+        &self,
+        operation_id: Uuid,
+        title: String,
+        selection: Option<ModelSelection>,
+        interactive: bool,
+        automatic_title: bool,
+        digest: String,
+    ) -> std::result::Result<(SessionInfo, Operation), RpcError> {
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true);
         let session = SessionInfo {
             id: Uuid::new_v4(),
@@ -516,22 +553,7 @@ impl Storage {
             state: "prepared".into(),
             event,
         };
-        // Even a failed COMMIT can have an uncertain durable outcome.
-        if let Err(error) = self.prepare(&session, &operation, team_enabled, blackboard_enabled) {
-            self.poisoned.store(true, Ordering::Release);
-            return Err(operation_error(operation_id, "unknown", error));
-        }
-        match self.finish_operation(&operation) {
-            Ok(session) => Ok(session),
-            Err(error) => {
-                self.poisoned.store(true, Ordering::Release);
-                Err(operation_error(
-                    operation_id,
-                    "prepared_or_committed",
-                    error,
-                ))
-            }
-        }
+        Ok((session, operation))
     }
 
     fn business_result<T>(
@@ -606,14 +628,26 @@ impl Storage {
     }
 
     fn prepare(
-        &mut self,
+        &self,
         session: &SessionInfo,
         operation: &Operation,
         team_enabled: bool,
         blackboard_enabled: bool,
     ) -> Result<()> {
+        self.prepare_transaction(session, operation, team_enabled, blackboard_enabled)?
+            .commit()?;
+        Ok(())
+    }
+
+    fn prepare_transaction(
+        &self,
+        session: &SessionInfo,
+        operation: &Operation,
+        team_enabled: bool,
+        blackboard_enabled: bool,
+    ) -> Result<Transaction<'_>> {
         let event_json = serde_json::to_string(&operation.event)?;
-        let tx = self.db.transaction()?;
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO sessions(id, workspace_id, title, status, created_at, updated_at, interactive)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -655,8 +689,7 @@ impl Storage {
             params![operation.id.to_string(), operation.workspace_id.to_string(), operation.digest,
                 operation.session_id.to_string(), operation.event_id.to_string(), event_json],
         )?;
-        tx.commit()?;
-        Ok(())
+        Ok(tx)
     }
 
     fn finish_operation(&mut self, operation: &Operation) -> Result<SessionInfo> {
@@ -1438,6 +1471,9 @@ fn validate_operation(operation: &Operation, session: &SessionInfo) -> Result<()
     }
     if let Some(version) = tool_description_version(&event.payload)? {
         expected["tool_description_version"] = json!(version);
+    }
+    if let Some(fork) = event.payload.get("fork") {
+        expected["fork"] = fork.clone();
     }
     ensure!(event.payload == expected, "prepared event payload mismatch");
     Ok(())

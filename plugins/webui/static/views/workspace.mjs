@@ -971,7 +971,7 @@ export function createTitleControls(state,{rpc,refresh,render,onError,document})
   return {form,sync,focus};
 }
 
-export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews=null,{loadOlder,loadNewer,loadEarliest,showLatest,retryHistory,titleRpc,refreshTitle,onTitleError,previewRpc,onPreviewUnauthorized,openFile=null,onTurnChanges,openTurnChange}={}) {
+export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews=null,{loadOlder,loadNewer,loadEarliest,showLatest,retryHistory,forkSession,titleRpc,refreshTitle,onTitleError,previewRpc,onPreviewUnauthorized,openFile=null,onTurnChanges,openTurnChange}={}) {
   let transcriptSignature='',sessionSignature='',activitySignature='',headerSignature='',sessionEpoch=-1,deletedNoticeEpoch=-1,sessionQuery='',runsExpanded=false,lastRunsState=null;
   let headerIcon,headerLabel,selectedListMeta;
   const runActivity=createRunActivityView(state);
@@ -1746,13 +1746,14 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       if(effect!==undefined)effects.set(record.event_id,effect);
     }
     const variant=JSON.stringify([imageInputAvailable(state),artifactDeliveryAvailable(state),state.capabilities.has('session.asset')]);
+    const canFork=!!forkSession&&state.capabilities.has('session.fork')&&workspaceWritable(state);
     const canExpand=lazyPreview.available();
     lazyPreview.sync();
     const turnState=JSON.stringify([state.data?.active_run_id??null,state.data?.controls?.user_stopped===true,
       (Array.isArray(state.data?.runs)?state.data.runs:[]).map(run=>[run?.id??null,run?.status??null,run?.reason??null,run?.finished_at??null])]);
     const renderDir=timeline.requestDirection==='older'&&pendingJump!=='earliest'?null:timeline.requestDirection;
     const signature=JSON.stringify([state.epoch,state.connectionEpoch,gap,archive?.before??null,archive?.after??null,archiveRecords.length,windowRevision,pendingJump,
-      renderDir,timeline.error,timeline.errorDirection,variant,canExpand,turnState,notices,
+      renderDir,timeline.error,timeline.errorDirection,variant,canExpand,canFork,turnState,notices,
       records.map(record=>[record.event_id,effects.get(record.event_id),record.request_duration_ms??null,record.duration_ms??null])]);
     if(signature!==transcriptSignature){
       const active=document.activeElement,focusSelector='button,summary,a[href],[tabindex]';
@@ -1786,7 +1787,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           });
         }
       }
-      const options={imageNodes:imageViews?.nodes,artifactNodes:artifactViews?.nodes,toolEffect:id=>effects.get(id),expandTranscript:canExpand?lazyPreview.bind:null,fileLink:typeof openFile==='function'?(path=>void openFile(path)):null};
+      const options={forkSession:canFork?forkSession:null,imageNodes:imageViews?.nodes,artifactNodes:artifactViews?.nodes,toolEffect:id=>effects.get(id),expandTranscript:canExpand?lazyPreview.bind:null,fileLink:typeof openFile==='function'?(path=>void openFile(path)):null};
       const makeEntries=(segmentRecords,segmentIndex,historical)=>{
         const visibleRecords=historical||!notices.length?segmentRecords:
           mergeRecords(new Map(segmentRecords.map(record=>[record.event_id,record])),notices);
@@ -1800,7 +1801,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           const key=transcriptRowKey(row);
           const omitReasoning=annotation?.omitReasoning===true;
           const attachments=item?.images?.length||item?.documents?.length||item?.artifact_display?.items?.length;
-          const token=JSON.stringify([row.result?.event_id,effects.get(row.result?.event_id),row.item?.request_duration_ms??null,row.result?.duration_ms??null,attachments?variant:null,attachments?state.connectionEpoch:null,canExpand,omitReasoning,item?.type==='runtime.notice'?item.text:null]);
+          const token=JSON.stringify([row.result?.event_id,effects.get(row.result?.event_id),row.item?.request_duration_ms??null,row.result?.duration_ms??null,attachments?variant:null,attachments?state.connectionEpoch:null,canExpand,canFork&&item?.type==='model.response',omitReasoning,item?.type==='runtime.notice'?item.text:null]);
           const resultId=row.result?.event_id;
           const orphanKey=resultId&&JSON.stringify(['result',resultId,null]);
           const priorResultKey=oldByResult.get(resultId);

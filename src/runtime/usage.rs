@@ -157,6 +157,10 @@ pub(super) fn project_with_checkpoint(
         if event.kind != "model.response" && !rejected_batch && !failed_with_usage {
             continue;
         }
+        // An inherited reply is context, not a request made by this session.
+        if event.payload["forked"] == true {
+            continue;
+        }
         requests = requests.saturating_add(1);
         let step_id = event.payload["step_id"].as_str();
         let estimated_input_tokens =

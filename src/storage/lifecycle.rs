@@ -711,10 +711,16 @@ impl Storage {
             session_id: session,
             lifecycle: SessionLifecycle::Active,
             selection: creation_selection(&creation.event)?,
-            thinking_level: None,
+            thinking_level: creation.event.payload["fork"]["thinking_level"]
+                .as_str()
+                .map(str::to_owned),
             system_prompt: None,
             prompt_mode: crate::prompts::PromptMode::Override,
-            permission_mode: PermissionMode::default(),
+            permission_mode: if creation.event.payload["fork"]["read_only"] == true {
+                PermissionMode::ReadOnly
+            } else {
+                PermissionMode::default()
+            },
             revision: 0,
         };
         let mut stmt = self.db.prepare("SELECT result_json FROM business_audits WHERE session_id=?1 AND kind='session_action' ORDER BY rowid")?;

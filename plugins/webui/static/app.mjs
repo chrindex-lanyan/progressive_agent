@@ -1,6 +1,6 @@
 import {notifyBrowserDependency} from './browser-dependency.mjs';
 import {createPanelTabs} from './views/tabs.mjs';
-import {createState,context,current,operationId,selectSession,activeSession,eligibility,hasUnconfirmedUploadSubmit,hasScopedCapability,memberPageHash,memberPageFromHash,sessionHash,sessionFromHash,sessionIdFromHash,teamSupported,currentModelSelection,settleModelOptimistic,pendingApprovalId} from './state.mjs';
+import {createState,context,current,operationId,selectSession,activeSession,workspaceWritable,eligibility,hasUnconfirmedUploadSubmit,hasScopedCapability,memberPageHash,memberPageFromHash,sessionHash,sessionFromHash,sessionIdFromHash,teamSupported,currentModelSelection,settleModelOptimistic,pendingApprovalId} from './state.mjs';
 import {createSessionList} from './session-list.mjs';
 import {createSessionHistory} from './session-history.mjs';
 import {createRpc,humanizeError,errorDiagnostic,loginFailureText,isTransientError,isTransientBannerText} from './rpc.mjs';
@@ -183,6 +183,7 @@ function renderUploadSubmission(){
 }
 const artifactViews=createArtifactViews(state,{rpc});
 const workspace=createWorkspaceView(state,choose,imageViews,artifactViews,{loadOlder:()=>events.loadOlder(),loadNewer:()=>events.loadNewer(),loadEarliest:()=>events.loadEarliest(),showLatest:()=>events.showLatest(),retryHistory:()=>events.retryHistory(),
+  forkSession,
   titleRpc:rpc,refreshTitle:()=>{events.schedule();void loadSessions();},onTitleError:onError,previewRpc:rpc,onPreviewUnauthorized:onError,
   openFile:openWorkspacePath,onTurnChanges:turns=>changes.updateTurns(turns),openTurnChange:(turn,file)=>{
     if(!workspaceFiles.syncCapabilities())return;
@@ -394,6 +395,27 @@ function choose(session,confirmed){
   sidebar.afterSelection();
   events.reconcile();
   return true;
+}
+async function forkSession(eventId){
+  if(!state.session||state.busy.has('create')||!hasScopedCapability(state,'session.fork')||!workspaceWritable(state))return;
+  const confirmed=confirmEditorDiscard('新建分支会话');
+  if(!confirmed)return;
+  const ctx=context(state);
+  state.busy.add('create');
+  status('chat-status','正在创建分支会话…');
+  try{
+    const result=await rpc.call('session.fork',{operation_id:operationId(),session_id:ctx.session_id,event_id:eventId});
+    if(!current(state,ctx))return;
+    status('chat-status','');
+    state.filter='active';
+    $('session-lifecycle-filter').value='active';
+    choose(result,confirmed);
+    await loadSessions();
+  }catch(error){
+    if(current(state,ctx))onError(error);
+  }finally{
+    if(current(state,ctx)){state.busy.delete('create');render();}
+  }
 }
 async function loadSessions(){
   if(state.workbench)workbench.refreshCurrent();

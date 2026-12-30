@@ -1,6 +1,7 @@
 import {el,clipped,markdown,boundedPre,codePreview,patchChildren,MAX_CHARS} from './safe.mjs';
 const MESSAGE_PREVIEW_CHARS=64*1024;
 import {canRenderPretty,renderToolPretty,toolResultFailed} from './tool-pretty.mjs';
+import {uiIcon} from '../ui-icons.mjs';
 import {formatLocalTime,formatDuration} from '../time.mjs';
 
 function transcriptTime(doc,raw) {
@@ -406,6 +407,20 @@ export function messageNode(doc,item,options) {
   if(role==='assistant'&&copyableText){
     const actions=el(doc,'div','msg-actions');
     actions.append(messageCopyButton(doc,copyableText,{role,clippedBody:bodyClipped}));
+    if(options?.forkSession&&item.type==='model.response'&&item.event_id&&!message.tool_calls?.length){
+      const fork=el(doc,'button','msg-fork-btn');
+      fork.type='button';
+      fork.setAttribute('aria-label','从此处新建分支会话');
+      fork.setAttribute('title','从此处新建分支会话');
+      fork.append(uiIcon(doc,'fork'));
+      fork.onclick=async()=>{
+        if(fork.disabled)return;
+        fork.disabled=true;
+        try{await options.forkSession(item.event_id);}
+        finally{fork.disabled=false;}
+      };
+      actions.append(fork);
+    }
     const time=messageTime(doc,item,true);
     if(time)actions.append(time);
     else actions.title=sequenceLabel(item.seq);

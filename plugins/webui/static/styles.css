@@ -5915,10 +5915,10 @@ div.settings-toggle-row{cursor:default}
 .msg-row.msg-user>.msg-head{align-items:center}
 .msg-row.msg-user>.msg-head .msg-copy-btn{margin-inline-start:auto}
 .msg-actions{display:flex;align-items:center;gap:7px;margin-top:6px}
-.msg-copy-btn,:root[data-style="material-design"] button.msg-copy-btn{display:inline-flex;align-items:center;justify-content:center;width:24px;min-width:24px;min-height:24px;height:24px;padding:0;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--muted);line-height:1;box-shadow:none;cursor:pointer;opacity:.78;white-space:nowrap;flex:none;transition:opacity var(--duration,140ms) var(--ease,ease),background-color var(--duration,140ms) var(--ease,ease),color var(--duration,140ms) var(--ease,ease),border-color var(--duration,140ms) var(--ease,ease)}
-.msg-copy-btn:hover:not(:disabled),:root[data-style="material-design"] button.msg-copy-btn:hover:not(:disabled){opacity:1;background:var(--state-hover);color:var(--text-strong);border-color:var(--line-soft);box-shadow:none}
-.msg-copy-btn:active:not(:disabled),:root[data-style="material-design"] button.msg-copy-btn:active:not(:disabled){background:var(--tint);color:var(--blue);box-shadow:none}
-.msg-copy-btn:focus-visible,:root[data-style="material-design"] button.msg-copy-btn:focus-visible{opacity:1;outline:2px solid var(--focus,var(--blue));outline-offset:1px}
+:is(.msg-copy-btn,.msg-fork-btn),:root[data-style="material-design"] button:is(.msg-copy-btn,.msg-fork-btn){display:inline-flex;align-items:center;justify-content:center;width:24px;min-width:24px;min-height:24px;height:24px;padding:0;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--muted);line-height:1;box-shadow:none;cursor:pointer;opacity:.78;white-space:nowrap;flex:none;transition:opacity var(--duration,140ms) var(--ease,ease),background-color var(--duration,140ms) var(--ease,ease),color var(--duration,140ms) var(--ease,ease),border-color var(--duration,140ms) var(--ease,ease)}
+:is(.msg-copy-btn,.msg-fork-btn):hover:not(:disabled),:root[data-style="material-design"] button:is(.msg-copy-btn,.msg-fork-btn):hover:not(:disabled){opacity:1;background:var(--state-hover);color:var(--text-strong);border-color:var(--line-soft);box-shadow:none}
+:is(.msg-copy-btn,.msg-fork-btn):active:not(:disabled),:root[data-style="material-design"] button:is(.msg-copy-btn,.msg-fork-btn):active:not(:disabled){background:var(--tint);color:var(--blue);box-shadow:none}
+:is(.msg-copy-btn,.msg-fork-btn):focus-visible,:root[data-style="material-design"] button:is(.msg-copy-btn,.msg-fork-btn):focus-visible{opacity:1;outline:2px solid var(--focus,var(--blue));outline-offset:1px}
 .msg-copy-btn[data-copy-state="copied"],:root[data-style="material-design"] button.msg-copy-btn[data-copy-state="copied"]{opacity:1;color:var(--ok)}
 .msg-copy-btn[data-copy-state="failed"],:root[data-style="material-design"] button.msg-copy-btn[data-copy-state="failed"]{opacity:1;color:var(--danger)}
 .msg-copy-icon{width:13px;height:13px;flex:none}
@@ -8512,9 +8512,7 @@ html[data-desktop-shell="true"] .workspace:has(> #inspector[hidden]) .chat-heade
 #settings-dialog .settings-advanced>summary,#inspector .settings-advanced>summary{min-height:34px}
 #inspector .usage-metric dd,#session-pulse dd{font-variant-numeric:tabular-nums}
 @media (hover:hover) and (pointer:fine){
-  .msg-row.msg-assistant:not(:hover,:focus-within)>.msg-head .card-duration,
-  .msg-row.msg-assistant:not(:hover,:focus-within)>.msg-actions .msg-answer-time,
-  .turn-divider+.msg-row.msg-user:not(:hover,:focus-within)>.msg-head .msg-time{opacity:0}
+  .msg-row.msg-assistant:not(:hover,:focus-within)>.msg-head .card-duration{opacity:0}
 }
 
 #settings-add-options .settings-provider-quickadd{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;border:0;background:transparent}

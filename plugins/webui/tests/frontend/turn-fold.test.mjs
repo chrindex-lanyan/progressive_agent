@@ -946,6 +946,20 @@ test('collapsed live tail CSS applies bottom-to-top mist fade when earlier steps
   assert.doesNotMatch(styles, /\.turn-ruler\[data-fade-top="true"\]:focus-within/);
 });
 
+test('fork actions follow delayed workspace readiness without needing a new message',t=>{
+  const f=fixture(t,{forkSession:()=>{}});
+  f.state.capabilities.add('workspace.get');
+  f.state.capabilities.add('session.fork');
+  f.set('question','user.message',1,{turn_index:1,message:{role:'user',content:'问题'}});
+  f.set('answer','model.response',2,{message:{role:'assistant',content:'回复'}});
+  const available=()=>descendants(f.render()).some(n=>n.className==='msg-fork-btn');
+  assert.equal(available(),false);
+  f.state.workspaceLifecycle={execution_available:true};
+  assert.equal(available(),true);
+  f.state.workspaceLifecycle.execution_available=false;
+  assert.equal(available(),false);
+});
+
 test('turn ruler shows at most the latest ten turns with tooltips, top fade, and click-to-jump', t => {
   const f = fixture(t);
   const scroller = f.node('conversation-scroll');

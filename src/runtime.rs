@@ -31,6 +31,7 @@ mod approval;
 pub(crate) mod auto_continue_tools;
 mod budget;
 mod controls;
+pub(crate) mod fork;
 mod instructions;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/unit/runtime/instructions.rs"]

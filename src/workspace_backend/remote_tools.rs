@@ -2147,6 +2147,11 @@ pub(crate) mod tests {
             let short = prepare(json!({"executor":"bash","command":"pwd","cwd":"src"}));
             let literal =
                 prepare(json!({"scripts":[{"executor":"bash","args":["-c","pwd"],"cwd":"src"}]}));
+            let batch =
+                prepare(json!({"scripts":[{"executor":"bash","command":"pwd","cwd":"src"}]}));
+            assert_eq!(batch.digest, literal.digest);
+            assert_eq!(batch.arguments, literal.arguments);
+            assert_eq!(batch.risk, literal.risk);
             assert_eq!(short.digest, literal.digest);
             assert_eq!(short.arguments, literal.arguments);
             assert_eq!(short.risk, literal.risk);

@@ -1223,11 +1223,12 @@ async fn anthropic_protected_prefix_keeps_previous_examples_with_current_tool_sc
 async fn anthropic_protected_command_examples_survive_upgrade_and_reopen() {
     use super::turn::legacy_prefix_fixture::Guard;
     use crate::prompts::CommandExample;
-    for (batch, old_single) in [
-        (Some(CommandExample::Legacy), false),
-        (Some(CommandExample::Policy), false),
-        (None, true),
-        (None, false),
+    for (batch, single, concise) in [
+        (Some(CommandExample::Legacy), None, false),
+        (Some(CommandExample::Policy), None, false),
+        (None, Some(Guard::before_concise as fn(_) -> Guard), false),
+        (None, Some(Guard::before_batch_shell), true),
+        (None, None, true),
     ] {
         let mut f = fixture_with_thinking(
             vec![
@@ -1243,7 +1244,7 @@ async fn anthropic_protected_command_examples_survive_upgrade_and_reopen() {
         .await;
         let parent = batch
             .map(|example| Guard::batch_commands(f.session, example))
-            .or_else(|| old_single.then(|| Guard::before_concise(f.session)));
+            .or_else(|| single.map(|build| build(f.session)));
         submit(&f, "establish command guidance").await;
         done(&f).await;
         drop(parent);
@@ -1267,11 +1268,14 @@ async fn anthropic_protected_command_examples_survive_upgrade_and_reopen() {
         );
         assert_eq!(
             system.contains("Run one command with executor"),
-            batch.is_none()
+            single.is_some()
         );
+        let modern = batch.is_none() && single.is_none();
+        assert_eq!(system.contains("For shell code use command"), modern);
+        assert_eq!(system.contains(r#""command":"pwd""#), modern);
         assert_eq!(
             system.contains("Use exact tool names and JSON arguments."),
-            batch.is_none() && !old_single
+            concise
         );
         assert_eq!(requests[0]["system"], requests[1]["system"]);
         assert_eq!(requests[0]["tools"], requests[1]["tools"]);

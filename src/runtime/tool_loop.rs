@@ -167,11 +167,12 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
         "command_execute" | "job_start" => {
             let shape = match code {
                 "invalid_item_timeout" => return Some(format!("Use a positive timeout_ms within the {wire} schema limit, or omit it.")),
-                "remote_job_single_script_only" => "Use exactly one scripts entry with executor and args.",
+                "remote_job_single_script_only" => "Start one job per call.",
                 "invalid_batch" => "Check scripts count and timeout_ms against the schema.",
                 "unknown_executor" | "invalid_executor" => {
-                    "Use an available executor name, with its arguments in args."
+                    "Use an available executor name."
                 }
+                _ if crate::prompts::supports_shell_text(params) => "Use command for shell code or args for literal argv, never both.",
                 _ if params["properties"]["command"].is_object() => "Use executor with args or shell command, or scripts. Do not mix forms.",
                 _ if params["properties"]["executor"].is_object() => {
                     "Use executor and args together, or scripts containing command objects. Do not mix forms."
@@ -264,6 +265,56 @@ fn signature(name: &str, params: &Value) -> String {
         name.to_owned()
     } else {
         format!("{name}({})", fields.join(", "))
+    }
+}
+
+// A nonzero exit can also come from a real script. Advise only, never re-run it.
+fn shell_usage_hint(name: &str, raw: &str, result: &Value) -> Option<&'static str> {
+    let scripts = match name {
+        "command.execute" => &result["scripts"],
+        "job.read" => &result["job"]["result"]["scripts"],
+        _ => return None,
+    };
+    let row = scripts.as_array()?.last()?;
+    if !matches!(row["exit_code"].as_i64(), Some(126 | 127)) {
+        return None;
+    }
+    let parsed;
+    let arguments = if name == "job.read" {
+        &result["job"]["request"]["arguments"]
+    } else {
+        parsed = serde_json::from_str::<Value>(raw).ok()?;
+        &parsed
+    };
+    let script = if let Some(batch) = arguments["scripts"].as_array() {
+        batch.get(row["ordinal"].as_u64().unwrap_or(0) as usize)?
+    } else {
+        arguments
+    };
+    let first = script["args"][0].as_str()?;
+    (matches!(script["executor"].as_str(), Some("bash" | "sh" | "zsh"))
+        && !first.starts_with('-')
+        && !first.ends_with(".sh"))
+    .then_some(
+        "The first argument is a script path. For inline code use command if available, or args=[\"-c\",\"code\"].",
+    )
+}
+
+#[test]
+fn shell_path_hint_uses_the_failed_command_or_job_only() {
+    let args = json!({"scripts":[{"executor":"bash","args":["git status"]}]});
+    let failure = json!({"scripts":[{"ordinal":0,"exit_code":127}]});
+    let job = json!({"job":{"request":{"arguments":args},"result":failure}});
+    let hint = shell_usage_hint("command.execute", &args.to_string(), &failure);
+    assert!(hint.is_some());
+    assert_eq!(shell_usage_hint("job.read", "{}", &job), hint);
+    for args in [
+        json!(["-c", "bad"]),
+        json!(["-lc", "bad"]),
+        json!(["test.sh"]),
+    ] {
+        let raw = json!({"executor":"bash","args":args}).to_string();
+        assert!(shell_usage_hint("command.execute", &raw, &failure).is_none());
     }
 }
 
@@ -1932,24 +1983,13 @@ impl RuntimeService {
                 result["effective"] = effective;
             }
         }
+        if result.get("hint").is_none()
+            && let Some(hint) = shell_usage_hint(&slot.name, &slot.raw_arguments, result)
+        {
+            result["hint"] = json!(hint);
+        }
         if slot.name != "command.execute" {
             return;
-        }
-        if let Some(row) = result["scripts"].as_array().and_then(|s| s.last())
-            && matches!(row["exit_code"].as_i64(), Some(126 | 127))
-            && let Ok(mut args) = serde_json::from_str::<Value>(&slot.raw_arguments)
-        {
-            crate::tools::normalize_command_args(&mut args);
-            let script = &args["scripts"][row["ordinal"].as_u64().unwrap_or(0) as usize];
-            if matches!(script["executor"].as_str(), Some("bash" | "sh" | "zsh"))
-                && let Some(first) = script["args"][0].as_str()
-                && !first.starts_with('-')
-                && !first.ends_with(".sh")
-            {
-                result["hint"] = json!(
-                    r#"A shell treats the first argument as a script path. For inline code use args=["-c","entire command"]."#
-                );
-            }
         }
         if !result["network"].is_object() {
             return;

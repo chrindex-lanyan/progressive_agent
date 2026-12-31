@@ -169,11 +169,16 @@ fn append_tool_examples(text: &mut String, tools: &[serde_json::Value]) {
                 if tools.iter().any(|t| t["function"]["name"] == "file_read") {
                     text.push_str("Prefer file tools for inspection. ");
                 }
-                text.push_str("Run one command with executor and args");
+                let shell = supports_shell_text(params);
+                text.push_str(if shell {
+                    "For shell code use command, for literal argv use args"
+                } else {
+                    "Run one command with executor and args"
+                });
                 if let Some(sample) = command_example(params) {
                     text.push_str(&format!(": command_execute {sample}"));
                 }
-                if params["properties"]["command"].is_object() {
+                if !shell && params["properties"]["command"].is_object() {
                     text.push_str(". For shell code, keep it in one argument after -c, or use command instead of args");
                 }
                 text.push_str(".\n");
@@ -313,6 +318,13 @@ fn append_legacy_guidance(
     }
 }
 
+// Older protected requests used argv examples, including schemas with
+// top-level command only. Reproduce those prefixes on continuation.
+pub(crate) fn supports_shell_text(parameters: &serde_json::Value) -> bool {
+    let props = &parameters["properties"];
+    props["command"].is_object() && props["scripts"]["items"]["properties"]["command"].is_object()
+}
+
 /// Prompt examples and rejection hints use the same visible executor list.
 /// SSH accepts program names without a local executor registry.
 pub(crate) fn command_example(parameters: &serde_json::Value) -> Option<String> {
@@ -348,7 +360,11 @@ pub(crate) fn command_example(parameters: &serde_json::Value) -> Option<String> 
     } else {
         return None;
     };
-    let script = serde_json::json!({"executor":name,"args":args});
+    let script = if supports_shell_text(parameters) && matches!(name, "bash" | "sh" | "zsh") {
+        serde_json::json!({"executor":name,"command":"pwd"})
+    } else {
+        serde_json::json!({"executor":name,"args":args})
+    };
     let mut example = if single {
         script
     } else {

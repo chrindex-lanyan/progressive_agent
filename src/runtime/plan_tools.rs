@@ -92,7 +92,11 @@ fn add_file_help_tips(tools: &mut [Value]) {
             Some("command.execute" | "job.start")
                 if tool["function"]["parameters"]["properties"]["command"].is_object() =>
             {
-                r#" For bash/sh use command="pwd" or args=["-c","pwd"]."#
+                if crate::prompts::supports_shell_text(&tool["function"]["parameters"]) {
+                    r#" Shell: command="pwd"."#
+                } else {
+                    r#" For bash/sh use command="pwd" or args=["-c","pwd"]."#
+                }
             }
             Some("file.edit") => {
                 edit_tip = format!(

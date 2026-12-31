@@ -3181,6 +3181,7 @@ impl Inner {
                     result: json!({
                         "business_success": false,
                         "scripts": results,
+                        "network": {"execution":"local","isolated":false},
                         "not_started": not_started_rows(ordinal + 1, total, "previous_business_failure"),
                         "output_complete": scripts_output_complete(&results),
                     }),

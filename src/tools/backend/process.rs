@@ -466,7 +466,9 @@ impl Inner {
                     status: "completed".into(),
                     effect: "confirmed".into(),
                     artifacts,
-                    result: json!({"business_success":false,"scripts":results,"not_started":not_started_rows(ordinal+1,total,"previous_business_failure"),"output_complete":scripts_output_complete(&results)}),
+                    result: json!({"business_success":false,"scripts":results,
+                        "network":{"execution":"local","isolated":script.sandbox_scope.is_some() && !script.allow_network},
+                        "not_started":not_started_rows(ordinal+1,total,"previous_business_failure"),"output_complete":scripts_output_complete(&results)}),
                 };
             }
         }

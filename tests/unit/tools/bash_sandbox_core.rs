@@ -357,7 +357,16 @@ async fn member_runs_commands_in_the_leaders_read_only_sandbox() {
     submit(&f).await;
     done(&f).await;
     let (_, step) = admission_owner(&f).await;
+    f.runtime
+        .set_web_read_proxy(Some("http://127.0.0.1:7834".into()));
+    let failed = member_command(&f, step.clone(), "exit 7").await;
+    assert_eq!(
+        failed["result"]["network"],
+        json!({"execution":"local","isolated":true,"pa_proxy":"both","pa_proxy_applied":false})
+    );
+    assert!(!failed.to_string().contains("7834"));
     let outcome = member_command(&f, step, "test ! -w . && printf readonly-ok").await;
+    assert!(outcome["result"].get("network").is_none());
     assert_eq!(outcome["result"]["business_success"], true, "{outcome}");
     assert!(outcome.to_string().contains("readonly-ok"));
 }
@@ -514,6 +523,7 @@ async fn bash_03_core_returns_ambiguous_exits_and_timeouts_for_model_inspection(
             assert!(stderr.contains(diagnostic), "{outcome}");
         }
         assert_eq!(data["business_success"], expected == Ok(0));
+        assert!(data.get("network").is_none());
         assert_eq!(data["output_complete"], expected.is_ok());
         if let Ok(code) = expected {
             assert_eq!(outcome["status"], "completed", "{outcome}");

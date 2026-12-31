@@ -1356,6 +1356,8 @@ impl Engine {
         if outcome.effect == "none" && normalized["result"]["code"] == "admission_revoked" {
             normalized["result"]["not_executed"] = json!(true);
         }
+        self.runtime
+            .command_proxy_feedback(&slot.name, &mut normalized["result"]);
         let annotate = |result: &mut Value| {
             crate::tools::annotate_command_result(
                 &slot.name,

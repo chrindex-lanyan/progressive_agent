@@ -506,21 +506,43 @@ async fn web_read_supports_compression_charsets_media_types_and_bounded_truncati
         assert_eq!(error.code(), code, "{path}");
         assert_eq!(error.http_status(), status, "{path}");
         assert!(error.detail().is_some(), "{path}");
+        assert_eq!(error.network_route(), (code == HTTP).then_some("direct"));
     }
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]
+async fn web_read_unsupported_proxy_never_echoes_the_configuration() {
+    let routes = crate::network::ProxyRoutes::fixed(Some("socks5://private.example:9000".into()));
+    let error = fetch(
+        &request("https://example.org/"),
+        &routes,
+        &CancellationToken::new(),
+        deadline(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), INVALID_PROXY);
+    assert_eq!(error.network_route(), Some("unsupported"));
+    assert!(!format!("{error:?}").contains("private.example"));
+}
+
+#[tokio::test]
 async fn proxy_redirect_rechecks_bypass_for_the_new_destination() {
     let (proxy_addr, forwarded, proxy) = serve(|target| {
-        assert_eq!(target, "http://example.org/start");
-        response("302 Found", "Location: http://fixture.example/end\r\n", b"")
+        let location = match target {
+            "http://example.org/start" => "http://fixture.example/end",
+            "http://example.org/retry" => "http://fixture.example/error",
+            _ => panic!("unexpected proxy target"),
+        };
+        response("302 Found", &format!("Location: {location}\r\n"), b"")
     })
     .await;
-    let (origin_addr, direct, origin) = serve(|target| {
-        assert_eq!(target, "/end");
-        response("200 OK", "Content-Type: text/plain\r\n", b"direct")
+    let (origin_addr, direct, origin) = serve(|target| match target {
+        "/end" => response("200 OK", "Content-Type: text/plain\r\n", b"direct"),
+        "/error" => response("503 Service Unavailable", "", b""),
+        _ => panic!("unexpected direct target"),
     })
     .await;
     let mut routes = crate::network::ProxyRoutes::fixed(Some(format!("http://{proxy_addr}")));
@@ -533,8 +555,21 @@ async fn proxy_redirect_rechecks_bypass_for_the_new_destination() {
     .await
     .unwrap();
     assert_eq!(result.body, "direct");
-    assert_eq!(forwarded.lock().unwrap().len(), 1);
-    assert_eq!(direct.lock().unwrap().len(), 1);
+    let failure = test_support::with_transport(
+        origin_addr,
+        fetch(
+            &request("http://example.org/retry"),
+            &routes,
+            &CancellationToken::new(),
+            deadline(),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failure.http_status(), Some(503));
+    assert_eq!(failure.network_route(), Some("direct"));
+    assert_eq!(forwarded.lock().unwrap().len(), 2);
+    assert_eq!(direct.lock().unwrap().len(), 2);
     origin.abort();
     proxy.abort();
 }
@@ -568,6 +603,7 @@ async fn web_read_uses_explicit_global_proxy_and_still_blocks_private_redirect_t
         .unwrap_err();
     assert_eq!(err.code(), REDIRECT);
     assert_eq!(err.http_status(), Some(302));
+    assert_eq!(err.network_route(), None);
 
     let collected = proxy_requests.lock().unwrap().clone();
     assert_eq!(collected.len(), 2);
@@ -620,6 +656,10 @@ async fn web_read_cancel_and_deadline_close_an_inflight_socket() {
             }
         );
         assert_eq!(error.is_cancelled(), cancel_instead_of_timeout);
+        assert_eq!(
+            error.network_route(),
+            (!cancel_instead_of_timeout).then_some("direct")
+        );
         tokio::time::timeout(Duration::from_secs(2), server)
             .await
             .unwrap()

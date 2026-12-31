@@ -119,6 +119,7 @@ async fn web_read_ask_preserves_exact_source_and_recovery_replays_without_networ
     assert_eq!(outcome["status"], "completed");
     assert_eq!(outcome["artifacts"], json!([]));
     assert_eq!(outcome["result"]["requested_url"], URL_WITH_QUERY);
+    assert!(outcome["result"].get("network").is_none());
     assert_eq!(outcome["result"]["final_url"], URL_WITH_QUERY);
     assert_eq!(outcome["result"]["body"], BODY);
     assert_eq!(
@@ -144,6 +145,36 @@ async fn web_read_ask_preserves_exact_source_and_recovery_replays_without_networ
     );
     assert_eq!(requests.lock().unwrap().len(), 1);
     assert!(f.mock.requests.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn web_read_failure_reports_the_selected_route_without_proxy_details() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let (run, step) = admission_owner(&f).await;
+    let slot = read_slot();
+    record_artifact_call(&f, run, &step, &slot).await;
+    let (address, server) =
+        endpoint(Router::new().fallback(|| async { axum::http::StatusCode::BAD_GATEWAY })).await;
+    f.runtime
+        .set_web_read_proxy(Some(format!("http://{address}")));
+    let runtime = f.runtime.clone();
+    let session = f.session;
+    let call_id = slot.call_id;
+    let call = tokio::spawn(async move { runtime.call(session, run, &step, &slot).await });
+    let approval = waiting(&f, None).await;
+    f.runtime
+        .approve_with_summary(session, approval, true, "test route".into(), true)
+        .await
+        .unwrap();
+    call.await.unwrap().unwrap();
+    let outcome = result(&events(&f).await, call_id);
+    assert_eq!(outcome["result"]["http_status"], 502);
+    assert_eq!(
+        outcome["result"]["network"],
+        json!({"execution":"local","route":"proxy"})
+    );
+    assert!(!outcome.to_string().contains(&address.to_string()));
     server.abort();
 }
 

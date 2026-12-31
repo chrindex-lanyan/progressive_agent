@@ -1748,6 +1748,23 @@ impl RuntimeService {
             .await
     }
 
+    // A nonzero exit alone says nothing about connectivity. Only explain
+    // the execution boundary when the workbench has a proxy to distinguish.
+    pub(super) fn command_proxy_feedback(&self, name: &str, result: &mut Value) {
+        if name != "command.execute" || !result["network"].is_object() {
+            return;
+        }
+        let coverage = self.proxy_routes().status();
+        if coverage == "direct" {
+            if let Some(fields) = result.as_object_mut() {
+                fields.remove("network");
+            }
+        } else {
+            result["network"]["pa_proxy"] = json!(coverage);
+            result["network"]["pa_proxy_applied"] = json!(false);
+        }
+    }
+
     pub(super) async fn settle_inner(
         &self,
         session: Uuid,
@@ -1775,6 +1792,7 @@ impl RuntimeService {
         let mut normalized =
             json!({"status":outcome.status,"effect":outcome.effect,"artifacts":assets});
         normalized["result"] = outcome.result;
+        self.command_proxy_feedback(&slot.name, &mut normalized["result"]);
         let annotate = |result: &mut Value| {
             crate::tools::annotate_command_result(
                 &slot.name,

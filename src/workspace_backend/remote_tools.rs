@@ -2350,6 +2350,7 @@ pub async fn execute_remote_tool(
                                     "exit_code": parsed.exit_code,
                                     "signal": parsed.signal,
                                     "scripts": results,
+                                    "network": {"execution":"ssh","isolated":!allow_network},
                                     "not_started": not_started_rows(ordinal + 1, total, "previous_business_failure"),
                                     "output_complete": scripts_output_complete(&results),
                                 }),
@@ -3396,6 +3397,10 @@ for raw in sys.stdin:
         assert_eq!(nz.status, "completed");
         assert_eq!(nz.result["business_success"], false);
         assert_eq!(nz.result["exit_code"], 7);
+        assert_eq!(
+            nz.result["network"],
+            json!({"execution":"ssh","isolated":true})
+        );
         assert_eq!(nz.result["output_complete"], true);
         for (executor, success) in [("clipped-success", true), ("clipped-failure", false)] {
             let out = run_tool(
@@ -3413,6 +3418,7 @@ for raw in sys.stdin:
             assert_eq!(out.result["scripts"][0]["reaped"], true);
             if success {
                 assert_eq!(out.result["scripts"][1]["exit_code"], 0);
+                assert!(out.result.get("network").is_none());
             } else {
                 assert_eq!(out.result["exit_code"], 7);
                 assert_eq!(out.result["not_started"][0]["ordinal"], 1);

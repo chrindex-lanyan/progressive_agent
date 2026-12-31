@@ -225,6 +225,28 @@ struct Engine {
     message_wake: bool,
 }
 
+/// Only write and command plans depend on the leader's workspace authority.
+struct MemberAuthority {
+    mode: PermissionMode,
+    grant: Option<state::SessionGrantKey>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+tokio::task_local! {
+    pub(super) static MEMBER_START_GATE: Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
+}
+
+impl MemberAuthority {
+    fn still_allowed(&self, session: &state::Session) -> bool {
+        session.member_workspace_mode() == Some(self.mode)
+            && !session.force_manual
+            && self
+                .grant
+                .as_ref()
+                .is_none_or(|key| session.session_grants.contains(key))
+    }
+}
+
 #[derive(Clone)]
 struct InboxBatch {
     ids: Vec<Uuid>,
@@ -614,6 +636,11 @@ impl Engine {
                 )
             })
             .await?;
+        #[cfg(all(test, target_os = "linux"))]
+        if let Ok(gate) = MEMBER_START_GATE.try_with(Arc::clone) {
+            gate.0.notify_one();
+            gate.1.notified().await;
+        }
         Ok(())
     }
 
@@ -763,8 +790,9 @@ impl Engine {
         step_index: u32,
         slot: &CallSlot,
         plan_hash: String,
+        authority: Option<MemberAuthority>,
     ) -> crate::tools::StartFn {
-        let storage = self.runtime.store.clone();
+        let runtime = self.runtime.clone();
         let runs = self.runs.clone();
         let session = self.session;
         let run_id = self.run_id;
@@ -774,7 +802,8 @@ impl Engine {
         Box::new(move || {
             // Revalidate the durable run/dispatch at the actual execution
             // boundary. The started method is idempotent for this second check.
-            let mut store = storage
+            let mut store = runtime
+                .store
                 .lock()
                 .map_err(|_| ToolError::new("admission_revoked", false))?;
             store
@@ -788,7 +817,20 @@ impl Engine {
                 )
                 .map_err(|_| ToolError::new("admission_revoked", false))?;
             drop(store);
-            if runs.consume_tool_permit(run_id, call_id, &plan_hash) {
+            // Admission is the last point where a change can stop a prepared
+            // operation. Keep the session lock through one-shot permit consumption.
+            let consume = || runs.consume_tool_permit(run_id, call_id, &plan_hash);
+            let admitted = if let Some(expected) = authority {
+                let coord = runtime.lock();
+                let allowed = coord
+                    .sessions
+                    .get(&session)
+                    .is_some_and(|s| expected.still_allowed(s));
+                consume() && allowed
+            } else {
+                consume()
+            };
+            if admitted {
                 Ok(())
             } else {
                 Err(ToolError::new("admission_revoked", false))
@@ -893,7 +935,7 @@ impl Engine {
         if !self
             .runs
             .issue_tool_permit(self.run_id, slot.call_id, hash.clone())
-            || self.start_fn(step_index, slot, hash)().is_err()
+            || self.start_fn(step_index, slot, hash, None)().is_err()
         {
             return self
                 .record_small_outcome(
@@ -1014,7 +1056,7 @@ impl Engine {
             let c = self.runtime.lock();
             let state = c.sessions.get(&self.session);
             (
-                state.and_then(state::Session::workspace_mode),
+                state.and_then(state::Session::member_workspace_mode),
                 state.is_some_and(|s| s.force_manual),
             )
         };
@@ -1101,7 +1143,12 @@ impl Engine {
                     .await?;
                 return Ok(normalized);
             }
-            let start = self.start_fn(step_index, slot, plan_hash);
+            let start = self.start_fn(
+                step_index,
+                slot,
+                plan_hash,
+                mutating.then_some(MemberAuthority { mode, grant: None }),
+            );
             let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
             let started = Instant::now();
             let outcome = match self.runtime.backend.execute_remote_tool(
@@ -1204,19 +1251,19 @@ impl Engine {
             force_manual && mutating,
             || self.runtime.eligible_review(self.session),
         );
-        let route = if slot.name == "command.execute" && matches!(route, ApprovalRoute::Human(_)) {
-            let plan = super::tool_loop::local_policy_plan(
-                &slot.name,
-                &prepared,
-                mode,
-                authority.is_some(),
-            );
-            self.runtime
-                .resolve_session_grant(self.session, &plan, route)
-                .0
-        } else {
-            route
-        };
+        let (route, grant) =
+            if slot.name == "command.execute" && matches!(route, ApprovalRoute::Human(_)) {
+                let plan = super::tool_loop::local_policy_plan(
+                    &slot.name,
+                    &prepared,
+                    mode,
+                    authority.is_some(),
+                );
+                self.runtime
+                    .resolve_session_grant(self.session, &plan, route)
+            } else {
+                (route, None)
+            };
         if matches!(route, ApprovalRoute::Human(_)) {
             return self
                 .denied(step_index, slot, "member_tool_requires_approval", false)
@@ -1235,7 +1282,12 @@ impl Engine {
             return Ok(normalized);
         }
 
-        let start = self.start_fn(step_index, slot, plan_hash);
+        let start = self.start_fn(
+            step_index,
+            slot,
+            plan_hash,
+            mutating.then_some(MemberAuthority { mode, grant }),
+        );
         let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
         let started = Instant::now();
         let outcome = if let Some(help) = help {
@@ -1301,6 +1353,9 @@ impl Engine {
             "artifacts":artifacts,
         });
         normalized["result"] = outcome.result;
+        if outcome.effect == "none" && normalized["result"]["code"] == "admission_revoked" {
+            normalized["result"]["not_executed"] = json!(true);
+        }
         let annotate = |result: &mut Value| {
             crate::tools::annotate_command_result(
                 &slot.name,

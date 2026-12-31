@@ -249,6 +249,12 @@ impl Session {
         self.workspace_mode().unwrap_or(PermissionMode::ReadOnly)
     }
 
+    /// The leader may prepare its first user turn in an empty session. A
+    /// member cannot inherit that authority until direct input was consumed.
+    pub(super) fn member_workspace_mode(&self) -> Option<PermissionMode> {
+        self.workspace_mode().filter(|_| self.ever_direct)
+    }
+
     // Called only under coord, after changing the desired flags. Pending blocks
     // admission until this revision is durable; overflow also stays fail-closed.
     pub(super) fn control_snapshot(&mut self) -> Result<VersionedControls, RpcError> {

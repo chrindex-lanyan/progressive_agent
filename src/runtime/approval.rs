@@ -1192,7 +1192,7 @@ impl RuntimeService {
         session: Uuid,
         plan: &Value,
         route: ApprovalRoute,
-    ) -> (ApprovalRoute, Option<&'static str>) {
+    ) -> (ApprovalRoute, Option<state::SessionGrantKey>) {
         if let ApprovalRoute::Human(reason) = route
             && let Some(key) =
                 session_grant_key_for_route(plan, self.session_permission_mode(session), reason)
@@ -1207,7 +1207,7 @@ impl RuntimeService {
                     category: "session_grant_policy",
                     reason: "session_remembered_approval",
                 },
-                Some("session"),
+                Some(key),
             );
         }
         (route, None)
@@ -1227,7 +1227,7 @@ impl RuntimeService {
             human: false,
             format_rejected: false,
         };
-        let (route, grant_scope) = self.resolve_session_grant(session, plan, route);
+        let (route, grant) = self.resolve_session_grant(session, plan, route);
         match route {
             ApprovalRoute::Allow => {}
             ApprovalRoute::Rule { category, reason } => {
@@ -1242,8 +1242,8 @@ impl RuntimeService {
                 if let Some(tool_source) = validate_tool_source(&plan["tool_source"]) {
                     audit["tool_source"] = tool_source;
                 }
-                if let Some(scope) = grant_scope {
-                    audit["grant_scope"] = json!(scope);
+                if grant.is_some() {
+                    audit["grant_scope"] = json!("session");
                 }
                 self.append(session, "audit.note", audit).await?;
             }

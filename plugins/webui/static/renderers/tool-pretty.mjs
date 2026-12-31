@@ -113,7 +113,7 @@ function appendErrorCallout(doc,parent,error,fallbackObj){
   const box=el(doc,'div','tool-pretty-error');
   const code=isObject(error)?error.code:fallbackObj?.code;
   const message=typeof error==='string'?error
-    :isObject(error)?(error.message??error.reason??error.detail??error.error??'')
+    :isObject(error)?(error.message??error.reason??error.detail??error.error??error.hint??'')
     :fallbackObj?.message??'';
   const head=el(doc,'div','tool-pretty-chips');
   head.append(chip(doc,'失败','is-error'));
@@ -144,7 +144,10 @@ function formatCmdParts(spec){
   if(typeof spec?.executor==='string'&&spec.executor)parts.push(shellQuote(spec.executor));
   if(Array.isArray(spec?.argv))parts.push(...spec.argv.map(shellQuote));
   else if(Array.isArray(spec?.args))parts.push(...spec.args.map(shellQuote));
-  else if(typeof spec?.command==='string'&&spec.command)parts.push(spec.command);
+  else if(typeof spec?.command==='string'&&spec.command){
+    if(['bash','sh','zsh'].includes(spec.executor))parts.push('-c',shellQuote(spec.command));
+    else parts.push(spec.command);
+  }
   else if(Array.isArray(spec?.command))parts.push(...spec.command.map(shellQuote));
   return parts;
 }
@@ -152,9 +155,10 @@ function renderCommand(doc,parent,key,args,env,interruption){
   const a=parseObject(args),p=env.payload;
   const jobId=p?.job?.id??p?.job?.job_id??p?.job_id??a?.job_id;
   const reqScripts=Array.isArray(a?.scripts)?a.scripts.filter(isObject):
-    key==='command_execute'&&typeof a?.executor==='string'&&Array.isArray(a.args)?[a]:null;
+    ['command_execute','job_start'].includes(key)&&typeof a?.executor==='string'?[a]:null;
   const resScripts=Array.isArray(p?.scripts)?p.scripts.filter(isObject):null;
-  if(reqScripts?.length||resScripts?.length){
+  // Older single-command receipts keep exit_code and streams at the top level.
+  if(resScripts?.length||Array.isArray(a?.scripts)||(key==='job_start'&&reqScripts?.length)){
     const topChips=[];
     if(typeof jobId==='string'&&jobId)topChips.push(chip(doc,'作业 '+jobId));
     if(typeof p?.status==='string'&&key.startsWith('job_'))topChips.push(chip(doc,p.status));
@@ -167,6 +171,7 @@ function renderCommand(doc,parent,key,args,env,interruption){
     if(!interruption||env.error?.message){
       if(env.ok===false)appendErrorCallout(doc,parent,env.error,env.obj);
       else if(p?.business_success===false&&p.code)appendErrorCallout(doc,parent,p,env.obj);
+      else if(p?.business_success===false&&typeof p.hint==='string')parent.append(el(doc,'p','hint',clipped(p.hint)));
     }
     const count=Math.max(reqScripts?.length??0,resScripts?.length??0);
     for(let i=0;i<count;i++){
@@ -315,6 +320,11 @@ function renderListing(doc,parent,key,args,env){
   const a=parseObject(args),p=env.payload;
   const chips=[];
   if(typeof a?.query==='string'&&a.query)chips.push(chip(doc,'查询: '+a.query));
+  if(p?.code==='invalid_range'){
+    for(const field of ['offset','limit','context_lines']){
+      if(Number.isFinite(a?.[field]))chips.push(chip(doc,field+'='+a[field]));
+    }
+  }
   if(typeof a?.pattern==='string'&&a.pattern)chips.push(chip(doc,'模式: '+a.pattern));
   if(typeof (a?.path??p?.path)==='string'&&(a?.path??p?.path))chips.push(chip(doc,String(a?.path??p?.path),'is-path'));
   const list=Array.isArray(p?.matches)?p.matches:Array.isArray(p?.files)?p.files:Array.isArray(p?.entries)?p.entries:Array.isArray(p?.items)?p.items:null;

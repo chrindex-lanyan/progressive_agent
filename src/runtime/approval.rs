@@ -131,6 +131,11 @@ fn session_grant_keys_for_plan(plan: &Value) -> Option<Vec<state::SessionGrantKe
     let source = validate_tool_source(plan.get("tool_source")?)?;
     let source_kind = source["kind"].as_str()?;
     let source_id = source["id"].as_str()?;
+    let workspace = source_kind == "workspace"
+        && ((source["location"] == "local" && source_id == "local")
+            || (source["location"] == "remote"
+                && source_id.starts_with("ssh:")
+                && source_id.len() > 4));
     let key = |name: &str| state::SessionGrantKey {
         source_kind: source_kind.to_owned(),
         source_id: source_id.to_owned(),
@@ -141,22 +146,16 @@ fn session_grant_keys_for_plan(plan: &Value) -> Option<Vec<state::SessionGrantKe
         // or the operator-facing command description. The runtime is scoped
         // to one immutable workspace; SSH keys include the connection ID.
         "command.execute" | "job.start"
-            if source_kind == "workspace"
+            if workspace
                 && plan["permission_mode"] == "workspace-write"
                 && plan["risk"] == "manual"
                 && plan["workspace_network_grant"] == true
-                && plan["command_escalation"]["scope"] == "network"
-                && ((source["location"] == "local" && source_id == "local")
-                    || (source["location"] == "remote"
-                        && source_id.starts_with("ssh:")
-                        && source_id.len() > 4)) =>
+                && plan["command_escalation"]["scope"] == "network" =>
         {
             Some(vec![key("workspace.network")])
         }
         "command.execute" | "job.start"
-            if source_kind == "workspace"
-                && source_id == "local"
-                && source["location"] == "local"
+            if workspace
                 && plan["permission_mode"] == "workspace-write"
                 && plan["risk"] == "ask"
                 && plan["command_escalation"].is_null() =>
@@ -1455,7 +1454,7 @@ mod escalation_inspection_tests {
     use serde_json::json;
 
     #[test]
-    fn nested_repository_grant_is_local_and_excludes_escalations() {
+    fn nested_repository_grant_is_workspace_scoped_and_excludes_escalations() {
         let plan = json!({
             "name":"command.execute", "risk":"ask", "permission_mode":"workspace-write",
             "workspace_git_grant":true, "tool_source":tool_source_value("workspace","local","local")
@@ -1463,7 +1462,12 @@ mod escalation_inspection_tests {
         let key = session_grant_keys_for_plan(&plan).unwrap();
         let mut job = plan.clone();
         job["name"] = json!("job.start");
-        assert!(session_grant_keys_for_plan(&job).unwrap() == key);
+        assert_eq!(session_grant_keys_for_plan(&job).unwrap(), key);
+        job["tool_source"] = tool_source_value("workspace", "ssh:one", "remote");
+        let remote = session_grant_keys_for_plan(&job).unwrap();
+        assert_ne!(remote, key);
+        job["tool_source"] = tool_source_value("workspace", "ssh:two", "remote");
+        assert_ne!(session_grant_keys_for_plan(&job).unwrap(), remote);
         for (field, value) in [
             ("workspace_git_grant", Value::Null),
             (
@@ -1536,7 +1540,7 @@ mod escalation_inspection_tests {
     }
 
     #[test]
-    fn combined_grants_are_local_and_exclude_escalations() {
+    fn combined_grants_are_workspace_scoped_and_exclude_escalations() {
         use crate::permission::PermissionMode;
         let plan = json!({
             "name":"job.start", "risk":"ask", "permission_mode":"workspace-write",

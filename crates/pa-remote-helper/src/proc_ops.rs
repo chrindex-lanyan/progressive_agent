@@ -29,14 +29,14 @@ use pa_plugin_protocol::{
     workspace::{
         BoundedOutput, DEFAULT_JOB_TIMEOUT_MS, JobCancelParams, JobCancelResult, JobReadParams,
         JobReadResult, JobStartParams, JobStartResult, MAX_JOB_TIMEOUT_MS, ProcCancelParams,
-        ProcCancelResult, ProcExecParams, ProcExecResult, RemoteEffect,
+        ProcCancelResult, ProcExecParams, ProcExecResult, ProcMount, ProcPrepareParams,
+        RemoteEffect,
     },
 };
 use uuid::Uuid;
 
-use crate::fs_ops::{coded_error, normalize_rel_path, resolve_existing_confined};
+use crate::{fs_ops::coded_error, mounts::Directories};
 
-const SANDBOX_WORKSPACE: &str = "/workspace";
 const DEFAULT_EXEC_TIMEOUT_MS: u64 = 30_000;
 const MIN_EXEC_TIMEOUT_MS: u64 = 100;
 const MAX_EXEC_TIMEOUT_MS: u64 = 300_000;
@@ -75,7 +75,7 @@ pub fn probe_bwrap() -> Option<PathBuf> {
         // The launcher starts at /, but relative PATH entries belong to the
         // helper's working directory. Probe and reuse exactly the same path.
         let candidate = std::path::absolute(candidate).ok()?;
-        match test_bwrap_binary(&candidate) {
+        match test_bwrap_binary(&candidate, false) {
             Ok(()) => return Some(candidate),
             Err(reason) => {
                 eprintln!(
@@ -91,10 +91,15 @@ pub fn probe_bwrap() -> Option<PathBuf> {
     None
 }
 
-fn test_bwrap_binary(bwrap_bin: &Path) -> Result<(), String> {
+fn test_bwrap_binary(bwrap_bin: &Path, view: bool) -> Result<(), String> {
     let mut cmd = pa_linux_sandbox::workspace_command(bwrap_bin, None, None, &[], false, false)
         .map_err(|err| err.to_string())?;
-    cmd.args(["--", "/bin/sh", "-c", "true"])
+    let target = if view {
+        pa_linux_sandbox::workspace::configure_view_probe(&mut cmd, Path::new("/bin/sh"))?
+    } else {
+        "/bin/sh"
+    };
+    cmd.args(["--", target, "-c", "true"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -138,7 +143,7 @@ fn validate_command_inputs(
     args: &[String],
     cwd: Option<&str>,
     env: &BTreeMap<String, String>,
-) -> Result<String, RpcError> {
+) -> Result<Directories, RpcError> {
     if program.is_empty()
         || program.len() > 512
         || program.chars().any(char::is_control)
@@ -159,7 +164,7 @@ fn validate_command_inputs(
     for (k, v) in env {
         if !valid_env_name(k)
             || k.starts_with("LD_")
-            || k == "GIT_CONFIG_NOSYSTEM"
+            || matches!(k.as_str(), "GIT_CONFIG_NOSYSTEM" | "GIT_OPTIONAL_LOCKS")
             || v.len() > MAX_ENV_VAL_BYTES
             || v.contains('\0')
         {
@@ -169,27 +174,14 @@ fn validate_command_inputs(
         }
     }
 
-    let (rel_cwd, _) = normalize_rel_path(cwd.unwrap_or(""), true)?;
-    let cwd_canon = resolve_existing_confined(root_canon, &rel_cwd)?;
-    if !cwd_canon.is_dir() {
-        return Err(RpcError::invalid_params("cwd is not a directory"));
-    }
-    let canon_rel = cwd_canon
-        .strip_prefix(root_canon)
-        .map_err(|_| RpcError::invalid_params("cwd escapes workspace root"))?;
-    let canon_str = canon_rel.to_string_lossy();
-    let sandbox_cwd = if canon_str.is_empty() {
-        SANDBOX_WORKSPACE.to_string()
-    } else {
-        format!("{SANDBOX_WORKSPACE}/{canon_str}")
-    };
-    Ok(sandbox_cwd)
+    Directories::open(root_canon, cwd.unwrap_or("."))
 }
 
 struct BwrapSpec<'a> {
     bwrap_bin: &'a Path,
     root_canon: &'a Path,
-    sandbox_cwd: &'a str,
+    dirs: &'a Directories,
+    mount: Option<ProcMount>,
     program: &'a str,
     args: &'a [String],
     env: &'a BTreeMap<String, String>,
@@ -211,7 +203,8 @@ fn build_bwrap_command_with_host_env(
     let BwrapSpec {
         bwrap_bin,
         root_canon,
-        sandbox_cwd,
+        dirs,
+        mount,
         program,
         args,
         env,
@@ -233,11 +226,10 @@ fn build_bwrap_command_with_host_env(
             format!("failed to prepare sandbox: {}", err.kind()),
         )
     })?;
-    cmd.arg(if read_only { "--ro-bind" } else { "--bind" })
-        .arg(root_canon)
-        .arg(SANDBOX_WORKSPACE)
-        .arg("--chdir")
-        .arg(sandbox_cwd);
+    dirs.bind(&mut cmd, mount, read_only, allow_network)?;
+    if matches!(program, "git" | "/bin/git" | "/usr/bin/git") {
+        cmd.args(["--setenv", "GIT_OPTIONAL_LOCKS", "0"]);
+    }
     for (k, v) in env {
         cmd.arg("--setenv").arg(k).arg(v);
     }
@@ -327,6 +319,7 @@ struct JobRecord {
 
 pub struct ProcManager {
     bwrap_bin: Option<PathBuf>,
+    view_ready: AtomicBool,
     active_execs: Mutex<HashMap<String, Arc<AtomicBool>>>,
     jobs: Mutex<HashMap<String, JobRecord>>,
 }
@@ -335,9 +328,29 @@ impl ProcManager {
     pub fn new(bwrap_bin: Option<PathBuf>) -> Self {
         Self {
             bwrap_bin,
+            view_ready: AtomicBool::new(false),
             active_execs: Mutex::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn prepare(
+        &self,
+        root: &Path,
+        params: ProcPrepareParams,
+    ) -> Result<Vec<ProcMount>, RpcError> {
+        let bin = self.require_bwrap()?;
+        if params.read_only && !self.view_ready.load(Ordering::Relaxed) {
+            test_bwrap_binary(bin, true).map_err(|_| {
+                coded_error(
+                    NOT_READY,
+                    "workspace_sandbox_view_unavailable",
+                    "Bubblewrap cannot provide the filtered read-only view",
+                )
+            })?;
+            self.view_ready.store(true, Ordering::Relaxed);
+        }
+        crate::mounts::prepare(root, params)
     }
 
     fn require_bwrap(&self) -> Result<&Path, RpcError> {
@@ -365,7 +378,7 @@ impl ProcManager {
         params: ProcExecParams,
     ) -> Result<ProcExecResult, RpcError> {
         let bwrap_bin = self.require_bwrap()?;
-        let sandbox_cwd = validate_command_inputs(
+        let dirs = validate_command_inputs(
             root_canon,
             &params.program,
             &params.args,
@@ -429,13 +442,21 @@ impl ProcManager {
         let mut cmd = build_bwrap_command(BwrapSpec {
             bwrap_bin,
             root_canon,
-            sandbox_cwd: &sandbox_cwd,
+            dirs: &dirs,
+            mount: params.mount,
             program: &params.program,
             args: &params.args,
             env: &params.env,
             read_only: params.read_only,
             allow_network: params.allow_network,
         })?;
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(coded_error(
+                NOT_READY,
+                "cancelled",
+                "cancelled before launch",
+            ));
+        }
         let started = Instant::now();
         let mut child = cmd.spawn().map_err(|err| {
             coded_error(
@@ -533,7 +554,7 @@ impl ProcManager {
         if !(1..=MAX_JOB_TIMEOUT_MS).contains(&timeout_ms) {
             return Err(RpcError::invalid_params("invalid job timeout_ms"));
         }
-        let sandbox_cwd = validate_command_inputs(
+        let dirs = validate_command_inputs(
             root_canon,
             &params.program,
             &params.args,
@@ -574,7 +595,8 @@ impl ProcManager {
         let mut cmd = build_bwrap_command(BwrapSpec {
             bwrap_bin,
             root_canon,
-            sandbox_cwd: &sandbox_cwd,
+            dirs: &dirs,
+            mount: params.mount,
             program: &params.program,
             args: &params.args,
             env: &params.env,
@@ -788,6 +810,7 @@ mod tests {
             .exec(
                 &root,
                 ProcExecParams {
+                    mount: None,
                     exec_id: None,
                     program: "/bin/sh".into(),
                     args: vec!["-c".into(), "echo hi".into()],
@@ -806,6 +829,7 @@ mod tests {
             .start_job(
                 &root,
                 JobStartParams {
+                    mount: None,
                     program: "/bin/sh".into(),
                     args: vec!["-c".into(), "echo hi".into()],
                     cwd: None,
@@ -817,6 +841,102 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(job_err.data.unwrap()["code"], "bwrap_required");
+    }
+
+    #[test]
+    fn prepared_scopes_keep_network_project_files_and_nested_git_separate() {
+        use pa_plugin_protocol::workspace::ProcScope;
+        let Some(bwrap_bin) = probe_bwrap() else {
+            return;
+        };
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = tmp.path();
+        let mgr = ProcManager::new(Some(bwrap_bin));
+        let prepare = |cwd: &str, allow_network| {
+            mgr.prepare(
+                root,
+                ProcPrepareParams {
+                    cwds: vec![cwd.into()],
+                    read_only: false,
+                    allow_network,
+                },
+            )
+            .map(|plans| plans[0])
+        };
+        let run = |mount, cwd: &str, allow_network, script: &str| {
+            mgr.exec(
+                root,
+                ProcExecParams {
+                    mount: Some(mount),
+                    exec_id: None,
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), script.into()],
+                    cwd: Some(cwd.into()),
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(5000),
+                    max_output_bytes: None,
+                    read_only: false,
+                    allow_network,
+                },
+            )
+        };
+        fs::create_dir_all(root.join("nested")).unwrap();
+        fs::create_dir_all(root.join("clean")).unwrap();
+        fs::create_dir(root.join(" clean ")).unwrap();
+        let literal = prepare(" clean ", false).unwrap();
+        let written = run(literal, " clean ", false, "touch marker").unwrap();
+        assert_eq!(written.exit_code, Some(0), "{written:?}");
+        assert!(root.join(" clean /marker").exists());
+        assert!(!root.join("clean/marker").exists());
+        assert!(run(literal, "clean", false, "true").is_err());
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join(".ssh")).unwrap();
+        fs::write(root.join(".ssh/fixture"), "not visible").unwrap();
+        let plain = prepare(".", false).unwrap();
+        assert_eq!(plain.scope, ProcScope::Workspace);
+        fs::create_dir(root.join("nested/.git")).unwrap();
+        let stale = run(plain, ".", false, "touch stale").unwrap_err();
+        assert_eq!(
+            stale.data.unwrap()["code"],
+            "workspace_sandbox_git_metadata_requires_approval"
+        );
+        assert!(!root.join("stale").exists());
+        let git = prepare(".", false).unwrap();
+        assert_eq!(git.scope, ProcScope::NestedGit);
+        fs::write(root.join(".env"), "example").unwrap();
+        let masked = run(
+            git,
+            ".",
+            false,
+            "test -d nested/.git && test ! -s .env && test ! -r .ssh/fixture",
+        )
+        .unwrap();
+        assert_eq!(masked.exit_code, Some(0), "{masked:?}");
+        let both = prepare(".", false).unwrap();
+        assert_eq!(both.scope, ProcScope::ProjectFilesAndGit);
+        let granted = run(
+            both,
+            ".",
+            false,
+            "test -d nested/.git && test -s .env && test ! -r .ssh/fixture",
+        )
+        .unwrap();
+        assert_eq!(granted.exit_code, Some(0), "{granted:?}");
+        assert!(run(both, ".", true, "true").is_err());
+        assert!(prepare(".", true).is_err());
+        assert!(prepare(".git", false).is_err());
+        let child = prepare("clean", true).unwrap();
+        assert_eq!(child.scope, ProcScope::WorkingDirectory);
+        let narrowed = run(
+            child,
+            "clean",
+            true,
+            "test ! -e .git && test ! -e nested && test ! -e .env && touch child",
+        )
+        .unwrap();
+        assert_eq!(narrowed.exit_code, Some(0), "{narrowed:?}");
+        assert!(root.join("clean/child").exists());
+        assert!(!root.join("child").exists());
     }
 
     #[test]
@@ -838,6 +958,7 @@ mod tests {
             .exec(
                 &root,
                 ProcExecParams {
+                    mount: None,
                     exec_id: Some("e-iso".into()),
                     program: "/bin/sh".into(),
                     args: vec![
@@ -870,6 +991,7 @@ mod tests {
             .exec(
                 &root,
                 ProcExecParams {
+                    mount: None,
                     exec_id: None,
                     program: "/bin/sh".into(),
                     args: vec!["-c".into(), "echo nope > ro_fail.txt".into()],
@@ -890,6 +1012,7 @@ mod tests {
             .exec(
                 &root,
                 ProcExecParams {
+                    mount: None,
                     exec_id: None,
                     program: "/bin/sh".into(),
                     args: vec!["-c".into(), "sleep 10".into()],
@@ -909,6 +1032,7 @@ mod tests {
             .start_job(
                 &root,
                 JobStartParams {
+                    mount: None,
                     program: "/bin/sh".into(),
                     args: vec!["-c".into(), "echo line1; sleep 10".into()],
                     cwd: None,
@@ -969,6 +1093,7 @@ mod tests {
         let root = fs::canonicalize(tmp.path()).unwrap();
         let mgr = ProcManager::new(Some(bwrap_bin));
         let mut params = JobStartParams {
+            mount: None,
             program: "/bin/sh".into(),
             args: vec!["-c".into(), "echo done".into()],
             cwd: None,
@@ -1075,11 +1200,13 @@ echo REMOTE_OK
             home = home.display(),
             ws = ws.display(),
         );
+        let dirs = Directories::open(&ws, ".").unwrap();
         let out = build_bwrap_command_with_host_env(
             BwrapSpec {
                 bwrap_bin: &bwrap_bin,
                 root_canon: &ws,
-                sandbox_cwd: SANDBOX_WORKSPACE,
+                dirs: &dirs,
+                mount: None,
                 program: "/bin/sh",
                 args: &["-c".into(), script],
                 env: &BTreeMap::new(),

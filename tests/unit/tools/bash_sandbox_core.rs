@@ -191,6 +191,33 @@ async fn explicit_network_grant_is_reused_without_changing_the_offline_default()
         let ns = row["stdout"]["preview"].as_str().unwrap().trim();
         assert_eq!(ns == host_network.to_str().unwrap(), i != 3, "{data}");
     }
+    let network = json!({"executor":"bash-fixture","args":["-c","readlink /proc/self/ns/net"],
+        "escalate":"network","justification":"Check sandbox network scope"});
+    let shared = tokio::time::timeout(
+        Duration::from_secs(5),
+        member_command_args(&f, step.clone(), network.clone()),
+    )
+    .await
+    .expect("member reuses leader grant");
+    assert_eq!(
+        shared["result"]["scripts"][0]["stdout"]["preview"]
+            .as_str()
+            .unwrap()
+            .trim(),
+        host_network.to_str().unwrap()
+    );
+    let isolated = member_command(&f, step.clone(), "readlink /proc/self/ns/net").await;
+    assert_ne!(
+        isolated["result"]["scripts"][0]["stdout"]["preview"]
+            .as_str()
+            .unwrap()
+            .trim(),
+        host_network.to_str().unwrap()
+    );
+    let mut host = network;
+    host["escalate"] = json!("host");
+    let refused = member_command_args(&f, step.clone(), host).await;
+    assert_eq!(refused["result"]["code"], "member_tool_requires_approval");
     let history = events(&f).await;
     assert_eq!(
         history
@@ -200,6 +227,65 @@ async fn explicit_network_grant_is_reused_without_changing_the_offline_default()
         2
     );
     assert!(history.iter().any(|e|e.kind=="audit.note"&&e.payload["reason"]=="session_remembered_approval"));
+}
+
+#[tokio::test]
+async fn ssh_member_approvals_share_only_the_requested_session_scope() {
+    let mut f = fixture(vec![text("ready")], RuntimeSettings::default()).await;
+    let (backend, supervisor) = crate::workspace_backend::mock_remote_backend(&f._temp).await;
+    Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
+    submit(&f).await;
+    done(&f).await;
+    let (run, step) = admission_owner(&f).await;
+    let session = f.session;
+    for (index, args) in [
+        json!({"executor":"sh","command":"pwd","escalate":"network","justification":"Fetch dependencies"}),
+        json!({"executor":"sh","command":"pwd","cwd":"project_files_and_git"}),
+    ].into_iter().enumerate() {
+        let request = member_command_args(&f, step.clone(), args.clone());
+        let approve = async {
+            let id = waiting(&f, None).await;
+            let detail = f.runtime.inspect_approval(session, id).await.unwrap();
+            assert_eq!(detail["can_remember_session"], true, "{detail}");
+            assert_eq!(detail["display"]["tool_source"]["id"], "ssh:dev-box");
+            assert_eq!(detail["display"]["commands"][0]["execution_boundary"],
+                if index==0 {"bubblewrap_writable_workspace"} else {"bubblewrap_project_files_and_git"});
+            let decision = f.runtime.approve_with_options(session, id, true, String::new(), true, true).await.unwrap();
+            assert_eq!(decision["remembered"], true);
+        };
+        let (first, ()) = tokio::join!(request, approve);
+        assert_eq!(first["status"], "completed", "{first}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let again=member_command_args(&f, step.clone(), args.clone()).await;
+            assert_eq!(again["status"],"completed","{again}");
+            let call=CallSlot {
+                index:0, provider_tool_id:format!("leader-{index}"),
+                call_id:Uuid::new_v4(),primary_result_event_id:Uuid::new_v4(),
+                name:"command.execute".into(),provider_tool_name:"command_execute".into(),
+                raw_arguments:args.to_string(),
+            };
+            record_artifact_call(&f,run,&step,&call).await;
+            f.runtime.call(session, run,&step,&call).await.unwrap();
+            let history=events(&f).await;
+            assert_eq!(result(&history,call.call_id)["status"],"completed");
+        }).await.expect("the same SSH session grant must also cover the leader");
+    }
+    let history = events(&f).await;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.kind == "approval.requested")
+            .count(),
+        2
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.kind == "audit.note" && e.payload["action"] == "member_session_grant")
+            .count(),
+        2
+    );
+    supervisor.shutdown().await;
 }
 
 #[tokio::test]
@@ -400,6 +486,15 @@ async fn revoked_member_command(
 
 // Run the member through real model projection, admission and the sandbox.
 async fn member_command(f: &Fixture, step: Step, script: &str) -> Value {
+    member_command_args(
+        f,
+        step,
+        json!({"executor":"bash-fixture","args":["-c",script]}),
+    )
+    .await
+}
+
+async fn member_command_args(f: &Fixture, step: Step, args: Value) -> Value {
     let session = f.session;
     let run = Uuid::new_v4();
     let selection = step.model.selection.clone();
@@ -427,14 +522,11 @@ async fn member_command(f: &Fixture, step: Step, script: &str) -> Value {
     let runs = ActiveRunRegistry::new();
     let token = CancellationToken::new();
     assert!(runs.register(run, session, member, None, token.clone()));
-    f.mock.replies.lock().unwrap().extend([
-        calls(&[(
-            "cmd",
-            "command.execute",
-            json!({"executor":"bash-fixture","args":["-c",script]}),
-        )]),
-        text("done"),
-    ]);
+    f.mock
+        .replies
+        .lock()
+        .unwrap()
+        .extend([calls(&[("cmd", "command.execute", args)]), text("done")]);
     f.runtime
         .member_tool_loop_with_cancel(
             runs,

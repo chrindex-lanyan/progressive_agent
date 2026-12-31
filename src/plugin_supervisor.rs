@@ -284,7 +284,7 @@ impl PluginSupervisor {
             .await
     }
 
-    async fn call_daemon_rpc_inner(
+    pub(crate) async fn call_daemon_rpc_inner(
         &self,
         plugin_id: &str,
         expected_gen: Option<u64>,
@@ -294,7 +294,8 @@ impl PluginSupervisor {
         cancel: Option<&CancellationToken>,
     ) -> Result<Value, RpcError> {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(RpcError::new(wire::NOT_READY, "plugin tool cancelled"));
+            return Err(RpcError::new(wire::NOT_READY, "plugin tool cancelled")
+                .with_data(json!({"code":"tool_cancelled"})));
         }
         let (stdin, req_id, my_gen, rx) = {
             let mut guard = self

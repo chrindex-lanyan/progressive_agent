@@ -7,8 +7,7 @@ pub(super) use linux::{
     available, bash_view_candidate, prepare_launch, scope, workspace_write_candidate,
 };
 
-pub(super) const BASH_GIT_METADATA_UNSUPPORTED: &str =
-    "workspace_sandbox_bash_git_metadata_unsupported";
+pub(super) use pa_linux_sandbox::workspace::BASH_GIT_METADATA_UNSUPPORTED;
 
 pub(super) const CWD_ONLY_HINT: &str = concat!(
     "Only the requested cwd is mounted at /workspace. The project root and its .git are absent. ",
@@ -115,99 +114,7 @@ mod receipt_tests {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Scope {
-    RuntimeOnly,
-    ReadOnlyWorkspace,
-    ReadOnlyView,
-    // Without explicit workspace-write permission, preserve the original
-    // all-or-nothing check both at planning and immediately before spawn.
-    StrictWorkspace,
-    Workspace,
-    WorkingDirectory,
-    BashWorkspace,
-    WorkspaceRepositories,
-    BashWorkspaceRepositories,
-    ProjectFiles { bash: bool, nested_git: bool },
-    BashWorkingDirectory,
-    MaskedHost,
-    BashMaskedHost,
-}
-
-impl Scope {
-    pub(super) fn is_masked_host(self) -> bool {
-        matches!(self, Self::MaskedHost | Self::BashMaskedHost)
-    }
-
-    pub(super) fn permits_workspace_writes(self) -> bool {
-        self.whole_workspace_writable() || self.directory_only() || self.is_masked_host()
-    }
-
-    pub(super) fn whole_workspace_writable(self) -> bool {
-        matches!(
-            self,
-            Self::StrictWorkspace
-                | Self::Workspace
-                | Self::BashWorkspace
-                | Self::ProjectFiles { .. }
-        ) || self.includes_nested_git()
-    }
-
-    pub(super) fn includes_nested_git(self) -> bool {
-        matches!(
-            self,
-            Self::WorkspaceRepositories
-                | Self::BashWorkspaceRepositories
-                | Self::ProjectFiles {
-                    nested_git: true,
-                    ..
-                }
-        )
-    }
-
-    pub(super) fn directory_only(self) -> bool {
-        matches!(self, Self::WorkingDirectory | Self::BashWorkingDirectory)
-    }
-
-    pub(super) fn bash(self) -> bool {
-        matches!(
-            self,
-            Self::ReadOnlyView
-                | Self::BashWorkspace
-                | Self::BashWorkspaceRepositories
-                | Self::ProjectFiles { bash: true, .. }
-                | Self::BashWorkingDirectory
-                | Self::BashMaskedHost
-        )
-    }
-
-    pub(super) fn boundary(self) -> &'static str {
-        linux::boundary(self)
-    }
-
-    pub(super) fn rule_reason(self) -> &'static str {
-        match self {
-            Self::RuntimeOnly => "os_sandboxed_runtime_only_command",
-            Self::ReadOnlyWorkspace | Self::ReadOnlyView => {
-                "os_sandboxed_read_only_workspace_command"
-            }
-            Self::StrictWorkspace | Self::Workspace | Self::BashWorkspace => {
-                "os_sandboxed_workspace_command"
-            }
-            Self::WorkspaceRepositories | Self::BashWorkspaceRepositories => {
-                "workspace_sandbox_git_metadata_requires_approval"
-            }
-            Self::ProjectFiles {
-                nested_git: true, ..
-            } => "workspace_project_files_and_git",
-            Self::ProjectFiles { .. } => "workspace_project_files",
-            Self::WorkingDirectory | Self::BashWorkingDirectory => {
-                "os_sandboxed_working_directory_command"
-            }
-            Self::MaskedHost | Self::BashMaskedHost => "command_escalated_host",
-        }
-    }
-}
+pub(super) use pa_linux_sandbox::workspace::Scope;
 
 pub(super) fn candidate(program: &Path, args: &[String], env: &BTreeMap<String, String>) -> bool {
     scope(program, args, env).is_some()
@@ -273,28 +180,9 @@ impl BatchPreflight {
         });
         match prepared {
             Ok(scope) => Ok(*scope),
-            Err(error)
-                if candidate.whole_workspace_writable()
-                    && cwd.resolved != Path::new(".")
-                    && (matches!(
-                        error.code,
-                        "workspace_sandbox_protected_workspace_overlap"
-                            | "workspace_sandbox_git_metadata_requires_approval"
-                            | "workspace_sandbox_sensitive_workspace_path"
-                    ) || candidate == Scope::BashWorkspace
-                        && matches!(
-                            error.code,
-                            BASH_GIT_METADATA_UNSUPPORTED
-                                | "workspace_sandbox_scope_unsupported"
-                                | "workspace_sandbox_scan_timeout"
-                        )) =>
-            {
-                // Bind only the independently verified cwd, not an unsafe
-                // parent with masked paths. Never use this fallback at root.
-                let narrower = if candidate == Scope::BashWorkspace {
-                    Scope::BashWorkingDirectory
-                } else {
-                    Scope::WorkingDirectory
+            Err(error) => {
+                let Some(narrower) = candidate.narrower(&cwd.resolved, error.code) else {
+                    return Err(ToolError::new(error.code, error.format_error));
                 };
                 // A second failure at a nested .git must not hide the reason
                 // the requested repository root couldn't be mounted.
@@ -314,7 +202,6 @@ impl BatchPreflight {
                 }
                 Ok(narrower)
             }
-            Err(error) => Err(ToolError::new(error.code, error.format_error)),
         }
     }
 }
@@ -322,7 +209,7 @@ impl BatchPreflight {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use linux::PROJECT;
+    use pa_linux_sandbox::workspace::PROJECT;
 
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),

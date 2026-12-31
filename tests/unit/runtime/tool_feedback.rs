@@ -404,3 +404,38 @@ async fn malformed_commands_receive_feedback_without_dispatch_locally_and_over_s
         }
     }
 }
+
+#[tokio::test]
+async fn remote_command_cwd_feedback_explains_the_root_without_starting_commands() {
+    let mut f = fixture(
+        vec![calls(&[
+            ("root", "command.execute", json!({"executor":"bash","command":"pwd","cwd":"/workspace"})),
+            ("missing", "command.execute", json!({"scripts":[{"executor":"sh","command":"pwd"},{"executor":"sh","command":"pwd","cwd":"missing-cwd"}]})),
+        ]),text("Done")],
+        RuntimeSettings::default(),
+    ).await;
+    let (backend, supervisor) = crate::workspace_backend::mock_remote_backend(&f._temp).await;
+    Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
+    submit(&f).await;
+    done(&f).await;
+    let history = events(&f).await;
+    assert!(!history.iter().any(|e| matches!(
+        e.kind.as_str(),
+        "tool.intent" | "tool.started" | "approval.requested"
+    )));
+    let receipts: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "tool.result")
+        .map(|event| {
+            let message = message_from(&f.runtime.store.lock().unwrap(), event).unwrap();
+            serde_json::from_str::<Value>(message["content"].as_str().unwrap()).unwrap()
+        })
+        .collect();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0]["result"]["code"], "invalid_path");
+    let hint = receipts[0]["result"]["hint"].as_str().unwrap();
+    assert!(hint.contains("workspace-relative") && hint.contains(r#"cwd=".""#));
+    assert_eq!(receipts[1]["result"]["code"], "not_found");
+    assert_eq!(receipts[1]["result"]["preflight"]["ordinal"], 1);
+    supervisor.shutdown().await;
+}

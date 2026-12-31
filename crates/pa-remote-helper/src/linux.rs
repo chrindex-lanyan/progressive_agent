@@ -27,10 +27,11 @@ use pa_plugin_protocol::{
         METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_READ_TEXT, METHOD_FS_REMOVE,
         METHOD_FS_RENAME, METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_GIT_DIFF,
         METHOD_GIT_REVIEW, METHOD_GIT_STATUS, METHOD_GIT_WRITE, METHOD_JOB_CANCEL, METHOD_JOB_READ,
-        METHOD_JOB_START, METHOD_PROC_CANCEL, METHOD_PROC_EXEC, METHOD_SHELL_CLOSE,
-        METHOD_SHELL_INPUT, METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE,
-        ProcCancelParams, ProcExecParams, ShellCloseParams, ShellInputParams, ShellOpenParams,
-        ShellOutputParams, ShellResizeParams, helper_protocol_version, normalize_linux_arch,
+        METHOD_JOB_START, METHOD_PROC_CANCEL, METHOD_PROC_EXEC, METHOD_PROC_PREPARE,
+        METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT,
+        METHOD_SHELL_RESIZE, ProcCancelParams, ProcExecParams, ShellCloseParams, ShellInputParams,
+        ShellOpenParams, ShellOutputParams, ShellResizeParams, helper_protocol_version,
+        normalize_linux_arch,
     },
 };
 use serde_json::{Value, json};
@@ -253,6 +254,9 @@ impl HelperState {
                 search::search(&self.canonical_root, p)
             })
             .map(fit_search_page),
+            METHOD_PROC_PREPARE => {
+                dispatch_typed(id, params, |p| self.procs.prepare(&self.canonical_root, p))
+            }
             METHOD_PROC_EXEC => dispatch_typed(id, params, |p: ProcExecParams| {
                 self.procs.exec(&self.canonical_root, p)
             })
@@ -408,6 +412,7 @@ fn is_blocking_worker_request(line: &str) -> bool {
                 matches!(
                     m,
                     METHOD_PROC_EXEC
+                        | METHOD_PROC_PREPARE
                         | METHOD_FS_READ_TEXT
                         | METHOD_FS_SEARCH
                         | METHOD_FS_GLOB

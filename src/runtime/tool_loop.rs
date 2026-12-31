@@ -171,7 +171,7 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
                 "invalid_batch" => "Check scripts count and timeout_ms against the schema.",
                 "unknown_executor" => return Some("Unregistered local executor. Use an executor listed in the schema or ask the user to register it in Tools settings. No approval is pending.".into()),
                 "invalid_executor" => return Some("Use a program name or path on the SSH host without whitespace. Pass arguments separately.".into()),
-                _ if crate::prompts::supports_shell_text(params) => "Use command for shell code or args for literal argv, never both.",
+                _ if crate::prompts::supports_shell_text(params) => "Use executor + command for shell code or executor + args for argv. scripts takes objects.",
                 _ if params["properties"]["command"].is_object() => "Use executor with args or shell command, or scripts. Do not mix forms.",
                 _ if params["properties"]["executor"].is_object() => {
                     "Use executor and args together, or scripts containing command objects. Do not mix forms."
@@ -275,7 +275,14 @@ pub(super) fn preparation_result(
     tools: Option<&[Value]>,
 ) -> Value {
     let mut result = error.rejection_result();
-    if error.code == "not_directory" && matches!(slot.name.as_str(), "file.list" | "file.glob") {
+    if error.code == "invalid_path" && matches!(slot.name.as_str(), "command.execute" | "job.start")
+    {
+        result["hint"] = json!(
+            r#"Use cwd="." or omit cwd for the root. Other directories must be workspace-relative."#
+        );
+    } else if error.code == "not_directory"
+        && matches!(slot.name.as_str(), "file.list" | "file.glob")
+    {
         result["hint"] = json!("path must be a directory. Omit it for the workspace root.");
     } else if error.format_error
         && has_format_hint(error.code)
@@ -295,6 +302,23 @@ fn shell_usage_hint(name: &str, raw: &str, result: &Value) -> Option<&'static st
         _ => return None,
     };
     let row = scripts.as_array()?.last()?;
+    if matches!(row["exit_code"].as_i64(), Some(128 | 255))
+        && result["network"]["isolated"] == false
+        && row["execution_boundary"]
+            .as_str()
+            .is_some_and(|b| b.starts_with("bubblewrap_") && b != "bubblewrap_masked_host")
+        && row["stderr"]
+            .as_str()
+            .or_else(|| row["stderr"]["preview"].as_str())
+            .is_some_and(|s| {
+                s.lines()
+                    .any(|line| line.trim() == "Host key verification failed.")
+            })
+    {
+        return Some(
+            "The sandbox already has network access. Its private HOME does not inherit SSH known_hosts or keys. Ask the user to verify the destination's host key. Do not disable verification.",
+        );
+    }
     if !matches!(row["exit_code"].as_i64(), Some(126 | 127)) {
         return None;
     }
@@ -317,6 +341,29 @@ fn shell_usage_hint(name: &str, raw: &str, result: &Value) -> Option<&'static st
     .then_some(
         "The first argument is a script path. For inline code use command if available, or args=[\"-c\",\"code\"].",
     )
+}
+
+#[test]
+fn host_key_feedback_requires_a_networked_sandbox_and_an_ssh_failure() {
+    let stderr = "Host key verification failed.
+fatal: Could not read from remote repository.";
+    let mut failure = json!({
+        "network":{"isolated":false},
+        "scripts":[{"exit_code":128,"execution_boundary":"bubblewrap_writable_workspace","stderr":stderr}],
+    });
+    let hint = |result: &Value| shell_usage_hint("command.execute", "{}", result);
+    assert!(hint(&failure).unwrap().contains("known_hosts"));
+    failure["scripts"][0]["stderr"] = json!({"preview":stderr});
+    failure["scripts"][0]["exit_code"] = json!(255);
+    assert!(hint(&failure).is_some());
+    failure["network"]["isolated"] = json!(true);
+    assert!(hint(&failure).is_none());
+    failure["network"]["isolated"] = json!(false);
+    failure["scripts"][0]["stderr"] = json!("Permission denied (publickey).");
+    assert!(hint(&failure).is_none());
+    failure["scripts"][0]["stderr"] = json!(stderr);
+    failure["scripts"][0]["execution_boundary"] = json!("host");
+    assert!(hint(&failure).is_none());
 }
 
 #[test]
@@ -679,7 +726,8 @@ impl RuntimeService {
             let mode = self.session_permission_mode(session);
             let plan = self
                 .backend
-                .prepare_remote_tool(slot.call_id, &slot.name, args, mode)?
+                .prepare_remote_tool(slot.call_id, &slot.name, args, mode, None)
+                .await
                 .ok()?;
             (plan.risk == Risk::Allow && !plan.mutating)
                 .then(|| ReadPlan::Remote(Box::new(plan), mode))
@@ -1225,19 +1273,14 @@ impl RuntimeService {
         snapshot: Option<Uuid>,
     ) -> Result<(), RpcError> {
         let mode = self.session_permission_mode(session);
+        let cancel = self.token(session, run)?;
         let prepared = match self
             .backend
-            .prepare_remote_tool(slot.call_id, &slot.name, args, mode)
+            .prepare_remote_tool(slot.call_id, &slot.name, args, mode, Some(&cancel))
+            .await
         {
-            Some(Ok(plan)) => plan,
-            Some(Err(e)) => {
-                return self.reject_preparation(session, slot, snapshot, e).await;
-            }
-            None => {
-                return self
-                    .tool_rejection(session, slot, "remote_workspace_not_ready", false)
-                    .await;
-            }
+            Ok(plan) => plan,
+            Err(e) => return self.reject_preparation(session, slot, snapshot, e).await,
         };
 
         let Some((start, queued)) = self

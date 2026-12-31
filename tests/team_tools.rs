@@ -1491,7 +1491,12 @@ async fn member_generic_help_is_a_bounded_index() {
     let schema = command.to_string();
     assert!(!schema.contains("job_start") && !schema.contains("job_read"));
     let params = &command["function"]["parameters"]["properties"];
-    assert!(params.get("escalate").is_none() && params.get("justification").is_none());
+    if let Some(escalate) = params.get("escalate") {
+        assert_eq!(escalate["enum"], json!(["network"]));
+        assert!(params.get("justification").is_some());
+    } else {
+        assert!(params.get("justification").is_none());
+    }
     let help = tools
         .iter()
         .find(|tool| tool["function"]["name"] == "help")

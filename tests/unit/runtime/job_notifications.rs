@@ -165,17 +165,19 @@ async fn ssh_job_output_cancel_and_timeout_are_session_owned() {
         .db(|s| Ok(s.create_session(Uuid::new_v4(), "other")?.id))
         .await
         .unwrap();
-    let start = |program: &str, id: Uuid| {
+    let start = async |program: &str, id: Uuid| {
         let plan = backend
             .prepare_remote_tool(
                 id,
                 "job.start",
                 json!({"description":"Check job","scripts":[{"executor":program,"args":[]}]}),
                 crate::permission::PermissionMode::WorkspaceWrite,
+                None,
             )
-            .unwrap()
+            .await
             .unwrap();
         jobs.start_remote(f.session, plan, Box::new(|| Ok(())), backend.clone())
+            .await
     };
     let id = Uuid::new_v4();
     start("managed-hang", id).await.unwrap();

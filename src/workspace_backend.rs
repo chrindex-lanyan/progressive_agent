@@ -522,15 +522,16 @@ pub trait WorkspaceBackend: Send + Sync {
     }
 
     /// Prepares a remote model tool call (`system.time`, `file.*`, `command.execute`,
-    /// `job.start`, `job.read`). Local backends return `None` and use `ToolHost`.
-    fn prepare_remote_tool(
-        &self,
+    /// `job.start`, `job.read`). Local workspaces prepare these through `ToolHost`.
+    fn prepare_remote_tool<'a>(
+        &'a self,
         _call_id: uuid::Uuid,
-        _name: &str,
+        _name: &'a str,
         _arguments: Value,
         _mode: crate::permission::PermissionMode,
-    ) -> Option<Result<RemoteToolPlan, ToolError>> {
-        None
+        _cancel: Option<&'a tokio_util::sync::CancellationToken>,
+    ) -> BoxFuture<'a, Result<RemoteToolPlan, ToolError>> {
+        Box::pin(async { Err(ToolError::new("remote_workspace_not_ready", false)) })
     }
 
     /// Executes a prepared remote model tool plan asynchronously through the plugin.
@@ -976,6 +977,17 @@ impl PluginWorkspaceBackend {
         params: Value,
         rpc_timeout: Duration,
     ) -> Result<Value, RpcError> {
+        self.call_remote_method_inner(method, params, rpc_timeout, None)
+            .await
+    }
+
+    async fn call_remote_method_inner(
+        &self,
+        method: &str,
+        params: Value,
+        rpc_timeout: Duration,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Value, RpcError> {
         let (connection_id, remote_root) = self.remote_scope()?;
         let envelope = json!(WorkspaceCallEnvelope {
             connection_id: connection_id.to_string(),
@@ -985,7 +997,7 @@ impl PluginWorkspaceBackend {
         let epoch = self.connection_epoch.load(Ordering::Acquire);
         let result = self
             .supervisor
-            .call_daemon_rpc(&self.plugin_id, method, envelope, rpc_timeout)
+            .call_daemon_rpc_inner(&self.plugin_id, None, method, envelope, rpc_timeout, cancel)
             .await;
         if let Err(err) = &result
             && is_remote_disconnect_error(err)
@@ -1690,16 +1702,17 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
         })?
     }
 
-    fn prepare_remote_tool(
-        &self,
+    fn prepare_remote_tool<'a>(
+        &'a self,
         call_id: uuid::Uuid,
-        name: &str,
+        name: &'a str,
         arguments: Value,
         mode: crate::permission::PermissionMode,
-    ) -> Option<Result<RemoteToolPlan, ToolError>> {
-        let hs = self.handshake_snapshot();
-        Some(
-            remote_tools::prepare_remote_tool(
+        cancel: Option<&'a tokio_util::sync::CancellationToken>,
+    ) -> BoxFuture<'a, Result<RemoteToolPlan, ToolError>> {
+        Box::pin(async move {
+            let hs = self.handshake_snapshot();
+            let mut plan = remote_tools::prepare_remote_tool(
                 &hs,
                 &self.location,
                 call_id,
@@ -1719,8 +1732,10 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
                     return ToolError::new(code, false);
                 }
                 error
-            }),
-        )
+            })?;
+            plan.prepare_mounts(self, cancel).await?;
+            Ok(plan)
+        })
     }
 
     fn execute_remote_tool<'a>(
@@ -2683,29 +2698,28 @@ for raw in sys.stdin:
         assert_eq!(backend.definitions(), tools);
     }
 
-    #[test]
-    fn remote_diagnostic_tracks_mismatch_and_clears_on_ready() {
+    #[tokio::test]
+    async fn remote_diagnostic_tracks_mismatch_and_clears_on_ready() {
         let tmp = tempfile::tempdir().unwrap();
         let backend = disconnected_backend(&tmp);
         assert_eq!(backend.remote_diagnostic(), None);
         let prepare = |name| {
-            backend
-                .prepare_remote_tool(
-                    uuid::Uuid::new_v4(),
-                    name,
-                    json!({}),
-                    crate::permission::PermissionMode::WorkspaceWrite,
-                )
-                .unwrap()
+            backend.prepare_remote_tool(
+                uuid::Uuid::new_v4(),
+                name,
+                json!({}),
+                crate::permission::PermissionMode::WorkspaceWrite,
+                None,
+            )
         };
         assert_eq!(
-            prepare("file.list").err().unwrap().code,
+            prepare("file.list").await.err().unwrap().code,
             "remote_disconnected"
         );
-        assert!(prepare(crate::tools::SYSTEM_TIME_TOOL).is_ok());
+        assert!(prepare(crate::tools::SYSTEM_TIME_TOOL).await.is_ok());
         backend.set_connection_state(RemoteConnectionState::Connecting);
         assert_eq!(
-            prepare("file.list").err().unwrap().code,
+            prepare("file.list").await.err().unwrap().code,
             "remote_connecting"
         );
 
@@ -2716,7 +2730,7 @@ for raw in sys.stdin:
         backend.apply_ssh_open_outcome(None);
         assert_eq!(backend.connection_state(), "disconnected");
         assert_eq!(
-            prepare("file.list").err().unwrap().code,
+            prepare("file.list").await.err().unwrap().code,
             "remote_helper_version_mismatch"
         );
         assert_eq!(
@@ -2729,7 +2743,7 @@ for raw in sys.stdin:
 
         backend.apply_ssh_open_outcome(Some(vec!["fs".into()]));
         assert_eq!(backend.connection_state(), "connected");
-        assert!(prepare("file.list").is_ok());
+        assert!(prepare("file.list").await.is_ok());
         assert_eq!(backend.remote_unavailability(), None);
         assert_eq!(backend.remote_diagnostic(), None);
     }

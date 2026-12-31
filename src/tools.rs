@@ -369,8 +369,7 @@ impl ToolError {
         }
     }
 
-    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-    fn with_command_preflight(mut self, ordinal: usize, hint: &'static str) -> Self {
+    pub(crate) fn with_command_preflight(mut self, ordinal: usize, hint: &'static str) -> Self {
         self.command_preflight = Some((ordinal, hint));
         self
     }
@@ -740,7 +739,7 @@ pub(crate) const MAX_EDITS: usize = 64;
 pub(crate) const MAX_ENV: usize = 64;
 pub(crate) const MAX_ENV_BYTES: usize = 32_768;
 pub(crate) const MAX_PATH: usize = 4096;
-pub(crate) const MAX_SCRIPTS: usize = 16;
+pub(crate) const MAX_SCRIPTS: usize = pa_plugin_protocol::workspace::MAX_PROC_BATCH;
 pub(crate) const MAX_ARGS: usize = 128;
 pub(crate) const MAX_ARG: usize = 16_384;
 pub(crate) const MAX_ARG_BYTES: usize = 131_072;

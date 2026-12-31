@@ -1,44 +1,19 @@
 //! Linux Bubblewrap adapter for prepared command scopes.
 use super::*;
-use nix::fcntl::{OFlag, open, openat};
+use nix::fcntl::OFlag;
 use nix::sys::memfd::{MFdFlags, memfd_create};
-use nix::sys::stat::Mode;
 use nix::unistd::pipe2;
 use pa_linux_sandbox::toolchains::{
     ResolvedRoot, SENSITIVE_HOME_DIRS, SENSITIVE_HOME_FILES, build_sandbox_path, toolchain_roots,
     usable_host_home,
 };
+use pa_linux_sandbox::workspace::{
+    Mounts, SCAN_LIMIT, Workspace, configure_view_probe, exclude_child,
+};
 use std::ffi::OsStr;
 use std::io::{Seek, Write};
-use std::os::fd::AsFd;
-use std::os::unix::ffi::OsStrExt;
 
 const BWRAP: &str = "/usr/bin/bwrap";
-pub(super) const PROJECT: &str = "/workspace";
-const SCAN_ENTRIES: usize = 250_000;
-const MAX_VIEW_MOUNTS: usize = 256;
-
-pub(super) fn boundary(scope: Scope) -> &'static str {
-    match scope {
-        Scope::ReadOnlyView => "bubblewrap_read_only_workspace_view",
-        Scope::RuntimeOnly => "bubblewrap_runtime_only",
-        Scope::ReadOnlyWorkspace => "bubblewrap_read_only_workspace",
-        Scope::StrictWorkspace | Scope::Workspace => "bubblewrap_writable_workspace",
-        Scope::WorkingDirectory => "bubblewrap_writable_cwd_only",
-        Scope::BashWorkspace => "bubblewrap_writable_bash_workspace",
-        Scope::WorkspaceRepositories => "bubblewrap_workspace_repositories",
-        Scope::BashWorkspaceRepositories => "bubblewrap_bash_workspace_repositories",
-        Scope::ProjectFiles {
-            nested_git: false, ..
-        } => "bubblewrap_project_files",
-        Scope::ProjectFiles {
-            nested_git: true, ..
-        } => "bubblewrap_project_files_and_git",
-        Scope::BashWorkingDirectory => "bubblewrap_writable_bash_cwd_only",
-        Scope::MaskedHost | Scope::BashMaskedHost => "bubblewrap_masked_host",
-    }
-}
-
 /// Environment keys owned by the sandbox itself; operator-allowlisted script env
 /// never overrides these inside Bubblewrap.
 fn is_sandbox_reserved_env(key: &str) -> bool {
@@ -572,7 +547,6 @@ fn base_with_host_env(
     .map_err(|_| err("workspace_sandbox_unavailable"))
 }
 
-const SCAN_LIMIT: Duration = Duration::from_secs(2);
 static SCANS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 
 fn scan_permit() -> Result<tokio::sync::OwnedSemaphorePermit, ToolError> {
@@ -630,20 +604,7 @@ fn configure_probe(
     let receipt = prepare_bash_receipt(command, scope)?;
     let true_bin = host_true_path();
     let target = if scope == Scope::ReadOnlyView {
-        let source = open(
-            Path::new(true_bin),
-            OFlag::O_PATH | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|_| err("workspace_sandbox_unavailable"))?;
-        configure_view(
-            command,
-            vec![ViewMount {
-                name: "probe".into(),
-                source: source.into(),
-            }],
-        );
-        "/workspace/probe"
+        configure_view_probe(command, Path::new(true_bin)).map_err(err)?
     } else {
         true_bin
     };
@@ -802,36 +763,6 @@ mod probe_tests {
     }
 }
 
-fn mount_path(value: &[u8]) -> Result<PathBuf, ToolError> {
-    // Linux mountinfo escapes precisely these four byte values.
-    let mut path = Vec::with_capacity(value.len());
-    let mut rest = value;
-    while let Some((&byte, next)) = rest.split_first() {
-        rest = next;
-        if byte == b'\\' {
-            path.push(match next.get(..3) {
-                Some(b"040") => b' ',
-                Some(b"011") => b'\t',
-                Some(b"012") => b'\n',
-                Some(b"134") => b'\\',
-                _ => return Err(err("workspace_sandbox_scope_unsupported")),
-            });
-            rest = &next[3..];
-        } else {
-            path.push(byte);
-        }
-    }
-    let path = Path::new(std::ffi::OsStr::from_bytes(&path));
-    if !path.is_absolute() {
-        return Err(err("workspace_sandbox_scope_unsupported"));
-    }
-    Ok(path.to_owned())
-}
-
-fn is_submount(path: &Path, root: &Path) -> bool {
-    path != root && path.starts_with(root)
-}
-
 pub(super) fn prepare_scope(
     inner: &Inner,
     scope: Scope,
@@ -848,30 +779,14 @@ pub(super) fn prepare_scope(
     };
     // Discover both kinds of access in one traversal. Only the returned scope
     // is sealed in the plan and rechecked at launch.
-    let discover = !allow_network && matches!(scope, Scope::Workspace | Scope::BashWorkspace);
-    let scan = if discover {
-        Scope::ProjectFiles {
-            bash: scope.bash(),
-            nested_git: true,
-        }
-    } else {
-        scope
-    };
-    let plan = inner.verify_sandbox_scope(scan, &cwd.resolved, cwd.id, allow_network, &check)?;
-    let scope = if plan.project_files {
-        Scope::ProjectFiles {
-            bash: scope.bash(),
-            nested_git: plan.nested_git,
-        }
-    } else if plan.nested_git {
-        if scope.bash() {
-            Scope::BashWorkspaceRepositories
-        } else {
-            Scope::WorkspaceRepositories
-        }
-    } else {
-        scope
-    };
+    let plan = inner.verify_sandbox_scope(
+        scope.discovery(allow_network),
+        &cwd.resolved,
+        cwd.id,
+        allow_network,
+        &check,
+    )?;
+    let scope = scope.with_grants(&plan.workspace);
     // Permit planning tests to cover both launcher outcomes without changing
     // the production launcher or bypassing the actual path-scope checks.
     #[cfg(test)]
@@ -1006,108 +921,10 @@ fn configure_bash_receipt(
     Ok(())
 }
 
-pub(super) struct ViewMount {
-    name: OsString,
-    source: std::fs::File,
-}
-
 #[derive(Default)]
 pub(super) struct MountPlan {
-    view: Vec<ViewMount>,
-    masks: Vec<WorkspaceMask>,
-    project_files: bool,
-    nested_git: bool,
+    workspace: Mounts,
     masked_host: Option<std::process::Command>,
-}
-
-enum WorkspaceMask {
-    File(PathBuf),
-    Directory(PathBuf),
-}
-
-fn mask_workspace_entries(
-    cmd: &mut std::process::Command,
-    masks: Vec<WorkspaceMask>,
-) -> Result<(), ToolError> {
-    let mut sources = Vec::new();
-    for mask in masks {
-        // Inaccessible, not a readable empty file: git add must never stage
-        // placeholder contents for a tracked path.
-        cmd.args(["--perms", "0000"]);
-        match mask {
-            WorkspaceMask::Directory(path) => {
-                cmd.arg("--tmpfs").arg(&path).arg("--remount-ro").arg(path);
-            }
-            WorkspaceMask::File(path) => {
-                let empty = std::fs::File::open("/dev/null").map_err(|_| unsupported())?;
-                cmd.arg("--ro-bind-data")
-                    .arg(empty.as_raw_fd().to_string())
-                    .arg(path);
-                sources.push(empty);
-            }
-        }
-    }
-    crate::sandbox_launch_fds::pass_to_bwrap(cmd, sources);
-    Ok(())
-}
-
-fn configure_view(cmd: &mut std::process::Command, mounts: Vec<ViewMount>) {
-    cmd.args(["--tmpfs", PROJECT]);
-    let mut sources = Vec::with_capacity(mounts.len());
-    for ViewMount { name, source } in mounts {
-        cmd.arg("--ro-bind-fd")
-            .arg(source.as_raw_fd().to_string())
-            .arg(Path::new(PROJECT).join(name));
-        sources.push(source);
-    }
-    cmd.args(["--remount-ro", PROJECT]);
-    crate::sandbox_launch_fds::pass_to_bwrap(cmd, sources);
-}
-
-fn unsupported() -> ToolError {
-    err("workspace_sandbox_scope_unsupported")
-}
-
-fn open_view_entry(dir: impl AsFd, name: &OsStr, flags: OFlag) -> Result<std::fs::File, ToolError> {
-    openat(
-        dir,
-        name,
-        OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | flags,
-        Mode::empty(),
-    )
-    .map(std::fs::File::from)
-    .map_err(|_| unsupported())
-}
-
-fn exclude_child(path: &Path, root: &Path, excluded: &mut BTreeSet<OsString>) -> bool {
-    if let Ok(relative) = path.strip_prefix(root)
-        && let Some(Component::Normal(name)) = relative.components().next()
-    {
-        excluded.insert(name.to_owned());
-        true
-    } else {
-        false
-    }
-}
-
-fn name_exclusion(name: &OsStr) -> Option<&'static str> {
-    match name.to_str() {
-        None => Some("workspace_sandbox_scope_unsupported"),
-        Some(name) if name.eq_ignore_ascii_case(".git") => {
-            Some("workspace_sandbox_git_metadata_requires_approval")
-        }
-        Some(name) if secret_component(name) => Some("workspace_sandbox_sensitive_workspace_path"),
-        Some(_) => None,
-    }
-}
-
-fn scan_entry(
-    remaining: &mut usize,
-    check: &impl Fn() -> Result<(), ToolError>,
-) -> Result<(), ToolError> {
-    check()?;
-    *remaining = remaining.checked_sub(1).ok_or_else(unsupported)?;
-    Ok(())
 }
 
 impl Inner {
@@ -1205,26 +1022,7 @@ impl Inner {
             return Ok(plan);
         }
         let view = scope == Scope::ReadOnlyView;
-        let mounted_relative = match scope {
-            Scope::RuntimeOnly => None,
-            Scope::ReadOnlyView
-            | Scope::ReadOnlyWorkspace
-            | Scope::StrictWorkspace
-            | Scope::Workspace
-            | Scope::WorkspaceRepositories
-            | Scope::BashWorkspaceRepositories
-            | Scope::ProjectFiles { .. }
-            | Scope::BashWorkspace => Some(Path::new(".")),
-            Scope::WorkingDirectory | Scope::BashWorkingDirectory => {
-                if cwd.as_os_str().is_empty()
-                    || !cwd.components().all(|c| matches!(c, Component::Normal(_)))
-                {
-                    return Err(unsupported());
-                }
-                Some(cwd)
-            }
-            Scope::MaskedHost | Scope::BashMaskedHost => unreachable!("handled above"),
-        };
+        let mounted_relative = scope.mounted_relative(cwd).map_err(err)?;
         let mounted = mounted_relative.map(|root| self.root_path.join(root));
         let root = mounted.as_deref();
         let mut excluded = BTreeSet::new();
@@ -1234,267 +1032,19 @@ impl Inner {
             allow_network,
             check,
         )?;
-        if let Some(root) = root {
-            let home_covered = std::env::var_os("HOME").is_some_and(|home| {
-                let raw = PathBuf::from(&home);
-                raw.starts_with(root)
-                    || std::fs::canonicalize(&raw).is_ok_and(|canon| canon.starts_with(root))
-            });
-            if [
-                "/usr", "/bin", "/lib", "/lib64", "/etc", "/dev", "/proc", "/sys", "/run", "/var",
-                "/root", "/opt",
-            ]
-            .iter()
-            .map(Path::new)
-            .any(|p| p.starts_with(root) || root.starts_with(p))
-                || home_covered
-            {
-                return Err(unsupported());
-            }
-            self.check_handle_location(self.root.as_raw_fd(), Path::new("."))?;
+        plan.workspace = Workspace {
+            root: &self.root,
+            root_path: &self.root_path,
+            verify: &|fd, expected, scan| {
+                self.check_scanned_handle_location(fd, expected, scan)
+                    .map_err(|e| e.code)
+            },
         }
-        // A recursive bind of a host submount could expose data from elsewhere.
-        use std::io::Read;
-        const MAX_MOUNTINFO: u64 = 4 * 1024 * 1024;
-        let mut table = Vec::new();
-        std::fs::File::open("/proc/self/mountinfo")
-            .and_then(|file| file.take(MAX_MOUNTINFO + 1).read_to_end(&mut table))
-            .map_err(|_| unsupported())?;
-        if table.len() as u64 > MAX_MOUNTINFO || table.is_empty() {
-            return Err(unsupported());
-        }
-        for line in table.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-            check()?;
-            let path = mount_path(line.split(|b| *b == b' ').nth(4).ok_or_else(unsupported)?)?;
-            if is_submount(&path, Path::new("/usr")) {
-                return Err(unsupported());
-            }
-            if let Some(root) = root {
-                if is_submount(&path, root) {
-                    if !view || !exclude_child(&path, root, &mut excluded) {
-                        return Err(unsupported());
-                    }
-                } else if scope.directory_only()
-                    && is_submount(&path, &self.root_path)
-                    && root.starts_with(&path)
-                {
-                    return Err(unsupported());
-                }
-            }
-        }
-        if view {
-            plan.view = self.view_mounts(excluded, cwd, cwd_id, check)?;
-            return Ok(plan);
-        }
-        let Some(relative) = mounted_relative else {
-            check()?;
-            return Ok(plan);
-        };
-        // Keep traversal relative to the directory capability, not a path in
-        // the host's ambient namespace. Check the opened cwd is the same inode
-        // that will serve as the bind source (the workspace root is already pinned).
-        let root_dir = self.root.open_dir(relative).map_err(|_| unsupported())?;
-        let root_id = identity(&root_dir.dir_metadata().map_err(|_| unsupported())?);
-        if scope.directory_only() && root_id != cwd_id {
-            return Err(err("conflict"));
-        }
-        let mut remaining = SCAN_ENTRIES;
-        if let Some(reason) = self.scan_tree(
-            (&root_dir, root_id),
-            relative,
-            scope,
-            &mut remaining,
-            &mut plan,
-            check,
-        )? {
-            // Bash refuses this scope rather than creating an unsandboxed
-            // plan for human approval. Registered native executors retain
-            // their existing approval reason and decision path.
-            if scope.bash() && reason == "workspace_sandbox_git_metadata_requires_approval" {
-                return Err(err(super::BASH_GIT_METADATA_UNSUPPORTED));
-            }
-            return Err(err(reason));
-        }
+        .inspect(scope, cwd, cwd_id, excluded, &|| {
+            check().map_err(|e| e.code)
+        })
+        .map_err(err)?;
         Ok(plan)
-    }
-
-    fn scan_tree(
-        &self,
-        (root_dir, root_id): (&Dir, Identity),
-        relative: &Path,
-        scope: Scope,
-        remaining: &mut usize,
-        plan: &mut MountPlan,
-        check: &impl Fn() -> Result<(), ToolError>,
-    ) -> Result<Option<&'static str>, ToolError> {
-        // Do not follow symlinks. Direct aliases to outside inodes and filesystem
-        // endpoints are unsupported. The trusted host must not insert these or
-        // move/copy private files into the mounted tree during execution.
-        // Cargo and other build tools hard-link outputs inside the checkout.
-        // A full writable mount is safe only if every name for such an inode
-        // is accounted for by this scan. Filtered views stay conservative.
-        let whole_workspace_writable = scope.whole_workspace_writable();
-        let mut links = BTreeMap::new();
-        let mut dirs = vec![(PathBuf::from("."), root_id)];
-        while let Some((subdir, expected_id)) = dirs.pop() {
-            check()?;
-            let dir = root_dir.open_dir(&subdir).map_err(|_| unsupported())?;
-            let expected_path = relative.join(&subdir);
-            self.check_scanned_handle_location(dir.as_raw_fd(), &expected_path, Some(scope))?;
-            if identity(&dir.dir_metadata().map_err(|_| unsupported())?) != expected_id {
-                return Err(err("conflict"));
-            }
-            for entry in dir.entries().map_err(|_| unsupported())? {
-                scan_entry(remaining, check)?;
-                let entry = entry.map_err(|_| unsupported())?;
-                let name = entry.file_name();
-                let m = dir.symlink_metadata(&name).map_err(|_| unsupported())?;
-                if let Some(reason) = name_exclusion(&name) {
-                    if whole_workspace_writable
-                        && name == ".git"
-                        && (scope.includes_nested_git() || subdir == Path::new("."))
-                    {
-                        plan.nested_git |= subdir != Path::new(".");
-                    } else if matches!(scope, Scope::ProjectFiles { .. })
-                        && (m.is_dir() || m.is_file() && m.nlink() == 1)
-                        && name.to_str().is_some_and(project_file_candidate)
-                    {
-                        // An approved directory still needs the normal traversal:
-                        // private children and nested Git have independent rules.
-                        plan.project_files = true;
-                    } else if whole_workspace_writable
-                        && scope != Scope::StrictWorkspace
-                        && reason == "workspace_sandbox_sensitive_workspace_path"
-                    {
-                        // Omit the subtree from the link census. A visible hard
-                        // link into it will consequently fail the final count.
-                        let path = Path::new(PROJECT).join(&subdir).join(&name);
-                        let mask = if m.is_dir() {
-                            WorkspaceMask::Directory(path)
-                        } else if m.is_file() && m.nlink() == 1 {
-                            WorkspaceMask::File(path)
-                        } else {
-                            return Ok(Some(reason));
-                        };
-                        if plan.masks.len() == MAX_VIEW_MOUNTS {
-                            return Err(err("workspace_sandbox_view_mount_limit"));
-                        }
-                        plan.masks.push(mask);
-                        continue;
-                    } else {
-                        return Ok(Some(reason));
-                    }
-                }
-                if m.is_dir() {
-                    dirs.push((subdir.join(name), identity(&m)));
-                } else if whole_workspace_writable && m.is_file() && m.nlink() > 1 {
-                    let (expected, seen) = links.entry(identity(&m)).or_insert((m.nlink(), 0u64));
-                    if *expected != m.nlink() {
-                        return Err(err("conflict"));
-                    }
-                    *seen += 1;
-                } else if !(m.is_symlink() || m.is_file() && m.nlink() == 1) {
-                    return Ok(Some("workspace_sandbox_scope_unsupported"));
-                }
-            }
-            self.check_scanned_handle_location(dir.as_raw_fd(), &expected_path, Some(scope))?;
-        }
-        if links.values().any(|(expected, seen)| expected != seen) {
-            return Ok(Some("workspace_sandbox_scope_unsupported"));
-        }
-        check()?;
-        Ok(None)
-    }
-
-    fn view_mounts(
-        &self,
-        excluded: BTreeSet<OsString>,
-        cwd: &Path,
-        cwd_id: Identity,
-        check: &impl Fn() -> Result<(), ToolError>,
-    ) -> Result<Vec<ViewMount>, ToolError> {
-        let mut mounts = Vec::new();
-        let mut remaining = SCAN_ENTRIES;
-        for entry in self.root.entries().map_err(|_| unsupported())? {
-            scan_entry(&mut remaining, check)?;
-            let name = entry.map_err(|_| unsupported())?.file_name();
-            if excluded.contains(&name) || name_exclusion(&name).is_some() {
-                continue;
-            }
-            // O_PATH inspects special entries without opening their endpoints;
-            // O_NOFOLLOW keeps top-level symlinks out of the view.
-            let source = open_view_entry(&self.root, &name, OFlag::empty())?;
-            let m = source.metadata().map_err(|_| unsupported())?;
-            if !(m.is_dir() || m.is_file() && m.nlink() == 1) {
-                continue;
-            }
-            let relative = Path::new(&name);
-            self.check_handle_location(source.as_raw_fd(), relative)?;
-            if m.is_dir() {
-                let dir = Dir::from_std_file(source.try_clone().map_err(|_| unsupported())?);
-                let id = Identity {
-                    dev: m.dev(),
-                    ino: m.ino(),
-                };
-                if self
-                    .scan_tree(
-                        (&dir, id),
-                        relative,
-                        Scope::ReadOnlyView,
-                        &mut remaining,
-                        &mut MountPlan::default(),
-                        check,
-                    )?
-                    .is_some()
-                {
-                    continue;
-                }
-            }
-            if mounts.len() == MAX_VIEW_MOUNTS {
-                return Err(err("workspace_sandbox_view_mount_limit"));
-            }
-            mounts.push(ViewMount { name, source });
-        }
-        self.verify_view_cwd(&mounts, cwd, cwd_id)?;
-        check()?;
-        Ok(mounts)
-    }
-
-    fn verify_view_cwd(
-        &self,
-        mounts: &[ViewMount],
-        cwd: &Path,
-        cwd_id: Identity,
-    ) -> Result<(), ToolError> {
-        if cwd == Path::new(".") {
-            return Ok(());
-        }
-        let unavailable = || err("workspace_sandbox_view_cwd_unavailable");
-        let mut components = cwd.components();
-        let Some(Component::Normal(top)) = components.next() else {
-            return Err(unavailable());
-        };
-        let source = &mounts
-            .iter()
-            .find(|mount| mount.name == top)
-            .ok_or_else(unavailable)?
-            .source;
-        let mut subdir = None;
-        for component in components {
-            let Component::Normal(name) = component else {
-                return Err(unavailable());
-            };
-            subdir = Some(
-                open_view_entry(subdir.as_ref().unwrap_or(source), name, OFlag::O_DIRECTORY)
-                    .map_err(|_| unavailable())?,
-            );
-        }
-        let opened = subdir.as_ref().unwrap_or(source);
-        let m = opened.metadata().map_err(|_| unavailable())?;
-        if !m.is_dir() || (m.dev(), m.ino()) != (cwd_id.dev, cwd_id.ino) {
-            return Err(unavailable());
-        }
-        self.check_handle_location(opened.as_raw_fd(), cwd)
     }
 
     pub(super) fn configure_sandbox_command(
@@ -1504,47 +1054,7 @@ impl Inner {
         scope: Scope,
         mounts: MountPlan,
     ) -> Result<(), ToolError> {
-        // Capture the root handle as the launcher's host cwd. Bubblewrap binds
-        // that directory, then sets the distinct in-sandbox command cwd.
-        let project_cwd = || {
-            // Bubblewrap also uses the chdir argument verbatim as PWD.
-            if scope.bash() && script.cwd.resolved == Path::new(".") {
-                PathBuf::from(PROJECT)
-            } else {
-                Path::new(PROJECT).join(&script.cwd.resolved)
-            }
-        };
         match scope {
-            Scope::ReadOnlyView => {
-                configure_view(cmd, mounts.view);
-                cmd.arg("--chdir").arg(project_cwd());
-            }
-            Scope::ReadOnlyWorkspace
-            | Scope::StrictWorkspace
-            | Scope::Workspace
-            | Scope::BashWorkspace
-            | Scope::WorkspaceRepositories
-            | Scope::ProjectFiles { .. }
-            | Scope::BashWorkspaceRepositories => {
-                let mount = if scope.permits_workspace_writes() {
-                    "--bind"
-                } else {
-                    "--ro-bind"
-                };
-                if script.program_path == Path::new("/usr/bin/git") {
-                    cmd.args(["--setenv", "GIT_OPTIONAL_LOCKS", "0"]);
-                }
-                cmd.current_dir(format!("/proc/self/fd/{}", self.root.as_raw_fd()))
-                    .args([mount, ".", PROJECT]);
-                mask_workspace_entries(cmd, mounts.masks)?;
-                cmd.arg("--chdir").arg(project_cwd());
-            }
-            Scope::WorkingDirectory | Scope::BashWorkingDirectory => {
-                // Bind the prepared directory handle itself. The repo root,
-                // siblings and parent directories are not mounted at all.
-                cmd.current_dir(format!("/proc/self/fd/{}", script.cwd.dir.as_raw_fd()))
-                    .args(["--bind", ".", PROJECT, "--chdir", PROJECT]);
-            }
             Scope::RuntimeOnly => {
                 cmd.args(["--chdir", "/"]);
             }
@@ -1555,6 +1065,21 @@ impl Inner {
                     self.root_path.join(&script.cwd.resolved)
                 };
                 cmd.arg("--chdir").arg(host_cwd);
+            }
+            _ => {
+                if script.program_path == Path::new("/usr/bin/git") {
+                    cmd.args(["--setenv", "GIT_OPTIONAL_LOCKS", "0"]);
+                }
+                mounts
+                    .workspace
+                    .bind(
+                        cmd,
+                        scope,
+                        &self.root,
+                        &script.cwd.dir,
+                        &script.cwd.resolved,
+                    )
+                    .map_err(err)?;
             }
         }
         for (key, value) in &script.env {
@@ -1683,54 +1208,6 @@ mod tests {
                 Some(Path::new("/opt/bin"))
             ));
         }
-    }
-
-    #[test]
-    fn workspace_sandbox_mounts_reject_only_strict_descendants() {
-        let root = mount_path(br"/media/project\040one").unwrap();
-        assert_eq!(root, Path::new("/media/project one"));
-        assert!(!is_submount(&root, &root));
-        assert!(!is_submount(Path::new("/media/project one-other"), &root));
-        assert!(!is_submount(Path::new("/media"), &root));
-        assert!(is_submount(&root.join("nested"), &root));
-        assert!(mount_path(br"/media/project\999").is_err());
-
-        let mut excluded = BTreeSet::new();
-        assert!(exclude_child(
-            &root.join("nested/mount"),
-            &root,
-            &mut excluded
-        ));
-        assert!(!exclude_child(&root, &root, &mut excluded));
-        assert_eq!(excluded, BTreeSet::from([OsString::from("nested")]));
-    }
-
-    #[test]
-    fn bash_view_cwd_uses_the_actual_mount_handle() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("src/nested")).unwrap();
-        let host = ToolHost::new(root.path(), ToolSettings::default()).unwrap();
-        let source =
-            open_view_entry(&host.inner.root, OsStr::new("src"), OFlag::O_DIRECTORY).unwrap();
-        let mounts = [ViewMount {
-            name: "src".into(),
-            source,
-        }];
-        let original = host.inner.directory("src/nested").unwrap();
-        host.inner
-            .verify_view_cwd(&mounts, &original.resolved, original.id)
-            .unwrap();
-
-        std::fs::rename(root.path().join("src"), root.path().join("old-src")).unwrap();
-        std::fs::create_dir_all(root.path().join("src/nested")).unwrap();
-        let replacement = host.inner.directory("src/nested").unwrap();
-        assert_eq!(
-            host.inner
-                .verify_view_cwd(&mounts, &replacement.resolved, replacement.id)
-                .unwrap_err()
-                .code,
-            "workspace_sandbox_view_cwd_unavailable"
-        );
     }
 
     #[test]

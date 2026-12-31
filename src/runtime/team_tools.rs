@@ -101,6 +101,7 @@ fn member_tool_definitions_for(
     runtime: &RuntimeService,
     version: tool_description::Version,
     team_send: bool,
+    can_request_network: bool,
 ) -> Result<Vec<Value>, RpcError> {
     let host = runtime.backend.definitions();
     let is_remote = !runtime.backend.location().is_local();
@@ -134,14 +135,21 @@ fn member_tool_definitions_for(
             None => problem("member tool definitions are unavailable"),
         })?;
         if *allowed == "command.execute" {
-            // Members can request approval for ordinary commands, not escalations.
+            // Keep only the network capability offered by this backend. Never advertise host access.
             let command = &mut definition["function"];
             if !is_remote {
                 command["description"] = json!(crate::tools::LOCAL_COMMAND_DESCRIPTION);
             }
             if let Some(fields) = command["parameters"]["properties"].as_object_mut() {
-                fields.remove("escalate");
-                fields.remove("justification");
+                if can_request_network && fields.contains_key("escalate") {
+                    fields.insert("escalate".into(), json!({
+                        "type":"string", "enum":["network"],
+                        "description":"Request sandbox network access with a brief justification."
+                    }));
+                } else {
+                    fields.remove("escalate");
+                    fields.remove("justification");
+                }
             }
         }
         registry.push(definition);
@@ -801,7 +809,7 @@ impl Engine {
         if slot.name != "command.execute" {
             return;
         }
-        // Members have no escalation fields. Preserve the actual failure
+        // Members cannot request host access. Preserve the actual failure
         // and script index while directing scope changes to the leader.
         if result["preflight"].is_object() {
             result["preflight"]["hint"] = json!(
@@ -858,28 +866,55 @@ impl Engine {
         &self,
         step_index: u32,
         slot: &CallSlot,
-        mode: PermissionMode,
+        authority: &mut MemberAuthority,
         plan: Value,
-        reason: &str,
+        reason: &'static str,
         scopes: &[crate::tools::InstructionScope],
     ) -> Result<Option<Value>, RpcError> {
         let session = self.session;
         let member_id = self.member_id;
-        let id = Uuid::new_v4();
+        let mode = authority.mode;
         let call_id = slot.call_id;
-        let permitted = self
-            .runtime
-            .lock()
-            .sessions
-            .get(&session)
-            .is_some_and(|s| s.can_approve_member(mode));
-        if slot.name != "command.execute" || !permitted || plan.get("command_escalation").is_some()
+        if slot.name != "command.execute"
+            || (plan.get("command_escalation").is_some() && plan["workspace_network_grant"] != true)
         {
             return self
                 .denied(step_index, slot, "member_tool_requires_approval", false)
                 .await
                 .map(Some);
         }
+        let (route, grant) =
+            self.runtime
+                .resolve_session_grant(session, &plan, ApprovalRoute::Human(reason));
+        if let ApprovalRoute::Rule { category, reason } = route {
+            authority.grant = grant;
+            self.runtime
+                .append(
+                    session,
+                    "audit.note",
+                    json!({
+                        "action":"member_session_grant", "member_id":member_id,
+                        "run_id":self.run_id, "member_step":step_index, "call_id":call_id,
+                        "tool":slot.name, "plan_hash":plan["plan_hash"], "grant_scope":"session",
+                        "category":category, "reason":reason
+                    }),
+                )
+                .await?;
+            return Ok(None);
+        }
+        let permitted = self
+            .runtime
+            .lock()
+            .sessions
+            .get(&session)
+            .is_some_and(|s| s.can_approve_member(mode));
+        if !permitted {
+            return self
+                .denied(step_index, slot, "member_tool_requires_approval", false)
+                .await
+                .map(Some);
+        }
+        let id = Uuid::new_v4();
         self.control()?;
         let seconds = self.settings.approval_timeout_seconds;
         let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -1207,15 +1242,6 @@ impl Engine {
                 .denied(step_index, slot, "invalid_tool_description", true)
                 .await;
         }
-        // The leader's escalation options are not part of the member's
-        // contract. Reject them before planning, prompting, or grant lookup.
-        if slot.name == "command.execute"
-            && (!arguments["escalate"].is_null() || !arguments["justification"].is_null())
-        {
-            return self
-                .denied(step_index, slot, "member_tool_requires_approval", false)
-                .await;
-        }
         if matches!(slot.name.as_str(), "file.edit" | "file.write") {
             // Results from sibling calls in this batch have not reached the model.
             let end = self
@@ -1244,6 +1270,15 @@ impl Engine {
             )
         };
         let mode = authority.unwrap_or(PermissionMode::ReadOnly);
+        if slot.name == "command.execute"
+            && !arguments["escalate"].is_null()
+            && (arguments["escalate"] != "network" || !mode.is_workspace_write() || force_manual)
+        {
+            return self
+                .denied(step_index, slot, "member_tool_requires_approval", false)
+                .await;
+        }
+        let mut member_authority = MemberAuthority { mode, grant: None };
         let (arguments, help) = if slot.name == "help" {
             // Members can query exactly the wire names in their own request.
             // Runtime tools such as team_message are not ToolHost entries.
@@ -1275,21 +1310,14 @@ impl Engine {
             (arguments, None)
         };
         if !self.runtime.backend.location().is_local() && slot.name != "help" {
-            let prepared = match self.runtime.backend.prepare_remote_tool(
-                slot.call_id,
-                &slot.name,
-                arguments,
-                mode,
-            ) {
-                Some(Ok(plan)) => plan,
-                Some(Err(error)) => {
-                    return self.reject_preparation(step_index, slot, error).await;
-                }
-                None => {
-                    return self
-                        .denied(step_index, slot, "remote_workspace_not_ready", false)
-                        .await;
-                }
+            let prepared = match self
+                .runtime
+                .backend
+                .prepare_remote_tool(slot.call_id, &slot.name, arguments, mode, Some(&self.token))
+                .await
+            {
+                Ok(plan) => plan,
+                Err(error) => return self.reject_preparation(step_index, slot, error).await,
             };
             let risk = match prepared.risk {
                 Risk::Allow => "allow",
@@ -1308,7 +1336,7 @@ impl Engine {
             if let ApprovalRoute::Human(reason) = route {
                 let plan = self.runtime.remote_approval_plan(slot, &prepared, policy);
                 if let Some(denied) = self
-                    .approve_command(step_index, slot, mode, plan, reason, &[])
+                    .approve_command(step_index, slot, &mut member_authority, plan, reason, &[])
                     .await?
                 {
                     return Ok(denied);
@@ -1330,7 +1358,7 @@ impl Engine {
                 step_index,
                 slot,
                 plan_hash,
-                mutating.then_some(MemberAuthority { mode, grant: None }),
+                mutating.then_some(member_authority),
             );
             let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
             let started = Instant::now();
@@ -1408,44 +1436,23 @@ impl Engine {
         let route = policy.route(force_manual && mutating, || {
             self.runtime.eligible_review(self.session)
         });
-        let grant = if matches!(route, ApprovalRoute::Human(_)) {
+        if let ApprovalRoute::Human(reason) = route {
             let plan =
                 super::tool_loop::local_approval_plan(slot, &self.runtime.tools, &prepared, policy);
-            let (route, grant) = self
-                .runtime
-                .resolve_session_grant(self.session, &plan, route);
-            if grant.is_some()
-                && let ApprovalRoute::Rule { category, reason } = route
-            {
-                // Record the routing decision without changing the leader's approval state.
-                let audit = json!({
-                    "action":"member_session_grant", "member_id":self.member_id,
-                    "run_id":self.run_id, "member_step":step_index, "call_id":slot.call_id,
-                    "tool":slot.name, "plan_hash":plan_hash, "grant_scope":"session",
-                    "category":category, "reason":reason
-                });
-                self.runtime
-                    .append(self.session, "audit.note", audit)
-                    .await?;
-            }
-            if let ApprovalRoute::Human(reason) = route
-                && let Some(denied) = self
-                    .approve_command(
-                        step_index,
-                        slot,
-                        mode,
-                        plan,
-                        reason,
-                        &prepared.instruction_scopes,
-                    )
-                    .await?
+            if let Some(denied) = self
+                .approve_command(
+                    step_index,
+                    slot,
+                    &mut member_authority,
+                    plan,
+                    reason,
+                    &prepared.instruction_scopes,
+                )
+                .await?
             {
                 return Ok(denied);
             }
-            grant
-        } else {
-            None
-        };
+        }
         self.control()?;
         let queued = Instant::now();
         self.record_started(step_index, slot).await?;
@@ -1463,7 +1470,7 @@ impl Engine {
             step_index,
             slot,
             plan_hash,
-            mutating.then_some(MemberAuthority { mode, grant }),
+            mutating.then_some(member_authority),
         );
         let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
         let started = Instant::now();
@@ -2026,7 +2033,12 @@ impl RuntimeService {
                     }
                 }
                 let can_send = self.db(move |store| store.team_mode(session)).await?;
-                member_tool_definitions_for(self, version, can_send).map(|defs| (defs, version))
+                let can_request_network = self.lock().sessions.get(&session).is_some_and(|s| {
+                    !s.force_manual
+                        && s.member_workspace_mode() == Some(PermissionMode::WorkspaceWrite)
+                });
+                member_tool_definitions_for(self, version, can_send, can_request_network)
+                    .map(|defs| (defs, version))
             } else {
                 Ok((Vec::new(), version))
             }

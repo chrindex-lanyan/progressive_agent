@@ -72,8 +72,8 @@ pub fn normalize_rel_path(raw: &str, allow_empty: bool) -> Result<(PathBuf, Stri
             "invalid workspace relative path",
         ));
     }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "." {
+    // Spaces are significant in Linux path components, including the approved cwd.
+    if raw.is_empty() || raw == "." {
         if allow_empty {
             return Ok((PathBuf::new(), String::new()));
         }
@@ -83,7 +83,7 @@ pub fn normalize_rel_path(raw: &str, allow_empty: bool) -> Result<(PathBuf, Stri
             "file path must not be empty",
         ));
     }
-    if trimmed.starts_with('/') {
+    if raw.starts_with('/') {
         return Err(coded_error(
             -32602,
             "outside_workspace",
@@ -92,7 +92,7 @@ pub fn normalize_rel_path(raw: &str, allow_empty: bool) -> Result<(PathBuf, Stri
     }
     let mut clean = PathBuf::new();
     let mut parts = Vec::new();
-    for component in Path::new(trimmed).components() {
+    for component in Path::new(raw).components() {
         match component {
             Component::CurDir => {}
             Component::Normal(seg) => {

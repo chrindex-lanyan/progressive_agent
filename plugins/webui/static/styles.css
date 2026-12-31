@@ -8273,6 +8273,19 @@ html[data-desktop-shell="true"] .workspace:has(> #inspector[hidden]) .chat-heade
   background:var(--card-bg);
   color:var(--muted-strong);
 }
+.about-repository{
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+  padding:2px 6px;
+  border-radius:var(--radius-sm);
+  color:var(--blue);
+  font-size:12px;
+  font-weight:600;
+  text-decoration:none;
+}
+.about-repository .ui-icon{width:13px;height:13px}
+.about-repository:hover,.about-repository:focus-visible{background:var(--state-hover);text-decoration:underline}
 .about-section-title{
   margin:14px 0 8px;
   font-size:13px;

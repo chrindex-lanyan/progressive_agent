@@ -133,23 +133,20 @@ fn member_tool_definitions_for(
             Some(code) => member_error(code, "tool", "remote workspace is unavailable"),
             None => problem("member tool definitions are unavailable"),
         })?;
-        if *allowed == "help" {
-            let name_count = {
-                let list = definition
-                    .pointer_mut("/function/parameters/properties/names/items/enum")
-                    .and_then(Value::as_array_mut)
-                    .ok_or_else(|| problem("member help schema is unavailable"))?;
-                *list = names.iter().map(|name| json!(name)).collect();
-                list.len()
-            };
-            if let Some(max) =
-                definition.pointer_mut("/function/parameters/properties/names/maxItems")
-            {
-                *max = json!(name_count);
+        if *allowed == "command.execute" {
+            // Members can run foreground commands, but cannot request human approval.
+            let command = &mut definition["function"];
+            if !is_remote {
+                command["description"] = json!(crate::tools::LOCAL_COMMAND_DESCRIPTION);
+            }
+            if let Some(fields) = command["parameters"]["properties"].as_object_mut() {
+                fields.remove("escalate");
+                fields.remove("justification");
             }
         }
         registry.push(definition);
     }
+    super::sync_visible_help(&mut registry, false);
     Ok(wire_definitions_with_version(registry, version))
 }
 

@@ -1,27 +1,7 @@
 //! Session job receipts, recovery and read-only access. Only JobService executes jobs.
 use super::*;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReadArgs {
-    job_id: Uuid,
-    #[serde(default, deserialize_with = "present")]
-    after_seq: Option<u64>,
-    #[serde(default, deserialize_with = "present")]
-    limit: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
-    timeout_ms: Option<u64>,
-    #[serde(default)]
-    inspect_process: bool,
-}
-
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
-}
+use crate::tools::JobReadArgs;
 
 fn interrupted(code: &str) -> ToolOutcome {
     ToolOutcome {
@@ -142,6 +122,7 @@ pub(super) async fn recover_start(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn read(
     runtime: &Arc<RuntimeService>,
     session: Uuid,
@@ -149,24 +130,20 @@ pub(super) async fn read(
     step: &Step,
     slot: &CallSlot,
     args: Value,
+    snapshot: Option<Uuid>,
     remote_permit: Option<(crate::tools::StartFn, Instant)>,
 ) -> Result<(), RpcError> {
-    let parsed: ReadArgs = match serde_json::from_value(args.clone()) {
+    let parsed = match JobReadArgs::parse(&args) {
         Ok(parsed) => parsed,
-        Err(_) => {
+        Err(error) => {
             return runtime
-                .tool_rejection(session, slot, "invalid_arguments", true)
+                .reject_preparation(session, slot, snapshot, error)
                 .await;
         }
     };
     let after_seq = parsed.after_seq.unwrap_or(0);
     let limit = parsed.limit.unwrap_or(8);
     let requested_timeout = parsed.timeout_ms.unwrap_or(0);
-    if parsed.job_id.is_nil() || limit == 0 || limit > 32 || requested_timeout > 30_000 {
-        return runtime
-            .tool_rejection(session, slot, "invalid_range", true)
-            .await;
-    }
     let Some(jobs) = runtime.jobs() else {
         return runtime
             .tool_rejection(session, slot, "background_jobs_unavailable", false)
@@ -254,16 +231,16 @@ mod argument_tests {
     #[test]
     fn process_inspection_defaults_off_and_requires_a_boolean() {
         let id = Uuid::new_v4();
-        let missing: ReadArgs = serde_json::from_value(json!({"job_id":id})).unwrap();
+        let missing: JobReadArgs = serde_json::from_value(json!({"job_id":id})).unwrap();
         assert!(!missing.inspect_process);
         for enabled in [false, true] {
-            let args: ReadArgs =
+            let args: JobReadArgs =
                 serde_json::from_value(json!({"job_id":id,"inspect_process":enabled})).unwrap();
             assert_eq!(args.inspect_process, enabled);
         }
         for value in [Value::Null, json!("true"), json!(0), json!([]), json!({})] {
             assert!(
-                serde_json::from_value::<ReadArgs>(json!({"job_id":id,"inspect_process":value}))
+                serde_json::from_value::<JobReadArgs>(json!({"job_id":id,"inspect_process":value}))
                     .is_err()
             );
         }

@@ -21,6 +21,15 @@ pub(super) fn has_format_hint(code: &str) -> bool {
             | "invalid_sha256"
             | "create_with_version"
             | "invalid_edits"
+            | "empty_edit_old"
+            | "invalid_range"
+            | "invalid_glob"
+            | "invalid_pattern"
+            | "invalid_exclude_glob"
+            | "invalid_query"
+            | "invalid_regex"
+            | "regex_too_complex"
+            | "remote_job_single_script_only"
             | "invalid_tool_description"
     )
 }
@@ -69,9 +78,11 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
     }
     let mut example = match wire {
         "help" => return Some("Omit names to list available tools, then copy exact function names into the names array.".into()),
+        "job_read" => return Some("Use job_read with job_id from job.id. Set after_seq to output.next_seq for more logs. Omit limit and timeout_ms for defaults.".into()),
         "command_execute" | "job_start" => {
             let shape = match code {
                 "invalid_item_timeout" => return Some(format!("Use a positive timeout_ms within the {wire} schema limit, or omit it.")),
+                "remote_job_single_script_only" => "Use exactly one scripts entry with executor and args.",
                 "invalid_batch" => "Check scripts count and timeout_ms against the schema.",
                 "unknown_executor" | "invalid_executor" => {
                     "Use an available executor name, with its arguments in args."
@@ -87,6 +98,26 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
             }
             return Some(hint);
         }
+        "file_read" if code == "invalid_range" => return Some(
+            "Use file_read with path and one mode: offset/limit in bytes, 1-based start_line/end_line in order, or metadata_only=true.".into()
+        ),
+        "file_list" | "file_glob" | "file_search" if code == "invalid_range" => {
+            let fields = &params["properties"];
+            let mut hint = format!("Use {wire} with offset 0..={} and limit 1..={}.", fields["offset"]["maximum"], fields["limit"]["maximum"]);
+            if let Some(max) = fields["context_lines"]["maximum"].as_u64() {
+                hint.push_str(&format!(" context_lines must be 0..={max}."));
+            }
+            return Some(hint);
+        }
+        "file_list" => return Some(format!("Use {}. Omit path for the workspace root, or pass a directory path.", signature(wire, params))),
+        "file_glob" => json!({"pattern":"**/*.rs"}),
+        "file_search" if matches!(code, "invalid_regex" | "regex_too_complex") => return Some(
+            "Simplify the file_search regex or use mode=literal for plain text.".into()
+        ),
+        "file_search" if matches!(code, "invalid_pattern" | "invalid_glob" | "invalid_exclude_glob") => return Some(
+            "Use relative patterns like **/*.rs in file_search. glob takes one string and exclude_globs takes an array.".into()
+        ),
+        "file_search" => json!({"query":"single line of text"}),
         "file_read" => json!({"path":"README.md"}),
         "file_write" if matches!(code, "expected_sha256_required" | "missing_expected_sha256" | "invalid_sha256" | "create_with_version") => {
             return Some("file_write: create_new=true to create, or expected_sha256 from the latest read or successful change to update.".into());
@@ -94,7 +125,7 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
         "file_write" => json!({"path":"new.txt","content":"...","create_new":true}),
         "file_edit" => {
             return Some(format!(
-                "Use {} with the current expected_sha256 for the path and an edits array of old/new pairs.",
+                "Use {} with the current expected_sha256 for the path and an edits array of old/new pairs. Each old must be nonempty and match once.",
                 signature(wire, params)
             ));
         }
@@ -795,7 +826,8 @@ impl RuntimeService {
             return super::questions::call(self, session, run, step, slot, args).await;
         }
         if slot.name == "job.read" && self.backend.location().is_local() {
-            return super::job_tools::read(self, session, run, step, slot, args, None).await;
+            return super::job_tools::read(self, session, run, step, slot, args, snapshot, None)
+                .await;
         }
         let mut args = args;
         let is_blackboard = matches!(
@@ -1013,6 +1045,7 @@ impl RuntimeService {
                 step,
                 slot,
                 prepared.arguments,
+                snapshot,
                 Some((start, queued)),
             )
             .await;
@@ -1639,7 +1672,7 @@ impl RuntimeService {
         })
     }
 
-    async fn reject_preparation(
+    pub(super) async fn reject_preparation(
         &self,
         session: Uuid,
         slot: &CallSlot,

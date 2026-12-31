@@ -3379,8 +3379,26 @@ fn legacy_wire_definitions(mut definitions: Vec<Value>) -> Vec<Value> {
     definitions
 }
 
-/// Extend the help name enum for runtime-owned tools and keep maxItems in
-/// lockstep with the enumerated set. ToolHost's own help is never changed.
+/// Derive help from the final visible registry. Dynamic Responses leaves
+/// transient messaging tools out of the pinned enum, but not the live index.
+fn sync_visible_help(registry: &mut [Value], dynamic: bool) {
+    let names = registry
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .filter(|name| !dynamic || !team_messaging::LEADER_NAMES.contains(name))
+        .map(Value::from)
+        .collect::<Vec<_>>();
+    if let Some(help) = registry
+        .iter_mut()
+        .find(|t| t["function"]["name"] == "help")
+    {
+        let field = &mut help["function"]["parameters"]["properties"]["names"];
+        field["maxItems"] = json!(names.len());
+        field["items"]["enum"] = Value::Array(names);
+    }
+}
+
+/// Preserve explicit ordering for read-only and legacy help.
 fn restrict_help_names(registry: &mut [Value], names: &[&str]) {
     for definition in registry {
         if definition["function"]["name"] != "help" {

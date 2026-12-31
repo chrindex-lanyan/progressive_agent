@@ -1368,6 +1368,27 @@ async fn member_generic_help_is_a_bounded_index() {
     assert_eq!(invocation["content"], "indexed");
 
     let second = fixture.mock.request(1);
+    let tools = second["tools"].as_array().unwrap();
+    let command = tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == "command_execute")
+        .unwrap();
+    let schema = command.to_string();
+    assert!(!schema.contains("job_start") && !schema.contains("job_read"));
+    let params = &command["function"]["parameters"]["properties"];
+    assert!(params.get("escalate").is_none() && params.get("justification").is_none());
+    let help = tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == "help")
+        .unwrap();
+    let names = tools
+        .iter()
+        .map(|t| &t["function"]["name"])
+        .collect::<Vec<_>>();
+    assert_eq!(
+        help["function"]["parameters"]["properties"]["names"]["items"]["enum"],
+        json!(names)
+    );
     let help_message = second["messages"]
         .as_array()
         .unwrap()

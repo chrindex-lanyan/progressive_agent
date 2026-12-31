@@ -67,8 +67,7 @@ async fn wait_plan_test_gate(session: Uuid, phase: u8) {
     }
 }
 
-/// Extend the leader-visible help schema without changing ToolHost's global
-/// six-tool registry. This copy exists only in the main request registry.
+/// Extend the leader-visible help schema without changing ToolHost's registry.
 pub(super) fn extend_help_schema(registry: &mut [Value]) {
     super::extend_help_names(registry, &PLAN_TOOL_NAMES);
 }
@@ -87,7 +86,7 @@ fn add_file_help_tips(tools: &mut [Value]) {
     for tool in tools {
         let tip = match tool["function"]["name"].as_str().map(super::core_tool_name) {
             Some("file.read") => {
-                " Use workspace-relative paths. For source, request a small start_line/end_line window. If the preview is clipped and next_offset is present, resume with offset=next_offset and limit=end minus next_offset, without line parameters."
+                " Use workspace-relative paths. For byte paging, resume at offset=next_offset without line parameters. When end is present, cap limit at end minus next_offset."
             }
             Some("file.write" | "file.edit") => {
                 " For updates, copy sha256 from the latest read or successful change to expected_sha256."
@@ -95,7 +94,7 @@ fn add_file_help_tips(tools: &mut [Value]) {
             Some("file.list") => " Use this instead of ls to inspect one directory.",
             Some("file.glob") => " Use **/*.rs (not *.rs) to find Rust files recursively.",
             Some("file.search") => {
-                " Use literal text by default; mode=regex uses a bounded Rust regex engine. Omit path to search from the workspace root; use a glob such as **/*.rs to restrict the search to Rust files recursively; exclude_globs and files/count output are optional."
+                " Omit path for the workspace root. Use glob to include paths, exclude_globs to skip paths and mode=regex for regular expressions."
             }
             _ => continue,
         };
@@ -181,7 +180,7 @@ pub(super) fn augment_generic_help(
         return;
     }
     // The help schema returned to the model must describe the same runtime
-    // registry, not ToolHost's original six-tool enum. Named base-tool results
+    // registry, not ToolHost's original enum. Named base-tool results
     // simply have no help definition to extend.
     extend_help_schema(tools);
     super::questions::extend_help_schema(tools);

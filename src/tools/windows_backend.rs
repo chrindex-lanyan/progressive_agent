@@ -3938,18 +3938,7 @@ impl ToolHost {
             }
             "file.read" => {
                 let a: ReadArgs = decode(&arguments)?;
-                let byte_range = a.offset.is_some() || a.limit.is_some();
-                let valid_line = |n| (1..=s.max_file_bytes).contains(&n);
-                if (byte_range && a.line_mode())
-                    || (a.metadata_only && (byte_range || a.line_mode()))
-                    || a.start_line.is_some_and(|n| !valid_line(n))
-                    || a.end_line
-                        .is_some_and(|n| !valid_line(n) || n < a.start_line.unwrap_or(1))
-                    || a.offset.unwrap_or(0) > s.max_file_bytes
-                    || a.limit.is_some_and(|n| n == 0 || n > s.max_file_bytes)
-                {
-                    return Err(format_err("invalid_range"));
-                }
+                a.validate_range(s.max_file_bytes)?;
                 let target = self.inner.resolve(self.inner.relative(&a.path)?, false)?;
                 (
                     Plan::Read { args: a, target },

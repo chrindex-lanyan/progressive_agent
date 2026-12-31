@@ -97,6 +97,79 @@ async fn short_write_is_rejected_then_the_exact_call_creates_one_file() {
 }
 
 #[tokio::test]
+async fn invalid_ranges_search_and_job_arguments_get_actionable_feedback_on_both_backends() {
+    for remote in [false, true] {
+        let cases = [
+            (
+                "file.read",
+                json!({"path":"unused","metadata_only":true,"start_line":1}),
+                "invalid_range",
+                "metadata_only",
+            ),
+            (
+                "file.search",
+                json!({"query":"[","mode":"regex"}),
+                "invalid_regex",
+                "mode=literal",
+            ),
+            (
+                "job.read",
+                json!({"job_id":"invalid"}),
+                "invalid_arguments",
+                "job_id",
+            ),
+        ];
+        let mut f = fixture(
+            vec![
+                calls(
+                    &cases
+                        .iter()
+                        .map(|(name, args, _, _)| (*name, *name, args.clone()))
+                        .collect::<Vec<_>>(),
+                ),
+                text("Done"),
+            ],
+            RuntimeSettings::default(),
+        )
+        .await;
+        let supervisor = if remote {
+            let (backend, supervisor) =
+                crate::workspace_backend::mock_remote_backend(&f._temp).await;
+            Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
+            Some(supervisor)
+        } else {
+            None
+        };
+        submit(&f).await;
+        done(&f).await;
+        let history = events(&f).await;
+        assert!(!history.iter().any(|e| matches!(
+            e.kind.as_str(),
+            "tool.intent" | "tool.started" | "approval.requested"
+        )));
+        for (id, _, code, expected) in cases {
+            let event = history
+                .iter()
+                .find(|e| e.kind == "tool.result" && e.payload["provider_tool_id"] == id)
+                .unwrap();
+            let message = message_from(&f.runtime.store.lock().unwrap(), event).unwrap();
+            let body: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+            assert_eq!(body["result"]["code"], code, "{body}");
+            assert_eq!(body["effect"], "none");
+            assert!(
+                body["result"]["hint"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(expected)),
+                "{body}"
+            );
+        }
+        if let Some(supervisor) = supervisor {
+            supervisor.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn malformed_commands_receive_feedback_without_dispatch_locally_and_over_ssh() {
     for remote in [false, true] {
         let mut f = fixture(

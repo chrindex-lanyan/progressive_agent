@@ -84,6 +84,7 @@ pub(super) fn help_selects_plan(args: &Value) -> bool {
 // provider-facing definitions that protected continuations pin byte-for-byte.
 fn add_file_help_tips(tools: &mut [Value]) {
     for tool in tools {
+        let edit_tip;
         let tip = match tool["function"]["name"].as_str().map(super::core_tool_name) {
             Some("file.read") => {
                 " Use workspace-relative paths. For byte paging, resume at offset=next_offset without line parameters. When end is present, cap limit at end minus next_offset."
@@ -93,14 +94,14 @@ fn add_file_help_tips(tools: &mut [Value]) {
             {
                 r#" For bash/sh use command="pwd" or args=["-c","pwd"]."#
             }
-            Some("file.edit")
-                if !tool["function"]["parameters"]["required"]
-                    .as_array()
-                    .is_some_and(|r| r.iter().any(|v| v == "expected_sha256")) =>
-            {
-                " Read the file first. The visible version supplies expected_sha256."
+            Some("file.edit") => {
+                edit_tip = format!(
+                    " {}",
+                    super::tool_loop::edit_guidance(&tool["function"]["parameters"])
+                );
+                &edit_tip
             }
-            Some("file.write" | "file.edit") => {
+            Some("file.write") => {
                 " For updates, copy sha256 from the latest read or successful change to expected_sha256."
             }
             Some("file.list") => " Use this instead of ls to inspect one directory.",
@@ -152,6 +153,39 @@ fn file_help_tips_only_enrich_visible_descriptions() {
                 .unwrap()
                 .contains("expected_sha256")
         );
+    }
+}
+
+#[test]
+fn file_edit_help_and_feedback_use_the_same_frozen_fields() {
+    for fields in [
+        json!(["path", "edits"]),
+        json!(["path", "edits", "description"]),
+        json!(["path", "edits", "expected_sha256"]),
+    ] {
+        let mut tools = [
+            json!({"function":{"name":"file_edit","description":"Edit.","parameters":{"required":fields}}}),
+        ];
+        let hint =
+            super::tool_loop::format_hint("file.edit", "file_version_unavailable", &tools).unwrap();
+        add_file_help_tips(&mut tools);
+        assert!(
+            tools[0]["function"]["description"]
+                .as_str()
+                .unwrap()
+                .ends_with(&hint)
+        );
+        if fields[2] == "expected_sha256" {
+            assert!(!hint.contains("omit"));
+        } else {
+            let example: Value =
+                serde_json::from_str(hint.split_once("Example: ").unwrap().1).unwrap();
+            assert!(example.get("expected_sha256").is_none());
+            assert_eq!(
+                example.get("description").is_some(),
+                fields[2] == "description"
+            );
+        }
     }
 }
 

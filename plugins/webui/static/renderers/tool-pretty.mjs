@@ -282,6 +282,10 @@ function renderFileEdit(doc,parent,args,env){
   else if(env.ok===true)chips.push(chip(doc,'已更新','is-ok'));
   if(chips.length){const row=el(doc,'div','tool-pretty-chips');row.append(...chips);parent.append(row);}
   if(env.ok===false)appendErrorCallout(doc,parent,env.error,env.obj);
+  if(env.ok===false && (env.effect==='none'||p?.published===false)){
+    const number=p?.edit_number??(Number.isInteger(p?.edit_index)?p.edit_index+1:null);
+    parent.append(el(doc,'span','tool-pretty-label',number?'第 '+number+' 处匹配失败 · 本次修改未应用':'本次修改未应用'));
+  }
   const rawEdits=Array.isArray(a?.edits)?a.edits:a?[a]:[];
   const edits=rawEdits.filter(isObject).map(e=>({
     old:e.old??e.old_string??e.old_text??e.target??e.search??null,

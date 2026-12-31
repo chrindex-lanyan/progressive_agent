@@ -805,9 +805,44 @@ pub(crate) struct Edit {
     pub(crate) new: String,
 }
 
-pub(crate) const EDIT_MATCH_HINT: &str = "No edits applied. Use file_read, then file_edit with the latest sha256. Each old must match once after earlier edits.";
-pub(crate) const FILE_CONFLICT_HINT: &str =
-    "Recheck the file with file_read before updating. Use its latest sha256 as expected_sha256.";
+impl EditArgs {
+    pub(crate) fn parse(arguments: &Value, max_bytes: usize) -> Result<Self, ToolError> {
+        if arguments.get("expected_sha256").is_none()
+            && arguments["path"].is_string()
+            && arguments["edits"].is_array()
+        {
+            return Err(format_err("file_version_unavailable"));
+        }
+        let args: Self = decode(arguments)?;
+        if args.expected_sha256.len() != 64
+            || !args
+                .expected_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(format_err("invalid_sha256"));
+        }
+        if !(1..=MAX_EDITS).contains(&args.edits.len()) {
+            return Err(format_err("invalid_edits"));
+        }
+        let mut total = 0usize;
+        for edit in &args.edits {
+            if edit.old.is_empty() {
+                return Err(format_err("empty_edit_old"));
+            }
+            total = total
+                .saturating_add(edit.old.len())
+                .saturating_add(edit.new.len());
+            if total > max_bytes {
+                return Err(format_err("content_too_large"));
+            }
+        }
+        Ok(args)
+    }
+}
+
+pub(crate) const EDIT_MATCH_HINT: &str = "No edits applied. Use file_read, then file_edit. Each old must match exactly once after earlier edits.";
+pub(crate) const FILE_CONFLICT_HINT: &str = "Use file_read to recheck the file before retrying. Group remaining edits in one file_edit. For file_write updates copy the latest sha256 to expected_sha256.";
 
 pub(crate) enum EditMismatch {
     Missing,
@@ -1110,9 +1145,9 @@ pub(crate) fn file_definitions(read_max: usize, write_max: usize) -> [Value; 6] 
                 "offset":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_OFFSET,"default":0},
                 "limit":{"type":"integer","minimum":1,"maximum":SEARCH_LIMIT,"default":SEARCH_DEFAULT_LIMIT}}}}}),
         json!({"type":"function","function":{"name":"file.edit",
-            "description":"Apply old/new pairs in order. Each old must match once. Omit expected_sha256 to reuse the visible file version after reading.",
+            "description":"After file_read, group changes to each file in one call. Each old must match exactly once in order. Omit expected_sha256 to reuse the visible version.",
             "parameters":{"type":"object","additionalProperties":false,"required":["path","edits"],"properties":{
-                "path":path,"expected_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+                "path":path,"expected_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Optional explicit file version."},
                 "edits":{"type":"array","minItems":1,"maxItems":MAX_EDITS,"items":{"type":"object","additionalProperties":false,"required":["old","new"],"properties":{
                     "old":{"type":"string","minLength":1,"maxLength":write_max},
                     "new":{"type":"string","maxLength":write_max}}},"description":"Combined old/new bytes and each result must fit the file limit."}}}}}),
@@ -1636,6 +1671,22 @@ mod preview_head_tail_tests {
             super::normalize_command_args(&mut args);
             assert!(super::decode::<super::CommandArgs>(&args).is_err());
         }
+    }
+
+    #[test]
+    fn edit_version_and_text_errors_are_distinct() {
+        use serde_json::json;
+        let mut args = json!({"path":"file","edits":[{"old":"abc","new":"d"}]});
+        let error = |args: &serde_json::Value| super::EditArgs::parse(args, 4).err().unwrap().code;
+        assert_eq!(error(&args), "file_version_unavailable");
+        args["expected_sha256"] = json!("stale");
+        assert_eq!(error(&args), "invalid_sha256");
+        args["expected_sha256"] = json!("a".repeat(64));
+        assert!(super::EditArgs::parse(&args, 4).is_ok());
+        args["edits"][0]["old"] = json!("abcd");
+        assert_eq!(error(&args), "content_too_large");
+        args["edits"][0]["old"] = json!("");
+        assert_eq!(error(&args), "empty_edit_old");
     }
 
     #[test]

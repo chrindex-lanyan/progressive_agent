@@ -102,6 +102,7 @@ pub(super) fn has_format_hint(code: &str) -> bool {
             | "invalid_item_timeout"
             | "expected_sha256_required"
             | "missing_expected_sha256"
+            | "file_version_unavailable"
             | "invalid_sha256"
             | "create_with_version"
             | "invalid_edits"
@@ -209,10 +210,7 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
         }
         "file_write" => json!({"path":"new.txt","content":"...","create_new":true}),
         "file_edit" => {
-            return Some(format!(
-                "Use {} after reading the file. Each old must match once. For explicit version checks, copy sha256 to expected_sha256.",
-                signature(wire, params)
-            ));
+            return Some(edit_guidance(params));
         }
         _ => return Some(format!("Check the schema of {}.", signature(wire, params))),
     };
@@ -227,6 +225,25 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
         hint.push_str(" To update, replace create_new with expected_sha256 from the latest read or successful change.");
     }
     Some(hint)
+}
+
+// Help and rejection feedback must match the owning request, including old sessions.
+pub(super) fn edit_guidance(params: &Value) -> String {
+    let required = |field: &str| {
+        params["required"]
+            .as_array()
+            .is_some_and(|keys| keys.iter().any(|k| k == field))
+    };
+    if required("expected_sha256") {
+        return "Use file_read first. Copy sha256 to expected_sha256 and group edits for this file.".into();
+    }
+    let mut example = json!({"path":"a.txt","edits":[{"old":"a","new":"b"}]});
+    if required("description") {
+        example["description"] = json!("Edit a.txt");
+    }
+    format!(
+        "Wait for file_read on the same path. Group edits in one file_edit and omit expected_sha256. Example: {example}"
+    )
 }
 
 fn signature(name: &str, params: &Value) -> String {

@@ -105,6 +105,65 @@ async fn implicit_file_versions_use_delivered_reads_and_never_guess_replacements
 }
 
 #[tokio::test]
+async fn same_step_edits_keep_the_observed_version_and_recover_after_a_read() {
+    let edit = |old: &str, new: &str| json!({"path":"doc.txt","edits":[{"old":old,"new":new}]});
+    let f = fixture(
+        vec![
+            calls(&[(
+                "new",
+                "file.write",
+                json!({"path":"doc.txt","content":"abc"}),
+            )]),
+            calls(&[
+                ("first", "file.edit", edit("a", "A")),
+                ("second", "file.edit", edit("b", "B")),
+            ]),
+            calls(&[("stale", "file.edit", edit("b", "B"))]),
+            calls(&[("read", "file.read", json!({"path":"doc.txt"}))]),
+            calls(&[(
+                "remaining",
+                "file.edit",
+                json!({"path":"doc.txt","edits":[{"old":"b","new":"B"},{"old":"c","new":"C"}]}),
+            )]),
+            text("Done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    submit(&f).await;
+    done(&f).await;
+    let results: Vec<Value> = events(&f)
+        .await
+        .iter()
+        .filter(|e| e.kind == "tool.result")
+        .map(|e| {
+            let msg = message_from(&f.runtime.store.lock().unwrap(), e).unwrap();
+            serde_json::from_str(msg["content"].as_str().unwrap()).unwrap()
+        })
+        .collect();
+    assert_eq!(results.len(), 6);
+    assert_eq!(results[2]["result"]["code"], "conflict");
+    assert_eq!(results[2]["effect"], "none");
+    assert_eq!(results[3]["result"]["code"], "file_version_unavailable");
+    assert!(
+        results[3]["result"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("file_read")
+    );
+    assert_eq!(results[4]["result"]["preview"], "Abc");
+    assert_eq!(results[5]["status"], "completed");
+    assert_eq!(
+        std::fs::read_to_string(f.workspace.join("doc.txt")).unwrap(),
+        "ABC"
+    );
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
 async fn empty_board_is_writable_once_without_a_hash() {
     for read_first in [false, true] {
         let mut replies = vec![];

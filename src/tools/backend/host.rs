@@ -579,27 +579,8 @@ impl ToolHost {
                 )
             }
             "file.edit" => {
-                let a: EditArgs = decode(&arguments)?;
+                let a = EditArgs::parse(&arguments, s.max_file_bytes)?;
                 if self.inner.blackboard_only && a.edits.iter().any(|e| e.new.contains('\0')) {
-                    return Err(format_err("invalid_edits"));
-                }
-                if a.expected_sha256.len() != 64
-                    || !a
-                        .expected_sha256
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                {
-                    return Err(format_err("expected_sha256_required"));
-                }
-                if a.edits.is_empty()
-                    || a.edits.len() > MAX_EDITS
-                    || a.edits.iter().any(|e| e.old.is_empty())
-                    || a.edits
-                        .iter()
-                        .map(|e| e.old.len().saturating_add(e.new.len()))
-                        .try_fold(0usize, |sum, n| sum.checked_add(n))
-                        .is_none_or(|n| n > s.max_file_bytes)
-                {
                     return Err(format_err("invalid_edits"));
                 }
                 let target = self.inner.resolve(self.inner.relative(&a.path)?, false)?;

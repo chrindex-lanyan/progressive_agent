@@ -225,7 +225,7 @@ struct Engine {
 /// Only write and command plans depend on the leader's workspace authority.
 struct MemberAuthority {
     mode: PermissionMode,
-    grant: Option<state::SessionGrantKey>,
+    grant: Option<Vec<state::SessionGrantKey>>,
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -240,7 +240,7 @@ impl MemberAuthority {
             && self
                 .grant
                 .as_ref()
-                .is_none_or(|key| session.session_grants.contains(key))
+                .is_none_or(|keys| session.has_grants(keys))
     }
 }
 

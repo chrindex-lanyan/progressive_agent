@@ -126,11 +126,16 @@ fn inspect_json_value(value: &Value, remaining: &mut usize, depth: usize) -> Opt
     }
 }
 
-fn session_grant_key_for_plan(plan: &Value) -> Option<super::state::SessionGrantKey> {
+fn session_grant_keys_for_plan(plan: &Value) -> Option<Vec<state::SessionGrantKey>> {
     let tool_name = plan.get("name")?.as_str()?;
     let source = validate_tool_source(plan.get("tool_source")?)?;
     let source_kind = source["kind"].as_str()?;
     let source_id = source["id"].as_str()?;
+    let key = |name: &str| state::SessionGrantKey {
+        source_kind: source_kind.to_owned(),
+        source_id: source_id.to_owned(),
+        tool_name: name.to_owned(),
+    };
     match tool_name {
         "command.execute" | "job.start"
             if source_kind == "workspace"
@@ -140,46 +145,28 @@ fn session_grant_key_for_plan(plan: &Value) -> Option<super::state::SessionGrant
                 && plan["risk"] == "ask"
                 && plan["command_escalation"].is_null() =>
         {
-            // Only the local planner may mark a fully sandboxed, offline batch.
-            let key = match (
-                plan["workspace_git_grant"] == true,
-                plan["workspace_files_grant"] == true,
-            ) {
-                (true, false) => "workspace.nested_git",
-                (false, true) => "workspace.project_files",
-                (true, true) => "workspace.project_files_and_git",
-                (false, false) => return None,
-            };
-            Some(super::state::SessionGrantKey {
-                source_kind: source_kind.to_owned(),
-                source_id: source_id.to_owned(),
-                tool_name: key.into(),
-            })
+            // A sandboxed command can require either or both independent permissions.
+            let mut keys = Vec::with_capacity(2);
+            if plan["workspace_git_grant"] == true {
+                keys.push(key("workspace.nested_git"));
+            }
+            if plan["workspace_files_grant"] == true {
+                keys.push(key("workspace.project_files"));
+            }
+            (!keys.is_empty()).then_some(keys)
         }
         "plugin_browser__browser" if source_kind == "plugin" && source_id == "browser" => {
             let origin = super::plugin_tools::browser_origin(&plan["arguments"])?;
             if plan["origin_grant"] != origin {
                 return None;
             }
-            Some(super::state::SessionGrantKey {
-                source_kind: source_kind.to_owned(),
-                source_id: source_id.to_owned(),
-                tool_name: format!("{tool_name}@{origin}"),
-            })
+            Some(vec![key(&format!("{tool_name}@{origin}"))])
         }
         "web.read" if source_kind == "internal" && source_id == "web_read" => {
-            Some(super::state::SessionGrantKey {
-                source_kind: source_kind.to_owned(),
-                source_id: source_id.to_owned(),
-                tool_name: tool_name.to_owned(),
-            })
+            Some(vec![key(tool_name)])
         }
         "web.search" if source_kind == "internal" && source_id.starts_with("web_search:") => {
-            Some(super::state::SessionGrantKey {
-                source_kind: source_kind.to_owned(),
-                source_id: source_id.to_owned(),
-                tool_name: tool_name.to_owned(),
-            })
+            Some(vec![key(tool_name)])
         }
         name if name.starts_with("mcp__")
             && name.len() > 5
@@ -190,49 +177,61 @@ fn session_grant_key_for_plan(plan: &Value) -> Option<super::state::SessionGrant
                 .and_then(Value::as_bool)
                 == Some(true) =>
         {
-            Some(super::state::SessionGrantKey {
-                source_kind: source_kind.to_owned(),
-                source_id: source_id.to_owned(),
-                tool_name: name.to_owned(),
-            })
+            Some(vec![key(name)])
         }
         _ => None,
     }
 }
 
-fn session_grant_fallback_allowed(reason: Option<&str>) -> bool {
-    matches!(
-        reason,
-        Some("human_approval_required" | "session_permission_policy" | "mcp_approval_policy")
-    )
-}
-
-fn session_grant_key_for_route(
+fn session_grant_keys_for_route(
     plan: &Value,
     mode: crate::permission::PermissionMode,
     reason: &str,
-) -> Option<super::state::SessionGrantKey> {
+) -> Option<Vec<state::SessionGrantKey>> {
     if mode == crate::permission::PermissionMode::ReadOnly
         || plan.get("risk").and_then(Value::as_str) == Some("manual")
-        || !session_grant_fallback_allowed(Some(reason))
+        || (plan["permission_mode"] == "workspace-write" && !mode.is_workspace_write())
+        || !matches!(
+            reason,
+            "human_approval_required" | "session_permission_policy" | "mcp_approval_policy"
+        )
     {
         return None;
     }
-    session_grant_key_for_plan(plan)
+    session_grant_keys_for_plan(plan)
 }
 
-fn session_grant_key_for_request(
+fn session_grant_keys_for_request(
     request: &Value,
     mode: crate::permission::PermissionMode,
-) -> Option<super::state::SessionGrantKey> {
-    if mode == crate::permission::PermissionMode::ReadOnly
-        || request.get("force_manual").and_then(Value::as_bool) == Some(true)
-        || request["plan"].get("risk").and_then(Value::as_str) == Some("manual")
-        || !session_grant_fallback_allowed(request.get("fallback_reason").and_then(Value::as_str))
-    {
+) -> Option<Vec<state::SessionGrantKey>> {
+    if request["force_manual"] == true {
         return None;
     }
-    session_grant_key_for_plan(&request["plan"])
+    session_grant_keys_for_route(&request["plan"], mode, request["fallback_reason"].as_str()?)
+}
+
+impl state::Session {
+    pub(super) fn has_grants(&self, keys: &[state::SessionGrantKey]) -> bool {
+        !keys.is_empty() && keys.iter().all(|key| self.session_grants.contains(key))
+    }
+
+    fn can_remember_grants(&self, keys: &[state::SessionGrantKey]) -> bool {
+        let missing = keys
+            .iter()
+            .filter(|key| !self.session_grants.contains(*key))
+            .count();
+        self.session_grants.len() + missing <= MAX_SESSION_GRANTS
+    }
+
+    fn remember_grants(&mut self, keys: Vec<state::SessionGrantKey>) -> bool {
+        // Never retain only part of a combined approval at the session limit.
+        if !self.can_remember_grants(&keys) {
+            return false;
+        }
+        self.session_grants.extend(keys);
+        true
+    }
 }
 
 pub(super) fn inspection(plan: &Value) -> Option<Value> {
@@ -519,7 +518,7 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
             if kind == "plugin" {
                 display["execution_boundary"] = json!("host_plugin_no_os_sandbox");
                 if let Some(origin) = plan.get("origin_grant") {
-                    session_grant_key_for_plan(plan)?;
+                    session_grant_keys_for_plan(plan)?;
                     display["origin_grant"] = origin.clone();
                 }
             }
@@ -911,11 +910,11 @@ impl RuntimeService {
         }
         let can_allow = record.status == "pending" && display.is_some();
         let can_remember_session = can_allow
-            && session_grant_key_for_request(
-                &record.request,
-                self.session_permission_mode(session),
-            )
-            .is_some();
+            && self.lock().sessions.get(&session).is_some_and(|s| {
+                !s.force_manual
+                    && session_grant_keys_for_request(&record.request, s.permission_mode())
+                        .is_some_and(|keys| s.can_remember_grants(&keys))
+            });
         Ok(json!({
             "session_id": session,
             "approval_id": id,
@@ -1048,7 +1047,7 @@ impl RuntimeService {
             o.run
         };
         let mode = self.session_permission_mode(session);
-        let (record, grant_key) = self
+        let (record, grant_keys) = self
             .db(move |s| {
                 let pending = s
                     .approval_in_session(session, approval_id)?
@@ -1062,19 +1061,21 @@ impl RuntimeService {
                         "essential approval details are unavailable; only denial is permitted",
                     ));
                 }
-                let grant_key = if remember_session {
+                let grant_keys = if remember_session {
                     Some(
-                        session_grant_key_for_request(&pending.request, mode).ok_or_else(|| {
-                            RpcError::invalid_params(
-                                "this approval is not eligible for session-level remember",
-                            )
-                        })?,
+                        session_grant_keys_for_request(&pending.request, mode).ok_or_else(
+                            || {
+                                RpcError::invalid_params(
+                                    "this approval is not eligible for session-level remember",
+                                )
+                            },
+                        )?,
                     )
                 } else {
                     None
                 };
                 let record = s.decide_approval(approval_id, approved, &reason)?;
-                Ok((record, grant_key))
+                Ok((record, grant_keys))
             })
             .await?;
         let mut decided_payload =
@@ -1098,18 +1099,11 @@ impl RuntimeService {
                         true
                     })
                     .unwrap_or(false);
-                let mut remembered = false;
-                if granted
+                let remembered = granted
                     && approved
-                    && let Some(key) = grant_key
-                    && s.permission_mode() != crate::permission::PermissionMode::ReadOnly
+                    && s.permission_mode() == mode
                     && !s.force_manual
-                    && (s.session_grants.contains(&key)
-                        || s.session_grants.len() < MAX_SESSION_GRANTS)
-                {
-                    s.session_grants.insert(key);
-                    remembered = true;
-                }
+                    && grant_keys.is_some_and(|keys| s.remember_grants(keys));
                 (granted, remembered)
             } else {
                 (false, false)
@@ -1185,29 +1179,25 @@ impl RuntimeService {
         }
     }
 
-    /// Resolve only an existing session grant. Members stop here, before any
-    /// operator interaction, and the leader records the usual approval audit.
+    /// Return all required grants so members can recheck them at execution.
     pub(super) fn resolve_session_grant(
         &self,
         session: Uuid,
         plan: &Value,
         route: ApprovalRoute,
-    ) -> (ApprovalRoute, Option<state::SessionGrantKey>) {
+    ) -> (ApprovalRoute, Option<Vec<state::SessionGrantKey>>) {
         if let ApprovalRoute::Human(reason) = route
-            && let Some(key) =
-                session_grant_key_for_route(plan, self.session_permission_mode(session), reason)
-            && self.lock().sessions.get(&session).is_some_and(|s| {
-                s.permission_mode() != crate::permission::PermissionMode::ReadOnly
-                    && !s.force_manual
-                    && s.session_grants.contains(&key)
-            })
+            && let Some(s) = self.lock().sessions.get(&session)
+            && !s.force_manual
+            && let Some(keys) = session_grant_keys_for_route(plan, s.permission_mode(), reason)
+            && s.has_grants(&keys)
         {
             return (
                 ApprovalRoute::Rule {
                     category: "session_grant_policy",
                     reason: "session_remembered_approval",
                 },
-                Some(key),
+                Some(keys),
             );
         }
         (route, None)
@@ -1406,10 +1396,10 @@ mod escalation_inspection_tests {
             "name":"command.execute", "risk":"ask", "permission_mode":"workspace-write",
             "workspace_git_grant":true, "tool_source":tool_source_value("workspace","local","local")
         });
-        let key = session_grant_key_for_plan(&plan).unwrap();
+        let key = session_grant_keys_for_plan(&plan).unwrap();
         let mut job = plan.clone();
         job["name"] = json!("job.start");
-        assert!(session_grant_key_for_plan(&job).unwrap() == key);
+        assert!(session_grant_keys_for_plan(&job).unwrap() == key);
         for (field, value) in [
             ("workspace_git_grant", Value::Null),
             (
@@ -1423,26 +1413,79 @@ mod escalation_inspection_tests {
         ] {
             let mut changed = plan.clone();
             changed[field] = value;
-            assert!(session_grant_key_for_plan(&changed).is_none());
+            assert!(session_grant_keys_for_plan(&changed).is_none());
         }
     }
 
     #[test]
-    fn project_file_grants_are_separate_from_git_and_never_cover_escalations() {
+    fn project_files_and_git_grants_compose_in_either_direction() {
         let mut plan = json!({
             "name":"command.execute", "risk":"ask", "permission_mode":"workspace-write",
             "workspace_files_grant":true, "tool_source":tool_source_value("workspace","local","local")
         });
-        let files = session_grant_key_for_plan(&plan).unwrap();
+        let files = session_grant_keys_for_plan(&plan).unwrap();
         plan["name"] = json!("job.start");
-        assert!(session_grant_key_for_plan(&plan).unwrap() == files);
+        assert!(session_grant_keys_for_plan(&plan).unwrap() == files);
         plan["workspace_git_grant"] = json!(true);
-        let both = session_grant_key_for_plan(&plan).unwrap();
-        assert!(files != both);
+        let both = session_grant_keys_for_plan(&plan).unwrap();
         plan["workspace_files_grant"] = json!(false);
-        let git = session_grant_key_for_plan(&plan).unwrap();
-        assert!(git != files && git != both);
-        plan["workspace_files_grant"] = json!(true);
+        let git = session_grant_keys_for_plan(&plan).unwrap();
+        let mut session = state::Session::default();
+        assert!(session.remember_grants(files.clone()));
+        assert!(!session.has_grants(&git));
+        assert!(!session.has_grants(&both));
+        assert!(session.remember_grants(git.clone()));
+        assert!(session.has_grants(&both));
+        session.session_grants.clear();
+        assert!(!session.has_grants(&both));
+        assert!(session.remember_grants(both));
+        assert!(session.has_grants(&files));
+        assert!(session.has_grants(&git));
+        assert_eq!(session.session_grants.len(), 2);
+    }
+
+    #[test]
+    fn combined_grants_are_atomic_at_the_session_limit() {
+        let mut session = state::Session::default();
+        for i in 0..MAX_SESSION_GRANTS - 1 {
+            session.session_grants.insert(state::SessionGrantKey {
+                source_kind: "mcp".into(),
+                source_id: "fixture".into(),
+                tool_name: format!("mcp__fixture__{i}"),
+            });
+        }
+        let plan = json!({
+            "name":"job.start", "risk":"ask", "permission_mode":"workspace-write",
+            "workspace_files_grant":true, "workspace_git_grant":true,
+            "tool_source":tool_source_value("workspace","local","local")
+        });
+        let both = session_grant_keys_for_plan(&plan).unwrap();
+        assert!(!session.remember_grants(both.clone()));
+        assert_eq!(session.session_grants.len(), MAX_SESSION_GRANTS - 1);
+        session
+            .session_grants
+            .retain(|key| key.tool_name != "mcp__fixture__0");
+        assert!(session.remember_grants(vec![both[0].clone()]));
+        assert!(session.remember_grants(both.clone()));
+        assert!(session.can_remember_grants(&both));
+        assert_eq!(session.session_grants.len(), MAX_SESSION_GRANTS);
+    }
+
+    #[test]
+    fn combined_grants_are_local_and_exclude_escalations() {
+        use crate::permission::PermissionMode;
+        let plan = json!({
+            "name":"job.start", "risk":"ask", "permission_mode":"workspace-write",
+            "workspace_files_grant":true, "workspace_git_grant":true,
+            "tool_source":tool_source_value("workspace","local","local")
+        });
+        let mut request = json!({"plan":plan,"fallback_reason":"session_permission_policy"});
+        let keys = |mode| session_grant_keys_for_request(&request, mode);
+        assert!(keys(PermissionMode::WorkspaceWrite).is_some());
+        assert!(keys(PermissionMode::ReadOnly).is_none());
+        assert!(keys(PermissionMode::DangerFullAccess).is_none());
+        request["force_manual"] = json!(true);
+        assert!(session_grant_keys_for_request(&request, PermissionMode::WorkspaceWrite).is_none());
         for (field, value) in [
             (
                 "tool_source",
@@ -1455,7 +1498,7 @@ mod escalation_inspection_tests {
         ] {
             let mut changed = plan.clone();
             changed[field] = value;
-            assert!(session_grant_key_for_plan(&changed).is_none());
+            assert!(session_grant_keys_for_plan(&changed).is_none());
         }
     }
 
@@ -1473,11 +1516,11 @@ mod escalation_inspection_tests {
             inspection(&a).unwrap()["origin_grant"],
             "https://example.org"
         );
-        let key = session_grant_key_for_plan(&a).unwrap();
+        let key = session_grant_keys_for_plan(&a).unwrap();
         let b = plan("https://example.org/other", "https://example.org");
-        assert!(session_grant_key_for_plan(&b).unwrap() == key);
+        assert!(session_grant_keys_for_plan(&b).unwrap() == key);
         let c = plan("https://example.org:444/", "https://example.org:444");
-        assert!(session_grant_key_for_plan(&c).unwrap() != key);
+        assert!(session_grant_keys_for_plan(&c).unwrap() != key);
         for url in [
             "https://example.org:445/",
             "https://example.org.evil/",
@@ -1486,7 +1529,7 @@ mod escalation_inspection_tests {
             "file:///tmp/x",
             "javascript:void(0)",
         ] {
-            assert!(session_grant_key_for_plan(&plan(url, "https://example.org")).is_none());
+            assert!(session_grant_keys_for_plan(&plan(url, "https://example.org")).is_none());
         }
     }
 

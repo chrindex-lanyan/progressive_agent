@@ -2640,7 +2640,7 @@ impl Core {
                     } else {
                         json!([])
                     },
-                    "member_approval_policy": "silent_deny",
+                    "member_approval_policy": "command_human",
                     "auto_dispatch": false,
                     "queue_stealing": false,
                     "await": false,
@@ -5074,9 +5074,8 @@ struct InvokeTeamMember {
     #[serde(alias = "message")]
     input: String,
     /// Explicit opt-in to the bounded member tool loop. Omitting this field
-    /// preserves the legacy exactly-one-request invocation; mutating tools
-    /// follow the same session policy and are silently denied when approval
-    /// would be required.
+    /// preserves the legacy exactly-one-request invocation; member commands
+    /// can request operator approval through the parent session.
     #[serde(default)]
     tools: bool,
     /// Explicit opt-in to the task-linked manual lifecycle. Omitting this field

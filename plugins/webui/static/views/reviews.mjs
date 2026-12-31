@@ -44,7 +44,10 @@ export function approvalRisk(a) {
   return clipped(String(value), 60);
 }
 function approvalTitle(a) {
-  return toolTitle({function:{name:approvalTool(a)}});
+  const title=toolTitle({function:{name:approvalTool(a)}});
+  const {member_id:id,member_name:name}=requestOf(a);
+  if(!id)return title;
+  return '子智能体 '+(name||String(id).slice(0,8))+' · '+title;
 }
 function formatToolSource(source) {
   if (!source || typeof source !== 'object' || Array.isArray(source)) return '';
@@ -344,10 +347,10 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     if(target&&typeof target.focus==='function')target.focus();
     return target??null;
   }
-  function announcePending(id,approval){
+  function announcePending(id,approval,count){
     if(announcedPending===id)return;
     announcedPending=id;
-    status('approvals-status','收到待审批操作，有 1 条待审批：'+approvalTitle(approval)+'。请选择允许或拒绝。');
+    status('approvals-status','收到待审批操作，有 '+count+' 条待审批：'+approvalTitle(approval)+'。请选择允许或拒绝。');
   }
   function addInspection(body,li,id,{active=false,evaluation=false,collapse=null,header=null}={}){
     const note=el(document,'p',active?'approval-note':'approval-facts');
@@ -476,18 +479,19 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     const canDecide=state.capabilities.has('approval.decide')&&e.active&&e.settled&&!state.busy.has('action')&&!(pendingCheck&&pendingCheck.result!=='pending');
     const evaluations=d?.approval_state?.evaluations??[];
     $('approvals-note').textContent=pending?'待审批 '+pending:'';
+    const count=pending?String(d.pending_approval_count||1):'0';
     $('approvals-count').hidden=!pending;
-    $('approvals-count').textContent=pending?'1':'0';
+    $('approvals-count').textContent=count;
     const attention=$('attention-count');
-    attention.textContent=pending?'1':'0';attention.hidden=!pending;
+    attention.textContent=count;attention.hidden=!pending;
     const realPending=pending?state.approvals.find(a=>a.id===pending&&a.status==='pending')??null:null;
     const activeApproval=realPending??(pending?{id:pending,status:'pending'}:null);
     syncTimer(!!(activeApproval&&approvalDeadline(activeApproval)));
     const newPendingApproval=!!activeApproval&&previousPending!==pending;
     $('pending-approval-dock').hidden=!activeApproval;
     $('handle-approval').hidden=!activeApproval;
-    $('inspector-toggle').setAttribute('aria-label',pending?'会话工具，待审批 1':'会话工具');
-    $('inspector-toggle').title=pending?'会话工具，待审批 1':'会话工具';
+    $('inspector-toggle').setAttribute('aria-label',pending?'会话工具，待审批 '+count:'会话工具');
+    $('inspector-toggle').title=pending?'会话工具，待审批 '+count:'会话工具';
     const approvalsList=$('approvals-list'),pendingList=$('pending-approval-list');
     const key=scope(), sameApprovalEpoch=approvalEpoch===key;
     approvalEpoch=key;
@@ -680,7 +684,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     if(activeApproval){
       // Announce once per pending ID; a later connection epoch or card refresh
       // must not clear the polite announcement while the approval stays open.
-      if(newPendingApproval)announcePending(pending,activeApproval);
+      if(newPendingApproval)announcePending(pending,activeApproval,count);
       const focus=currentFocus();
       if(newPendingApproval){
         // Move focus to the first usable decision control, unless the operator

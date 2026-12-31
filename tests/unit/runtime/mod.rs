@@ -1069,10 +1069,8 @@ async fn maybe_waiting(f: &Fixture, previous: Option<Uuid>, wait: Duration) -> O
                 let c = f.runtime.lock();
                 c.sessions
                     .get(&f.session)
-                    .and_then(|s| s.owner.as_ref())
-                    .and_then(|o| o.waiting.as_ref())
-                    .filter(|w| Some(w.id) != previous)
-                    .map(|w| w.id)
+                    .and_then(|s| s.pending_approval_id())
+                    .filter(|id| Some(*id) != previous)
             };
             if let Some(id) = id {
                 return Some(id);

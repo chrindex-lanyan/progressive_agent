@@ -116,6 +116,25 @@ function firstApproval(f) {
   return list.childNodes[0];
 }
 
+test('member approvals share the dock, with the applicant, queue count and exact decision id', t => {
+  const f=fixture(t);
+  f.state.data.pending_approval_count=2;
+  Object.assign(f.state.approvals[0].request,{member_id:'abcdefgh-1234',member_name:'build'});
+  f.view();
+  assert.match(firstApproval(f).querySelector('.approval-title').textContent,/子智能体 build/);
+  assert.equal(f.node('attention-count').textContent,'2');
+  const previous=firstApproval(f);
+  f.state.data.pending_approval_id='approval-2';
+  f.state.data.pending_approval_count=1;
+  f.state.approvals[0]={...f.state.approvals[0],id:'approval-2',request:{member_id:'12345678-1234'}};
+  f.view();
+  assert.notEqual(firstApproval(f),previous);
+  assert.match(firstApproval(f).querySelector('.approval-title').textContent,/子智能体 12345678/);
+  assert.equal(f.node('attention-count').textContent,'1');
+  descendants(firstApproval(f)).find(node=>node.dataset?.decision==='deny').onclick();
+  assert.deepEqual(f.decisions,[{id:'approval-2',approved:false,reason:''}]);
+});
+
 test('exact detail is explicit, scope-bound and cleared when history is hidden', async t => {
   const calls=[];
   const display={description:'检查合成文档',commands:[{executor:'shell',argv:['-c','printf a b',''],cwd:'/bound/local',execution_boundary:'host_no_os_sandbox'}],

@@ -1125,7 +1125,7 @@ async fn member_workspace_write_and_sandboxed_command_are_confirmed() {
         info["team"]["member_mutation_tools"],
         json!(["file.write", "file.edit", "command.execute"])
     );
-    assert_eq!(info["team"]["member_approval_policy"], "silent_deny");
+    assert_eq!(info["team"]["member_approval_policy"], "command_human");
     let session = fixture.session().await;
     let member = fixture.member(session, "alpha", "tools", "alpha").await;
     establish_direct_authority(&fixture, session).await;
@@ -1165,7 +1165,7 @@ async fn member_workspace_write_and_sandboxed_command_are_confirmed() {
         .db()
         .query_row("SELECT count(*) FROM approvals", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(approvals, 0, "member calls never create approval rows");
+    assert_eq!(approvals, 0, "sandbox-authorized calls need no approval");
 
     let run_id: Uuid = serde_json::from_value(invocation["run"]["id"].clone()).unwrap();
     let tools = fixture.tool_rows(run_id);
@@ -1328,48 +1328,133 @@ async fn oversized_member_tool_arguments_are_a_bounded_denial() {
 }
 
 #[tokio::test]
-async fn workspace_write_host_command_is_silently_denied_without_approvals() {
-    let fixture = fixture().await;
-    fixture.start_team().await;
-    let session = fixture.session().await;
-    let member = fixture.member(session, "alpha", "tools", "alpha").await;
-    establish_direct_authority(&fixture, session).await;
-    fixture.mock.push(calls_message(vec![call(
-        "command-1",
-        "command_execute",
-        json!({"scripts":[{"executor":"host_script","args":[]}]}),
-    )]));
-    fixture.mock.push(text_message("host command denied"));
-
-    let invocation = fixture
-        .call(
+async fn member_host_command_waits_for_the_operator_even_without_a_leader_run() {
+    for (name, approve) in [
+        ("alpha", Some(false)),
+        ("beta", Some(true)),
+        ("gamma", None),
+        ("new_rules", Some(true)),
+    ] {
+        // A completed member may wake its leader. Keep each case's mock
+        // replies and idle-leader assertion independent of that wakeup.
+        let fixture = fixture().await;
+        fixture.start_team().await;
+        let session = fixture.session().await;
+        establish_direct_authority(&fixture, session).await;
+        let member = fixture.member(session, name, "tools", name).await;
+        fixture.mock.push(calls_message(vec![call(
+            "command-1",
+            "command_execute",
+            json!({"scripts":[{"executor":"host_script","args":[]}]}),
+        )]));
+        if approve.is_some() {
+            fixture.mock.push(text_message("done"));
+        }
+        let invocation = fixture.call(
             "team.member.invoke",
-            json!({
-                "session_id": session,
-                "member_id": member,
-                "input": "run host command",
-                "tools": true,
-            }),
-        )
+            json!({"session_id":session,"member_id":member,"input":"run host command","tools":true}),
+        );
+        let operator = async {
+            let id = loop {
+                let state = fixture
+                    .call("session.state", json!({"session_id":session}))
+                    .await
+                    .unwrap();
+                if state["pending_approval_id"].is_string() {
+                    assert!(state["active_run_id"].is_null());
+                    break state["pending_approval_id"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let args = json!({"session_id":session,"approval_id":id});
+            // Core::handle is a non-operator ingress. The operator-only
+            // inspection is exercised in the sandbox runtime test.
+            let approvals = fixture
+                .call("approval.list", json!({"session_id":session}))
+                .await
+                .unwrap();
+            let pending = approvals["approvals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["id"] == id)
+                .unwrap();
+            assert_eq!(
+                pending["request"]["plan"]["arguments"]["scripts"][0]["executor"],
+                "host_script"
+            );
+            let window = fixture
+                .call("approval.window", json!({"session_id":session}))
+                .await
+                .unwrap();
+            assert_eq!(window["pending"]["id"], id, "{window}");
+            assert_eq!(window["pending"]["request"]["member_id"], json!(member));
+            assert_eq!(window["pending"]["request"]["member_name"], name);
+            if name == "new_rules" {
+                std::fs::write(
+                    fixture.workspace.join("AGENTS.md"),
+                    "Review commands first.",
+                )
+                .unwrap();
+            }
+            if let Some(approved) = approve {
+                let decision = fixture
+                    .call(
+                        "approval.decide",
+                        json!({
+                            "session_id":session,"approval_id":id,"approved":approved
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(decision["effective"], true, "{decision}");
+            } else {
+                fixture
+                    .call(
+                        "team.member.stop",
+                        json!({"session_id":session,"member_id":member}),
+                    )
+                    .await
+                    .unwrap();
+            }
+            args
+        };
+        let (invocation, args) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(invocation, operator)
+        })
         .await
-        .unwrap();
-    assert_eq!(invocation["content"], "host command denied");
-    assert_eq!(fixture.mock.count(), 3);
-    let approvals: i64 = fixture
-        .db()
-        .query_row("SELECT count(*) FROM approvals", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(approvals, 0);
-
-    let run_id: Uuid = serde_json::from_value(invocation["run"]["id"].clone()).unwrap();
-    let tools = fixture.tool_rows(run_id);
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0]["name"], "command.execute");
-    assert_eq!(tools[0]["status"], "denied");
-    assert_eq!(tools[0]["effect"], "none");
-    let result: Value = serde_json::from_str(tools[0]["result"].as_str().unwrap()).unwrap();
-    assert_eq!(result["result"]["code"], "member_tool_requires_approval");
-    assert_eq!(result["result"]["not_executed"], true);
+        .expect("member approval did not settle");
+        let history = fixture.call("approval.window", args).await.unwrap();
+        let state = fixture
+            .call("session.state", json!({"session_id":session}))
+            .await
+            .unwrap();
+        assert!(state["pending_approval_id"].is_null());
+        let approved = approve == Some(true);
+        assert_eq!(
+            history["approval"]["status"],
+            if approved { "approved" } else { "denied" }
+        );
+        if approve.is_some() {
+            let invocation = invocation.unwrap();
+            let run: Uuid = serde_json::from_value(invocation["run"]["id"].clone()).unwrap();
+            let tools = fixture.tool_rows(run);
+            assert_eq!(tools.len(), 1);
+            let result: Value = serde_json::from_str(tools[0]["result"].as_str().unwrap()).unwrap();
+            if name == "new_rules" {
+                assert_eq!(
+                    result["result"]["code"], "project_instructions_required",
+                    "{result}"
+                );
+                assert_eq!(result["result"]["not_executed"], true);
+            } else if approved {
+                assert_eq!(result["result"]["business_success"], true, "{result}");
+            } else {
+                assert_eq!(result["result"]["code"], "approval_denied");
+                assert_eq!(result["result"]["not_executed"], true);
+            }
+        }
+    }
 }
 
 #[tokio::test]

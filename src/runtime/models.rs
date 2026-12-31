@@ -366,6 +366,7 @@ impl RuntimeService {
                         || old.lifecycle != metadata.lifecycle
                 }) {
                     state.session_grants.clear();
+                    state.revoke_member_approvals(&self.changed);
                 }
                 state.metadata = Some(metadata);
             }

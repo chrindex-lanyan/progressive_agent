@@ -1005,7 +1005,9 @@ impl Storage {
             .prepare(
                 "SELECT rowid,id,call_id,status,created_at,updated_at,
                     substr(request_json ->> '$.plan.name',1,120),
-                    substr(request_json ->> '$.plan.risk',1,16)
+                    substr(request_json ->> '$.plan.risk',1,16),
+                    substr(request_json ->> '$.member_id',1,36),
+                    substr(request_json ->> '$.member_name',1,128)
              FROM approvals WHERE session_id=?1 AND status<>'pending'
                     AND (?2 IS NULL OR rowid<?2) ORDER BY rowid DESC LIMIT ?3",
             )
@@ -1014,12 +1016,21 @@ impl Storage {
             .query_map(params![session.to_string(), before, LIMIT + 1], |row| {
                 let ordinal: i64 = row.get(0)?;
                 let text = |index| row.get::<_, String>(index);
+                let mut request = serde_json::json!({
+                    "phase":"human","tool":row.get::<_, Option<String>>(6)?,
+                    "risk":row.get::<_, Option<String>>(7)?
+                });
+                if let Some(member) = row.get::<_, Option<String>>(8)? {
+                    request["member_id"] = member.into();
+                    request["member_name"] = row.get::<_, Option<String>>(9)?.into();
+                }
                 Ok((
                     ordinal,
-                    serde_json::json!({"id":text(1)?,"session_id":session,"call_id":text(2)?,
-                "status":text(3)?,"created_at":text(4)?,"updated_at":text(5)?,
-                "source":"human","request":{"phase":"human","tool":row.get::<_, Option<String>>(6)?,
-                           "risk":row.get::<_, Option<String>>(7)?}}),
+                    serde_json::json!({
+                        "id":text(1)?,"session_id":session,"call_id":text(2)?,
+                        "status":text(3)?,"created_at":text(4)?,"updated_at":text(5)?,
+                        "source":"human","request":request
+                    }),
                 ))
             })
             .map_err(storage_error)?;

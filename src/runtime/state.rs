@@ -82,6 +82,13 @@ pub(super) struct Waiting {
     pub(super) deadline: Instant,
 }
 
+/// A member owns its own run. An approval never pauses or replaces the leader.
+pub(super) struct MemberApproval {
+    pub(super) waiting: Waiting,
+    pub(super) token: CancellationToken,
+    pub(super) mode: PermissionMode,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum QuestionWaitOutcome {
     Answered,
@@ -175,6 +182,7 @@ pub(super) struct Session {
     pub(super) live_settings_write: Option<Uuid>,
     pub(super) hydrated: bool,
     pub(super) owner: Option<Owner>,
+    pub(super) member_approvals: Vec<MemberApproval>,
     pub(super) stop: Option<StopMode>,
     pub(super) stop_after: Option<Uuid>,
     /// A live command whose receipt requires a new model decision before any
@@ -221,6 +229,45 @@ pub(super) struct Session {
     pub(super) title_infer_lock: Arc<tokio::sync::Mutex<()>>,
 }
 impl Session {
+    /// Revocation is final even if the operator switches back before
+    /// the member wakes up and closes its pending approval record.
+    pub(super) fn revoke_member_approvals(&mut self, changed: &tokio::sync::Notify) {
+        if !self.member_approvals.is_empty() {
+            self.member_approvals.clear();
+            changed.notify_waiters();
+        }
+    }
+
+    pub(super) fn can_approve_member(&self, mode: PermissionMode) -> bool {
+        !self.noninteractive && !self.force_manual && self.member_workspace_mode() == Some(mode)
+    }
+
+    /// The UI shows one request at a time. A decision still targets its exact
+    /// waiter if the leader starts waiting while a member is being inspected.
+    pub(super) fn live_approvals(&self) -> impl Iterator<Item = &Waiting> {
+        let leader = self.owner.as_ref().and_then(|owner| {
+            owner
+                .waiting
+                .as_ref()
+                .filter(|w| w.run == owner.run && !owner.cancel.is_cancelled())
+        });
+        let members = self
+            .member_approvals
+            .iter()
+            .filter(|m| self.can_approve_member(m.mode) && !m.token.is_cancelled())
+            .map(|m| &m.waiting);
+        leader.into_iter().chain(members)
+    }
+
+    pub(super) fn pending_approvals(&self) -> impl Iterator<Item = &Waiting> {
+        self.live_approvals()
+            .filter(|w| w.decision.is_none() && w.deadline > Instant::now())
+    }
+
+    pub(super) fn pending_approval_id(&self) -> Option<Uuid> {
+        self.pending_approvals().next().map(|w| w.id)
+    }
+
     pub(super) fn waiting_for_team(&self) -> bool {
         self.auto_continue_yielded_to_team
             && self.auto_continue.status == AutoContinueStatus::Active

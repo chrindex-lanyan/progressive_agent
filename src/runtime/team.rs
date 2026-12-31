@@ -46,11 +46,11 @@ pub(super) fn spawn_definition(max_members: usize, models: &[Value]) -> Value {
     let summary = format_available_models(models);
     let description = if summary.is_empty() {
         format!(
-            "Spawn a named child agent in this workspace and immediately start it on `task` (non-blocking; call in parallel, up to {limit} active members). Members may read, write, edit, and run commands allowed by the session policy; operations needing approval are denied. Omit provider_id/model_id to inherit the session model."
+            "Spawn a named child agent in this workspace and immediately start it on `task` (non-blocking; call in parallel, up to {limit} active members). Members may read, write, edit, and run commands allowed by the session policy; commands may pause for operator approval. Omit provider_id/model_id to inherit the session model."
         )
     } else {
         format!(
-            "Spawn a named child agent in this workspace and immediately start it on `task` (non-blocking; call in parallel, up to {limit} active members). Members may read, write, edit, and run commands allowed by the session policy; operations needing approval are denied. Omit provider_id/model_id to inherit the session model. Models: {summary}."
+            "Spawn a named child agent in this workspace and immediately start it on `task` (non-blocking; call in parallel, up to {limit} active members). Members may read, write, edit, and run commands allowed by the session policy; commands may pause for operator approval. Omit provider_id/model_id to inherit the session model. Models: {summary}."
         )
     };
     json!({"type":"function","function":{
@@ -595,8 +595,7 @@ impl RuntimeService {
         let role = if tools {
             "You share the same workspace, permission mode, and sandbox as the leader.\n\
              You may read, write, edit, and execute commands allowed by the current session policy.\n\
-             If an operation requires operator approval, it will be denied; do not retry it and\n\
-             do not ask the user. Report the limitation and continue with an alternative.\n\n\
+             Commands may pause for operator approval. If denied, report the limitation to the leader and do not retry.\n\n\
              Only modify files within the scope assigned by the leader. Do not run destructive or\n\
              global commands unless the task explicitly requires them. Do not spawn or manage\n\
              other team members.\n\n\

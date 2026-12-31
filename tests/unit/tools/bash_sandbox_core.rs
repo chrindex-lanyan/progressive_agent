@@ -195,8 +195,29 @@ async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
         if i == 2 {
             // The operator approved project files just once. The remembered
             // nested Git grant alone cannot authorize this combined scope.
-            let denied = member_command(&f, step.clone(), "echo denied > forbidden").await;
-            assert_eq!(denied["result"]["code"], "member_tool_requires_approval");
+            let command = member_command(&f, step.clone(), "echo denied > forbidden");
+            let operator = async {
+                let id = waiting(&f, None).await;
+                let detail = f.runtime.inspect_approval(session, id).await.unwrap();
+                assert_eq!(detail["can_remember_session"], true, "{detail}");
+                assert!(detail.to_string().contains("echo denied > forbidden"));
+                assert_eq!(
+                    f.runtime.lock().sessions[&session]
+                        .owner
+                        .as_ref()
+                        .unwrap()
+                        .run,
+                    run
+                );
+                let decision = f
+                    .runtime
+                    .approve(session, id, false, "not needed".into())
+                    .await
+                    .unwrap();
+                assert_eq!(decision["effective"], true);
+            };
+            let (denied, ()) = tokio::join!(command, operator);
+            assert_eq!(denied["result"]["code"], "approval_denied");
             assert_eq!(denied["result"]["not_executed"], true);
             assert!(!f.workspace.join("forbidden").exists());
         }
@@ -213,7 +234,7 @@ async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
             .iter()
             .filter(|e| e.kind == "approval.requested")
             .count(),
-        3
+        4
     );
     let other = f
         .runtime

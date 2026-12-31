@@ -482,6 +482,35 @@ pub(super) fn local_policy_plan(
     plan
 }
 
+pub(super) fn local_approval_plan(
+    slot: &CallSlot,
+    host: &ToolHost,
+    prepared: &PreparedTool,
+    mode: PermissionMode,
+    local: bool,
+) -> Value {
+    let mut plan = local_policy_plan(&slot.name, prepared, mode, local);
+    plan["call_id"] = json!(slot.call_id);
+    plan["arguments"] = prepared.arguments.clone();
+    plan["risk_reasons"] = json!(prepared.risk_reasons);
+    plan["summary"] = json!(prepared.summary);
+    plan["plan_hash"] = json!(prepared.digest);
+    // The prepared command seal already binds these resolved directories and execution boundaries.
+    if let Some(boundaries) = host.approval_command_execution_boundaries(prepared) {
+        plan["command_execution_boundaries"] = json!(boundaries);
+    }
+    if let Some(cwds) = host.approval_command_cwds(prepared) {
+        plan["command_cwds"] = json!(cwds.iter().map(|p| p.to_str()).collect::<Vec<_>>());
+    }
+    if let Some(escalation) = host.approval_command_escalation(prepared) {
+        plan["command_escalation"] = json!(escalation);
+    }
+    if let Some(network_access) = host.approval_command_network_access(prepared) {
+        plan["command_network_access"] = json!(network_access);
+    }
+    plan
+}
+
 pub(super) fn prepared_approval_route(
     prepared: &PreparedTool,
     mode: PermissionMode,
@@ -1270,18 +1299,12 @@ impl RuntimeService {
         Ok(outcome)
     }
 
-    async fn admit_remote(
-        self: &Arc<Self>,
-        session: Uuid,
-        run: Uuid,
-        step: &Step,
+    pub(super) fn remote_approval_plan(
+        &self,
         slot: &CallSlot,
         prepared: &RemoteToolPlan,
         mode: PermissionMode,
-    ) -> Result<Option<(StartFn, Instant)>, RpcError> {
-        let call_id = slot.call_id;
-        let read_only_session = self.session_team_read_only(session);
-        let hash = prepared.digest.clone();
+    ) -> Value {
         let remote_source_id = match self.backend.location() {
             crate::workspace_backend::WorkspaceLocation::Ssh { connection_id, .. } => {
                 format!("ssh:{connection_id}")
@@ -1289,13 +1312,13 @@ impl RuntimeService {
             other => other.backend_kind().to_owned(),
         };
         let mut plan = json!({
-            "call_id": call_id,
+            "call_id": slot.call_id,
             "name": slot.name,
             "arguments": prepared.arguments,
             "risk": prepared.risk,
             "risk_reasons": prepared.risk_reasons,
             "summary": prepared.summary,
-            "plan_hash": hash,
+            "plan_hash": prepared.digest,
             "permission_mode": mode,
             "location": self.backend.location().wire_location(),
             "tool_source": super::approval::tool_source_value("workspace", &remote_source_id, "remote"),
@@ -1312,6 +1335,22 @@ impl RuntimeService {
         if !prepared.command_network_access.is_empty() {
             plan["command_network_access"] = json!(prepared.command_network_access);
         }
+        plan
+    }
+
+    async fn admit_remote(
+        self: &Arc<Self>,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        slot: &CallSlot,
+        prepared: &RemoteToolPlan,
+        mode: PermissionMode,
+    ) -> Result<Option<(StartFn, Instant)>, RpcError> {
+        let call_id = slot.call_id;
+        let read_only_session = self.session_team_read_only(session);
+        let hash = prepared.digest.clone();
+        let plan = self.remote_approval_plan(slot, prepared, mode);
         let intent = json!({
             "run_id": run,
             "step_id": step.id,
@@ -1398,37 +1437,18 @@ impl RuntimeService {
                 .map(|()| None);
         }
         let hash = prepared.digest.clone();
-        let mut display_args = prepared.arguments.clone();
-        if is_blackboard && let Some(obj) = display_args.as_object_mut() {
+        let mode = self.session_permission_mode(session);
+        let local = !read_only;
+        let mut plan = local_approval_plan(slot, host, prepared, mode, local);
+        if is_blackboard && let Some(obj) = plan["arguments"].as_object_mut() {
             obj.insert("path".into(), json!(crate::blackboard::VIRTUAL_PATH));
         } else if let Some(external_dir) = external_dir_display
-            && let Some(obj) = display_args.as_object_mut()
+            && let Some(obj) = plan["arguments"].as_object_mut()
         {
             obj.insert("path".into(), json!(external_dir));
         }
-        let mode = self.session_permission_mode(session);
-        let local = !read_only;
-        let mut plan = local_policy_plan(&slot.name, prepared, mode, local);
-        plan["call_id"] = json!(call_id);
-        plan["arguments"] = display_args;
-        plan["risk_reasons"] = json!(prepared.risk_reasons);
-        plan["summary"] = json!(prepared.summary);
-        plan["plan_hash"] = json!(hash);
         let mut intent = json!({"run_id":run,"step_id":step.id,"call_id":call_id,"plan_hash":hash});
         intent["instruction_scopes"] = json!(instructions::durable_scopes(prepared));
-        // The prepared command seal already binds these resolved directories and execution boundaries.
-        if let Some(boundaries) = host.approval_command_execution_boundaries(prepared) {
-            plan["command_execution_boundaries"] = json!(boundaries);
-        }
-        if let Some(cwds) = host.approval_command_cwds(prepared) {
-            plan["command_cwds"] = json!(cwds.iter().map(|p| p.to_str()).collect::<Vec<_>>());
-        }
-        if let Some(escalation) = host.approval_command_escalation(prepared) {
-            plan["command_escalation"] = json!(escalation);
-        }
-        if let Some(network_access) = host.approval_command_network_access(prepared) {
-            plan["command_network_access"] = json!(network_access);
-        }
         if is_blackboard {
             plan["tool_source"] =
                 super::approval::tool_source_value("internal", "blackboard", "local");
@@ -2151,6 +2171,7 @@ impl RuntimeService {
                 s.format_failures = s.format_failures.saturating_add(1);
                 if s.format_failures >= super::approval::FORMAT_FAILURE_ESCALATION_THRESHOLD {
                     s.force_manual = true;
+                    s.revoke_member_approvals(&self.changed);
                 }
             } else if !s.force_manual && s.format_failures > 0 {
                 s.format_failures = 0;

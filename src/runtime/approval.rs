@@ -568,7 +568,10 @@ fn approval_title_version(
     )
 }
 
-fn approval_purpose(slot: &CallSlot, version: tool_description::Version) -> Option<String> {
+pub(super) fn approval_purpose(
+    slot: &CallSlot,
+    version: tool_description::Version,
+) -> Option<String> {
     tool_description::split(&slot.raw_arguments)
         .1
         .filter(|purpose| tool_description::display_title_allowed(&slot.name, purpose, version))
@@ -746,6 +749,10 @@ fn approval_summary(record: &crate::journal::ApprovalRecord) -> Value {
         "risk_reasons": public_risks(&request["risk_reasons"]),
         "deadline_utc": request["deadline_utc"].as_str().filter(|deadline| deadline.len() <= 80),
     });
+    if let Some(member) = request["member_id"].as_str() {
+        request_summary["member_id"] = json!(member);
+        request_summary["member_name"] = request["member_name"].clone();
+    }
     if let Some(tool_source) = validate_tool_source(&request["plan"]["tool_source"]) {
         request_summary["tool_source"] = tool_source;
     }
@@ -848,9 +855,7 @@ impl RuntimeService {
             .lock()
             .sessions
             .get(&session)
-            .and_then(|s| s.owner.as_ref())
-            .and_then(|owner| owner.waiting.as_ref())
-            .map(|waiting| waiting.id);
+            .and_then(|s| s.pending_approval_id());
         let pending = self
             .db(move |store| {
                 if let Some(id) = id {
@@ -1029,22 +1034,10 @@ impl RuntimeService {
                 .sessions
                 .get(&session)
                 .ok_or_else(|| problem("approval has no live owner"))?;
-            let o = s
-                .owner
-                .as_ref()
-                .ok_or_else(|| problem("approval has no live owner"))?;
-            let w = o
-                .waiting
-                .as_ref()
-                .ok_or_else(|| problem("approval is no longer pending"))?;
-            if w.id != approval_id
-                || w.run != o.run
-                || w.deadline <= Instant::now()
-                || o.cancel.is_cancelled()
-            {
-                return Err(problem("approval is stale or expired"));
-            }
-            o.run
+            s.pending_approvals()
+                .find(|w| w.id == approval_id)
+                .ok_or_else(|| problem("approval is stale or expired"))?
+                .run
         };
         let mode = self.session_permission_mode(session);
         let (record, grant_keys) = self
@@ -1080,6 +1073,9 @@ impl RuntimeService {
             .await?;
         let mut decided_payload =
             json!({"approval_id":approval_id,"run_id":run,"approved":approved,"record":record});
+        if let Some(member) = record.request.get("member_id") {
+            decided_payload["member_id"] = member.clone();
+        }
         if remember_session {
             decided_payload["remember_session"] = json!(true);
         }
@@ -1088,17 +1084,22 @@ impl RuntimeService {
         let (effective, remembered) = {
             let mut c = self.lock();
             if let Some(s) = c.sessions.get_mut(&session) {
+                // Recheck after the durable write. A stopped or revoked run
+                // must neither start the command nor grant session authority.
                 let granted = s
-                    .owner
-                    .as_mut()
-                    .filter(|o| o.run == run && !o.cancel.is_cancelled())
-                    .and_then(|o| o.waiting.as_mut())
-                    .filter(|w| w.id == approval_id && w.deadline > Instant::now())
-                    .map(|w| {
-                        w.decision = Some(approved);
-                        true
-                    })
-                    .unwrap_or(false);
+                    .pending_approvals()
+                    .any(|w| w.id == approval_id && w.run == run);
+                if granted {
+                    let waiting = s
+                        .owner
+                        .as_mut()
+                        .and_then(|o| o.waiting.as_mut())
+                        .into_iter()
+                        .chain(s.member_approvals.iter_mut().map(|m| &mut m.waiting))
+                        .find(|w| w.id == approval_id)
+                        .expect("live waiter under the same session lock");
+                    waiting.decision = Some(approved);
+                }
                 let remembered = granted
                     && approved
                     && s.permission_mode() == mode
@@ -1162,7 +1163,10 @@ impl RuntimeService {
                 .get_mut(&session)
                 .ok_or_else(|| problem("session ended"))?;
             state.format_failures = formats;
-            state.force_manual |= manual;
+            if manual {
+                state.force_manual = true;
+                state.revoke_member_approvals(&self.changed);
+            }
         }
         Ok(())
     }
@@ -1316,19 +1320,49 @@ impl RuntimeService {
             self.emit("session.state", state);
         }
         let cancel = self.token(session, run)?;
-        let decision = loop {
+        let decision = self
+            .wait_approval_decision(session, id, deadline, &cancel)
+            .await;
+        {
+            let mut c = self.lock();
+            if let Some(o) = c.sessions.get_mut(&session).and_then(|s| s.owner.as_mut()) {
+                o.waiting = None;
+                o.paused = false;
+            }
+        }
+        if !decision {
+            self.expire_approval(session, id, None).await?;
+        }
+        self.save_run(session, run, "active", None).await?;
+        if decision {
+            self.wait_control(session, run, step.id).await?;
+        }
+        Ok(decision)
+    }
+
+    pub(super) async fn wait_approval_decision(
+        &self,
+        session: Uuid,
+        id: Uuid,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> bool {
+        loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
-            // Register before inspecting the Owner so notify_waiters cannot fall
+            // Register before inspecting the waiter so notify_waiters cannot fall
             // between the state check and the first poll of this future.
             changed.as_mut().enable();
             let decision = {
                 let c = self.lock();
-                c.sessions
+                let waiting = c
+                    .sessions
                     .get(&session)
-                    .and_then(|s| s.owner.as_ref())
-                    .and_then(|o| o.waiting.as_ref())
-                    .and_then(|w| w.decision)
+                    .and_then(|s| s.live_approvals().find(|w| w.id == id));
+                let Some(waiting) = waiting else {
+                    break false;
+                };
+                waiting.decision
             };
             if let Some(value) = decision {
                 break value;
@@ -1341,14 +1375,15 @@ impl RuntimeService {
             tokio::select! {biased; _=cancel.cancelled()=>break false,
             _=tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))=>break false,
             _=changed=>{} }
-        };
-        {
-            let mut c = self.lock();
-            if let Some(o) = c.sessions.get_mut(&session).and_then(|s| s.owner.as_mut()) {
-                o.waiting = None;
-                o.paused = false;
-            }
         }
+    }
+
+    pub(super) async fn expire_approval(
+        &self,
+        session: Uuid,
+        id: Uuid,
+        member_id: Option<Uuid>,
+    ) -> Result<(), RpcError> {
         // Timeout/cancel is a durable denial; only the CAS winner appends
         // `approval.decided` so a concurrent operator denial is never duplicated.
         match self
@@ -1362,12 +1397,12 @@ impl RuntimeService {
             .await
         {
             Ok(true) => {
-                self.append(
-                    session,
-                    "approval.decided",
-                    json!({"approval_id":id,"approved":false,"reason":"expired_or_cancelled"}),
-                )
-                .await?;
+                let mut payload =
+                    json!({"approval_id":id,"approved":false,"reason":"expired_or_cancelled"});
+                if let Some(member) = member_id {
+                    payload["member_id"] = json!(member);
+                }
+                self.append(session, "approval.decided", payload).await?;
             }
             Ok(false) => {}
             Err(error) if error.code == crate::wire::CONFLICT => {
@@ -1377,11 +1412,7 @@ impl RuntimeService {
             }
             Err(error) => return Err(error),
         }
-        self.save_run(session, run, "active", None).await?;
-        if decision {
-            self.wait_control(session, run, step.id).await?;
-        }
-        Ok(decision)
+        Ok(())
     }
 }
 

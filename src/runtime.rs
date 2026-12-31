@@ -1621,12 +1621,8 @@ impl RuntimeService {
             .sessions
             .iter()
             .filter_map(|(&id, session)| {
-                let owner = session.owner.as_ref()?;
-                (session.is_active()
-                    && !session.controls.user_stopped
-                    && !owner.cancel.is_cancelled()
-                    && owner.waiting.is_some())
-                .then_some(id)
+                // Stopping the leader leaves independently running members active.
+                (session.is_active() && session.pending_approval_id().is_some()).then_some(id)
             })
             .collect();
         sessions.sort_unstable();
@@ -1761,7 +1757,8 @@ impl RuntimeService {
             "management_pending":live.is_some_and(|s|s.management.is_some()),
             "stop_mode":live.and_then(|s| s.stop),"stop_after_step_id":live.and_then(|s| s.stop_after),
             "active_run_id":live.and_then(|s| s.owner.as_ref().map(|o| o.run)),
-            "pending_approval_id":live.and_then(|s|s.owner.as_ref()).and_then(|owner|owner.waiting.as_ref()).map(|waiting|waiting.id),
+            "pending_approval_id":live.and_then(|s|s.pending_approval_id()),
+            "pending_approval_count":live.map_or(0, |s|s.pending_approvals().count()),
             "pending_question_id":pending_question.as_ref().map(|question|question.id),
             "pending_question":pending_question,
             "needs_input":pending_question.is_some(),
@@ -2004,8 +2001,8 @@ impl RuntimeService {
                 "tool.intent" => {
                     json!({"call_id":p["call_id"],"run_id":p["run_id"],"step_id":p["step_id"],"plan":fields(&p["plan"], &["name", "risk", "tool_source"])})
                 }
-                "approval.requested" => Value::Null,
-                "approval.decided" => fields(p, &["approved"]),
+                "approval.requested" => fields(p, &["member_id"]),
+                "approval.decided" => fields(p, &["approved", "member_id"]),
                 _ => return,
             };
             history.push((seq, fact(event, payload)));
@@ -3172,11 +3169,11 @@ fn approval_projection(history: &[JournalEvent]) -> Value {
             state["fallback_reason"] = json!("owner_generation_ended");
             state["recovery_reason"] = json!("process_restart_no_permission_restored");
         }
-        if event.kind == "approval.requested" {
+        if event.kind == "approval.requested" && p["member_id"].is_null() {
             state["phase"] = json!("human");
             state["source"] = json!("human");
         }
-        if event.kind == "approval.decided" {
+        if event.kind == "approval.decided" && p["member_id"].is_null() {
             state["phase"] = json!("human_decided");
             state["source"] = json!("human");
             state["last_decision"] = json!(if p["approved"] == true {

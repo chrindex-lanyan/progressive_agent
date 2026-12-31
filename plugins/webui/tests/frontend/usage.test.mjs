@@ -527,8 +527,8 @@ test('composer centers quick usage before send while overview separates activity
   const html = readFileSync(new URL('../../static/index.html',import.meta.url),'utf8');
   const chat = html.slice(html.indexOf('<main id="chat-section"'),html.indexOf('</main>'));
   const inspector = html.slice(html.indexOf('<aside id="inspector"'), html.indexOf('</aside>', html.indexOf('<aside id="inspector"')));
-  assert.ok(inspector.includes('<details id="activity-details">'), 'activity starts collapsed inside session tools');
-  const activity = inspector.split('<details id="activity-details">')[1].split('</details>')[0];
+  assert.ok(inspector.includes('<details id="activity-details" data-tab-collapsible="true">'), 'activity starts collapsed inside session tools');
+  const activity = inspector.split('<details id="activity-details" data-tab-collapsible="true">')[1].split('</details>')[0];
   const composerForm = chat.split('<form id="composer-form"')[1].split('</form>')[0];
   const footer = composerForm.split('<div class="composer-footer">')[1].split('<p id="composer-blocked-note"')[0];
   for (const id of ['session-pulse','pulse-rounds','pulse-steps','pulse-tps','pulse-total-tokens','pulse-cache-rate','pulse-context']) {

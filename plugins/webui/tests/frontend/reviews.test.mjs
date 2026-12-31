@@ -517,7 +517,7 @@ test('rule, automatic and human sources remain distinct without retired review w
   assert.ok(summaries.every(text => !/AI|评审/.test(text)), 'approval history must not mention the retired AI review feature');
   assert.match(history.querySelector('.approval-facts').textContent, /命令没有操作系统隔离/);
   assert.equal(history.querySelector('button'), null);
-  assert.equal(f.node('approvals-count').textContent, '1');
+  assert.equal(f.node('approvals-count').textContent, '待审批 1');
   assert.equal(firstApproval(f).querySelectorAll('button').length, 2);
   assert.ok(firstApproval(f).querySelectorAll('.approval-facts').some(node => node.textContent === '原因：核心策略要求人工审批'));
   const first = history.querySelector('details');
@@ -997,10 +997,108 @@ for (const remember of [false,true]) test('network approval distinguishes one-ti
   assert.equal(!!button,remember);
   if(remember){
     assert.equal(button.textContent,'本会话允许联网');
-    assert.match(descendants(row).map(n=>n.textContent).join(' '),/明确申请联网.*后台作业.*任意网络地址/);
+    assert.match(descendants(row).map(n=>n.textContent).join(' '),/领队和成员.*明确申请联网.*后台作业.*任意网络地址/);
     button.onclick();
     assert.deepEqual(decisions,[['approval-1',true,'',{rememberSession:true}]]);
   }
+});
+
+for(const remote of [false,true]) test('one-time host approval shows exact target and never offers a grant '+remote,async t=>{
+  const decisions=[];
+  const id=remote?'ssh:'+'x'.repeat(85)+'-dev':'local';
+  const f=fixture(t,{inspectApproval:async approval_id=>({
+    session_id:'session-1',approval_id,can_allow:true,can_remember_session:true,
+    display:{
+      tool_source:{kind:'workspace',id,location:remote?'remote':'local'},
+      escalation:{scope:'host_once',justification:'检查宿主开发环境',host_uid:1009,timeout_ms:21500},
+      commands:[{executor:'/usr/bin/bash',argv:['-c','pwd'],cwd:'/repo/src',execution_boundary:'host_no_os_sandbox',network_access:true}],
+    },
+  }),decide:(...args)=>decisions.push(args)});
+  f.state.approvals[0].request={...f.state.approvals[0].request,tool:'command.execute',risk:'manual',risk_reasons:['command_escalated_host_once']};
+  f.state.capabilities.add('approval.inspect');
+  f.state.capabilities.add('approval.session_grant');
+  f.view();
+  for(let n=0;n<4;n++)await Promise.resolve();
+  const row=firstApproval(f);
+  const text=descendants(row).map(n=>n.textContent).join(' ');
+  for(const label of [remote?'SSH 宿主机':'本机','单次沙箱外执行','UID 1009','21.5 秒','检查宿主开发环境','/usr/bin/bash','["-c","pwd"]','/repo/src']){
+    assert.ok(text.includes(label),label);
+  }
+  if(remote)assert.ok(text.includes(id));
+  assert.ok(!descendants(row).some(n=>n.dataset?.decision==='allow_session'));
+  const allow=descendants(row).find(n=>n.dataset?.decision==='allow');
+  assert.equal(allow.textContent,'仅本次在宿主执行');
+  assert.equal(allow.getAttribute('aria-label'),allow.textContent);
+  allow.onclick();
+  assert.deepEqual(decisions,[['approval-1',true,'']]);
+});
+
+test('member host approval identifies the applicant before its summary arrives and switches by id', async t=>{
+  const requests=[];
+  const f=fixture(t,{inspectApproval:(id,{signal})=>new Promise(resolve=>requests.push({id,signal,resolve}))});
+  f.state.capabilities.add('approval.inspect');
+  f.state.capabilities.add('approval.session_grant');
+  const member=(id,name)=>({member_id:id,member_name:name,tool:'command.execute',risk_reasons:['command_escalated_host_once']});
+  const first=member('member-1','builder'),second=member('member-2','reviewer');
+  const receipt=(id,applicant,script)=>({session_id:'session-1',approval_id:id,can_allow:true,display:{
+    tool:applicant.tool,member_id:applicant.member_id,member_name:applicant.member_name,
+    tool_source:{kind:'workspace',id:'ssh:build-box',location:'remote'},
+    escalation:{scope:'host_once',justification:'检查远端开发环境',host_uid:1001,timeout_ms:30000},
+    commands:[{executor:'sh',argv:['-c',script],cwd:'/repo',execution_boundary:'host_no_os_sandbox',network_access:true}],
+  }});
+  f.state.approvals=[];
+  f.state.data.pending_approval_count=2;
+  f.view();
+  const row=firstApproval(f);
+  const inspect=row.querySelector('button').onclick();
+  requests[0].resolve(receipt('approval-1',first,'pwd'));
+  await inspect;
+  const decision=(row,key)=>descendants(row).find(node=>node.dataset?.decision===key);
+  assert.equal(row.querySelector('.approval-title').textContent,'子智能体 builder · 运行命令');
+  assert.equal(decision(row,'allow').disabled,false);
+  f.state.approvals=[{id:'approval-1',status:'pending',request:first}];
+  f.view();
+  assert.equal(firstApproval(f),row);
+  assert.equal(row.textContent.split('子智能体 builder').length,2);
+  assert.equal(requests.length,1);
+  row.querySelector('textarea').value='先核对目录';
+  decision(row,'deny').onclick();
+  f.state.data.pending_approval_id='approval-2';
+  f.state.data.pending_approval_count=1;
+  f.state.approvals=[{id:'approval-2',status:'pending',request:second},{id:'approval-1',status:'denied',request:first}];
+  f.view();
+  const next=firstApproval(f);
+  assert.equal(next.querySelector('textarea').value,'');
+  assert.equal(decision(next,'allow').disabled,true);
+  assert.equal(requests[1].id,'approval-2');
+  requests[1].resolve(receipt('approval-2',second,'git status'));
+  await Promise.resolve();
+  assert.match(next.textContent,/子智能体 reviewer.*ssh:build-box.*UID 1001.*检查远端开发环境.*git status.*\/repo/s);
+  assert.doesNotMatch(next.textContent,/builder|pwd|先核对目录/);
+  assert.equal(decision(next,'allow_session'),undefined);
+  decision(next,'allow').onclick();
+  assert.deepEqual(f.decisions,[{id:'approval-1',approved:false,reason:'先核对目录'},{id:'approval-2',approved:true,reason:''}]);
+  assert.match(f.node('approvals-list').textContent,/子智能体 builder.*已拒绝/s);
+});
+
+test('late host details cannot enable the next member approval',async t=>{
+  const requests=[];
+  const f=fixture(t,{inspectApproval:(id,{signal})=>new Promise(resolve=>requests.push({id,signal,resolve}))});
+  f.state.capabilities.add('approval.inspect');
+  for(const id of ['build','test']){
+    f.state.data.pending_approval_id=id;
+    f.state.approvals=[{id,status:'pending',request:{tool:'command.execute',member_id:id,member_name:id}}];
+    f.view();
+  }
+  assert.equal(requests[0].signal.aborted,true);
+  requests[0].resolve({session_id:'session-1',approval_id:'build',can_allow:true,display:{
+    member_id:'build',escalation:{scope:'host_once'},commands:[{command:'old command'}],
+  }});
+  await Promise.resolve();
+  const row=firstApproval(f);
+  assert.equal(row.querySelector('.approval-title').textContent,'子智能体 test · 运行命令');
+  assert.equal(row.querySelector('.approval-command'),null);
+  assert.equal(descendants(row).find(node=>node.dataset?.decision==='allow').disabled,true);
 });
 
 test('escalated command approval renders scope badge, masked-host boundary, network warning, and justification', async t => {

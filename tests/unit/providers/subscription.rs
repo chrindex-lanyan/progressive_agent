@@ -108,7 +108,17 @@ fn repeated_rejections_preserve_v2_blocks_and_the_legacy_wire_view() {
     let result = json!({"status":"failed","effect":"none","result":{"code":"unknown_tool","format_error":true}});
     let receipt = json!({"role":"tool","tool_call_id":"call1","content":result.to_string()});
     for cursor in ["first", "duplicate", "current"] {
-        history.push(assistant(&body, cursor, true));
+        let mut message = assistant(&body, cursor, true);
+        // The Messages subscription returns thinking, its signature and the
+        // call in order. None may be left behind when the pair is omitted.
+        message["reasoning_content"] = json!("checking");
+        let blocks = &mut message["provider_continuation"]["blocks"];
+        *blocks = json!([
+            {"type":"reasoning","text":"checking"},
+            {"type":"continuation","data":{"type":"thinking","signature":cursor}},
+            blocks[0]
+        ]);
+        history.push(message);
         history.push(receipt.clone());
     }
     let project = |messages: &[Value]| {
@@ -118,7 +128,7 @@ fn repeated_rejections_preserve_v2_blocks_and_the_legacy_wire_view() {
             &tools(),
             false,
             crate::providers::responses::ProjectionOptions {
-                omit_repeated_rejections: true,
+                rejections: crate::providers::rejections::RejectionHistory::LegacyDedup,
                 ..Default::default()
             },
         )
@@ -133,11 +143,38 @@ fn repeated_rejections_preserve_v2_blocks_and_the_legacy_wire_view() {
         json!([full[0], full[1], full[2], full[5], full[6]])
     );
     assert_eq!(build_request(&config, &history, &tools()).unwrap(), legacy);
+    let live = |history: &[Value]| {
+        build_request_for_snapshot(
+            &config,
+            history,
+            &tools(),
+            false,
+            crate::providers::responses::ProjectionOptions {
+                rejections: crate::providers::rejections::RejectionHistory::live(&config),
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(
+        live(&history).unwrap()["messages"],
+        json!([full[0], full[5], full[6]])
+    );
+    // A discarded rejection still goes through carrier validation.
+    let mut malformed = history.clone();
+    malformed[1]["provider_continuation"]["blocks"][0]["text"] = json!("different");
+    assert!(live(&malformed).is_err());
     // A denial or an uncertain outcome must not disappear from history.
     for (status, effect) in [("denied", "none"), ("failed", "unknown")] {
         history[4]["content"] =
             json!(json!({"status":status,"effect":effect,"result":result["result"]}).to_string());
         assert_eq!(project(&history)["messages"].as_array().unwrap().len(), 7);
+        assert_eq!(
+            live(&history).unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
     }
 }
 

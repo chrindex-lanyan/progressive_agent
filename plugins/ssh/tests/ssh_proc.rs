@@ -25,9 +25,9 @@ use std::{
 use pa_plugin_protocol::workspace::{
     FsListParams, JobCancelParams, JobReadParams, JobStartParams, METHOD_FS_LIST,
     METHOD_JOB_CANCEL, METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL, METHOD_PROC_EXEC,
-    METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN, ProcCancelParams, ProcExecParams, RemoteEffect,
-    RemoteWorkspaceState, SshAuthRef, SshInstallHelperParams, SshOpenParams, SshTarget,
-    WorkspaceCallEnvelope,
+    METHOD_PROC_PREPARE, METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN, ProcCancelParams,
+    ProcExecParams, RemoteEffect, RemoteWorkspaceState, SshAuthRef, SshInstallHelperParams,
+    SshOpenParams, SshTarget, WorkspaceCallEnvelope,
 };
 use pa_workspace_ssh::PluginRuntime;
 use russh::{
@@ -344,6 +344,88 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
     );
     assert_eq!(opened["result"]["bwrap_available"], true);
 
+    // Probe the actual SSH transport, filtered view and launch-time recheck.
+    fs::create_dir(workspace.join("src")).unwrap();
+    fs::create_dir(workspace.join(".git")).unwrap();
+    fs::write(workspace.join("src/input"), "visible").unwrap();
+    fs::write(workspace.join(".env.example"), "sample").unwrap();
+    // A separately prepared host command runs with the SSH account's home
+    // and verified physical cwd. The following ordinary command stays isolated.
+    let host = rpc(
+        &rt,
+        110,
+        METHOD_PROC_PREPARE,
+        env_params(
+            "proc-box",
+            &workspace,
+            json!({
+                "cwds":["src"], "read_only":false, "allow_network":true, "host_once":true
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(host["result"][0]["scope"], "host_once", "{host}");
+    assert!(host["result"][0]["host_uid"].is_u64());
+    let executed = rpc(&rt, 111, METHOD_PROC_EXEC, env_params("proc-box", &workspace, json!({
+        "mount":host["result"][0], "cwd":"src", "allow_network":true, "program":"/bin/sh",
+        "args":["-c", "test -f input && test -d ../.git && test \"$HOME/ws/src\" = \"$PWD\" && pwd"]
+    }))).await;
+    assert_eq!(executed["result"]["exit_code"], 0, "{executed}");
+    assert_eq!(executed["result"]["sandbox"], "host_no_os_sandbox");
+    assert_eq!(
+        executed["result"]["stdout"],
+        format!("{}\n", workspace.join("src").display())
+    );
+    let prepare = async |id: u64, read_only: bool, allow_network: bool, cwds: Value| {
+        rpc(
+            &rt,
+            id,
+            METHOD_PROC_PREPARE,
+            env_params(
+                "proc-box",
+                &workspace,
+                json!({ "cwds": cwds, "read_only": read_only, "allow_network": allow_network }),
+            ),
+        )
+        .await
+    };
+    let ro = prepare(100, true, false, json!(["src", "src", "."])).await;
+    assert_eq!(ro["result"][0]["scope"], "read_only_view", "{ro}");
+    assert_eq!(ro["result"][0], ro["result"][1]);
+    assert_ne!(ro["result"][0]["cwd"], ro["result"][2]["cwd"]);
+    let read = rpc(&rt, 101, METHOD_PROC_EXEC, env_params("proc-box", &workspace, json!({
+        "mount": ro["result"][0], "cwd":"src", "read_only":true, "program":"/bin/sh",
+        "args":["-c", "test -f input && test ! -w . && test ! -e ../.git && test ! -e ../.env.example"]
+    }))).await;
+    assert_eq!(read["result"]["exit_code"], 0, "{read}");
+    assert_eq!(read["result"]["sandbox"], "bwrap");
+    let rw = prepare(102, false, false, json!([".", "src"])).await;
+    assert_eq!(rw["result"][0]["scope"], "project_files", "{rw}");
+    assert_eq!(rw["result"][1]["scope"], "project_files");
+    let network = prepare(103, false, true, json!(["."])).await;
+    assert_eq!(network["result"][0]["scope"], "workspace", "{network}");
+    let invalid = prepare(104, false, false, json!(["src", "missing"])).await;
+    assert_eq!(invalid["error"]["data"]["ordinal"], 1, "{invalid}");
+    fs::rename(workspace.join("src"), workspace.join("old-src")).unwrap();
+    fs::create_dir(workspace.join("src")).unwrap();
+    for (id, method) in [(105, METHOD_PROC_EXEC), (106, METHOD_JOB_START)] {
+        let stale = rpc(
+            &rt,
+            id,
+            method,
+            env_params(
+                "proc-box",
+                &workspace,
+                json!({
+                    "mount":rw["result"][1], "cwd":"src", "program":"/bin/true"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(stale["error"]["data"]["code"], "conflict", "{stale}");
+        assert_eq!(stale["error"]["data"]["effect"], "none");
+    }
+
     // 1. Sandboxed proc.exec uses the helper's private identity and can write only inside the mounted project.
     let outside_file = outside.join("secret.txt");
     let exec_res = rpc(
@@ -354,6 +436,7 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
             "proc-box",
             &workspace,
             ProcExecParams {
+                mount: Some(serde_json::from_value(rw["result"][0].clone()).unwrap()),
                 exec_id: Some("e-1".into()),
                 program: "/bin/sh".into(),
                 args: vec![
@@ -361,6 +444,8 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
                     format!(
                         r#"set -e
                         pwd
+                        test -s .env.example
+                        test -d .git
                         echo hello_bwrap > greeting.txt
                         test ! -e '{}' && echo NO_OUTSIDE
                         test "$(wc -l < /etc/passwd)" -eq 1
@@ -409,6 +494,7 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
                 "proc-box",
                 &ws_exec,
                 ProcExecParams {
+                    mount: None,
                     exec_id: Some("cancel-target".into()),
                     program: "/bin/sh".into(),
                     args: vec!["-c".into(), "sleep 30".into()],
@@ -448,6 +534,7 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
 
     // 3. Cancel and timeout must remain distinct over the same SSH session.
     let job = JobStartParams {
+        mount: None,
         program: "/bin/sh".into(),
         args: vec![
             "-c".into(),
@@ -510,6 +597,7 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
             "proc-box",
             &workspace,
             JobStartParams {
+                mount: None,
                 timeout_ms: Some(750),
                 ..job
             },
@@ -549,6 +637,7 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
                 "proc-box",
                 &ws_kill,
                 ProcExecParams {
+                    mount: None,
                     exec_id: Some("mid-crash".into()),
                     program: "/bin/sh".into(),
                     args: vec!["-c".into(), "sleep 20".into()],
@@ -699,6 +788,7 @@ async fn missing_bwrap_keeps_fs_working_and_fails_closed_for_proc_and_jobs() {
             "nobwrap-box",
             &workspace,
             ProcExecParams {
+                mount: None,
                 exec_id: None,
                 program: "/bin/sh".into(),
                 args: vec!["-c".into(), "echo should_not_run".into()],
@@ -722,6 +812,7 @@ async fn missing_bwrap_keeps_fs_working_and_fails_closed_for_proc_and_jobs() {
             "nobwrap-box",
             &workspace,
             JobStartParams {
+                mount: None,
                 program: "/bin/sh".into(),
                 args: vec!["-c".into(), "echo should_not_run".into()],
                 cwd: None,

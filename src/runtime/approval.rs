@@ -131,6 +131,11 @@ fn session_grant_keys_for_plan(plan: &Value) -> Option<Vec<state::SessionGrantKe
     let source = validate_tool_source(plan.get("tool_source")?)?;
     let source_kind = source["kind"].as_str()?;
     let source_id = source["id"].as_str()?;
+    let workspace = source_kind == "workspace"
+        && ((source["location"] == "local" && source_id == "local")
+            || (source["location"] == "remote"
+                && source_id.starts_with("ssh:")
+                && source_id.len() > 4));
     let key = |name: &str| state::SessionGrantKey {
         source_kind: source_kind.to_owned(),
         source_id: source_id.to_owned(),
@@ -141,22 +146,16 @@ fn session_grant_keys_for_plan(plan: &Value) -> Option<Vec<state::SessionGrantKe
         // or the operator-facing command description. The runtime is scoped
         // to one immutable workspace; SSH keys include the connection ID.
         "command.execute" | "job.start"
-            if source_kind == "workspace"
+            if workspace
                 && plan["permission_mode"] == "workspace-write"
                 && plan["risk"] == "manual"
                 && plan["workspace_network_grant"] == true
-                && plan["command_escalation"]["scope"] == "network"
-                && ((source["location"] == "local" && source_id == "local")
-                    || (source["location"] == "remote"
-                        && source_id.starts_with("ssh:")
-                        && source_id.len() > 4)) =>
+                && plan["command_escalation"]["scope"] == "network" =>
         {
             Some(vec![key("workspace.network")])
         }
         "command.execute" | "job.start"
-            if source_kind == "workspace"
-                && source_id == "local"
-                && source["location"] == "local"
+            if workspace
                 && plan["permission_mode"] == "workspace-write"
                 && plan["risk"] == "ask"
                 && plan["command_escalation"].is_null() =>
@@ -324,7 +323,7 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
                     let scope = esc
                         .get("scope")?
                         .as_str()
-                        .filter(|s| matches!(*s, "network" | "host"))?;
+                        .filter(|s| matches!(*s, "network" | "host" | "host_once"))?;
                     let justification =
                         inspect_text(esc.get("justification")?, false).filter(|s| {
                             !s.trim().is_empty()
@@ -353,8 +352,29 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
                     None
                 }
             };
+            if escalation_scope == Some("host_once") {
+                if wire_name != "command.execute"
+                    || scripts.len() != 1
+                    || plan["risk"] != "manual"
+                    || !matches!(
+                        plan["permission_mode"].as_str(),
+                        Some("workspace-write" | "danger-full-access")
+                    )
+                    || display["tool_source"]["kind"] != "workspace"
+                {
+                    return None;
+                }
+                let uid = u32::try_from(plan["host_once"]["uid"].as_u64()?).ok()?;
+                let timeout_ms = plan["host_once"]["timeout_ms"]
+                    .as_u64()
+                    .filter(|ms| *ms > 0)?;
+                display["escalation"]["host_uid"] = json!(uid);
+                display["escalation"]["timeout_ms"] = json!(timeout_ms);
+            } else if !plan["host_once"].is_null() {
+                return None;
+            }
             match escalation_scope {
-                Some("host") | Some("network") => {
+                Some("host" | "network" | "host_once") => {
                     let flags = network_flags.as_ref()?;
                     if !flags.iter().all(|allowed| *allowed) {
                         return None;
@@ -394,6 +414,7 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
                 })?;
                 match escalation_scope {
                     Some("host") if execution_boundary != "bubblewrap_masked_host" => return None,
+                    Some("host_once") if execution_boundary != "host_no_os_sandbox" => return None,
                     Some("network")
                         if matches!(
                             execution_boundary,
@@ -419,6 +440,9 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
                 let env_overrides = script
                     .get("env")
                     .is_some_and(|env| env.as_object().is_some_and(|env| !env.is_empty()));
+                if escalation_scope == Some("host_once") && env_overrides {
+                    return None;
+                }
                 let mut item = json!({"executor":executor,"argv":argv,"cwd":cwd,"env_overrides":env_overrides,"execution_boundary":execution_boundary});
                 if let Some(flags) = &network_flags {
                     item["network_access"] = json!(flags[idx]);
@@ -556,8 +580,32 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
     (serde_json::to_vec(&display).ok()?.len() <= INSPECTION_BYTES).then_some(display)
 }
 
-fn inspection_with_purpose(plan: &Value, purpose: Option<&str>) -> Option<Value> {
-    let mut display = inspection(plan)?;
+// The queue summary and the exact inspection can arrive in either order.
+// Both must identify the requester as recorded when the approval was created.
+fn copy_approval_identity(request: &Value, target: &mut Value) {
+    target["tool"] = json!(
+        request["plan"]["name"]
+            .as_str()
+            .filter(|name| name.len() <= 120)
+    );
+    if let Some(id) = request["member_id"].as_str() {
+        target["member_id"] = json!(id);
+        target["member_name"] = request["member_name"].clone();
+    }
+}
+
+fn approval_inspection(request: &Value) -> Option<Value> {
+    let mut display = inspection(&request["plan"])?;
+    if request["member_id"].is_string() {
+        copy_approval_identity(request, &mut display);
+        if serde_json::to_vec(&display).ok()?.len() > INSPECTION_BYTES {
+            return None;
+        }
+    }
+    Some(display)
+}
+
+fn with_purpose(mut display: Value, purpose: Option<&str>) -> Option<Value> {
     if let Some(purpose) = purpose.filter(|text| !text.trim().is_empty() && text.len() <= 320) {
         let purpose = json!(purpose);
         if inspect_text(&purpose, false).is_some() {
@@ -679,7 +727,7 @@ fn evaluation_inspection(
     } else {
         None
     };
-    Ok(inspection_with_purpose(plan, purpose.as_deref()))
+    Ok(inspection(plan).and_then(|view| with_purpose(view, purpose.as_deref())))
 }
 
 // These reasons go directly to the operator; no model evaluation was started.
@@ -726,6 +774,7 @@ fn public_risks(value: &Value) -> Vec<&str> {
                     "command_without_os_sandbox"
                         | "command_escalated_network"
                         | "command_escalated_host"
+                        | "command_escalated_host_once"
                         | "command_deletion"
                         | "workspace_mutation"
                         | "read_only_workspace_write_requires_approval"
@@ -768,17 +817,13 @@ fn public_risks(value: &Value) -> Vec<&str> {
 fn approval_summary(record: &crate::journal::ApprovalRecord) -> Value {
     let request = &record.request;
     let mut request_summary = json!({
-        "tool": request["plan"]["name"].as_str().filter(|name| name.len() <= 120),
         "risk": request["plan"]["risk"].as_str().filter(|risk| risk.len() <= 16),
         "phase": "human",
         "fallback_reason": public_fallback(&request["fallback_reason"]),
         "risk_reasons": public_risks(&request["risk_reasons"]),
         "deadline_utc": request["deadline_utc"].as_str().filter(|deadline| deadline.len() <= 80),
     });
-    if let Some(member) = request["member_id"].as_str() {
-        request_summary["member_id"] = json!(member);
-        request_summary["member_name"] = request["member_name"].clone();
-    }
+    copy_approval_identity(request, &mut request_summary);
     if let Some(tool_source) = validate_tool_source(&request["plan"]["tool_source"]) {
         request_summary["tool_source"] = tool_source;
     }
@@ -921,7 +966,8 @@ impl RuntimeService {
                 .as_str()
                 .or_else(|| record.request["plan"]["arguments"]["description"].as_str())
         };
-        let mut display = inspection_with_purpose(&record.request["plan"], purpose);
+        let mut display =
+            approval_inspection(&record.request).and_then(|view| with_purpose(view, purpose));
         if let (Some(display), Some(reason)) = (
             display.as_mut(),
             record
@@ -1075,7 +1121,7 @@ impl RuntimeService {
                 if approved && context_choice {
                     return Err(problem("cross-session context approvals are unsupported"));
                 }
-                if approved && inspection(&pending.request["plan"]).is_none() {
+                if approved && approval_inspection(&pending.request).is_none() {
                     return Err(problem(
                         "essential approval details are unavailable; only denial is permitted",
                     ));
@@ -1455,7 +1501,7 @@ mod escalation_inspection_tests {
     use serde_json::json;
 
     #[test]
-    fn nested_repository_grant_is_local_and_excludes_escalations() {
+    fn nested_repository_grant_is_workspace_scoped_and_excludes_escalations() {
         let plan = json!({
             "name":"command.execute", "risk":"ask", "permission_mode":"workspace-write",
             "workspace_git_grant":true, "tool_source":tool_source_value("workspace","local","local")
@@ -1463,7 +1509,12 @@ mod escalation_inspection_tests {
         let key = session_grant_keys_for_plan(&plan).unwrap();
         let mut job = plan.clone();
         job["name"] = json!("job.start");
-        assert!(session_grant_keys_for_plan(&job).unwrap() == key);
+        assert_eq!(session_grant_keys_for_plan(&job).unwrap(), key);
+        job["tool_source"] = tool_source_value("workspace", "ssh:one", "remote");
+        let remote = session_grant_keys_for_plan(&job).unwrap();
+        assert_ne!(remote, key);
+        job["tool_source"] = tool_source_value("workspace", "ssh:two", "remote");
+        assert_ne!(session_grant_keys_for_plan(&job).unwrap(), remote);
         for (field, value) in [
             ("workspace_git_grant", Value::Null),
             (
@@ -1536,7 +1587,7 @@ mod escalation_inspection_tests {
     }
 
     #[test]
-    fn combined_grants_are_local_and_exclude_escalations() {
+    fn combined_grants_are_workspace_scoped_and_exclude_escalations() {
         use crate::permission::PermissionMode;
         let plan = json!({
             "name":"job.start", "risk":"ask", "permission_mode":"workspace-write",
@@ -1656,6 +1707,40 @@ mod escalation_inspection_tests {
         plan["workspace_network_grant"] = Value::Null;
         plan["arguments"]["workspace_network_grant"] = json!(true);
         assert!(grant(&plan).is_none());
+    }
+
+    #[test]
+    fn host_once_inspection_requires_the_exact_foreground_scope() {
+        let plan = json!({
+            "name":"command.execute","risk":"manual","permission_mode":"danger-full-access",
+            "tool_source":tool_source_value("workspace","ssh:dev","remote"),
+            "arguments":{"scripts":[{"executor":"sh","args":["-c","pwd"]}],
+                "escalate":"host_once","justification":"Check host path"},
+            "host_once":{"uid":1000,"timeout_ms":9000},
+            "command_execution_boundaries":["host_no_os_sandbox"],
+            "command_network_access":[true],"command_cwds":["/repo"],
+            "command_escalation":{"scope":"host_once","justification":"Check host path"}
+        });
+        assert_eq!(inspection(&plan).unwrap()["escalation"]["host_uid"], 1000);
+        assert!(session_grant_keys_for_plan(&plan).is_none());
+        for (path, changed) in [
+            ("/name", json!("job.start")),
+            ("/host_once/uid", Value::Null),
+            ("/host_once/timeout_ms", json!(0)),
+            ("/permission_mode", json!("read-only")),
+            ("/risk", json!("ask")),
+            (
+                "/command_execution_boundaries/0",
+                json!("bubblewrap_masked_host"),
+            ),
+            ("/command_network_access/0", json!(false)),
+            ("/arguments/escalate", json!("host")),
+            ("/arguments/justification", json!("Other")),
+        ] {
+            let mut invalid = plan.clone();
+            *invalid.pointer_mut(path).unwrap() = changed;
+            assert!(inspection(&invalid).is_none(), "{path}");
+        }
     }
 
     #[test]

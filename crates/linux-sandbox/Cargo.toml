@@ -6,6 +6,7 @@ rust-version = "1.95.0"
 license = "MIT"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+cap-std = "4"
 nix = { version = "0.30", default-features = false, features = ["fs", "user"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

@@ -914,19 +914,6 @@ details[open]>summary{margin-bottom:8px}
 .check{display:flex;align-items:center;gap:6px;margin:0;font-size:12px;white-space:nowrap}
 
 /* Inspector activity, jobs, goal, progress, history, automations, grants */
-#queue-heading{margin:0;font-size:14px}
-#queue-heading #runs-toggle-btn{
-  display:flex;align-items:center;gap:10px;width:100%;min-height:30px;padding:0;
-  color:inherit;font:inherit;background:transparent;border:0;box-shadow:none;
-}
-#runs-toggle-btn:disabled{cursor:default;opacity:1}
-#queue-heading #runs-toggle-btn:hover:not(:disabled){color:var(--blue)}
-#runs-toggle-btn:not(:disabled)::after{
-  content:"";width:7px;height:7px;margin-right:5px;border:solid currentColor;border-width:0 1px 1px 0;
-  transform:rotate(-45deg);color:var(--muted);
-}
-#runs-toggle-btn[aria-expanded="true"]::after{transform:rotate(45deg)}
-#runs-toggle-btn #activity-state{margin-inline-start:auto;font-weight:400}
 #activity-content{min-width:0;overflow-wrap:anywhere}
 #activity-content :is(h4,.run-actions){margin-block:14px 6px}
 #activity-content :is(#queue-list,#runs-list,#jobs-list){padding-inline-start:0;list-style:none}
@@ -3620,9 +3607,6 @@ div.settings-toggle-row{cursor:default}
 }
 :root[data-style="material-design"] details[data-tab-group-member="true"] > summary::before,
 :root[data-style="material-design"] details[data-tab-group-member="true"] > summary::-webkit-details-marker{
-  display:none;
-}
-:root[data-style="material-design"] #activity-details[data-tab-group-member="true"] > summary{
   display:none;
 }
 
@@ -7058,8 +7042,7 @@ button.list-fold-toggle.list-fold-toggle-inline{
 :root[data-style="material-design"] #inspector-session-space > #history-panel{
   padding:12px;
 }
-:root[data-style="material-design"] #inspector-session-space > details[data-tab-panel="true"]:not([data-tab-group-member="true"]),
-:root[data-style="material-design"] #inspector-session-space > #activity-details[data-tab-group-member="true"]{
+:root[data-style="material-design"] #inspector-session-space > details[data-tab-panel="true"]:not([data-tab-group-member="true"]){
   padding-top:12px;
 }
 :root[data-style="material-design"] #inspector-session-space .hint{
@@ -7183,9 +7166,6 @@ button.list-fold-toggle.list-fold-toggle-inline{
 :root[data-style="material-design"] #inspector-session-space .inspector-list-head .hint,
 :root[data-style="material-design"] #inspector-session-space .activity-subhead h4,
 :root[data-style="material-design"] #inspector-session-space #jobs-section .section-heading h3{
-  margin:0;
-}
-:root[data-style="material-design"] #inspector-session-space #queue-heading{
   margin:0;
 }
 :root[data-style="material-design"] #inspector-session-space .usage-meta-footer .hint{
@@ -8572,7 +8552,7 @@ html[data-desktop-shell="true"] .workspace:has(> #inspector[hidden]) .chat-heade
 #history-citation[open]{max-height:32%;overflow:auto}
 #inspector #history-citation>summary{min-height:30px}
 
-/* One compact group for the four optional overview sections. */
+/* Overview disclosures share a single surface. */
 .overview-tools:not(:has(> [data-tab-active="true"])){display:none}
 .overview-tools{min-width:0;border:1px solid var(--line-soft);border-radius:12px;background:var(--card-bg);box-shadow:var(--shadow-sm)}
 #inspector-session-space .overview-tools > details[data-tab-panel]{

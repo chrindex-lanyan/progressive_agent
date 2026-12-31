@@ -972,7 +972,7 @@ export function createTitleControls(state,{rpc,refresh,render,onError,document})
 }
 
 export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews=null,{loadOlder,loadNewer,loadEarliest,showLatest,retryHistory,forkSession,readTurn,titleRpc,refreshTitle,onTitleError,previewRpc,onPreviewUnauthorized,openFile=null,onTurnChanges,openTurnChange}={}) {
-  let transcriptSignature='',sessionSignature='',activitySignature='',headerSignature='',sessionEpoch=-1,deletedNoticeEpoch=-1,sessionQuery='',runsExpanded=false,lastRunsState=null;
+  let transcriptSignature='',sessionSignature='',activitySignature='',headerSignature='',sessionEpoch=-1,deletedNoticeEpoch=-1,sessionQuery='';
   let headerIcon,headerLabel,selectedListMeta;
   const runActivity=createRunActivityView(state);
   const activityScroller=()=>{const panel=$('activity-details');return panel?.dataset.tabActive==='true' ? $('inspector') : null;};
@@ -1248,7 +1248,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       previewRaf=0;
     }
   }
-  function clearTranscript(){turnRequest?.abort();turnRequest=null;changes.clear();displayedMessages=null;cancelPendingPreviewFrame();cancelPendingScrollSync();restorePreviewHome();olderChainActive=false;olderChainToken++;liveReasoningPref=null;activePreviewRunKey='';expectedThoughtOpen=false;runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){turnRequest?.abort();turnRequest=null;changes.clear();displayedMessages=null;cancelPendingPreviewFrame();cancelPendingScrollSync();restorePreviewHome();olderChainActive=false;olderChainToken++;liveReasoningPref=null;activePreviewRunKey='';expectedThoughtOpen=false;runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
   // The message map owns the reading position. Eviction releases both;
   // never keep detached nodes, image handles or callbacks from an old epoch.
   const positions=new WeakMap();
@@ -2595,7 +2595,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     capabilityControls(state);
     settleModelOptimistic(state);
     const d=state.data,c=d?.configuration??state.info?.model_runtime,e=eligibility(state),session=state.session;
-    if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;runsExpanded=false;lastRunsState=null;switchTranscriptView();const resetNode=$('reset-budget');if(resetNode)resetNode.checked=false;activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('model-probe-result').hidden=true;$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
+    if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;switchTranscriptView();const resetNode=$('reset-budget');if(resetNode)resetNode.checked=false;activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('model-probe-result').hidden=true;$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
     const title=d?.session?.title??session?.title??'选择或新建会话',titleNode=$('chat-title');
     if(titleNode.textContent!==title){titleNode.textContent=title;titleNode.title=title;}
     setText($('manage-lifecycle'),session?lifecycleText(e.life):'—');
@@ -2720,47 +2720,34 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const inputs=d?.inputs??[],runs=d?.runs??[], activeRun=d?.active_run_id??null;
     const pendingCount=d?.window?.pending_inputs??inputs.filter(input=>!input.consumed_by).length;
     const runCount=d?.window?.rounds??runs.length;
-    const renderRunsSection=(runItems,currentRunId,totalRuns)=>{
-      const canExpand=runItems.length>0||!!currentRunId;
-      if(!canExpand)runsExpanded=false;
-      const history=$('runs-history');
-      if(history)history.hidden=!runsExpanded;
+    const activityPanel=$('activity-details');
+    const renderRunsSection=()=>{
+      const expanded=activityPanel.open;
+      const hasRuns=runs.length>0||!!activeRun;
+      $('runs-history').hidden=!expanded||!hasRuns;
+      $('runs-empty').hidden=hasRuns||inputs.length>0||pendingCount>0;
       const runsCount=$('runs-count');
-      if(runsCount){
-        const displayTotal=Math.max(Number(totalRuns??0),runItems.length);
-        runsCount.hidden=!runsExpanded||displayTotal<=runItems.length;
-        runsCount.textContent=runsCount.hidden?'':`最近 ${runItems.length} 条 · 共 ${displayTotal} 条`;
-      }
-      const visible=runsExpanded?[...runItems].reverse():[];
+      const displayTotal=Math.max(runCount,runs.length);
+      runsCount.hidden=!expanded||displayTotal<=runs.length;
+      runsCount.textContent=runsCount.hidden?'':'最近 '+runs.length+' 条 · 共 '+displayTotal+' 条';
       const list=$('runs-list');
       const openIds=new Set(activitySignature
         ? Array.from(list.children).filter(row=>row.children[0]?.open).map(row=>row.dataset.runId)
         : []);
-      list.replaceChildren(...visible.map(x=>runNode(document,x,x.id===currentRunId,openIds.has(x.id))));
-      const toggle=$('runs-toggle-btn');
-      if(toggle){
-        toggle.disabled=!canExpand;
-        toggle.setAttribute('aria-expanded',String(runsExpanded));
-        toggle.onclick=()=>{
-          if(!lastRunsState||toggle.disabled)return;
-          const scroller=activityScroller(), prevScroll=scroller?.scrollTop??0;
-          runsExpanded=!runsExpanded;
-          renderRunsSection(lastRunsState.runs,lastRunsState.activeRun,lastRunsState.runCount);
-          if(scroller&&prevScroll)scroller.scrollTop=prevScroll;
-        };
-      }
+      const visible=expanded?[...runs].reverse():[];
+      list.replaceChildren(...visible.map(x=>runNode(document,x,x.id===activeRun,openIds.has(x.id))));
     };
     const nextActivity=JSON.stringify([activeRun,inputs,runs,pendingCount,runCount]);
     if(nextActivity!==activitySignature){
       const body=activityScroller(), lastScroll=body?.scrollTop??0;
-      lastRunsState={activeRun,runs,runCount};
+      activityPanel.ontoggle=renderRunsSection;
       $('input-queue').hidden=!inputs.length&&!pendingCount;
       $('queue-list').replaceChildren(...inputs.map(x=>inputNode(document,x)));
       $('queue-count').textContent='待处理 '+pendingCount;
       $('queue-count').title=pendingCount>inputs.length?`显示 ${inputs.length} 条待处理输入`:'';
       $('run-active').textContent=activeRun??'—';
       const activeLine=$('run-active-line');if(activeLine)activeLine.hidden=!activeRun||runs.some(x=>x.id===activeRun);
-      renderRunsSection(runs,activeRun,runCount);
+      renderRunsSection();
       if(body&&lastScroll)body.scrollTop=lastScroll;
       activitySignature=nextActivity;
     }

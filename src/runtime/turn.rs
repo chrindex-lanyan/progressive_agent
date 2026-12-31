@@ -1,6 +1,8 @@
 //! Runtime turn responsibilities.
 use super::tool_description::Version as TitleVersion;
 use super::*;
+use crate::permission::PermissionMode;
+use crate::providers::rejections::RejectionHistory;
 
 /// The frozen main-request prefix. Reusing the prepared prefix in the snapshot
 /// keeps the measured body and the persisted body identical even when a system
@@ -425,11 +427,25 @@ impl RuntimeService {
         // Stateless `subagent.run` is retired; multi-agent work runs strictly
         // through session Team mode tools.
         let blackboard_enabled = step.model.capabilities.tools && step.blackboard_enabled;
-        let noninteractive = self
+        let (noninteractive, mode) = self
             .lock()
             .sessions
             .get(&session)
-            .is_some_and(|s| s.noninteractive);
+            .map_or((false, PermissionMode::ReadOnly), |s| {
+                (s.noninteractive, s.permission_mode())
+            });
+        if mode == PermissionMode::ReadOnly || noninteractive {
+            for definition in &mut registry {
+                if matches!(
+                    definition["function"]["name"].as_str(),
+                    Some("command.execute" | "job.start")
+                ) {
+                    crate::tools::restrict_command_escalation(definition, |scope| {
+                        scope == "network"
+                    });
+                }
+            }
+        }
         if !read_only && !noninteractive && step.model.capabilities.tools {
             registry.push(auto_continue_tools::definition());
         }
@@ -749,7 +765,7 @@ impl RuntimeService {
         let rebased = checkpoint_history > 0 && crate::providers::continuation::enabled(config);
         let options = crate::providers::responses::ProjectionOptions {
             checkpoint_history: if rebased { checkpoint_history } else { 0 },
-            omit_repeated_rejections: true,
+            rejections: RejectionHistory::live(config),
             ..Default::default()
         };
         let built = chat::build_request_for_snapshot(config, messages, tools, rebased, options);
@@ -4219,12 +4235,7 @@ impl RuntimeService {
         }
         payload["request_body_asset"] = json!(request_asset);
         if purpose == "main" {
-            if matches!(
-                config.profile,
-                chat::Profile::OpenAi | chat::Profile::DeepSeek
-            ) {
-                payload["omit_repeated_rejections"] = json!(true);
-            }
+            RejectionHistory::live(&config).record(&mut payload);
             if prefix.title_version == TitleVersion::OptionalV2 {
                 payload[tool_description::VERSION_FIELD] = json!(prefix.title_version as u8);
             }

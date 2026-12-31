@@ -9,6 +9,7 @@ pub(crate) mod discovery;
 pub(crate) mod images;
 pub(crate) mod plugin;
 pub mod registry;
+pub(crate) mod rejections;
 pub(crate) mod responses;
 pub(crate) mod search;
 pub mod sse;

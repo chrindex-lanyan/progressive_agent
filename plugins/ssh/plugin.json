@@ -43,6 +43,7 @@
     "git.diff",
     "git.review",
     "git.write",
+    "proc.prepare",
     "proc.exec",
     "proc.cancel",
     "job.start",

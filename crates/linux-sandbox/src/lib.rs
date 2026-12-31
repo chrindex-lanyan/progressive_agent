@@ -3,7 +3,9 @@
 #![cfg(target_os = "linux")]
 
 mod fd;
+pub mod host_env;
 pub mod toolchains;
+pub mod workspace;
 
 pub use fd::pass_to_bwrap;
 use nix::sys::memfd::{MFdFlags, memfd_create};

@@ -165,17 +165,19 @@ async fn ssh_job_output_cancel_and_timeout_are_session_owned() {
         .db(|s| Ok(s.create_session(Uuid::new_v4(), "other")?.id))
         .await
         .unwrap();
-    let start = |program: &str, id: Uuid| {
+    let start = async |program: &str, id: Uuid| {
         let plan = backend
             .prepare_remote_tool(
                 id,
                 "job.start",
                 json!({"description":"Check job","scripts":[{"executor":program,"args":[]}]}),
                 crate::permission::PermissionMode::WorkspaceWrite,
+                None,
             )
-            .unwrap()
+            .await
             .unwrap();
         jobs.start_remote(f.session, plan, Box::new(|| Ok(())), backend.clone())
+            .await
     };
     let id = Uuid::new_v4();
     start("managed-hang", id).await.unwrap();
@@ -282,6 +284,42 @@ async fn ssh_job_output_cancel_and_timeout_are_session_owned() {
     for kind in ["job.started", "job.finished"] {
         assert_eq!(history.iter().filter(|e| e.kind == kind).count(), 6);
     }
+}
+
+#[tokio::test]
+async fn host_once_stays_foreground_past_the_normal_promotion_threshold() {
+    let mut f = fixture(
+        vec![
+            calls(&[(
+                "host",
+                "command.execute",
+                json!({"description":"Test foreground supervision",
+            "executor":"sh","command":"printf x >> once; sleep 11; printf y >> once",
+            "escalate":"host_once","justification":"Check the account environment",
+            "timeout_ms":20000}),
+            )]),
+            text("finished"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    let jobs = install_foreground_jobs(&mut f).await;
+    submit(&f).await;
+    let id = waiting(&f, None).await;
+    f.runtime
+        .approve(f.session, id, true, String::new())
+        .await
+        .unwrap();
+    f.runtime.drain(Duration::from_secs(20)).await;
+    done(&f).await;
+    assert!(jobs.drain(Duration::from_secs(3)).await);
+    let history = events(&f).await;
+    assert!(!history.iter().any(|e| e.kind.starts_with("job.")));
+    let receipt = history.iter().find(|e| e.kind == "tool.result").unwrap();
+    let message = message_from(&f.runtime.store.lock().unwrap(), receipt).unwrap();
+    let receipt: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["result"]["business_success"], true, "{receipt}");
+    assert_eq!(std::fs::read(f.workspace.join("once")).unwrap(), b"xy");
 }
 
 #[tokio::test]

@@ -9,6 +9,8 @@ mod fs_ops;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod mounts;
+#[cfg(target_os = "linux")]
 mod proc_ops;
 #[cfg(target_os = "linux")]
 mod search;

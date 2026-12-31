@@ -23,12 +23,12 @@ use pa_plugin_protocol::{
         METHOD_FS_READ_TEXT, METHOD_FS_REMOVE, METHOD_FS_RENAME, METHOD_FS_SEARCH, METHOD_FS_STAT,
         METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_REVIEW, METHOD_GIT_STATUS, METHOD_GIT_WRITE,
         METHOD_HANDSHAKE, METHOD_JOB_CANCEL, METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL,
-        METHOD_PROC_EXEC, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN,
-        METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, METHOD_SSH_BROWSE, METHOD_SSH_CLOSE,
-        METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN, METHOD_SSH_PROBE, METHOD_SSH_STATUS,
-        RemoteEffect, RemoteWorkspaceState, SshAuthRef, SshBrowseParams, SshCloseParams,
-        SshCloseResult, SshInstallHelperParams, SshOpenParams, SshOpenResult, SshProbeParams,
-        SshStatusParams, SshStatusResult, SshTarget, VALID_WORKSPACE_CAPABILITIES,
+        METHOD_PROC_EXEC, METHOD_PROC_PREPARE, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT,
+        METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, METHOD_SSH_BROWSE,
+        METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN, METHOD_SSH_PROBE,
+        METHOD_SSH_STATUS, RemoteEffect, RemoteWorkspaceState, SshAuthRef, SshBrowseParams,
+        SshCloseParams, SshCloseResult, SshInstallHelperParams, SshOpenParams, SshOpenResult,
+        SshProbeParams, SshStatusParams, SshStatusResult, SshTarget, VALID_WORKSPACE_CAPABILITIES,
         WORKSPACE_PROTOCOL_MAJOR, WorkspaceCallEnvelope, protocol_version,
     },
 };
@@ -497,7 +497,7 @@ impl PluginRuntime {
                 self.forward_helper_rpc(method, params, rpc_timeout, true)
                     .await
             }
-            METHOD_PROC_CANCEL | METHOD_JOB_READ => {
+            METHOD_PROC_PREPARE | METHOD_PROC_CANCEL | METHOD_JOB_READ => {
                 self.forward_helper_rpc(method, params, HELPER_FS_TIMEOUT, false)
                     .await
             }

@@ -1329,11 +1329,13 @@ async fn oversized_member_tool_arguments_are_a_bounded_denial() {
 
 #[tokio::test]
 async fn member_host_command_waits_for_the_operator_even_without_a_leader_run() {
-    for (name, approve) in [
-        ("alpha", Some(false)),
-        ("beta", Some(true)),
-        ("gamma", None),
-        ("new_rules", Some(true)),
+    for (name, approve, host_once) in [
+        ("alpha", Some(false), false),
+        ("beta", Some(true), false),
+        ("gamma", None, false),
+        ("new_rules", Some(true), false),
+        ("once", Some(true), true),
+        ("stop_once", None, true),
     ] {
         // A completed member may wake its leader. Keep each case's mock
         // replies and idle-leader assertion independent of that wakeup.
@@ -1342,10 +1344,15 @@ async fn member_host_command_waits_for_the_operator_even_without_a_leader_run() 
         let session = fixture.session().await;
         establish_direct_authority(&fixture, session).await;
         let member = fixture.member(session, name, "tools", name).await;
+        let mut args = json!({"scripts":[{"executor":"host_script","args":[]}]});
+        if host_once {
+            args["escalate"] = json!("host_once");
+            args["justification"] = json!("Check the host fixture");
+        }
         fixture.mock.push(calls_message(vec![call(
             "command-1",
             "command_execute",
-            json!({"scripts":[{"executor":"host_script","args":[]}]}),
+            args,
         )]));
         if approve.is_some() {
             fixture.mock.push(text_message("done"));
@@ -1383,6 +1390,12 @@ async fn member_host_command_waits_for_the_operator_even_without_a_leader_run() 
                 pending["request"]["plan"]["arguments"]["scripts"][0]["executor"],
                 "host_script"
             );
+            if host_once {
+                assert_eq!(
+                    pending["request"]["plan"]["command_escalation"]["scope"],
+                    "host_once"
+                );
+            }
             let window = fixture
                 .call("approval.window", json!({"session_id":session}))
                 .await
@@ -1449,6 +1462,12 @@ async fn member_host_command_waits_for_the_operator_even_without_a_leader_run() 
                 assert_eq!(result["result"]["not_executed"], true);
             } else if approved {
                 assert_eq!(result["result"]["business_success"], true, "{result}");
+                if host_once {
+                    assert_eq!(
+                        result["result"]["scripts"][0]["execution_boundary"],
+                        "host_no_os_sandbox"
+                    );
+                }
             } else {
                 assert_eq!(result["result"]["code"], "approval_denied");
                 assert_eq!(result["result"]["not_executed"], true);
@@ -1491,7 +1510,9 @@ async fn member_generic_help_is_a_bounded_index() {
     let schema = command.to_string();
     assert!(!schema.contains("job_start") && !schema.contains("job_read"));
     let params = &command["function"]["parameters"]["properties"];
-    assert!(params.get("escalate").is_none() && params.get("justification").is_none());
+    // This member has not received a direct user turn in its session.
+    assert!(params.get("escalate").is_none());
+    assert!(params.get("justification").is_none());
     let help = tools
         .iter()
         .find(|tool| tool["function"]["name"] == "help")
@@ -1531,6 +1552,47 @@ async fn member_generic_help_is_a_bounded_index() {
         ]
     );
     assert!(cards.iter().all(|card| card.get("function").is_none()));
+}
+
+#[tokio::test]
+async fn member_host_once_help_matches_the_offered_foreground_command() {
+    let f = fixture_with_large_context().await;
+    f.start_team().await;
+    let session = f.session().await;
+    establish_direct_authority(&f, session).await;
+    let member = f.member(session, "alpha", "tools", "alpha").await;
+    let first = f.mock.count();
+    f.mock.push(calls_message(vec![call(
+        "command-help",
+        "help",
+        json!({"names":["command_execute"]}),
+    )]));
+    f.mock.push(text_message("done"));
+    f.call(
+        "team.member.invoke",
+        json!({"session_id":session,"member_id":member,"input":"inspect command help","tools":true}),
+    )
+    .await
+    .unwrap();
+    let request = f.mock.request(first);
+    let command = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "command_execute")
+        .unwrap();
+    let properties = &command["function"]["parameters"]["properties"];
+    assert_eq!(
+        properties["escalate"]["enum"],
+        json!(["network", "host_once"])
+    );
+    assert!(properties.get("justification").is_some());
+    let help = chat_tool_result(&f.mock.request(first + 1), "command-help");
+    // Named help may add a shell example to the description.
+    assert_eq!(
+        help["result"]["tools"][0]["function"]["parameters"],
+        command["function"]["parameters"]
+    );
 }
 
 #[tokio::test]

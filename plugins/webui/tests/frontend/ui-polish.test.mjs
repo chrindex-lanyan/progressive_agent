@@ -526,7 +526,7 @@ test('approvals panel is a clickable grouped disclosure that starts folded', () 
 test('session tool cards keep inner padding and turn-work rows share one flex gap', () => {
   assert.doesNotMatch(styles, /#inspector-session-space > \[data-tab-panel\]\{[^}]*padding:0/);
   assert.match(styles, /#inspector-session-space > details,\s*:root\[data-style="material-design"\] #inspector-session-space > #history-panel\{\s*margin:0;\s*padding:0 12px;/);
-  assert.match(styles, /#inspector-session-space > details\[data-tab-panel="true"\]:not\(\[data-tab-group-member="true"\]\),\s*:root\[data-style="material-design"\] #inspector-session-space > #activity-details\[data-tab-group-member="true"\]\{\s*padding-top:12px;/);
+  assert.match(styles, /#inspector-session-space > details\[data-tab-panel="true"\]:not\(\[data-tab-group-member="true"\]\)\{\s*padding-top:12px;/);
   assert.match(styles, /:root\[data-style="material-design"\] \.turn-work \.turn-work-body > :is\(\.msg-row,\.message-reasoning\)\{\s*margin:0;/);
 });
 

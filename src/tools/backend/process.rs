@@ -106,6 +106,8 @@ impl Drop for OwnedProcess {
 struct ProcessResult {
     stdout: BoundedOutput,
     stderr: BoundedOutput,
+    stdout_eof: bool,
+    stderr_eof: bool,
     exit_code: Option<i32>,
     signal: Option<i32>,
     business_success: bool,
@@ -153,6 +155,7 @@ pub(super) struct CommandExecutionOptions {
 struct ProcessLimits<'a> {
     cancel: &'a CancellationToken,
     deadline: Instant,
+    host_once: bool,
     remaining: &'a mut usize,
     revoked: Option<Arc<AtomicBool>>,
     output: &'a mut Option<OutputFn>,
@@ -168,6 +171,7 @@ async fn run_process(
     let ProcessLimits {
         cancel,
         deadline,
+        host_once,
         remaining,
         revoked,
         output,
@@ -221,28 +225,40 @@ async fn run_process(
     let mut tick = tokio::time::interval(Duration::from_millis(10));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut code = None;
+    let mut leader_status = None;
+    let mut read_until = deadline;
     loop {
-        if cancel.is_cancelled() {
+        let exited = if leader_status.is_some() {
+            true
+        } else {
+            match owned.exited() {
+                Ok(v) => v,
+                Err(e) => {
+                    code = Some(e.code);
+                    break;
+                }
+            }
+        };
+        // A descendant can keep a pipe open after the approved foreground
+        // command exits. Reap its group first, then only drain buffered output.
+        if host_once && exited && leader_status.is_none() {
+            leader_status = Some(owned.finish(false).await);
+            read_until = Instant::now() + Duration::from_millis(100);
+        }
+        if leader_status.is_none() && cancel.is_cancelled() {
             code = Some("cancelled");
             break;
         }
-        if Instant::now() >= deadline {
-            code = Some("timeout");
+        if Instant::now() >= read_until {
+            code = leader_status.is_none().then_some("timeout");
             break;
         }
-        let exited = match owned.exited() {
-            Ok(v) => v,
-            Err(e) => {
-                code = Some(e.code);
-                break;
-            }
-        };
         if exited && out_done && err_done {
             break;
         }
         let read = tokio::select! {
-            _ = cancel.cancelled() => { code = Some("cancelled"); break; },
-            _ = tokio::time::sleep_until(deadline) => { code = Some("timeout"); break; },
+            _ = cancel.cancelled(), if leader_status.is_none() => continue,
+            _ = tokio::time::sleep_until(read_until) => continue,
             n = stdout.read(&mut out_buf), if !out_done => Some((true, n)),
             n = stderr.read(&mut err_buf), if !err_done => Some((false, n)),
             _ = tick.tick() => None,
@@ -280,7 +296,10 @@ async fn run_process(
             }
         }
     }
-    let status = owned.finish(code.is_some()).await;
+    let status = match leader_status {
+        Some(status) => status,
+        None => owned.finish(code.is_some()).await,
+    };
     let reaped = status.is_ok();
     let (exit_code, signal, business_success) = match status {
         Ok(s) => (s.code(), s.signal(), s.success()),
@@ -292,6 +311,8 @@ async fn run_process(
     Ok(ProcessResult {
         stdout: out,
         stderr: error_bytes,
+        stdout_eof: out_done,
+        stderr_eof: err_done,
         exit_code,
         signal,
         business_success,
@@ -303,6 +324,12 @@ async fn run_process(
 
 impl Inner {
     fn verify_script(&self, script: &Script) -> Result<(), ToolError> {
+        if script
+            .host_once_uid
+            .is_some_and(|uid| uid != pa_linux_sandbox::host_env::effective_uid())
+        {
+            return Err(err("prepared_plan_changed"));
+        }
         self.check_handle_location(self.root.as_raw_fd(), Path::new("."))?;
         let m = std::fs::metadata(&script.spec.program).map_err(|_| err("executor_unavailable"))?;
         if (m.dev(), m.ino()) != script.program_id
@@ -337,8 +364,14 @@ impl Inner {
             workspace_sandbox::prepare_launch(self, script, scope, cancel, deadline, revoked)
                 .await?
         } else {
-            let mut command = Command::new(&script.spec.program);
-            command.args(&script.args).env_clear().envs(&script.env);
+            let mut command = if script.host_once_uid.is_some() {
+                Command::from(pa_linux_sandbox::host_env::command(&script.spec.program))
+            } else {
+                let mut command = Command::new(&script.spec.program);
+                command.env_clear().envs(&script.env);
+                command
+            };
+            command.args(&script.args);
             // Keep the cwd capability alive until the child finishes. This
             // selects a working directory, not a security boundary.
             command.current_dir(format!("/proc/self/fd/{}", script.cwd.dir.as_raw_fd()));
@@ -383,6 +416,7 @@ impl Inner {
         let mut artifacts = Vec::new();
         let mut remaining = self.settings.max_output_bytes;
         let total = scripts.len();
+        let host_once = scripts.first().is_some_and(|s| s.host_once_uid.is_some());
         for (ordinal, script) in scripts.into_iter().enumerate() {
             if let Err(e) = check_command_start(&cancel, deadline, revoked.as_deref()) {
                 return command_not_started(e, results, artifacts, ordinal, total);
@@ -394,6 +428,7 @@ impl Inner {
                 ProcessLimits {
                     cancel: &cancel,
                     deadline: item_deadline,
+                    host_once,
                     remaining: &mut remaining,
                     revoked: revoked.clone(),
                     output: &mut output,
@@ -428,19 +463,20 @@ impl Inner {
             let (stdout, stdout_truncated) = command_stream_result(
                 p.stdout,
                 self.settings.preview_bytes,
-                complete,
+                complete && p.stdout_eof,
                 &mut artifacts,
             );
             let (stderr, stderr_truncated) = command_stream_result(
                 p.stderr,
                 self.settings.preview_bytes,
-                complete,
+                complete && p.stderr_eof,
                 &mut artifacts,
             );
             let mut row = json!({"ordinal":ordinal,"exit_code":p.exit_code,"business_success":p.business_success && complete,
                     "execution_boundary":script.execution_boundary(),
                     "signal":p.signal,"timed_out":code==Some("timeout"),"cancelled":code==Some("cancelled"),
-                    "stdout_truncated":stdout_truncated,"stderr_truncated":stderr_truncated,
+                    "stdout_truncated":stdout_truncated || (complete && !p.stdout_eof),
+                    "stderr_truncated":stderr_truncated || (complete && !p.stderr_eof),
                     "stdout":stdout,"stderr":stderr,"reaped":p.reaped,"code":code});
             if let Some(reason) = script.root_rejection {
                 row["workspace_root_rejection"] = json!(reason);
@@ -473,11 +509,15 @@ impl Inner {
                 };
             }
         }
+        let mut result = json!({"business_success":true,"scripts":results,"output_complete":scripts_output_complete(&results)});
+        if host_once {
+            result["network"] = json!({"execution":"local","isolated":false});
+        }
         ToolOutcome {
             status: "completed".into(),
             effect: "confirmed".into(),
             artifacts,
-            result: json!({"business_success":true,"scripts":results,"output_complete":scripts_output_complete(&results)}),
+            result,
         }
     }
 }
@@ -589,6 +629,7 @@ mod tests {
             ProcessLimits {
                 cancel: &CancellationToken::new(),
                 deadline: Instant::now() + Duration::from_secs(2),
+                host_once: false,
                 remaining: &mut 1024,
                 revoked: None,
                 output: &mut None,

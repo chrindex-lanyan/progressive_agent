@@ -484,6 +484,25 @@ test('subagent session page uses non-modal show(), supports direct member switch
   assert.equal(f.entry('b').getAttribute('aria-current'),null);
 });
 
+test('observer back button follows parent approvals without deciding or fetching them', async()=>{
+  const f=fixture({nonModal:true}); await f.team.load();
+  f.state.data.pending_approval_id='existing';
+  f.entry('a').onclick();
+  const back=f.get('back');
+  assert.equal(back.textContent,'返回主会话处理审批');
+  f.reads[0].resolve(dto()); await settle();
+  const requests=f.operations.length;
+  f.state.data.pending_approval_id=null; f.team.syncSession();
+  assert.equal(back.textContent,'返回主会话');
+  f.state.data.pending_approval_id='other-member'; f.team.syncSession();
+  assert.equal(back.textContent,'返回主会话处理审批');
+  assert.equal(f.dialog.open,true);
+  back.onclick();
+  assert.equal(f.dialog.open,false);
+  assert.equal(f.state.data.pending_approval_id,'other-member');
+  assert.equal(f.operations.length,requests);
+});
+
 test('index.html mounts subagent session page inside chat-section without composer and hides redundant Team sections', ()=>{
   const html=readFileSync(new URL('../../static/index.html',import.meta.url),'utf8');
   const styles=readFileSync(new URL('../../static/styles.css',import.meta.url),'utf8');

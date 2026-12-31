@@ -20,8 +20,9 @@ use pa_plugin_protocol::{
         JobReadParams, JobReadResult, JobStartParams, JobStartResult, MAX_JOB_TIMEOUT_MS,
         MAX_TEXT_FILE_BYTES as MAX_REMOTE_READ_BYTES, MAX_TEXT_SLICE_BYTES, METHOD_FS_GLOB,
         METHOD_FS_LIST, METHOD_FS_READ_TEXT, METHOD_FS_SEARCH, METHOD_FS_WRITE, METHOD_JOB_CANCEL,
-        METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL, METHOD_PROC_EXEC, ProcCancelParams,
-        ProcExecParams, ProcExecResult, RemoteEffect,
+        METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL, METHOD_PROC_EXEC,
+        METHOD_PROC_PREPARE, ProcCancelParams, ProcExecParams, ProcExecResult, ProcMount,
+        ProcPrepareParams, ProcScope, RemoteEffect,
     },
 };
 use serde_json::{Value, json};
@@ -39,8 +40,8 @@ use crate::{
 };
 
 use crate::tools::{
-    CaseMode, CommandArgs, EditArgs, GLOB_DEFAULT_LIMIT, GlobArgs, ListArgs, MAX_ARG,
-    MAX_ARG_BYTES, MAX_ARGS, MAX_ENV, MAX_ENV_BYTES, MAX_GLOB_ENTRIES, MAX_LIST_ENTRIES,
+    CaseMode, CommandArgs, CommandEscalation, EditArgs, GLOB_DEFAULT_LIMIT, GlobArgs, ListArgs,
+    MAX_ARG, MAX_ARG_BYTES, MAX_ARGS, MAX_ENV, MAX_ENV_BYTES, MAX_GLOB_ENTRIES, MAX_LIST_ENTRIES,
     MAX_LIST_SCAN, MAX_PATH, MAX_SCRIPTS, MAX_SEARCH_CONTEXT, MAX_SEARCH_EXCLUDES,
     MAX_SEARCH_OFFSET, MAX_SEARCH_PATTERN_BYTES, MAX_SEARCH_QUERY_BYTES, MAX_TIMEOUT_MS, ReadArgs,
     SEARCH_DEFAULT_CONTEXT, SEARCH_DEFAULT_LIMIT, SEARCH_LIMIT, SearchArgs, SearchMode, WriteArgs,
@@ -147,6 +148,7 @@ fn valid_remote_env_name(name: &str) -> bool {
 
 #[derive(Clone)]
 struct PreparedScript {
+    mount: Option<ProcMount>,
     program: String,
     args: Vec<String>,
     cwd: Option<String>,
@@ -157,6 +159,7 @@ struct PreparedScript {
 impl PreparedScript {
     fn job_request(self, read_only: bool, allow_network: bool) -> JobStartParams {
         JobStartParams {
+            mount: self.mount,
             program: self.program,
             args: self.args,
             cwd: self.cwd,
@@ -248,39 +251,205 @@ pub struct RemoteToolPlan {
 }
 
 impl RemoteToolPlan {
+    pub(crate) fn host_once_account(&self) -> Option<(u32, u64)> {
+        let RemoteAction::CommandExecute {
+            scripts,
+            batch_timeout_ms,
+            ..
+        } = &self.action
+        else {
+            return None;
+        };
+        let script = scripts.first()?;
+        Some((
+            script.mount?.host_uid?,
+            script.timeout_ms.min(*batch_timeout_ms),
+        ))
+    }
+
+    /// Ask the SSH helper once for the whole batch, before any approval or
+    /// execution. The returned mount is part of the plan, never a model input.
+    pub(super) async fn prepare_mounts(
+        &mut self,
+        backend: &PluginWorkspaceBackend,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(), ToolError> {
+        let (scripts, read_only, allow_network) = match &mut self.action {
+            RemoteAction::CommandExecute {
+                scripts,
+                read_only,
+                allow_network,
+                ..
+            } => (scripts.as_mut_slice(), *read_only, *allow_network),
+            RemoteAction::JobStart {
+                script,
+                read_only,
+                allow_network,
+            } => (std::slice::from_mut(script), *read_only, *allow_network),
+            _ => return Ok(()),
+        };
+        let params = ProcPrepareParams {
+            cwds: scripts
+                .iter()
+                .map(|s| s.cwd.as_deref().unwrap_or(".").to_owned())
+                .collect(),
+            read_only,
+            allow_network,
+            host_once: self
+                .command_escalation
+                .as_ref()
+                .is_some_and(|e| e.scope == CommandEscalation::HostOnce),
+        };
+        let response = backend
+            .call_remote_method_inner(
+                METHOD_PROC_PREPARE,
+                json!(params),
+                REMOTE_FS_RPC_TIMEOUT,
+                cancel,
+            )
+            .await
+            .map_err(mount_error)?;
+        let mounts: Vec<ProcMount> =
+            serde_json::from_value(response).map_err(|_| plain_err("malformed_remote_response"))?;
+        if mounts.len() != scripts.len() {
+            return Err(plain_err("malformed_remote_response"));
+        }
+        for (script, mount) in scripts.iter_mut().zip(&mounts) {
+            if read_only != (mount.scope == ProcScope::ReadOnlyView)
+                || params.host_once != (mount.scope == ProcScope::HostOnce)
+                || params.host_once != mount.host_uid.is_some()
+            {
+                return Err(plain_err("malformed_remote_response"));
+            }
+            let boundary = match mount.scope {
+                ProcScope::HostOnce => "host_no_os_sandbox",
+                ProcScope::ReadOnlyView => "bubblewrap_read_only_workspace_view",
+                ProcScope::Workspace => "bubblewrap_writable_workspace",
+                ProcScope::WorkingDirectory if script.cwd.is_some() => {
+                    "bubblewrap_writable_cwd_only"
+                }
+                ProcScope::NestedGit if !allow_network => "bubblewrap_workspace_repositories",
+                ProcScope::ProjectFiles if !allow_network => "bubblewrap_project_files",
+                ProcScope::ProjectFilesAndGit if !allow_network => {
+                    "bubblewrap_project_files_and_git"
+                }
+                _ => return Err(plain_err("malformed_remote_response")),
+            };
+            self.command_execution_boundaries.push(boundary.to_owned());
+            script.mount = Some(*mount);
+        }
+        let seal = serde_json::to_vec(&(&self.digest, &mounts))
+            .map_err(|_| plain_err("plan_encoding_failed"))?;
+        self.digest = format!("{:x}", Sha256::digest(seal));
+        if let Some(crate::tools::CommandAuthority::Sandbox {
+            project_files,
+            nested_git,
+            ..
+        }) = self.command_authority()
+        {
+            self.risk_reasons = vec![
+                match (project_files, nested_git) {
+                    (true, true) => "workspace_project_files_and_git",
+                    (true, false) => "workspace_project_files",
+                    (false, true) => "workspace_sandbox_git_metadata_requires_approval",
+                    _ if read_only => "os_sandboxed_read_only_workspace_command",
+                    _ => "os_sandboxed_workspace_command",
+                }
+                .to_owned(),
+            ];
+        }
+        Ok(())
+    }
+
     pub(crate) fn command_authority(&self) -> Option<crate::tools::CommandAuthority> {
         use crate::tools::CommandAuthority;
-        match &self.action {
+        let (scripts, read_only, allow_network) = match &self.action {
             RemoteAction::CommandExecute {
+                scripts,
                 read_only,
                 allow_network,
                 ..
-            }
-            | RemoteAction::JobStart {
+            } => (scripts.as_slice(), *read_only, *allow_network),
+            RemoteAction::JobStart {
+                script,
                 read_only,
                 allow_network,
-                ..
-            } => {
-                if *allow_network {
-                    return (!read_only
-                        && self.risk == Risk::Manual
-                        && self
-                            .command_escalation
-                            .as_ref()
-                            .is_some_and(|e| e.scope == crate::tools::CommandEscalation::Network))
-                    .then_some(CommandAuthority::Network);
-                }
-                (!read_only && self.confined_remote_workspace).then_some(
-                    CommandAuthority::Sandbox {
-                        reason: "remote_bwrap_sandbox",
-                        project_files: false,
-                        nested_git: false,
-                    },
-                )
-            }
-            _ => None,
+            } => (std::slice::from_ref(script), *read_only, *allow_network),
+            _ => return None,
+        };
+        if allow_network {
+            return (!read_only
+                && self.risk == Risk::Manual
+                && self
+                    .command_escalation
+                    .as_ref()
+                    .is_some_and(|e| e.scope == CommandEscalation::Network))
+            .then_some(CommandAuthority::Network);
         }
+        let mut project_files = false;
+        let mut nested_git = false;
+        for script in scripts {
+            let scope = script.mount?.scope;
+            project_files |= matches!(
+                scope,
+                ProcScope::ProjectFiles | ProcScope::ProjectFilesAndGit
+            );
+            nested_git |= matches!(scope, ProcScope::NestedGit | ProcScope::ProjectFilesAndGit);
+        }
+        self.confined_remote_workspace
+            .then_some(CommandAuthority::Sandbox {
+                reason: "remote_bwrap_sandbox",
+                project_files,
+                nested_git,
+            })
     }
+}
+
+fn mount_error(error: RpcError) -> ToolError {
+    let code = rpc_error_code(&error);
+    if code == "tool_cancelled" {
+        return plain_err("cancelled");
+    }
+    let known = [
+        "timeout",
+        "workspace_sandbox_scope_unsupported",
+        "workspace_sandbox_sensitive_workspace_path",
+        "workspace_sandbox_scan_timeout",
+        "workspace_sandbox_view_mount_limit",
+        "workspace_sandbox_view_cwd_unavailable",
+        "workspace_sandbox_view_unavailable",
+        "handle_location_unavailable",
+        "fs_unavailable",
+        "workspace_sandbox_git_metadata_requires_approval",
+        "sensitive_path_denied",
+        "invalid_workspace_path",
+        "outside_workspace",
+        "not_found",
+        "conflict",
+        "bwrap_required",
+        "exec_limit_reached",
+        "remote_session_not_open",
+        "remote_disconnected",
+        "remote_helper_version_mismatch",
+    ];
+    let err = plain_err(
+        known
+            .into_iter()
+            .find(|&c| c == code)
+            .unwrap_or("remote_workspace_not_ready"),
+    );
+    let Some(ordinal) = error
+        .data
+        .as_ref()
+        .and_then(|d| d["ordinal"].as_u64())
+        .filter(|i| *i < MAX_SCRIPTS as u64)
+    else {
+        return err;
+    };
+    err.with_command_preflight(
+        ordinal as usize,
+        "SSH workspace preflight failed. No command ran. Check cwd and the requested mount.",
+    )
 }
 
 impl std::fmt::Debug for RemoteToolPlan {
@@ -341,7 +510,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "command.execute",
-                "description": "Use executor + args or shell command for one remote command, or scripts for a batch. Never mix forms. Bubblewrap required: workspace mounted at /workspace, private /tmp and no network. Use a workspace-relative cwd.",
+                "description": "Use executor with command or args for one command. For a batch use scripts with one object per command. Relative cwd (. for root). Bubblewrap mounts the project or verified child at /workspace. Private /tmp, offline by default.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -350,11 +519,7 @@ pub fn remote_tool_definitions(
                         "description": {"type": "string", "minLength": 1, "maxLength": 80},
                         "scripts": {"type": "array", "minItems": 1, "maxItems": MAX_SCRIPTS, "items": script_schema},
                         "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS, "description": "Whole batch (default 30s, max 300s). For long builds/tests set top-level timeout_ms (e.g. 180000). Inner timeouts cannot extend it. No automatic handoff."},
-                        "escalate": {
-                            "type": "string",
-                            "enum": ["network"],
-                            "description": "Request network access for this SSH sandbox. Give justification each time. File isolation remains active."
-                        },
+                        "escalate": crate::tools::host_once_schema(false),
                         "justification": {
                             "type": "string",
                             "minLength": 1,
@@ -373,7 +538,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "job.start",
-                "description": "Start one Bubblewrap job. Completion wakes Core; avoid polling job_read. For browser preview outside private loopback bind 127.0.0.1 and request access via top-level escalate=\"network\" with justification.",
+                "description": "One Bubblewrap job. Relative cwd (. for root). Completion wakes Core. For browser preview outside private loopback bind 127.0.0.1 and request escalate=\"network\" with justification.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -426,7 +591,7 @@ fn prepare_scripts(
     let escalation = crate::tools::validate_command_escalation(args.escalate, args.justification)?;
     if escalation
         .as_ref()
-        .is_some_and(|esc| esc.scope == crate::tools::CommandEscalation::Host)
+        .is_some_and(|esc| esc.scope == CommandEscalation::Host)
     {
         return Err(plain_err("remote_host_escalation_unsupported"));
     }
@@ -494,6 +659,7 @@ fn prepare_scripts(
             return Err(format_err("invalid_environment"));
         }
         prepared.push(PreparedScript {
+            mount: None,
             program: script.executor,
             args: script.args,
             cwd,
@@ -800,10 +966,15 @@ pub fn prepare_remote_tool(
             require_exec()?;
             crate::tools::normalize_command_args(&mut arguments);
             let a: CommandArgs = decode(&arguments)?;
+            a.validate_host_once(name, Some(mode))?;
+            let host_once = a.escalate == Some(CommandEscalation::HostOnce);
             let (scripts, batch_timeout_ms, escalation) = prepare_scripts(a, None)?;
             let read_only = mode == PermissionMode::ReadOnly;
             let allow_network = escalation.is_some();
-            let summary = if allow_network {
+            let summary = if host_once {
+                "Execute one unsandboxed command on the SSH host as the connected account"
+                    .to_owned()
+            } else if allow_network {
                 format!(
                     "Execute {} remote command(s) in bwrap sandbox ({}, network access requested)",
                     scripts.len(),
@@ -847,6 +1018,7 @@ pub fn prepare_remote_tool(
             require_exec()?;
             crate::tools::normalize_command_args(&mut arguments);
             let a: CommandArgs = decode(&arguments)?;
+            a.validate_host_once(name, Some(mode))?;
             let (mut scripts, batch_timeout_ms, escalation) =
                 prepare_scripts(a, Some(job_default_timeout_ms))?;
             let mut script = scripts.remove(0);
@@ -922,45 +1094,24 @@ pub fn prepare_remote_tool(
             _ => remote_root.to_string(),
         }
     };
-    let (command_cwds, command_execution_boundaries, command_network_access) = match &action {
+    let (scripts, network): (&[PreparedScript], _) = match &action {
         RemoteAction::CommandExecute {
             scripts,
-            read_only,
             allow_network,
             ..
-        } => {
-            let boundary = if *read_only {
-                "bubblewrap_read_only_workspace"
-            } else {
-                "bubblewrap_writable_workspace"
-            };
-            (
-                scripts
-                    .iter()
-                    .map(|s| resolve_remote_cwd(s.cwd.as_deref()))
-                    .collect(),
-                vec![boundary.to_string(); scripts.len()],
-                vec![*allow_network; scripts.len()],
-            )
-        }
+        } => (scripts, *allow_network),
         RemoteAction::JobStart {
             script,
-            read_only,
             allow_network,
-        } => {
-            let boundary = if *read_only {
-                "bubblewrap_read_only_workspace"
-            } else {
-                "bubblewrap_writable_workspace"
-            };
-            (
-                vec![resolve_remote_cwd(script.cwd.as_deref())],
-                vec![boundary.to_string()],
-                vec![*allow_network],
-            )
-        }
-        _ => (Vec::new(), Vec::new(), Vec::new()),
+            ..
+        } => (std::slice::from_ref(script), *allow_network),
+        _ => (&[], false),
     };
+    let command_cwds = scripts
+        .iter()
+        .map(|s| resolve_remote_cwd(s.cwd.as_deref()))
+        .collect();
+    let command_network_access = vec![network; scripts.len()];
 
     let mut digest_fields = json!({
         "name": name,
@@ -987,7 +1138,7 @@ pub fn prepare_remote_tool(
         mutating,
         confined_remote_workspace: confined,
         command_cwds,
-        command_execution_boundaries,
+        command_execution_boundaries: Vec::new(),
         command_escalation,
         command_network_access,
         action,
@@ -1165,7 +1316,23 @@ fn unknown_job(code: &str) -> ToolOutcome {
     }
 }
 
-fn job_terminal(page: &JobReadResult, truncated: bool, allow_network: bool) -> ToolOutcome {
+fn record_boundary(row: &mut Value, boundary: Option<&str>, failed: bool) {
+    if let Some(boundary) = boundary {
+        row["execution_boundary"] = json!(boundary);
+        if failed && boundary == "bubblewrap_writable_cwd_only" {
+            row["hint"] = json!(
+                "Only cwd is mounted at /workspace. The project root and its .git are absent."
+            );
+        }
+    }
+}
+
+fn job_terminal(
+    page: &JobReadResult,
+    truncated: bool,
+    allow_network: bool,
+    boundary: Option<&str>,
+) -> ToolOutcome {
     // pa-helper publishes these states only after waiting for the child and
     // draining the output pipes. A cancellation acknowledgement alone is not a receipt.
     let (status, effect, code) = match page.state.as_str() {
@@ -1185,6 +1352,11 @@ fn job_terminal(page: &JobReadResult, truncated: bool, allow_network: bool) -> T
             "reaped":true,"stdout_truncated":truncated,"code":code}],
         "not_started":[]
     });
+    record_boundary(
+        &mut result["scripts"][0],
+        boundary,
+        !success && code.is_none(),
+    );
     if let Some(code) = code {
         result["code"] = json!(code);
     } else if !success {
@@ -1331,7 +1503,14 @@ pub(super) async fn execute_remote_job(
         }
         truncated |= page.has_more;
         if page.state != "running" {
-            return job_terminal(&page, truncated, allow_network);
+            return job_terminal(
+                &page,
+                truncated,
+                allow_network,
+                plan.command_execution_boundaries
+                    .first()
+                    .map(String::as_str),
+            );
         }
         tokio::select! {
             _=cancel.cancelled(), if !cancelling=>{},
@@ -1826,6 +2005,9 @@ pub async fn execute_remote_tool(
             read_only,
             allow_network,
         } => {
+            let host_once = plan
+                .command_escalation
+                .is_some_and(|e| e.scope == CommandEscalation::HostOnce);
             let batch_deadline =
                 not_after.min(Instant::now() + Duration::from_millis(batch_timeout_ms));
             let total = scripts.len();
@@ -1868,6 +2050,7 @@ pub async fn execute_remote_tool(
                 let effective_timeout_ms = script.timeout_ms.min(remaining_ms);
                 let exec_id = Uuid::new_v4().to_string();
                 let params = ProcExecParams {
+                    mount: script.mount,
                     exec_id: Some(exec_id.clone()),
                     program: script.program.clone(),
                     args: script.args.clone(),
@@ -1937,9 +2120,16 @@ pub async fn execute_remote_tool(
 
                 match reply {
                     Ok(raw) => {
-                        let parsed: ProcExecResult = match serde_json::from_value(raw) {
-                            Ok(p) => p,
-                            Err(_) => {
+                        // A receipt for a different launch or boundary cannot
+                        // establish what happened to the authorized command.
+                        let parsed = match serde_json::from_value::<ProcExecResult>(raw) {
+                            Ok(p)
+                                if p.exec_id == exec_id
+                                    && (p.sandbox == "host_no_os_sandbox") == host_once =>
+                            {
+                                p
+                            }
+                            _ => {
                                 return ToolOutcome {
                                     status: "failed".into(),
                                     effect: "unknown".into(),
@@ -1959,7 +2149,7 @@ pub async fn execute_remote_tool(
                         let reaped = parsed.exit_code.is_some() || parsed.signal.is_some();
                         let business_failed = !interrupted && parsed.exit_code != Some(0);
                         let eff = map_remote_effect(parsed.effect);
-                        results.push(json!({
+                        let mut row = json!({
                             "ordinal": ordinal,
                             "executor": script.program,
                             "exit_code": parsed.exit_code,
@@ -1973,7 +2163,15 @@ pub async fn execute_remote_tool(
                             "stderr_truncated": parsed.stderr_truncated,
                             "duration_ms": parsed.duration_ms,
                             "sandbox": parsed.sandbox,
-                        }));
+                        });
+                        record_boundary(
+                            &mut row,
+                            plan.command_execution_boundaries
+                                .get(ordinal)
+                                .map(String::as_str),
+                            business_failed,
+                        );
+                        results.push(row);
                         if interrupted {
                             // A killed writer can leave partial changes. Only a reaped,
                             // isolated read has no external effects to verify.
@@ -2064,14 +2262,18 @@ pub async fn execute_remote_tool(
                 }
             }
 
+            let mut result = json!({
+                "business_success": true,
+                "scripts": results,
+                "output_complete": scripts_output_complete(&results),
+            });
+            if host_once {
+                result["network"] = json!({"execution":"ssh","isolated":false});
+            }
             ToolOutcome {
                 status: "completed".into(),
                 effect: completed_effect.into(),
-                result: json!({
-                    "business_success": true,
-                    "scripts": results,
-                    "output_complete": scripts_output_complete(&results),
-                }),
+                result,
                 artifacts: Vec::new(),
             }
         }
@@ -2165,6 +2367,97 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ssh_host_once_requires_one_foreground_command_and_manual_approval() {
+        let location = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
+        let command = json!({
+            "executor":"bash", "command":"pwd",
+            "escalate":"host_once", "justification":"Check the SSH account directory"
+        });
+        let prepare = |caps: &[&str], name, args, mode| {
+            prepare_remote_tool(
+                &handshake(caps),
+                &location,
+                Uuid::new_v4(),
+                name,
+                args,
+                mode,
+                DEFAULT_JOB_TIMEOUT_MS,
+            )
+        };
+        let available = &["exec", "job", "sandbox"];
+        for (caps, name, mode, code) in [
+            (
+                &[] as &[&str],
+                "command.execute",
+                PermissionMode::WorkspaceWrite,
+                "remote_exec_unavailable",
+            ),
+            (
+                available,
+                "command.execute",
+                PermissionMode::ReadOnly,
+                "read_only_host_escalation_denied",
+            ),
+            (
+                available,
+                "job.start",
+                PermissionMode::DangerFullAccess,
+                "host_once_requires_single_command",
+            ),
+        ] {
+            assert_eq!(
+                prepare(caps, name, command.clone(), mode).unwrap_err().code,
+                code
+            );
+        }
+        let denied = |args| {
+            prepare(
+                available,
+                "command.execute",
+                args,
+                PermissionMode::WorkspaceWrite,
+            )
+            .unwrap_err()
+            .code
+        };
+        let mut env = command.clone();
+        env["env"] = json!({"LANG":"C"});
+        assert_eq!(denied(env), "host_once_env_unsupported");
+        let mut old_host = command.clone();
+        old_host["escalate"] = json!("host");
+        assert_eq!(denied(old_host), "remote_host_escalation_unsupported");
+        assert_eq!(
+            denied(json!({
+                "scripts":[{"executor":"echo","args":[]},{"executor":"echo","args":[]}],
+                "escalate":"host_once","justification":"test"
+            })),
+            "host_once_requires_single_command"
+        );
+        let plan = prepare(
+            available,
+            "command.execute",
+            command,
+            PermissionMode::DangerFullAccess,
+        )
+        .unwrap();
+        assert_eq!(plan.risk, Risk::Manual);
+        assert!(plan.mutating && !plan.confined_remote_workspace);
+        assert_eq!(plan.command_authority(), None);
+        assert_eq!(plan.command_network_access, [true]);
+        assert_eq!(plan.risk_reasons, ["command_escalated_host_once"]);
+
+        let defs = remote_tool_definitions(&handshake(available), DEFAULT_JOB_TIMEOUT_MS);
+        let job = defs
+            .iter()
+            .find(|d| d["function"]["name"] == "job.start")
+            .unwrap();
+        assert_eq!(
+            job["function"]["parameters"]["properties"]["escalate"]["enum"],
+            json!(["network"])
+        );
+    }
+
+    #[test]
     fn shell_text_seals_the_same_remote_plan_as_explicit_argv() {
         let hs = handshake(&["exec", "job", "sandbox"]);
         let location = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
@@ -2193,6 +2486,35 @@ pub(crate) mod tests {
             assert_eq!(short.digest, literal.digest);
             assert_eq!(short.arguments, literal.arguments);
             assert_eq!(short.risk, literal.risk);
+        }
+    }
+
+    #[test]
+    fn preflight_preserves_connection_and_capacity_errors_without_blame_on_a_script() {
+        for code in [
+            "remote_session_not_open",
+            "remote_disconnected",
+            "exec_limit_reached",
+        ] {
+            let err = mount_error(
+                RpcError::new(crate::wire::NOT_READY, "unavailable")
+                    .with_data(json!({"code":code})),
+            );
+            assert_eq!(err.code, code);
+            assert!(!err.format_error);
+            assert!(err.rejection_result().get("preflight").is_none());
+        }
+    }
+
+    #[test]
+    fn only_a_failed_child_mount_needs_the_cwd_hint() {
+        let child = "bubblewrap_writable_cwd_only";
+        let root = "bubblewrap_writable_workspace";
+        for (boundary, failed) in [(child, true), (child, false), (root, true)] {
+            let mut row = json!({});
+            record_boundary(&mut row, Some(boundary), failed);
+            assert_eq!(row["execution_boundary"], boundary);
+            assert_eq!(row["hint"].is_string(), failed && boundary == child);
         }
     }
 
@@ -2638,8 +2960,30 @@ for raw in sys.stdin:
         if mode != "matches":
             info["files"] = rows[offset:offset+limit]
         reply(rid, {"path": ".", "query": q, "engine": "builtin", "matches": matches[offset:offset+limit] if mode == "matches" else [], "page": info, "truncated": False})
+    elif method == "proc.prepare":
+        mounts = []
+        for cwd in p["cwds"]:
+            if cwd == "hang-preflight":
+                break  # Leave this read-only request pending, without blocking later calls.
+            if cwd == "missing-cwd":
+                reply(rid, error={"code": -32000, "message": "missing", "data":{"code":"not_found","ordinal":len(mounts)}})
+                break
+            scope = "read_only_view" if p["read_only"] else "workspace"
+            if not p["allow_network"] and not p["read_only"] and cwd in ("nested_git","project_files","project_files_and_git"):
+                scope = cwd
+            mount = {"scope": scope, "root":[1, 2], "cwd":[1, 3]}
+            if (p.get("host_once") and cwd != "wrong-scope") or cwd == "unexpected-host":
+                mount.update(scope="host_once", host_uid=1001)
+                if cwd == "missing-uid":
+                    del mount["host_uid"]
+            mounts.append(mount)
+        else:
+            reply(rid, mounts)
     elif method == "proc.exec":
+        assert p["mount"]["root"] == [1, 2] and p["mount"]["cwd"] == [1, 3]
         prog = p["program"]
+        if p["mount"]["scope"] == "host_once":
+            assert p["mount"]["host_uid"] == 1001 and p["allow_network"] and not p["read_only"]
         if prog in ("delayed-receipt", "timed-out"):
             # The remote deadline applies to execution, not delivery of the receipt.
             time.sleep(p["timeout_ms"] / 1000 + 0.075)
@@ -2683,7 +3027,7 @@ for raw in sys.stdin:
             reply(rid, error={"code": -32010, "message": "dropped", "data": {"code": "remote_effect_unknown", "effect": "unknown"}})
             continue
         reply(rid, {
-            "exec_id": p.get("exec_id") or "e1",
+            "exec_id": "wrong" if prog == "wrong-id" else p["exec_id"],
             "exit_code": 0,
             "signal": None,
             "timed_out": False,
@@ -2693,13 +3037,14 @@ for raw in sys.stdin:
             "stdout_truncated": False,
             "stderr_truncated": False,
             "duration_ms": 4,
-            "sandbox": "bwrap",
+            "sandbox": "host_no_os_sandbox" if (p["mount"]["scope"] == "host_once") != (prog == "wrong-receipt") else "bwrap",
             "effect": "applied",
         })
     elif method == "proc.cancel":
         cancelled_execs.append(p["exec_id"])
         reply(rid, {"exec_id": p["exec_id"], "cancelled": True})
     elif method == "job.start":
+        assert p["mount"]["root"] == [1, 2] and p["mount"]["cwd"] == [1, 3]
         jid = str(uuid.uuid4())
         if p["program"].startswith("managed-"):
             assert p["timeout_ms"] == 42123 and not p["allow_network"]
@@ -2851,6 +3196,86 @@ for raw in sys.stdin:
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn remote_host_once_binds_helper_scope_account_and_timeout_before_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let (backend, supervisor) = mock_remote_backend(&temp).await;
+        let prepare = |args| {
+            backend.prepare_remote_tool(
+                Uuid::new_v4(),
+                "command.execute",
+                args,
+                PermissionMode::WorkspaceWrite,
+                None,
+            )
+        };
+        let host = |cwd| {
+            json!({
+                "scripts":[{"executor":"pwd","args":[],"cwd":cwd,"timeout_ms":5000}],
+                "escalate":"host_once","justification":"Check host working directory","timeout_ms":4000
+            })
+        };
+        for args in [
+            host("wrong-scope"),
+            host("missing-uid"),
+            json!({"executor":"pwd","cwd":"unexpected-host"}),
+        ] {
+            assert_eq!(
+                prepare(args).await.unwrap_err().code,
+                "malformed_remote_response"
+            );
+        }
+        for mut args in [
+            host("sub"),
+            json!({"scripts":[{"executor":"pwd","args":[]}]}),
+        ] {
+            for program in ["wrong-id", "wrong-receipt"] {
+                args["scripts"][0]["executor"] = json!(program);
+                let plan = prepare(args.clone()).await.unwrap();
+                let outcome = backend
+                    .execute_remote_tool(
+                        plan,
+                        CancellationToken::new(),
+                        Box::new(|| Ok(())),
+                        Instant::now() + Duration::from_secs(5),
+                    )
+                    .unwrap()
+                    .await;
+                assert_eq!(outcome.result["code"], "malformed_remote_response");
+                assert_eq!(outcome.effect, "unknown");
+            }
+        }
+        let plan = prepare(host("sub")).await.unwrap();
+        assert_eq!(plan.host_once_account(), Some((1001, 4000)));
+        assert_eq!(plan.command_cwds, ["/srv/app/sub"]);
+        assert_eq!(plan.command_execution_boundaries, ["host_no_os_sandbox"]);
+        assert_eq!(plan.command_authority(), None);
+        let outcome = backend
+            .execute_remote_tool(
+                plan,
+                CancellationToken::new(),
+                Box::new(|| Ok(())),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap()
+            .await;
+        assert_eq!(outcome.status, "completed");
+        assert_eq!(
+            outcome.result["scripts"][0]["sandbox"],
+            "host_no_os_sandbox"
+        );
+        assert_eq!(
+            outcome.result["scripts"][0]["execution_boundary"],
+            "host_no_os_sandbox"
+        );
+        assert_eq!(
+            outcome.result["network"],
+            json!({"execution":"ssh","isolated":false})
+        );
+        supervisor.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn execute_remote_tools_end_to_end_via_workspace_plugin() {
         let temp = tempfile::tempdir().unwrap();
         let (backend, supervisor) = mock_remote_backend(&temp).await;
@@ -2872,8 +3297,8 @@ for raw in sys.stdin:
             let name = name.to_string();
             async move {
                 let plan = backend
-                    .prepare_remote_tool(Uuid::new_v4(), &name, args, mode)
-                    .unwrap()
+                    .prepare_remote_tool(Uuid::new_v4(), &name, args, mode, None)
+                    .await
                     .unwrap();
                 backend
                     .execute_remote_tool(
@@ -3111,13 +3536,14 @@ for raw in sys.stdin:
                 "command.execute",
                 json!({"description": "failing check", "scripts": [{"executor": "exit-nonzero", "args": [], "cwd": "sub"}]}),
                 PermissionMode::ReadOnly,
+                None,
             )
-            .unwrap()
+            .await
             .unwrap();
         assert_eq!(cmd_plan.command_cwds, vec!["/srv/app/sub"]);
         assert_eq!(
             cmd_plan.command_execution_boundaries,
-            vec!["bubblewrap_read_only_workspace"]
+            vec!["bubblewrap_read_only_workspace_view"]
         );
         let nz = run_tool(
             "command.execute",
@@ -3291,8 +3717,9 @@ for raw in sys.stdin:
                         "job.start",
                         args,
                         PermissionMode::WorkspaceWrite,
+                        None,
                     )
-                    .unwrap()
+                    .await
                     .unwrap();
                 let captured = Arc::new(std::sync::Mutex::new(String::new()));
                 let sink = Arc::clone(&captured);
@@ -3368,6 +3795,30 @@ for raw in sys.stdin:
         assert_eq!(expired.result["scripts"][0]["timed_out"], true);
         assert_eq!(expired.result["scripts"][0]["reaped"], true);
 
+        // Cancelling metadata discovery never starts the command or closes
+        // the shared plugin. The next command still uses the same connection.
+        let token = CancellationToken::new();
+        let preflight = backend.prepare_remote_tool(
+            Uuid::new_v4(),
+            "command.execute",
+            json!({"executor":"sh","command":"pwd","cwd":"hang-preflight"}),
+            PermissionMode::WorkspaceWrite,
+            Some(&token),
+        );
+        tokio::pin!(preflight);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), &mut preflight)
+                .await
+                .is_err()
+        );
+        token.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(2), preflight)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, "cancelled");
+        assert!(!error.format_error);
+
         // 6c. live cancel interrupts in-flight command.execute with unknown effect
         let cancel_plan = backend
             .prepare_remote_tool(
@@ -3375,8 +3826,9 @@ for raw in sys.stdin:
                 "command.execute",
                 json!({"description": "hang", "scripts": [{"executor": "hang-cancel", "args": []}]}),
                 PermissionMode::WorkspaceWrite,
+                None,
             )
-            .unwrap()
+            .await
             .unwrap();
         let live_cancel = CancellationToken::new();
         let trigger = live_cancel.clone();
@@ -3404,8 +3856,9 @@ for raw in sys.stdin:
                 "file.write",
                 json!({"path": "disconnect.txt", "content": "never", "create_new": true}),
                 PermissionMode::WorkspaceWrite,
+                None,
             )
-            .unwrap()
+            .await
             .unwrap();
         let revoked = backend
             .execute_remote_tool(
@@ -3420,7 +3873,7 @@ for raw in sys.stdin:
         assert_eq!(revoked.effect, "none");
         assert_eq!(revoked.result["not_executed"], true);
 
-        // 8. Remote command escalation contract: advertises network only, rejects host,
+        // 8. Remote command escalation contract: rejects legacy masked host,
         // forces Risk::Manual + non-confined on network escalation, and binds justification in digest.
         let cmd_def = defs
             .iter()
@@ -3428,7 +3881,7 @@ for raw in sys.stdin:
             .unwrap();
         assert_eq!(
             cmd_def["function"]["parameters"]["properties"]["escalate"]["enum"],
-            json!(["network"])
+            json!(["network", "host_once"])
         );
 
         let host_err = backend
@@ -3442,8 +3895,9 @@ for raw in sys.stdin:
                     "justification": "attempt host escape"
                 }),
                 PermissionMode::WorkspaceWrite,
+                None,
             )
-            .unwrap()
+            .await
             .unwrap_err();
         assert_eq!(host_err.code, "remote_host_escalation_unsupported");
 
@@ -3458,8 +3912,9 @@ for raw in sys.stdin:
                     "justification": "fetch crate index"
                 }),
                 PermissionMode::WorkspaceWrite,
+                None,
             )
-            .unwrap()
+            .await
             .unwrap();
         assert_eq!(net_plan_a.risk, Risk::Manual);
         assert!(!net_plan_a.confined_remote_workspace);
@@ -3483,8 +3938,9 @@ for raw in sys.stdin:
                     "justification": "different reason"
                 }),
                 PermissionMode::WorkspaceWrite,
+                None,
             )
-            .unwrap()
+            .await
             .unwrap();
         assert_ne!(net_plan_a.digest, net_plan_b.digest);
 

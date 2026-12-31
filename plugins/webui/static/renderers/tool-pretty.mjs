@@ -155,10 +155,11 @@ function formatCmdParts(spec){
 }
 function networkChip(doc,result){
   const network=result?.network;
-  if(result?.business_success!==false||typeof network?.isolated!=='boolean')return null;
+  if(typeof network?.isolated!=='boolean')return null;
   const boundary=Array.isArray(result.scripts)?result.scripts.at(-1)?.execution_boundary:null;
+  if(result.business_success!==false && boundary!=='host_no_os_sandbox')return null;
   let target;
-  if(network.execution==='ssh')target='SSH 沙箱';
+  if(network.execution==='ssh')target=boundary==='host_no_os_sandbox'?'SSH 宿主':'SSH 沙箱';
   else if(network.execution==='local'){
     target='本机';
     if(boundary==='host_no_os_sandbox')target='本机宿主';

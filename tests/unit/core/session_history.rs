@@ -63,8 +63,9 @@ async fn ssh_job_shutdown_drains_before_plugin_and_does_not_wake() {
             "job.start",
             json!({"scripts":[{"executor":"managed-hang","args":[]}]}),
             crate::permission::PermissionMode::WorkspaceWrite,
+            None,
         )
-        .unwrap()
+        .await
         .unwrap();
     jobs.start_remote(session, plan, Box::new(|| Ok(())), backend)
         .await

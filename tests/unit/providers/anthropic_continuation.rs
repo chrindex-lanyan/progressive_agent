@@ -101,6 +101,46 @@ fn collect(config: &ProviderConfig, body: &Value, content: Vec<Value>) -> Comple
 }
 
 #[test]
+fn observed_rejection_keeps_the_bound_reasoning_prefix() {
+    let config = config();
+    let mut messages = history();
+    let tools = tools();
+    let first = build_request(&config, &messages, &tools).unwrap();
+    let failed_call = collect(
+        &config,
+        &first,
+        vec![thinking("first", "signature-1"), tool()],
+    );
+    messages.push(failed_call.message);
+    messages.push(
+        json!({"role":"tool","tool_call_id":"call_1","content":json!({
+        "status":"failed","effect":"none","result":{"code":"invalid_arguments","format_error":true}
+    }).to_string()}),
+    );
+    let second = build_request(&config, &messages, &tools).unwrap();
+    let ack = collect(
+        &config,
+        &second,
+        vec![thinking("second", "signature-2"), visible("done")],
+    );
+    messages.push(ack.message);
+    messages.push(json!({"role":"user","content":"continue"}));
+    let body = crate::providers::chat::build_request_for_snapshot(
+        &config,
+        &messages,
+        &tools,
+        false,
+        crate::providers::responses::ProjectionOptions {
+            rejections: crate::providers::rejections::RejectionHistory::live(&config),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(body, build_request(&config, &messages, &tools).unwrap());
+    validate_body(&config, &body).unwrap();
+}
+
+#[test]
 fn thinking_signature_at_start_allows_text_until_the_final_delta() {
     let config = config();
     let body = build_request(&config, &history(), &tools()).unwrap();

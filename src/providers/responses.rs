@@ -60,9 +60,7 @@ const REQUEST_KEYS: [&str; 11] = [
 /// preflight still has a frozen request whose bytes must remain reproducible.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ProjectionOptions {
-    /// Chat and PA v2 may omit already observed duplicate format errors.
-    /// Native Responses and Messages preserve the original input prefix.
-    pub(crate) omit_repeated_rejections: bool,
+    pub(crate) rejections: super::rejections::RejectionHistory,
     pub(crate) parallel_tool_calls: bool,
     pub(crate) preserve_duplicate_ids: bool,
     /// Older, canonical turns may have no carrier. Never discard a present
@@ -242,6 +240,7 @@ fn project_messages(
     } else {
         current_instructions.clone()
     };
+    let omitted = options.rejections.omissions(rest);
     let mut input = Vec::new();
     let mut pending: HashSet<String> = HashSet::new();
     let mut seen_calls: HashSet<String> = HashSet::new();
@@ -373,6 +372,7 @@ fn project_messages(
                 if calls.is_empty() && content.is_none() {
                     return Err(fail("protocol", "missing_message_content"));
                 }
+                let start = input.len();
                 match content.and_then(Value::as_str) {
                     Some(text) => input.push(json!({
                         "type": "message",
@@ -416,6 +416,9 @@ fn project_messages(
                         "arguments": arguments,
                     }));
                 }
+                if omitted.contains(&index) {
+                    input.truncate(start);
+                }
             }
             "tool" => {
                 only_message_keys(
@@ -435,6 +438,9 @@ fn project_messages(
                     .get("content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| content_error(message.get("content")))?;
+                if omitted.contains(&index) {
+                    continue;
+                }
                 let output = if images.is_empty() {
                     json!(content)
                 } else {

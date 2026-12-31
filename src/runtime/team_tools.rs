@@ -94,6 +94,17 @@ pub(super) fn member_tool_capability(
     Ok(runtime.registry().resolve(selection)?.capabilities.tools)
 }
 
+fn member_can_escalate(session: &state::Session, scope: &str) -> bool {
+    let Some(mode) = session.member_workspace_mode() else {
+        return false;
+    };
+    match scope {
+        "network" => mode.is_workspace_write() && !session.force_manual,
+        "host_once" => mode != PermissionMode::ReadOnly && session.can_approve_member(mode),
+        _ => false,
+    }
+}
+
 /// Definitions originate at the real ToolHost, then pass through an exact
 /// allowlist in a stable order. Members may mutate and execute, but still cannot
 /// enumerate unrelated host tools (jobs, web, team management).
@@ -101,6 +112,7 @@ fn member_tool_definitions_for(
     runtime: &RuntimeService,
     version: tool_description::Version,
     team_send: bool,
+    session: Uuid,
 ) -> Result<Vec<Value>, RpcError> {
     let host = runtime.backend.definitions();
     let is_remote = !runtime.backend.location().is_local();
@@ -134,15 +146,15 @@ fn member_tool_definitions_for(
             None => problem("member tool definitions are unavailable"),
         })?;
         if *allowed == "command.execute" {
-            // Members can request approval for ordinary commands, not escalations.
-            let command = &mut definition["function"];
             if !is_remote {
-                command["description"] = json!(crate::tools::LOCAL_COMMAND_DESCRIPTION);
+                definition["function"]["description"] =
+                    json!(crate::tools::LOCAL_COMMAND_DESCRIPTION);
             }
-            if let Some(fields) = command["parameters"]["properties"].as_object_mut() {
-                fields.remove("escalate");
-                fields.remove("justification");
-            }
+            let coord = runtime.lock();
+            let state = coord.sessions.get(&session);
+            crate::tools::restrict_command_escalation(&mut definition, |scope| {
+                state.is_some_and(|s| member_can_escalate(s, scope))
+            });
         }
         registry.push(definition);
     }
@@ -227,6 +239,7 @@ struct Engine {
 struct MemberAuthority {
     mode: PermissionMode,
     grant: Option<Vec<state::SessionGrantKey>>,
+    approval_epoch: Option<u64>,
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -238,6 +251,9 @@ impl MemberAuthority {
     fn still_allowed(&self, session: &state::Session) -> bool {
         session.member_workspace_mode() == Some(self.mode)
             && !session.force_manual
+            && self
+                .approval_epoch
+                .is_none_or(|epoch| epoch == session.member_approval_epoch)
             && self
                 .grant
                 .as_ref()
@@ -349,7 +365,7 @@ impl Engine {
                 definitions,
                 true,
                 crate::providers::responses::ProjectionOptions {
-                    omit_repeated_rejections: true,
+                    rejections: crate::providers::rejections::RejectionHistory::live(config),
                     ..Default::default()
                 },
             )
@@ -796,24 +812,47 @@ impl Engine {
         Ok(normalized)
     }
 
+    // A running member keeps its original command schema. Check both the
+    // offered scope and current authority before suggesting or requesting it.
+    fn offered_escalation(&self, scope: &str) -> bool {
+        self.definitions.iter().any(|entry| {
+            entry["function"]["name"] == "command_execute"
+                && entry["function"]["parameters"]["properties"]["escalate"]["enum"]
+                    .as_array()
+                    .is_some_and(|scopes| scopes.iter().any(|value| value == scope))
+        })
+    }
+
     fn member_feedback(&self, slot: &CallSlot, result: &mut Value) {
-        self.runtime.tool_feedback(slot, result);
+        let can_request_host = || {
+            self.offered_escalation("host_once")
+                && self
+                    .runtime
+                    .lock()
+                    .sessions
+                    .get(&self.session)
+                    .is_some_and(|s| member_can_escalate(s, "host_once"))
+        };
+        self.runtime.tool_feedback(slot, result, can_request_host);
         if slot.name != "command.execute" {
             return;
         }
-        // Members have no escalation fields. Preserve the actual failure
-        // and script index while directing scope changes to the leader.
+        // The local masked host option is still leader-only.
         if result["preflight"].is_object() {
-            result["preflight"]["hint"] = json!(
+            result["preflight"]["hint"] = json!(if can_request_host() {
+                "No command ran. Check cwd or use file tools. If host access is necessary, request escalate=\"host_once\" with justification."
+            } else {
                 "Workspace preflight failed. No command ran. Use file tools for ordinary reads or report the blocked scope to the leader."
-            );
+            });
         }
         if let Some(rows) = result.get_mut("scripts").and_then(Value::as_array_mut) {
             for row in rows {
                 if row.get("workspace_root_rejection").is_some() && row.get("hint").is_some() {
-                    row["hint"] = json!(
+                    row["hint"] = json!(if can_request_host() {
+                        "Only cwd is mounted, without the root .git. Check prior effects. If necessary, request escalate=\"host_once\" with justification for the remaining operation."
+                    } else {
                         "Only the requested cwd is mounted. The project root and its .git are absent. Report the limitation to the leader."
-                    );
+                    });
                 }
             }
         }
@@ -858,28 +897,59 @@ impl Engine {
         &self,
         step_index: u32,
         slot: &CallSlot,
-        mode: PermissionMode,
+        authority: &mut MemberAuthority,
         plan: Value,
-        reason: &str,
+        reason: &'static str,
         scopes: &[crate::tools::InstructionScope],
     ) -> Result<Option<Value>, RpcError> {
         let session = self.session;
         let member_id = self.member_id;
-        let id = Uuid::new_v4();
+        let mode = authority.mode;
         let call_id = slot.call_id;
-        let permitted = self
-            .runtime
-            .lock()
-            .sessions
-            .get(&session)
-            .is_some_and(|s| s.can_approve_member(mode));
-        if slot.name != "command.execute" || !permitted || plan.get("command_escalation").is_some()
+        if slot.name != "command.execute"
+            || (plan.get("command_escalation").is_some()
+                && plan["command_escalation"]["scope"] != "host_once"
+                && plan["workspace_network_grant"] != true)
         {
             return self
                 .denied(step_index, slot, "member_tool_requires_approval", false)
                 .await
                 .map(Some);
         }
+        let (route, grant) =
+            self.runtime
+                .resolve_session_grant(session, &plan, ApprovalRoute::Human(reason));
+        if let ApprovalRoute::Rule { category, reason } = route {
+            authority.grant = grant;
+            self.runtime
+                .append(
+                    session,
+                    "audit.note",
+                    json!({
+                        "action":"member_session_grant", "member_id":member_id,
+                        "run_id":self.run_id, "member_step":step_index, "call_id":call_id,
+                        "tool":slot.name, "plan_hash":plan["plan_hash"], "grant_scope":"session",
+                        "category":category, "reason":reason
+                    }),
+                )
+                .await?;
+            return Ok(None);
+        }
+        let epoch = self
+            .runtime
+            .lock()
+            .sessions
+            .get(&session)
+            .filter(|s| s.can_approve_member(mode))
+            .map(|s| s.member_approval_epoch);
+        let Some(epoch) = epoch else {
+            return self
+                .denied(step_index, slot, "member_tool_requires_approval", false)
+                .await
+                .map(Some);
+        };
+        authority.approval_epoch = Some(epoch);
+        let id = Uuid::new_v4();
         self.control()?;
         let seconds = self.settings.approval_timeout_seconds;
         let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -910,7 +980,9 @@ impl Engine {
                 }),
             )
             .await?;
-        if let Some(s) = self.runtime.lock().sessions.get_mut(&session) {
+        if let Some(s) = self.runtime.lock().sessions.get_mut(&session)
+            && s.member_approval_epoch == epoch
+        {
             s.member_approvals.push(state::MemberApproval {
                 waiting: Waiting::new(id, self.run_id, deadline),
                 token: self.token.clone(),
@@ -1207,15 +1279,6 @@ impl Engine {
                 .denied(step_index, slot, "invalid_tool_description", true)
                 .await;
         }
-        // The leader's escalation options are not part of the member's
-        // contract. Reject them before planning, prompting, or grant lookup.
-        if slot.name == "command.execute"
-            && (!arguments["escalate"].is_null() || !arguments["justification"].is_null())
-        {
-            return self
-                .denied(step_index, slot, "member_tool_requires_approval", false)
-                .await;
-        }
         if matches!(slot.name.as_str(), "file.edit" | "file.write") {
             // Results from sibling calls in this batch have not reached the model.
             let end = self
@@ -1235,15 +1298,32 @@ impl Engine {
             return self.execute_message(step_index, slot, arguments).await;
         }
         let mutating = MEMBER_MUTATING_TOOL_NAMES.contains(&slot.name.as_str());
-        let (authority, force_manual) = {
+        let (authority, force_manual, escalation_allowed) = {
             let c = self.runtime.lock();
             let state = c.sessions.get(&self.session);
+            let escalation_allowed = slot.name != "command.execute"
+                || arguments["escalate"].is_null()
+                || arguments["escalate"].as_str().is_some_and(|scope| {
+                    self.offered_escalation(scope)
+                        && state.is_some_and(|s| member_can_escalate(s, scope))
+                });
             (
                 state.and_then(state::Session::member_workspace_mode),
                 state.is_some_and(|s| s.force_manual),
+                escalation_allowed,
             )
         };
         let mode = authority.unwrap_or(PermissionMode::ReadOnly);
+        if !escalation_allowed {
+            return self
+                .denied(step_index, slot, "member_tool_requires_approval", false)
+                .await;
+        }
+        let mut member_authority = MemberAuthority {
+            mode,
+            grant: None,
+            approval_epoch: None,
+        };
         let (arguments, help) = if slot.name == "help" {
             // Members can query exactly the wire names in their own request.
             // Runtime tools such as team_message are not ToolHost entries.
@@ -1275,21 +1355,14 @@ impl Engine {
             (arguments, None)
         };
         if !self.runtime.backend.location().is_local() && slot.name != "help" {
-            let prepared = match self.runtime.backend.prepare_remote_tool(
-                slot.call_id,
-                &slot.name,
-                arguments,
-                mode,
-            ) {
-                Some(Ok(plan)) => plan,
-                Some(Err(error)) => {
-                    return self.reject_preparation(step_index, slot, error).await;
-                }
-                None => {
-                    return self
-                        .denied(step_index, slot, "remote_workspace_not_ready", false)
-                        .await;
-                }
+            let prepared = match self
+                .runtime
+                .backend
+                .prepare_remote_tool(slot.call_id, &slot.name, arguments, mode, Some(&self.token))
+                .await
+            {
+                Ok(plan) => plan,
+                Err(error) => return self.reject_preparation(step_index, slot, error).await,
             };
             let risk = match prepared.risk {
                 Risk::Allow => "allow",
@@ -1308,7 +1381,7 @@ impl Engine {
             if let ApprovalRoute::Human(reason) = route {
                 let plan = self.runtime.remote_approval_plan(slot, &prepared, policy);
                 if let Some(denied) = self
-                    .approve_command(step_index, slot, mode, plan, reason, &[])
+                    .approve_command(step_index, slot, &mut member_authority, plan, reason, &[])
                     .await?
                 {
                     return Ok(denied);
@@ -1330,7 +1403,7 @@ impl Engine {
                 step_index,
                 slot,
                 plan_hash,
-                mutating.then_some(MemberAuthority { mode, grant: None }),
+                mutating.then_some(member_authority),
             );
             let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
             let started = Instant::now();
@@ -1408,44 +1481,23 @@ impl Engine {
         let route = policy.route(force_manual && mutating, || {
             self.runtime.eligible_review(self.session)
         });
-        let grant = if matches!(route, ApprovalRoute::Human(_)) {
+        if let ApprovalRoute::Human(reason) = route {
             let plan =
                 super::tool_loop::local_approval_plan(slot, &self.runtime.tools, &prepared, policy);
-            let (route, grant) = self
-                .runtime
-                .resolve_session_grant(self.session, &plan, route);
-            if grant.is_some()
-                && let ApprovalRoute::Rule { category, reason } = route
-            {
-                // Record the routing decision without changing the leader's approval state.
-                let audit = json!({
-                    "action":"member_session_grant", "member_id":self.member_id,
-                    "run_id":self.run_id, "member_step":step_index, "call_id":slot.call_id,
-                    "tool":slot.name, "plan_hash":plan_hash, "grant_scope":"session",
-                    "category":category, "reason":reason
-                });
-                self.runtime
-                    .append(self.session, "audit.note", audit)
-                    .await?;
-            }
-            if let ApprovalRoute::Human(reason) = route
-                && let Some(denied) = self
-                    .approve_command(
-                        step_index,
-                        slot,
-                        mode,
-                        plan,
-                        reason,
-                        &prepared.instruction_scopes,
-                    )
-                    .await?
+            if let Some(denied) = self
+                .approve_command(
+                    step_index,
+                    slot,
+                    &mut member_authority,
+                    plan,
+                    reason,
+                    &prepared.instruction_scopes,
+                )
+                .await?
             {
                 return Ok(denied);
             }
-            grant
-        } else {
-            None
-        };
+        }
         self.control()?;
         let queued = Instant::now();
         self.record_started(step_index, slot).await?;
@@ -1463,7 +1515,7 @@ impl Engine {
             step_index,
             slot,
             plan_hash,
-            mutating.then_some(MemberAuthority { mode, grant }),
+            mutating.then_some(member_authority),
         );
         let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
         let started = Instant::now();
@@ -2026,7 +2078,8 @@ impl RuntimeService {
                     }
                 }
                 let can_send = self.db(move |store| store.team_mode(session)).await?;
-                member_tool_definitions_for(self, version, can_send).map(|defs| (defs, version))
+                member_tool_definitions_for(self, version, can_send, session)
+                    .map(|defs| (defs, version))
             } else {
                 Ok((Vec::new(), version))
             }
@@ -2112,7 +2165,7 @@ mod tests {
     }
 
     #[test]
-    fn member_projects_duplicate_format_errors_without_changing_history() {
+    fn member_keeps_only_unobserved_format_feedback_without_changing_history() {
         let config = ProviderConfig {
             profile: chat::Profile::OpenAi,
             ..Default::default()
@@ -2129,9 +2182,8 @@ mod tests {
         let budget = crate::compaction::ContextBudget::new(100_000, 128, None);
         let request = Engine::fitting_request(&mut history, &config, &[], budget, None).unwrap();
         assert_eq!(history, original);
-        assert_eq!(request["messages"].as_array().unwrap().len(), 5);
-        assert_eq!(request["messages"][2]["tool_call_id"], "first");
-        assert_eq!(request["messages"][4]["tool_call_id"], "current");
+        assert_eq!(request["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(request["messages"][2]["tool_call_id"], "current");
     }
 
     #[test]

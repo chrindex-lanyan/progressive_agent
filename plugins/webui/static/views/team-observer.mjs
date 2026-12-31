@@ -1,7 +1,7 @@
 import {el,markdown} from '../renderers/safe.mjs';
 import {TURN_LIVE_TAIL,selectLiveTailRange,messageCopyButton,messageNode,transcriptRows,toolCard,userMessageBody} from '../renderers/messages.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
-import {context,current} from '../state.mjs';
+import {context,current,pendingApprovalId} from '../state.mjs';
 import {humanizeError} from '../rpc.mjs';
 import {$} from './dom.mjs';
 import {modelFailureTags,renderActivitySignal,runNoticeNode} from './run-notices.mjs';
@@ -315,9 +315,15 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       (entry ?? $('settings-team-refresh'))?.focus();
     }
   }
+  function syncBackButton() {
+    if (!backButton) return;
+    const label = pendingApprovalId(state) ? '返回主会话处理审批' : '返回主会话';
+    if (backButton.textContent !== label) backButton.textContent = label;
+  }
   function sync() {
     if (!view) return;
     if (!sameScope()) { close({restore:false, notice:removed() ? '子会话已不可用：主会话已删除。' : ''}); return; }
+    syncBackButton();
     if (live()) return;
     view.connection = state.connectionEpoch;
     revision++; cancelTimer(); queued = next = null;
@@ -698,6 +704,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     const roster = members.filter(eligible);
     const chosen = roster.find(member => member.id === id);
     if (!chosen) return;
+    syncBackButton();
     runsExpanded = false; toolsExpanded = false; lastDto = null;
     const runsDrawer = $('team-observer-runs-drawer'); if (runsDrawer) runsDrawer.open = false;
     const toolsDrawer = $('team-observer-tools-drawer'); if (toolsDrawer) toolsDrawer.open = false;

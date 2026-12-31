@@ -32,6 +32,288 @@ fn bash_view_item(flag: &str, source: &str, cwd: &str) -> Value {
     json!({"executor":"trusted-shell", "args":[flag,source], "cwd":cwd})
 }
 
+fn local_host_once(
+    host: &ToolHost,
+    mode: PermissionMode,
+    args: Value,
+) -> Result<PreparedTool, ToolError> {
+    host.prepare_with_mode(
+        Uuid::new_v4(),
+        "command.execute",
+        args,
+        mode,
+        &CancellationToken::new(),
+        std::time::Instant::now() + Duration::from_secs(5),
+    )
+}
+
+#[test]
+fn host_once_local_requires_explicit_permission_and_one_foreground_command() {
+    let root = tempfile::tempdir().unwrap();
+    let host = bash_view_host(root.path(), Some(false));
+    let item = bash_view_item("-c", "true", ".");
+    let args = json!({
+        "scripts":[item], "escalate":"host_once", "justification":"Check account access"
+    });
+    let mode = PermissionMode::WorkspaceWrite;
+    assert_eq!(
+        host.prepare(Uuid::new_v4(), "command.execute", args.clone())
+            .unwrap_err()
+            .code,
+        "read_only_host_escalation_denied"
+    );
+    assert_eq!(
+        local_host_once(&host, PermissionMode::ReadOnly, args.clone())
+            .unwrap_err()
+            .code,
+        "read_only_host_escalation_denied"
+    );
+    assert_eq!(
+        host.prepare_with_mode(
+            Uuid::new_v4(),
+            "job.start",
+            args.clone(),
+            mode,
+            &CancellationToken::new(),
+            std::time::Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap_err()
+        .code,
+        "host_once_requires_single_command"
+    );
+    let mut batch = args.clone();
+    batch["scripts"] = json!([item, item]);
+    let mut with_env = args;
+    with_env["scripts"][0]["env"] = json!({"PATH":"/tmp"});
+    for (invalid, code) in [
+        (batch, "host_once_requires_single_command"),
+        (with_env, "host_once_env_unsupported"),
+        (
+            json!({"scripts":[item], "escalate":"host_once"}),
+            "escalation_justification_required",
+        ),
+    ] {
+        assert_eq!(
+            local_host_once(&host, mode, invalid).unwrap_err().code,
+            code
+        );
+    }
+}
+
+#[test]
+fn host_once_local_is_always_manual_and_binds_account_and_timeout() {
+    let root = tempfile::tempdir().unwrap();
+    let host = bash_view_host(root.path(), Some(false));
+    let uid = pa_linux_sandbox::host_env::effective_uid();
+    for (mode, item_timeout) in [
+        (PermissionMode::WorkspaceWrite, 2000u64),
+        (PermissionMode::DangerFullAccess, 500u64),
+    ] {
+        let mut item = bash_view_item("-c", "true", ".");
+        item["timeout_ms"] = json!(item_timeout);
+        let plan = local_host_once(
+            &host,
+            mode,
+            json!({
+                "scripts":[item], "timeout_ms":1000,
+                "escalate":"host_once", "justification":"Use the local development environment"
+            }),
+        )
+        .unwrap();
+        assert_eq!(plan.risk, Risk::Manual);
+        assert!(plan.command_authority().is_none());
+        assert!(!plan.allows_full_access_host_command());
+        assert_eq!(
+            host.approval_host_once(&plan),
+            Some((uid, item_timeout.min(1000)))
+        );
+        assert_eq!(host.approval_command_network_access(&plan).unwrap(), [true]);
+        assert_eq!(
+            host.approval_command_execution_boundaries(&plan).unwrap(),
+            ["host_no_os_sandbox"]
+        );
+        let sealed = plan_binding(&plan.plan);
+        assert_eq!(sealed["scripts"][0]["host_once_uid"], uid);
+        assert_eq!(sealed["scripts"][0]["env"], json!({}));
+    }
+    let ordinary = permission_prepare(
+        &host,
+        "command.execute",
+        PermissionMode::DangerFullAccess,
+        json!([bash_view_item("-c", "true", ".")]),
+    )
+    .unwrap();
+    assert_eq!(host.approval_host_once(&ordinary), None);
+    assert!(
+        plan_binding(&ordinary.plan)["scripts"][0]
+            .get("host_once_uid")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn host_once_local_rechecks_after_admission_and_does_not_change_subsequent_plans() {
+    let root = tempfile::tempdir().unwrap();
+    let host = bash_view_host(root.path(), Some(false));
+    let work = root.path().join("src");
+    std::fs::create_dir(&work).unwrap();
+    let mode = PermissionMode::WorkspaceWrite;
+    let item = bash_view_item("-c", "printf '%s' \"$EUID\" > approved", "src");
+    let prepare = || {
+        local_host_once(
+            &host,
+            mode,
+            json!({
+                "scripts":[item], "escalate":"host_once",
+                "justification":"Access the user environment"
+            }),
+        )
+        .unwrap()
+    };
+    let cancel = CancellationToken::new();
+    let outcome = host
+        .execute(
+            prepare(),
+            cancel.clone(),
+            Box::new(move || {
+                cancel.cancel();
+                Ok(())
+            }),
+        )
+        .await;
+    assert_eq!(outcome.status, "cancelled");
+    assert_eq!(outcome.effect, "none");
+    assert!(!work.join("approved").exists());
+    let moved = root.path().join("moved");
+    let src = work.clone();
+    let outcome = host
+        .execute(
+            prepare(),
+            CancellationToken::new(),
+            Box::new(move || {
+                std::fs::rename(&src, moved).unwrap();
+                std::fs::create_dir(src).unwrap();
+                Ok(())
+            }),
+        )
+        .await;
+    assert_eq!(outcome.effect, "none");
+    assert_eq!(outcome.result["code"], "conflict");
+    assert!(!root.path().join("moved/approved").exists());
+    assert!(!work.join("approved").exists());
+    let outcome = host
+        .execute(prepare(), CancellationToken::new(), Box::new(|| Ok(())))
+        .await;
+    assert_eq!(
+        outcome.result["business_success"], true,
+        "{}",
+        outcome.result
+    );
+    assert_eq!(
+        outcome.result["scripts"][0]["execution_boundary"],
+        "host_no_os_sandbox"
+    );
+    assert_eq!(
+        outcome.result["network"],
+        json!({"execution":"local","isolated":false})
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("approved")).unwrap(),
+        pa_linux_sandbox::host_env::effective_uid().to_string()
+    );
+    assert_eq!(
+        permission_prepare(&host, "command.execute", mode, json!([item]))
+            .unwrap_err()
+            .code,
+        "workspace_sandbox_unavailable"
+    );
+}
+
+#[tokio::test]
+async fn host_once_local_keeps_leader_status_when_a_descendant_holds_the_pipes() {
+    let root = tempfile::tempdir().unwrap();
+    let host = bash_view_host(root.path(), Some(false));
+    for exit in [0, 7] {
+        let command = format!("/bin/sleep 2 & printf done; printf note >&2; exit {exit}");
+        let plan = local_host_once(
+            &host,
+            PermissionMode::WorkspaceWrite,
+            json!({
+                "scripts":[bash_view_item("-c", &command, ".")],
+                "timeout_ms":500, "escalate":"host_once",
+                "justification":"Check foreground output after the shell exits"
+            }),
+        )
+        .unwrap();
+        let outcome = host
+            .execute(plan, CancellationToken::new(), Box::new(|| Ok(())))
+            .await;
+        let row = &outcome.result["scripts"][0];
+        assert_eq!(outcome.effect, "confirmed", "{}", outcome.result);
+        assert_eq!(row["exit_code"], exit);
+        assert_eq!(row["business_success"], exit == 0);
+        assert_eq!(row["timed_out"], false);
+        assert_eq!(row["reaped"], true);
+        assert_eq!(row["stdout"]["preview"], "done");
+        assert_eq!(row["stderr"]["preview"], "note");
+        assert_eq!(outcome.result["output_complete"], true);
+    }
+}
+
+#[tokio::test]
+async fn host_once_local_marks_only_a_pipe_still_held_by_another_group_incomplete() {
+    let root = tempfile::tempdir().unwrap();
+    let host = bash_view_host(root.path(), Some(false));
+    // Bash job control places this short-lived sleeper in its own group.
+    let command = "set -m; /bin/sleep 0.75 2>/dev/null & printf done";
+    let plan = local_host_once(
+        &host,
+        PermissionMode::WorkspaceWrite,
+        json!({
+            "scripts":[bash_view_item("-c", command, ".")],
+            "timeout_ms":500, "escalate":"host_once", "justification":"Check output drain"
+        }),
+    )
+    .unwrap();
+    let outcome = host
+        .execute(plan, CancellationToken::new(), Box::new(|| Ok(())))
+        .await;
+    let row = &outcome.result["scripts"][0];
+    assert_eq!(outcome.effect, "confirmed", "{}", outcome.result);
+    assert_eq!(row["exit_code"], 0);
+    assert_eq!(row["stdout"]["preview"], "done");
+    assert_eq!(row["stdout"]["complete"], false);
+    assert_eq!(row["stdout_truncated"], true);
+    assert_eq!(row["stderr"]["complete"], true);
+    assert_eq!(row["stderr_truncated"], false);
+    assert_eq!(outcome.result["output_complete"], false);
+}
+
+#[tokio::test]
+async fn host_once_local_deadline_reaps_the_process_without_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let host = bash_view_host(root.path(), Some(false));
+    let plan = local_host_once(
+        &host,
+        PermissionMode::WorkspaceWrite,
+        json!({
+            "scripts":[bash_view_item("-c", "printf x >> once; exec /bin/sleep 10", ".")],
+            "timeout_ms":500, "escalate":"host_once", "justification":"Test the foreground deadline"
+        }),
+    )
+    .unwrap();
+    let outcome = host
+        .execute(plan, CancellationToken::new(), Box::new(|| Ok(())))
+        .await;
+    assert_eq!(outcome.effect, "unknown");
+    assert_eq!(outcome.result["code"], "timeout");
+    assert_eq!(outcome.result["scripts"][0]["reaped"], true);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("once")).unwrap(),
+        "x"
+    );
+}
+
 #[test]
 fn bash_view_exact_shape_and_local_explicit_modes() {
     let root = tempfile::tempdir().unwrap();

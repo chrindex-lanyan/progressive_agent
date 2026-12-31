@@ -916,6 +916,42 @@ fn reasoning_only_terminal_distinguishes_empty_replies_from_incomplete_streams()
 }
 
 #[test]
+fn observed_rejection_keeps_the_bound_reasoning_prefix() {
+    let config = config();
+    let mut messages = history();
+    let tools = tools();
+    let first = build_request(&config, &messages, &tools).unwrap();
+    let failed_call = collect(&first, vec![terminal(vec![reasoning("rs_1"), call()])]).unwrap();
+    messages.push(failed_call.message);
+    messages.push(
+        json!({"role":"tool","tool_call_id":"call_1","content":json!({
+        "status":"failed","effect":"none","result":{"code":"invalid_arguments","format_error":true}
+    }).to_string()}),
+    );
+    let second = build_request(&config, &messages, &tools).unwrap();
+    let ack = collect(
+        &second,
+        vec![terminal(vec![reasoning("rs_2"), text("msg_2", "done")])],
+    )
+    .unwrap();
+    messages.push(ack.message);
+    messages.push(json!({"role":"user","content":"continue"}));
+    let body = crate::providers::chat::build_request_for_snapshot(
+        &config,
+        &messages,
+        &tools,
+        false,
+        crate::providers::responses::ProjectionOptions {
+            rejections: crate::providers::rejections::RejectionHistory::live(&config),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(body, build_request(&config, &messages, &tools).unwrap());
+    validate_body(&config, &body).unwrap();
+}
+
+#[test]
 fn continuation_preserves_complete_order_across_tool_results_and_new_user() {
     let config = config();
     let mut messages = history();

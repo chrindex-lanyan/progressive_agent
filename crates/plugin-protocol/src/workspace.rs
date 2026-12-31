@@ -19,8 +19,9 @@ pub const WORKSPACE_PROTOCOL_MAJOR: u16 = 1;
 pub const WORKSPACE_PROTOCOL_MINOR: u16 = 0;
 
 pub const HELPER_PROTOCOL_MAJOR: u16 = 1;
-pub const HELPER_PROTOCOL_MINOR: u16 = 3;
+pub const HELPER_PROTOCOL_MINOR: u16 = 5;
 
+pub const MAX_PROC_BATCH: usize = 16;
 pub const DEFAULT_JOB_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_JOB_TIMEOUT_MS: u64 = 1_800_000;
 
@@ -116,6 +117,7 @@ pub fn git_error(reason: &'static str) -> crate::RpcError {
     crate::RpcError::new(code, reason).with_data(serde_json::json!({"code": reason}))
 }
 
+pub const METHOD_PROC_PREPARE: &str = "proc.prepare";
 pub const METHOD_PROC_EXEC: &str = "proc.exec";
 pub const METHOD_PROC_CANCEL: &str = "proc.cancel";
 pub const METHOD_JOB_START: &str = "job.start";
@@ -634,8 +636,8 @@ impl HelperHandshakeResult {
         if self.protocol.major != HELPER_PROTOCOL_MAJOR {
             return Err("unsupported_helper_protocol");
         }
-        // Same-version development builds may predate paged fs.search (1.1)
-        // job.start's execution timeout (1.2), or bounded fs.read_text (1.3).
+        // Development builds can share a version while using different command
+        // protocols. Protocol 1.5 includes one-time host execution in proc.exec.
         if self.helper_version != expected_version || self.protocol.minor < HELPER_PROTOCOL_MINOR {
             return Err("helper_version_mismatch");
         }
@@ -1061,9 +1063,48 @@ pub struct FsSearchResult {
     pub page: Option<FsSearchPageResult>,
 }
 
+/// Inspect the complete batch before Core displays any approval. No scripts run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProcPrepareParams {
+    pub cwds: Vec<String>,
+    pub read_only: bool,
+    pub allow_network: bool,
+    /// Explicit request for a one-time host command. Ordinary mounts stay sandboxed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_once: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcScope {
+    ReadOnlyView,
+    Workspace,
+    WorkingDirectory,
+    NestedGit,
+    ProjectFiles,
+    ProjectFilesAndGit,
+    HostOnce,
+}
+
+/// Device/inode pairs bind the inspected root and working directory. The helper
+/// verifies both again before launch. These fields are never model arguments.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProcMount {
+    pub scope: ProcScope,
+    pub root: [u64; 2],
+    pub cwd: [u64; 2],
+    /// Effective account for a one-time host launch. Included in Core's approval digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_uid: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ProcExecParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount: Option<ProcMount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_id: Option<String>,
     pub program: String,
@@ -1118,6 +1159,8 @@ pub struct ProcCancelResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct JobStartParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount: Option<ProcMount>,
     pub program: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -1438,6 +1481,7 @@ mod tests {
     #[test]
     fn proc_and_job_types_roundtrip_and_deny_unknown() {
         let p = ProcExecParams {
+            mount: None,
             exec_id: Some("e1".into()),
             program: "/bin/sh".into(),
             args: vec!["-c".into(), "echo hi".into()],

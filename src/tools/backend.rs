@@ -32,17 +32,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::Instant;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Identity {
-    dev: u64,
-    ino: u64,
-}
-fn identity(m: &Metadata) -> Identity {
-    Identity {
-        dev: m.dev(),
-        ino: m.ino(),
-    }
-}
+use pa_linux_sandbox::workspace::{Identity, identity, project_file_candidate};
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Stamp {
     id: Identity,
@@ -188,6 +178,7 @@ struct Script {
     env: BTreeMap<String, String>,
     risk_reasons: Vec<String>,
     sandbox_scope: Option<workspace_sandbox::Scope>,
+    host_once_uid: Option<u32>,
     root_rejection: Option<&'static str>,
     allow_network: bool,
 }
@@ -260,6 +251,22 @@ pub struct PreparedTool {
     _credential_protection: CredentialProtection,
 }
 impl ToolHost {
+    pub(crate) fn approval_host_once(&self, prepared: &PreparedTool) -> Option<(u32, u64)> {
+        let Plan::Command {
+            scripts,
+            timeout_ms,
+            ..
+        } = &prepared.plan
+        else {
+            return None;
+        };
+        if prepared.host_id != self.inner.host_id {
+            return None;
+        }
+        let script = scripts.first()?;
+        Some((script.host_once_uid?, script.timeout_ms.min(*timeout_ms)))
+    }
+
     pub(crate) fn approval_command_execution_boundaries(
         &self,
         prepared: &PreparedTool,
@@ -565,6 +572,7 @@ fn plan_binding(plan: &Plan) -> Value {
                         "workspace_mounted":s.sandbox_scope.map(|scope| scope != Scope::RuntimeOnly),
                         "allow_network":s.allow_network,
                         "execution_boundary":s.execution_boundary()});
+                    if let Some(uid) = s.host_once_uid { binding["host_once_uid"] = json!(uid); }
                     if s.sandbox_scope.is_some_and(Scope::directory_only) { binding["working_directory_only"] = json!(true); }
                     if let Some(code) = s.root_rejection { binding["workspace_root_rejection"] = json!(code); }
                     binding
@@ -615,49 +623,7 @@ fn seal(p: &PreparedTool) -> String {
             .expect("JSON Value is serializable"),
         )
 }
-pub(crate) fn secret_component(value: &str) -> bool {
-    let s = value.to_ascii_lowercase();
-    s == ".git" || private_component(&s) || project_file_pattern(&s)
-}
-
-fn private_component(s: &str) -> bool {
-    matches!(
-        s,
-        ".ssh"
-            | ".gnupg"
-            | ".aws"
-            | ".azure"
-            | ".kube"
-            | ".netrc"
-            | ".pypirc"
-            | ".git-credentials"
-            | "id_rsa"
-    ) || s.starts_with("id_rsa.")
-        || s.starts_with("id_ed25519")
-        || s.starts_with("id_ecdsa")
-        || s.starts_with("id_dsa")
-        || s.starts_with(".progressive-agent-tmp-")
-}
-
-fn project_file_pattern(s: &str) -> bool {
-    s == ".npmrc"
-        || s == ".env"
-        || s.starts_with(".env.")
-        || s == "credentials"
-        || s.starts_with("credentials.")
-        || s == "secrets"
-        || s.starts_with("secrets.")
-        || s.ends_with(".pem")
-        || s.ends_with(".key")
-        || s.ends_with(".p12")
-        || s.ends_with(".pfx")
-        || s.ends_with(".keystore")
-}
-
-fn project_file_candidate(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    !private_component(&lower) && project_file_pattern(&lower)
-}
+pub(crate) use pa_linux_sandbox::workspace::secret_component;
 
 fn check_search_start_path(path: &Path) -> Result<(), ToolError> {
     for component in path.components() {

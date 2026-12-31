@@ -196,6 +196,8 @@ pub(super) struct Session {
     pub(super) hydrated: bool,
     pub(super) owner: Option<Owner>,
     pub(super) member_approvals: Vec<MemberApproval>,
+    /// Carries revocation across the gap between a decision and process launch.
+    pub(super) member_approval_epoch: u64,
     pub(super) stop: Option<StopMode>,
     pub(super) stop_after: Option<Uuid>,
     /// A live command whose receipt requires a new model decision before any
@@ -245,6 +247,8 @@ impl Session {
     /// Revocation is final even if the operator switches back before
     /// the member wakes up and closes its pending approval record.
     pub(super) fn revoke_member_approvals(&mut self, changed: &tokio::sync::Notify) {
+        // A decided request may have left the queue without consuming its permit.
+        self.member_approval_epoch = self.member_approval_epoch.wrapping_add(1);
         if !self.member_approvals.is_empty() {
             self.member_approvals.clear();
             changed.notify_waiters();

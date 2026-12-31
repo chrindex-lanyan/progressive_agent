@@ -43,8 +43,9 @@ globalThis.WebSocket = class {
 };
 const update = () => stream.onmessage({data:JSON.stringify({method:'session.state', params:{session_id:sessionId}})});
 const configuration = () => ({configured:true,ready:true,permission_mode:durable.mode,revision:durable.revision});
+const applicant={member_id:'45678901-4567-4567-4567-456789012345',member_name:'build-agent'};
 const pendingRow = {id:pendingId, status:'pending', source:'human', created_at:'2026-01-01T00:00:04Z',
-  request:{tool:'command.execute', risk:'manual',risk_reasons:['command_escalated_host_once'], fallback_reason:'core_manual_policy', deadline_utc:'2099-01-01T00:00:00Z'}};
+  request:{...applicant,tool:'command.execute', risk:'manual',risk_reasons:['command_escalated_host_once'], fallback_reason:'core_manual_policy', deadline_utc:'2099-01-01T00:00:00Z'}};
 const evaluations = [
   {event_id:'fixture-policy', source:'policy', tool:'edit_file', outcome:'allowed', created_at:'2026-01-01T00:00:01Z'},
   {event_id:'fixture-ai', source:'ai', tool:'run_scripts', outcome:'denied', created_at:'2026-01-01T00:00:02Z'},
@@ -114,7 +115,7 @@ async function rpc(method, params, headers) {
     case 'approval.inspect':
       evaluationCalls.push(params);
       return {session_id:sessionId,approval_id:pendingId,can_allow:true,can_remember_session:false,display:{
-        tool_source:{kind:'workspace',location:'remote',id:'ssh:dev-box'},
+        ...applicant,tool:'command.execute',tool_source:{kind:'workspace',location:'remote',id:'ssh:dev-box'},
         escalation:{scope:'host_once',host_uid:1001,timeout_ms:30000,justification:'核对远端执行目录'},
         commands:[{executor:'sh',argv:['-c','pwd'],cwd:'/srv/repo',execution_boundary:'host_no_os_sandbox',network_access:true}]
       }};
@@ -315,7 +316,7 @@ async function exercisePermission(resume) {
   check($('approvals-count').textContent==='待审批 1' && !$('approvals-count').hidden, 'collapsed overview lost its approval status');
   check(dock.textContent.includes('来源：人工审批'), 'human approval was mislabelled');
   check(evaluationCalls.length===1, 'the automatic detail load was requested more than once');
-  for(const text of ['SSH 宿主机','沙箱外执行','ssh:dev-box','UID 1001','30 秒','核对远端执行目录','/srv/repo','pwd']){
+  for(const text of ['子智能体 build-agent','SSH 宿主机','沙箱外执行','ssh:dev-box','UID 1001','30 秒','核对远端执行目录','/srv/repo','pwd']){
     check(dock.textContent.includes(text),'missing one-time approval detail '+text);
   }
   check(allow.textContent==='仅本次在宿主执行' && !dock.querySelector('[data-decision="allow_session"]'), 'host approval must be single use');
@@ -329,6 +330,7 @@ async function exercisePermission(resume) {
   await until(() => $('approvals-list').textContent.includes('人工审批 · 已拒绝'), 'human denial history not rendered');
   check($('approvals-count').hidden && $('approvals-panel').open, 'pending count did not clear or history did not open');
   const history = $('approvals-list').textContent;
+  check(history.includes('子智能体 build-agent'),'member identity lost in approval history');
   check(history.includes('规则判定 · 已允许') && history.includes('自动判定 · 已拒绝') && evaluationCalls.length===1, 'rule, automatic and human history not distinct');
   sessionStorage.setItem('permission-fixture-phase','resumed'); location.reload();
 }

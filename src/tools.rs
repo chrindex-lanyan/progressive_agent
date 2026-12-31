@@ -1064,28 +1064,36 @@ impl CommandArgs {
 }
 
 /// A restricted caller must never be offered more than this backend exposes.
-pub(crate) fn restrict_command_escalation(definition: &mut Value, network: bool) {
+pub(crate) fn restrict_command_escalation(definition: &mut Value, allowed: impl Fn(&str) -> bool) {
     let Some(fields) = definition["function"]["parameters"]["properties"].as_object_mut() else {
         return;
     };
-    if network
-        && fields
+    let offered = |scope: &str| {
+        fields
             .get("escalate")
             .and_then(|field| field["enum"].as_array())
-            .is_some_and(|scopes| scopes.iter().any(|scope| scope == "network"))
-    {
-        fields.insert(
-            "escalate".into(),
-            json!({
-                "type":"string", "enum":["network"],
-                "description":"Request sandbox network access with a brief justification."
-            }),
-        );
-    } else {
-        fields.remove("escalate");
-        fields.remove("justification");
-    }
+            .is_some_and(|scopes| scopes.iter().any(|value| value == scope))
+            && allowed(scope)
+    };
+    let schema = match (offered("network"), offered("host_once")) {
+        (true, true) => host_once_schema(false),
+        (true, false) => json!({
+            "type":"string", "enum":["network"],
+            "description":"Request sandbox network access with a brief justification."
+        }),
+        (false, true) => json!({
+            "type":"string", "enum":["host_once"], "description":HOST_ONCE_DESCRIPTION
+        }),
+        (false, false) => {
+            fields.remove("escalate");
+            fields.remove("justification");
+            return;
+        }
+    };
+    fields.insert("escalate".into(), schema);
 }
+
+const HOST_ONCE_DESCRIPTION: &str = "host_once: ask a human to run one foreground command outside the sandbox on the workspace host, without env overrides. Give justification.";
 
 pub(crate) fn host_once_schema(masked_host: bool) -> Value {
     let (scopes, host) = if masked_host {
@@ -1098,7 +1106,7 @@ pub(crate) fn host_once_schema(masked_host: bool) -> Value {
     };
     json!({
         "type":"string", "enum": scopes,
-        "description":format!("network: sandbox networking.{host} host_once: ask a human to run one foreground command outside the sandbox on the workspace host, without env overrides. Give justification.")
+        "description":format!("network: sandbox networking.{host} {HOST_ONCE_DESCRIPTION}")
     })
 }
 

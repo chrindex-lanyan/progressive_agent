@@ -2116,7 +2116,12 @@ impl RuntimeService {
             .await
     }
 
-    pub(super) fn tool_feedback(&self, slot: &CallSlot, result: &mut Value, leader: Option<Uuid>) {
+    pub(super) fn tool_feedback(
+        &self,
+        slot: &CallSlot,
+        result: &mut Value,
+        can_request_host: impl FnOnce() -> bool,
+    ) {
         if !result.is_object() {
             return;
         }
@@ -2152,13 +2157,8 @@ impl RuntimeService {
             }
         }
         if result.get("hint").is_none()
-            && let Some(hint) = shell_usage_hint(&slot.name, &slot.raw_arguments, result, || {
-                leader.is_some_and(|session| {
-                    self.lock().sessions.get(&session).is_some_and(|s| {
-                        !s.noninteractive && s.permission_mode() != PermissionMode::ReadOnly
-                    })
-                })
-            })
+            && let Some(hint) =
+                shell_usage_hint(&slot.name, &slot.raw_arguments, result, can_request_host)
         {
             result["hint"] = json!(hint);
         }
@@ -2202,7 +2202,11 @@ impl RuntimeService {
         let mut normalized =
             json!({"status":outcome.status,"effect":outcome.effect,"artifacts":assets});
         normalized["result"] = outcome.result;
-        self.tool_feedback(slot, &mut normalized["result"], Some(session));
+        self.tool_feedback(slot, &mut normalized["result"], || {
+            self.lock().sessions.get(&session).is_some_and(|s| {
+                !s.noninteractive && s.permission_mode() != PermissionMode::ReadOnly
+            })
+        });
         let annotate = |result: &mut Value| {
             crate::tools::annotate_command_result(
                 &slot.name,

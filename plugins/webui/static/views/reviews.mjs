@@ -392,6 +392,10 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     }
     function present(result){
       appendApprovalOperation(document,details,result,state,!active);
+      // A manual inspection can finish before the queue summary arrives.
+      if(active && result.display.member_id){
+        header.querySelector('.approval-title').textContent=approvalTitle({request:result.display});
+      }
       setNote(active&&result.can_allow!==true?'审批状态可能已变化；详情仅供查看，允许保持禁用。':'');
       if(active&&result.can_allow===true){
         li.dataset.inspected='true';

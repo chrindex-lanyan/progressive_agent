@@ -1484,6 +1484,7 @@ impl RuntimeService {
                         state.ever_direct = false;
                         state.history_len = None;
                         state.session_grants.clear();
+                        state.revoke_member_approvals(&self.changed);
                     }
                     return Err(error);
                 }

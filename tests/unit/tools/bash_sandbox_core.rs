@@ -115,7 +115,9 @@ async fn bash_writable_preflight_names_the_rejected_script_without_approving_or_
         assert_eq!(member["result"]["preflight"]["ordinal"], 0, "{member}");
         let guidance = member["result"]["preflight"]["hint"].as_str().unwrap();
         assert!(
-            !guidance.is_empty() && !guidance.contains("escalate="),
+            guidance.contains("escalate=\"host_once\"")
+                && guidance.contains("justification")
+                && !guidance.contains("escalate=\"host\""),
             "{guidance}"
         );
         assert!(!f.workspace.join("src/child.txt").exists());
@@ -214,12 +216,10 @@ async fn explicit_network_grant_is_reused_without_changing_the_offline_default()
             .trim(),
         host_network.to_str().unwrap()
     );
-    for scope in ["host", "host_once"] {
-        let mut host = network.clone();
-        host["escalate"] = json!(scope);
-        let refused = member_command_args(&f, step.clone(), host).await;
-        assert_eq!(refused["result"]["code"], "member_tool_requires_approval");
-    }
+    let mut host = network;
+    host["escalate"] = json!("host");
+    let refused = member_command_args(&f, step.clone(), host).await;
+    assert_eq!(refused["result"]["code"], "member_tool_requires_approval");
     let history = events(&f).await;
     assert_eq!(
         history
@@ -229,6 +229,61 @@ async fn explicit_network_grant_is_reused_without_changing_the_offline_default()
         2
     );
     assert!(history.iter().any(|e|e.kind=="audit.note"&&e.payload["reason"]=="session_remembered_approval"));
+    check_member_host_once_after_grant(&f, step, "bash-fixture").await;
+}
+
+// Exercise the same decision path for the leader and a member.
+async fn decide_host_once_pair(f: &Fixture, mut last: Option<Uuid>) -> Vec<Value> {
+    let session = f.session;
+    let remote = !f.runtime.backend.location().is_local();
+    let mut displays = Vec::new();
+    for allow in [true, false] {
+        let id = waiting(f, last).await;
+        let detail = f.runtime.inspect_approval(session, id).await.unwrap();
+        assert_eq!(detail["can_allow"], true, "{detail}");
+        assert_eq!(detail["can_remember_session"], false);
+        let display = &detail["display"];
+        assert_eq!(
+            display["tool_source"]["location"],
+            if remote { "remote" } else { "local" }
+        );
+        assert_eq!(
+            display["tool_source"]["id"],
+            if remote { "ssh:dev-box" } else { "local" }
+        );
+        assert_eq!(display["escalation"]["scope"], "host_once");
+        assert_eq!(display["escalation"]["timeout_ms"], 3500);
+        let uid = if remote {
+            1001
+        } else {
+            pa_linux_sandbox::host_env::effective_uid()
+        };
+        assert_eq!(display["escalation"]["host_uid"], uid);
+        assert_eq!(
+            display["commands"][0]["execution_boundary"],
+            "host_no_os_sandbox"
+        );
+        assert!(
+            f.runtime
+                .approve_with_options(session, id, true, String::new(), true, true)
+                .await
+                .is_err()
+        );
+        assert!(f.runtime.inspect_approval(session, id).await.unwrap()["can_allow"] == true);
+        f.runtime
+            .approve(session, id, allow, String::new())
+            .await
+            .unwrap();
+        let repeated = f
+            .runtime
+            .approve(session, id, allow, String::new())
+            .await
+            .unwrap();
+        assert_eq!(repeated["effective"], false);
+        last = Some(id);
+        displays.push(display.clone());
+    }
+    displays
 }
 
 #[tokio::test]
@@ -278,48 +333,7 @@ async fn host_once_needs_fresh_consent_and_leaves_the_next_command_sandboxed() {
                 .unwrap()["remembered"],
             true
         );
-        let mut last = net;
-        for allow in [true, false] {
-            let id = waiting(&f, Some(last)).await;
-            let detail = f.runtime.inspect_approval(session, id).await.unwrap();
-            assert_eq!(detail["can_allow"], true, "{detail}");
-            assert_eq!(detail["can_remember_session"], false);
-            let display = &detail["display"];
-            assert_eq!(
-                display["tool_source"]["location"],
-                if remote { "remote" } else { "local" }
-            );
-            assert_eq!(display["escalation"]["scope"], "host_once");
-            assert_eq!(display["escalation"]["timeout_ms"], 3500);
-            let uid = if remote {
-                1001
-            } else {
-                pa_linux_sandbox::host_env::effective_uid()
-            };
-            assert_eq!(display["escalation"]["host_uid"], uid);
-            assert_eq!(
-                display["commands"][0]["execution_boundary"],
-                "host_no_os_sandbox"
-            );
-            assert!(
-                f.runtime
-                    .approve_with_options(session, id, true, String::new(), true, true)
-                    .await
-                    .is_err()
-            );
-            assert!(f.runtime.inspect_approval(session, id).await.unwrap()["can_allow"] == true);
-            f.runtime
-                .approve(session, id, allow, String::new())
-                .await
-                .unwrap();
-            let repeated = f
-                .runtime
-                .approve(session, id, allow, String::new())
-                .await
-                .unwrap();
-            assert_eq!(repeated["effective"], false);
-            last = id;
-        }
+        decide_host_once_pair(&f, Some(net)).await;
         done(&f).await;
         let history = events(&f).await;
         let starts = history.iter().filter(|e| e.kind == "tool.started").count();
@@ -411,6 +425,7 @@ async fn ssh_member_approvals_share_only_the_requested_session_scope() {
             .count(),
         2
     );
+    check_member_host_once_after_grant(&f, step, "sh").await;
     supervisor.shutdown().await;
 }
 
@@ -557,7 +572,7 @@ async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
         && e.payload["call_id"].is_string()
         && e.payload["grant_scope"] == "session"
         && e.payload["reason"] == "session_remembered_approval"));
-    revoked_member_command(&f, step.clone(), async {
+    revoked_member_command(&f, step.clone(), false, async {
         f.runtime
             .lock()
             .sessions
@@ -589,14 +604,25 @@ async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
 async fn revoked_member_command(
     f: &Fixture,
     step: Step,
+    host_once: bool,
     revoke: impl std::future::Future<Output = ()>,
 ) {
     let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
-    let command = crate::runtime::team_tools::MEMBER_START_GATE.scope(
-        gate.clone(),
-        member_command(f, step, "echo blocked > forbidden"),
-    );
+    let mut args = json!({"executor":"bash-fixture","args":["-c","echo blocked > forbidden"]});
+    if host_once {
+        args["escalate"] = json!("host_once");
+        args["justification"] = json!("Verify one-time permission revocation");
+    }
+    let command = crate::runtime::team_tools::MEMBER_START_GATE
+        .scope(gate.clone(), member_command_args(f, step, args));
     let operator = async {
+        if host_once {
+            let id = waiting(f, None).await;
+            f.runtime
+                .approve(f.session, id, true, String::new())
+                .await
+                .unwrap();
+        }
         tokio::time::timeout(Duration::from_secs(10), gate.0.notified())
             .await
             .unwrap();
@@ -621,6 +647,17 @@ async fn member_command(f: &Fixture, step: Step, script: &str) -> Value {
 }
 
 async fn member_command_args(f: &Fixture, step: Step, args: Value) -> Value {
+    let (_, _, mut results) =
+        member_command_batch(f, step, &[("cmd", "command.execute", args)]).await;
+    assert_eq!(results.len(), 1);
+    results.pop().unwrap()
+}
+
+async fn member_command_batch(
+    f: &Fixture,
+    step: Step,
+    commands: &[(&str, &str, Value)],
+) -> (Uuid, Uuid, Vec<Value>) {
     let session = f.session;
     let run = Uuid::new_v4();
     let selection = step.model.selection.clone();
@@ -652,7 +689,7 @@ async fn member_command_args(f: &Fixture, step: Step, args: Value) -> Value {
         .replies
         .lock()
         .unwrap()
-        .extend([calls(&[("cmd", "command.execute", args)]), text("done")]);
+        .extend([calls(commands), text("done")]);
     f.runtime
         .member_tool_loop_with_cancel(
             runs,
@@ -671,11 +708,155 @@ async fn member_command_args(f: &Fixture, step: Step, args: Value) -> Value {
         .unwrap();
     let requests = f.mock.requests.lock().unwrap();
     let messages = requests.last().unwrap()["messages"].as_array().unwrap();
-    let reply = messages
+    let results = commands
         .iter()
-        .find(|m| m["tool_call_id"] == "cmd")
+        .map(|(id, _, _)| {
+            let reply = messages.iter().find(|m| m["tool_call_id"] == *id).unwrap();
+            serde_json::from_str(reply["content"].as_str().unwrap()).unwrap()
+        })
+        .collect();
+    (run, member, results)
+}
+
+fn member_command_scopes(f: &Fixture) -> Value {
+    let requests = f.mock.requests.lock().unwrap();
+    let tools = requests.last().unwrap()["tools"].as_array().unwrap();
+    let command = tools
+        .iter()
+        .find(|d| d["function"]["name"] == "command_execute")
         .unwrap();
-    serde_json::from_str(reply["content"].as_str().unwrap()).unwrap()
+    command["function"]["parameters"]["properties"]["escalate"]["enum"].clone()
+}
+
+fn member_host_args(executor: &str) -> Value {
+    json!({"executor":executor,"args":["-c","printf x >> member-once"],
+        "escalate":"host_once","justification":"Check the execution account","timeout_ms":3500})
+}
+
+// The leader and member have already reused a network grant in this session.
+// Issue the same request twice in one member turn, then run an ordinary command.
+async fn check_member_host_once_after_grant(f: &Fixture, step: Step, executor: &str) {
+    let session = f.session;
+    let remote = !f.runtime.backend.location().is_local();
+    let commands = [
+        ("once", "command.execute", member_host_args(executor)),
+        ("again", "command.execute", member_host_args(executor)),
+        (
+            "ordinary",
+            "command.execute",
+            json!({"executor":executor,"args":["-c","pwd"]}),
+        ),
+    ];
+    let ((run, member, results), displays) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            member_command_batch(f, step, &commands),
+            decide_host_once_pair(f, None)
+        )
+    })
+    .await
+    .expect("only the two host commands need separate approval");
+    for display in displays {
+        assert_eq!(display["member_id"], json!(member));
+        assert_eq!(display["member_name"], format!("worker-{run}"));
+    }
+    assert_eq!(member_command_scopes(f), json!(["network", "host_once"]));
+    assert_eq!(
+        results[0]["result"]["scripts"][0]["execution_boundary"],
+        "host_no_os_sandbox"
+    );
+    assert_eq!(results[1]["result"]["code"], "approval_denied");
+    assert_eq!(results[1]["result"]["not_executed"], true);
+    assert!(
+        results[2]["result"]["scripts"][0]["execution_boundary"]
+            .as_str()
+            .unwrap()
+            .starts_with("bubblewrap_")
+    );
+    let calls = f
+        .runtime
+        .db(move |store| store.member_tool_calls(session, run, member))
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[0].started_at.is_some());
+    assert_eq!(calls[0].effect.as_deref(), Some("confirmed"));
+    assert!(calls[1].started_at.is_none());
+    assert_eq!(calls[1].status, "denied");
+    if !remote {
+        assert_eq!(
+            std::fs::read(f.workspace.join("member-once")).unwrap(),
+            b"x"
+        );
+    }
+}
+
+async fn set_member_test_mode(f: &Fixture, mode: crate::permission::PermissionMode) {
+    let session = f.session;
+    let config = f.runtime.session_configuration(session).await.unwrap();
+    f.runtime
+        .set_permission_mode(
+            session,
+            Uuid::new_v4(),
+            config["revision"].as_u64().unwrap(),
+            mode,
+            mode == crate::permission::PermissionMode::DangerFullAccess,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn member_host_once_requires_fresh_human_approval_even_with_full_access() {
+    let mut f = fixture(vec![text("ready")], RuntimeSettings::default()).await;
+    let host = fixture_bash_host(&f.workspace);
+    install_bash_host(&mut f, host).await;
+    let session = f.session;
+    set_member_test_mode(&f, crate::permission::PermissionMode::DangerFullAccess).await;
+    submit(&f).await;
+    done(&f).await;
+    let (_, step) = admission_owner(&f).await;
+    let deny = async {
+        let id = waiting(&f, None).await;
+        let window = f
+            .runtime
+            .approval_window(session, false, None)
+            .await
+            .unwrap();
+        let request = &window["pending"]["request"];
+        assert!(request["member_id"].is_string());
+        assert!(
+            request["member_name"]
+                .as_str()
+                .unwrap()
+                .starts_with("worker-")
+        );
+        assert_eq!(request["risk"], "manual");
+        assert!(!f.workspace.join("member-once").exists());
+        f.runtime
+            .approve(session, id, false, String::new())
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        member_command_args(&f, step, member_host_args("bash-fixture")),
+        deny
+    );
+    assert_eq!(member_command_scopes(&f), json!(["host_once"]));
+    assert_eq!(result["result"]["code"], "approval_denied");
+    assert!(!f.workspace.join("member-once").exists());
+}
+
+async fn check_member_host_once_unavailable(f: &Fixture, step: Step) {
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        member_command_args(f, step, member_host_args("bash-fixture")),
+    )
+    .await
+    .expect("an ineligible member must not prompt");
+    assert!(!member_command_scopes(f).to_string().contains("host_once"));
+    assert_eq!(result["result"]["code"], "member_tool_requires_approval");
+    assert_eq!(result["result"]["not_executed"], true);
+    assert!(!f.workspace.join("member-once").exists());
 }
 
 #[tokio::test]
@@ -692,6 +873,7 @@ async fn member_runs_commands_in_the_leaders_read_only_sandbox() {
     submit(&f).await;
     done(&f).await;
     let (_, step) = admission_owner(&f).await;
+    check_member_host_once_unavailable(&f, step.clone()).await;
     f.runtime
         .set_web_read_proxy(Some("http://127.0.0.1:7834".into()));
     let failed = member_command(&f, step.clone(), "exit 7").await;
@@ -724,6 +906,7 @@ async fn member_authority_requires_direct_input_and_survives_only_until_revocati
         .await
         .unwrap();
     f.runtime.lock().sessions.get_mut(&f.session).unwrap().owner = None;
+    check_member_host_once_unavailable(&f, step.clone()).await;
     let denied = member_command(&f, step.clone(), "echo blocked > forbidden").await;
     assert_eq!(denied["result"]["code"], "member_tool_requires_approval");
     assert!(!f.workspace.join("forbidden").exists());
@@ -731,7 +914,14 @@ async fn member_authority_requires_direct_input_and_survives_only_until_revocati
     f.mock.replies.lock().unwrap().push_back(text("ready"));
     submit(&f).await;
     done(&f).await;
-    revoked_member_command(&f, step.clone(), async {
+    let interactive = |enabled: bool| {
+        let mut state = f.runtime.lock();
+        state.sessions.get_mut(&f.session).unwrap().noninteractive = !enabled;
+    };
+    interactive(false);
+    check_member_host_once_unavailable(&f, step.clone()).await;
+    interactive(true);
+    revoked_member_command(&f, step.clone(), false, async {
         f.runtime
             .lock()
             .sessions
@@ -740,13 +930,20 @@ async fn member_authority_requires_direct_input_and_survives_only_until_revocati
             .force_manual = true;
     })
     .await;
+    check_member_host_once_unavailable(&f, step.clone()).await;
     f.runtime
         .lock()
         .sessions
         .get_mut(&f.session)
         .unwrap()
         .force_manual = false;
-    revoked_member_command(&f, step, set_fixture_read_only(&f)).await;
+    // A round trip through read-only must not revive a consumed human decision.
+    revoked_member_command(&f, step.clone(), true, async {
+        set_fixture_read_only(&f).await;
+        set_member_test_mode(&f, crate::permission::PermissionMode::WorkspaceWrite).await;
+    })
+    .await;
+    revoked_member_command(&f, step, false, set_fixture_read_only(&f)).await;
 }
 
 #[tokio::test]

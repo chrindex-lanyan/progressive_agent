@@ -440,7 +440,9 @@ impl RuntimeService {
                     definition["function"]["name"].as_str(),
                     Some("command.execute" | "job.start")
                 ) {
-                    crate::tools::restrict_command_escalation(definition, true);
+                    crate::tools::restrict_command_escalation(definition, |scope| {
+                        scope == "network"
+                    });
                 }
             }
         }

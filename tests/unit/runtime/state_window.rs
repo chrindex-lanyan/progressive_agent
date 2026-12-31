@@ -279,6 +279,101 @@ async fn recovery_denies_orphan_member_approval_without_changing_leader_phase() 
 }
 
 #[tokio::test]
+async fn member_host_once_recovery_preserves_decisions_without_replaying_commands() {
+    let mut f = fixture(vec![], RuntimeSettings::default()).await;
+    let session = f.session;
+    let limits = json!(f.runtime.live_settings());
+    let cases = f.runtime.db(move |store| {
+        let selection = crate::journal::ModelSelection {
+            provider_id: "mock".into(), model_id: "mock".into(),
+        };
+        store.ensure_team(session)?;
+        let mut cases = Vec::new();
+        for stage in ["pending", "approved", "started", "finished"] {
+            let run = Uuid::new_v4();
+            let member = store.create_member(session, stage, Some(&selection), "test")?.id;
+            store.start_member_tool_run_with_id(
+                session, run, member, Some(&selection), "test", None, None, &limits,
+            )?;
+            store.prepare_member_step(session, run, member, 1,
+                &json!({"model":"mock"}), &selection, &json!([]), None)?;
+            let id = Uuid::new_v4();
+            let call = Uuid::new_v4();
+            let args = json!({"scripts":[{"executor":"sh","args":["-c","printf x >> once"]}],
+                "escalate":"host_once","justification":"Check host path"});
+            store.record_member_tool_intent(session, run, member, 1, call, stage,
+                "command.execute", &args.to_string(), None)?;
+            store.record_member_tool_prepared(session, run, member, 1, call, "hash",
+                "manual", "unknown", None)?;
+            store.create_approval(id, session, call, json!({
+                "run_id":run, "member_id":member, "member_name":stage,
+                "plan":{"name":"command.execute","risk":"manual","permission_mode":"workspace-write",
+                    "tool_source":approval::tool_source_value("workspace","ssh:dev","remote"),
+                    "arguments":args, "host_once":{"uid":1000,"timeout_ms":9000},
+                    "command_execution_boundaries":["host_no_os_sandbox"],
+                    "command_network_access":[true],"command_cwds":["/repo"],
+                    "command_escalation":{"scope":"host_once","justification":"Check host path"}}
+            }))?;
+            if stage != "pending" {
+                store.decide_approval(id, true, "accepted")?;
+            }
+            if matches!(stage, "started" | "finished") {
+                store.record_member_tool_started(session, run, member, 1, call, None)?;
+            }
+            if stage == "finished" {
+                store.record_member_tool_result(session, run, member, 1, call,
+                    &json!({"status":"completed","effect":"confirmed"}), "confirmed", false, None)?;
+            }
+            cases.push((stage, id, run, member));
+        }
+        Ok(cases)
+    }).await.unwrap();
+
+    for _ in 0..2 {
+        reopen_fixture(&mut f).await;
+        f.runtime
+            .db(|store| store.recover_team_dispatches("new-epoch"))
+            .await
+            .unwrap();
+        let state = f.runtime.state_window(session).await.unwrap();
+        assert!(state["pending_approval_id"].is_null());
+        for &(stage, id, run, member) in &cases {
+            let calls = f
+                .runtime
+                .db(move |store| store.member_tool_calls(session, run, member))
+                .await
+                .unwrap();
+            assert_eq!(calls.len(), 1);
+            let expected = match stage {
+                "finished" => ("result", "confirmed"),
+                "started" => ("unknown", "unknown"),
+                _ => ("interrupted", "none"),
+            };
+            assert_eq!(
+                (
+                    calls[0].status.as_str(),
+                    calls[0].effect.as_deref().unwrap()
+                ),
+                expected
+            );
+            let view = f.runtime.inspect_approval(session, id).await.unwrap();
+            assert_eq!(view["can_allow"], false);
+            assert_eq!(view["display"]["tool"], "command.execute");
+            assert_eq!(view["display"]["member_id"], json!(member));
+            assert_eq!(view["display"]["member_name"], stage);
+            let repeat = f
+                .runtime
+                .approve(session, id, stage != "pending", "repeat".into())
+                .await
+                .unwrap();
+            assert_eq!(repeat["already_decided"], true);
+            assert_eq!(repeat["effective"], false);
+        }
+        assert!(!f.workspace.join("once").exists());
+    }
+}
+
+#[tokio::test]
 async fn state_window_never_returns_approval_command_or_freeform_reason() {
     let f = fixture(vec![text("finished")], RuntimeSettings::default()).await;
     let run = Uuid::new_v4();

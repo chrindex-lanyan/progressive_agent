@@ -580,8 +580,32 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
     (serde_json::to_vec(&display).ok()?.len() <= INSPECTION_BYTES).then_some(display)
 }
 
-fn inspection_with_purpose(plan: &Value, purpose: Option<&str>) -> Option<Value> {
-    let mut display = inspection(plan)?;
+// The queue summary and the exact inspection can arrive in either order.
+// Both must identify the requester as recorded when the approval was created.
+fn copy_approval_identity(request: &Value, target: &mut Value) {
+    target["tool"] = json!(
+        request["plan"]["name"]
+            .as_str()
+            .filter(|name| name.len() <= 120)
+    );
+    if let Some(id) = request["member_id"].as_str() {
+        target["member_id"] = json!(id);
+        target["member_name"] = request["member_name"].clone();
+    }
+}
+
+fn approval_inspection(request: &Value) -> Option<Value> {
+    let mut display = inspection(&request["plan"])?;
+    if request["member_id"].is_string() {
+        copy_approval_identity(request, &mut display);
+        if serde_json::to_vec(&display).ok()?.len() > INSPECTION_BYTES {
+            return None;
+        }
+    }
+    Some(display)
+}
+
+fn with_purpose(mut display: Value, purpose: Option<&str>) -> Option<Value> {
     if let Some(purpose) = purpose.filter(|text| !text.trim().is_empty() && text.len() <= 320) {
         let purpose = json!(purpose);
         if inspect_text(&purpose, false).is_some() {
@@ -703,7 +727,7 @@ fn evaluation_inspection(
     } else {
         None
     };
-    Ok(inspection_with_purpose(plan, purpose.as_deref()))
+    Ok(inspection(plan).and_then(|view| with_purpose(view, purpose.as_deref())))
 }
 
 // These reasons go directly to the operator; no model evaluation was started.
@@ -793,17 +817,13 @@ fn public_risks(value: &Value) -> Vec<&str> {
 fn approval_summary(record: &crate::journal::ApprovalRecord) -> Value {
     let request = &record.request;
     let mut request_summary = json!({
-        "tool": request["plan"]["name"].as_str().filter(|name| name.len() <= 120),
         "risk": request["plan"]["risk"].as_str().filter(|risk| risk.len() <= 16),
         "phase": "human",
         "fallback_reason": public_fallback(&request["fallback_reason"]),
         "risk_reasons": public_risks(&request["risk_reasons"]),
         "deadline_utc": request["deadline_utc"].as_str().filter(|deadline| deadline.len() <= 80),
     });
-    if let Some(member) = request["member_id"].as_str() {
-        request_summary["member_id"] = json!(member);
-        request_summary["member_name"] = request["member_name"].clone();
-    }
+    copy_approval_identity(request, &mut request_summary);
     if let Some(tool_source) = validate_tool_source(&request["plan"]["tool_source"]) {
         request_summary["tool_source"] = tool_source;
     }
@@ -946,7 +966,8 @@ impl RuntimeService {
                 .as_str()
                 .or_else(|| record.request["plan"]["arguments"]["description"].as_str())
         };
-        let mut display = inspection_with_purpose(&record.request["plan"], purpose);
+        let mut display =
+            approval_inspection(&record.request).and_then(|view| with_purpose(view, purpose));
         if let (Some(display), Some(reason)) = (
             display.as_mut(),
             record
@@ -1100,7 +1121,7 @@ impl RuntimeService {
                 if approved && context_choice {
                     return Err(problem("cross-session context approvals are unsupported"));
                 }
-                if approved && inspection(&pending.request["plan"]).is_none() {
+                if approved && approval_inspection(&pending.request).is_none() {
                     return Err(problem(
                         "essential approval details are unavailable; only denial is permitted",
                     ));

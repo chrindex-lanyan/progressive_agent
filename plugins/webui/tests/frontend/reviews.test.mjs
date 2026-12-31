@@ -116,6 +116,25 @@ function firstApproval(f) {
   return list.childNodes[0];
 }
 
+test('member approvals share the dock, with the applicant, queue count and exact decision id', t => {
+  const f=fixture(t);
+  f.state.data.pending_approval_count=2;
+  Object.assign(f.state.approvals[0].request,{member_id:'abcdefgh-1234',member_name:'build'});
+  f.view();
+  assert.match(firstApproval(f).querySelector('.approval-title').textContent,/子智能体 build/);
+  assert.equal(f.node('attention-count').textContent,'2');
+  const previous=firstApproval(f);
+  f.state.data.pending_approval_id='approval-2';
+  f.state.data.pending_approval_count=1;
+  f.state.approvals[0]={...f.state.approvals[0],id:'approval-2',request:{member_id:'12345678-1234'}};
+  f.view();
+  assert.notEqual(firstApproval(f),previous);
+  assert.match(firstApproval(f).querySelector('.approval-title').textContent,/子智能体 12345678/);
+  assert.equal(f.node('attention-count').textContent,'1');
+  descendants(firstApproval(f)).find(node=>node.dataset?.decision==='deny').onclick();
+  assert.deepEqual(f.decisions,[{id:'approval-2',approved:false,reason:''}]);
+});
+
 test('exact detail is explicit, scope-bound and cleared when history is hidden', async t => {
   const calls=[];
   const display={description:'检查合成文档',commands:[{executor:'shell',argv:['-c','printf a b',''],cwd:'/bound/local',execution_boundary:'host_no_os_sandbox'}],
@@ -958,6 +977,30 @@ test('a same-scope summary refresh keeps the automatic inspection without a seco
   assert.equal(document.activeElement,rebuilt.querySelector('textarea'));
   assert.equal(rebuilt.querySelector('textarea').value,'draft');
   assert.equal(rebuilt.querySelector('[aria-label="允许当前待审批操作"]').disabled,false);
+});
+
+for (const remember of [false,true]) test('network approval distinguishes one-time and session grants '+remember,async t=>{
+  const decisions=[];
+  const f=fixture(t,{inspectApproval:async approval_id=>({
+    session_id:'session-1',approval_id,can_allow:true,can_remember_session:remember,
+    display:{escalation:{scope:'network',justification:'fetch packages'},commands:[{
+      executor:'bash',argv:['-c','cargo fetch'],cwd:'/repo',execution_boundary:'bubblewrap_writable_workspace',network_access:true
+    }]},
+  }),decide:(...args)=>decisions.push(args)});
+  f.state.capabilities.add('approval.inspect');
+  f.state.capabilities.add('approval.session_grant');
+  f.view();
+  for(let n=0;n<4;n++)await Promise.resolve();
+  const row=firstApproval(f);
+  assert.equal(descendants(row).find(n=>n.dataset?.decision==='allow').textContent,'仅允许本次');
+  const button=descendants(row).find(n=>n.dataset?.decision==='allow_session');
+  assert.equal(!!button,remember);
+  if(remember){
+    assert.equal(button.textContent,'本会话允许联网');
+    assert.match(descendants(row).map(n=>n.textContent).join(' '),/明确申请联网.*后台作业.*任意网络地址/);
+    button.onclick();
+    assert.deepEqual(decisions,[['approval-1',true,'',{rememberSession:true}]]);
+  }
 });
 
 test('escalated command approval renders scope badge, masked-host boundary, network warning, and justification', async t => {

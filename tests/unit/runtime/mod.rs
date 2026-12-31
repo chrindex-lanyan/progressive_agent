@@ -1069,10 +1069,8 @@ async fn maybe_waiting(f: &Fixture, previous: Option<Uuid>, wait: Duration) -> O
                 let c = f.runtime.lock();
                 c.sessions
                     .get(&f.session)
-                    .and_then(|s| s.owner.as_ref())
-                    .and_then(|o| o.waiting.as_ref())
-                    .filter(|w| Some(w.id) != previous)
-                    .map(|w| w.id)
+                    .and_then(|s| s.pending_approval_id())
+                    .filter(|id| Some(*id) != previous)
             };
             if let Some(id) = id {
                 return Some(id);
@@ -9154,6 +9152,7 @@ async fn unknown_request_build_failure_keeps_stable_fallback_and_safe_code() {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum NotifyRaceSite {
+    ApprovalRegistration,
     ApprovalWait,
     WaitControl,
     Drain,
@@ -9182,6 +9181,92 @@ pub(super) async fn pause_notify_race(runtime: &RuntimeService, site: NotifyRace
         gate.entered.notify_one();
         gate.release.notified().await;
     }
+}
+
+#[tokio::test]
+async fn stop_between_approval_persistence_and_registration_closes_the_request() {
+    let f = fixture(
+        vec![calls(&[(
+            "write-file",
+            "file.write",
+            json!({"path":"stopped.txt","content":"blocked","create_new":true}),
+        )])],
+        RuntimeSettings::default(),
+    )
+    .await;
+    let gate = install_notify_race_gate(&f.runtime, NotifyRaceSite::ApprovalRegistration);
+    set_fixture_read_only(&f).await;
+    submit(&f).await;
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("approval request persisted");
+    f.runtime
+        .stop(f.session, StopMode::Immediate)
+        .await
+        .unwrap();
+    gate.release.notify_one();
+    done(&f).await;
+    let session = f.session;
+    let pending = f
+        .runtime
+        .db(move |s| s.pending_approval_ids(session))
+        .await
+        .unwrap();
+    assert!(pending.is_empty());
+    let history = events(&f).await;
+    let decided: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "approval.decided")
+        .collect();
+    assert_eq!(decided.len(), 1);
+    assert_eq!(decided[0].payload["approved"], false);
+    assert!(!history.iter().any(|e| e.kind == "tool.started"));
+    assert!(!f.workspace.join("stopped.txt").exists());
+}
+
+#[tokio::test]
+async fn approval_wait_honors_a_timely_decision_even_if_polled_after_expiry() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let (run, _) = admission_owner(&f).await;
+    let id = Uuid::new_v4();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let session = f.session;
+    let cancel = f.runtime.token(session, run).unwrap();
+    {
+        let mut c = f.runtime.lock();
+        c.sessions
+            .get_mut(&session)
+            .unwrap()
+            .owner
+            .as_mut()
+            .unwrap()
+            .waiting = Some(Waiting::new(id, run, deadline));
+    }
+    let gate = install_notify_race_gate(&f.runtime, NotifyRaceSite::ApprovalWait);
+    let runtime = f.runtime.clone();
+    let waiter = tokio::spawn(async move {
+        runtime
+            .wait_approval_decision(session, id, deadline, &cancel)
+            .await
+    });
+    gate.entered.notified().await;
+    {
+        let mut c = f.runtime.lock();
+        let owner = c
+            .sessions
+            .get_mut(&session)
+            .unwrap()
+            .owner
+            .as_mut()
+            .unwrap();
+        owner.waiting.as_mut().unwrap().decision = Some(true);
+    }
+    f.runtime.changed.notify_waiters();
+    // Both the original notification and the deadline are ready at the next poll.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    gate.release.notify_one();
+    assert!(waiter.await.unwrap());
 }
 
 #[tokio::test]

@@ -641,6 +641,7 @@ raise SystemExit(0)
         ]:
             self.assertTrue((release / name).is_file(), name)
         readme = (release / "README.md").read_text()
+        self.assertIn("https://github.com/chrindex-lanyan/progressive_agent/releases", readme)
         self.assertIn("~~~bash\n./progressive-agent\n~~~", readme)
         self.assertIn("ingress-token", readme)
         self.assertIn("WebUI login token:", readme)

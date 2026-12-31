@@ -528,11 +528,8 @@ async fn active_and_waiting_owners_reject_management_before_any_control_or_lifec
                     tools: 0,
                     paused: waiting,
                     permits: HashMap::new(),
-                    waiting: waiting.then(|| Waiting {
-                        id: Uuid::new_v4(),
-                        run,
-                        decision: None,
-                        deadline: Instant::now() + Duration::from_secs(5),
+                    waiting: waiting.then(|| {
+                        Waiting::new(Uuid::new_v4(), run, Instant::now() + Duration::from_secs(5))
                     }),
                     question_waiting: None,
                     attempted_inputs: HashSet::new(),
@@ -887,7 +884,10 @@ async fn seed_settled_calls(f: &ManagementFixture, count: usize, bytes: usize) {
 }
 
 #[tokio::test]
-#[ignore = "process-wide I/O accounting; run this test in isolation"]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "process-wide I/O accounting; run this test in isolation"
+)]
 async fn restarted_review_does_not_reread_large_history_for_settled_calls() {
     let mut f = ManagementFixture::new(false, 1, false, false).await;
     let session = f.session;
@@ -907,20 +907,25 @@ async fn restarted_review_does_not_reread_large_history_for_settled_calls() {
         .await
         .unwrap();
     f.reopen().await;
-    let before = std::fs::read_to_string("/proc/self/io").unwrap();
-    let state = f.rt().verification_state(session).await.unwrap();
-    assert_eq!(state["unresolved_total"], 1);
-    let after = std::fs::read_to_string("/proc/self/io").unwrap();
-    let rchar = |s: &str| {
-        s.lines()
+    #[cfg(target_os = "linux")]
+    let rchar = || {
+        std::fs::read_to_string("/proc/self/io")
+            .unwrap()
+            .lines()
             .find_map(|line| line.strip_prefix("rchar: "))
             .unwrap()
             .parse::<u64>()
             .unwrap()
     };
-    let bytes = rchar(&after) - rchar(&before);
-    eprintln!("review read {bytes} bytes");
-    assert!(bytes < 2 * 1024 * 1024, "review read {bytes} bytes");
+    #[cfg(target_os = "linux")]
+    let before = rchar();
+    let state = f.rt().verification_state(session).await.unwrap();
+    assert_eq!(state["unresolved_total"], 1);
+    #[cfg(target_os = "linux")]
+    {
+        let bytes = rchar() - before;
+        assert!(bytes < 2 * 1024 * 1024, "review read {bytes} bytes");
+    }
 }
 
 #[tokio::test]

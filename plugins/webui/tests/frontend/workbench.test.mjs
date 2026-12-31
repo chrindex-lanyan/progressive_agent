@@ -893,8 +893,8 @@ test('pending approval sessions show an amber dot instead of the running spinner
 test('workspace search matches uppercase-starting workspaces and fuzzy-searches session titles and IDs across collapsed branches', async () => {
   const S2 = '8475b0ce-ef1a-4460-9685-115dd4e45b6b';
   const S3 = 'c0de1234-5678-4abc-9def-0123456789ab';
-  const a = {...row(A, '/home/lanyan/gitcode/AlphaRepo'), name: 'AlphaRepo'};
-  const b = {...row(B, '/home/lanyan/gitcode/andren'), name: 'andren'};
+  const a = {...row(A, '/home/lanyan/github/AlphaRepo'), name: 'AlphaRepo'};
+  const b = {...row(B, '/home/lanyan/github/andren'), name: 'andren'};
   const sessionsByWs = {
     [A]: [{id: S, title: 'Initialize Core Pipeline'}],
     [B]: [
@@ -960,7 +960,7 @@ test('workspace search matches uppercase-starting workspaces and fuzzy-searches 
 
 test('active workbench search refreshes when async sessions arrive and branch loading toggles data-loading', async () => {
   const S2 = '8475b0ce-ef1a-4460-9685-115dd4e45b6b';
-  const a = {...row(A, '/home/lanyan/gitcode/AlphaRepo'), name: 'AlphaRepo'};
+  const a = {...row(A, '/home/lanyan/github/AlphaRepo'), name: 'AlphaRepo'};
   let resolveSessions;
   const f = picker({
     list: async () => [a],

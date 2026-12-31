@@ -1195,8 +1195,9 @@ impl PreparedTool {
             })
     }
 
-    pub(crate) fn workspace_command_rule_reason(&self) -> Option<&'static str> {
-        None
+    pub(crate) fn command_authority(&self) -> Option<CommandAuthority> {
+        self.allows_full_access_host_command()
+            .then_some(CommandAuthority::FullAccess)
     }
 
     pub(crate) fn confined_builtin_mutation_reason(&self) -> Option<&'static str> {
@@ -1663,14 +1664,11 @@ fn command_risks(
     let base_raw = program.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let base = normalize_windows_cmd_name(base_raw);
     let raw = args.join(" ");
-    let raw_words: Vec<&str> = raw
-        .split(|c: char| c.is_whitespace() || "\"'();|&=,<>[]{}".contains(c))
-        .filter(|s| !s.is_empty())
-        .collect();
     let path_words: Vec<&str> = args
         .iter()
         .map(String::as_str)
-        .chain(raw_words.iter().copied())
+        .chain(raw.split(|c: char| c.is_whitespace() || "\"'();|&=,<>[]{}".contains(c)))
+        .filter(|s| !s.is_empty())
         .collect();
     let text = raw.to_ascii_lowercase();
     let words: Vec<&str> = text
@@ -1857,7 +1855,14 @@ fn command_risks(
         add("command_credentials");
     }
 
-    if path_words.iter().any(|word| {
+    // Protected paths can contain shell delimiters, e.g. braces in AppContainer
+    // directories. Keep path candidates within their original arguments.
+    let intact = args.iter().flat_map(|arg| {
+        arg.split_whitespace()
+            .chain(arg.split('"').skip(1).step_by(2))
+            .chain(arg.split('\'').skip(1).step_by(2))
+    });
+    if path_words.iter().copied().chain(intact).any(|word| {
         let p = Path::new(word);
         let candidate = if p.is_absolute() {
             p.to_path_buf()
@@ -3401,7 +3406,7 @@ async fn run_windows_process(
 
     let child = command
         .spawn()
-        .map_err(|_| ProcessFailure::BeforeSpawn(err("spawn_failed")))?;
+        .map_err(|error| ProcessFailure::BeforeSpawn(crate::tools::spawn_error(error)))?;
     let mut owned = OwnedWindowsProcess::new(child, observation);
     let mut stdout = owned
         .child
@@ -5130,9 +5135,38 @@ mod tests {
     }
 
     #[test]
+    fn command_path_checks_never_join_a_workspace_argument_to_the_next_flag() {
+        let root = Path::new(r"C:\repo");
+        let cwd = DirectoryTarget {
+            requested: ".".into(),
+            resolved: PathBuf::new(),
+            absolute: root.to_owned(),
+        };
+        let risks = command_risks(
+            Path::new(r"C:\Windows\System32\tree.exe"),
+            &[r"C:\repo".into(), "/F".into()],
+            &BTreeMap::new(),
+            &cwd,
+            root,
+            &Protection::default(),
+        );
+        assert!(
+            !risks.iter().any(|r| r == "command_cross_workspace"),
+            "{risks:?}"
+        );
+    }
+
+    #[test]
     fn windows_full_access_waives_ordinary_commands_but_gates_high_risk_commands() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let protected = tempfile::tempdir().expect("protected");
+        let protected = tempfile::Builder::new()
+            .prefix("temp.{id}")
+            .tempdir()
+            .expect("protected");
+        let protected_space = tempfile::Builder::new()
+            .prefix("files [project]")
+            .tempdir()
+            .expect("protected with spaces");
         let comspec = std::env::var_os("COMSPEC")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
@@ -5155,6 +5189,7 @@ mod tests {
         );
         let mut host = ToolHost::new(dir.path(), settings).expect("ToolHost::new");
         host.protect(protected.path()).expect("protect");
+        host.protect(protected_space.path()).expect("protect");
 
         let prepare_full = |executor: &str, args: &[&str]| {
             host.prepare_with_mode(
@@ -5236,6 +5271,17 @@ mod tests {
             (
                 "cmd",
                 vec!["/C".into(), format!("type {protected_target}")],
+                "command_protected_target",
+            ),
+            (
+                "cmd",
+                vec![
+                    "/C".into(),
+                    format!(
+                        r#"type "{}""#,
+                        protected_space.path().join("key.txt").display()
+                    ),
+                ],
                 "command_protected_target",
             ),
             (

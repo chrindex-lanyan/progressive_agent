@@ -134,7 +134,7 @@ fn member_tool_definitions_for(
             None => problem("member tool definitions are unavailable"),
         })?;
         if *allowed == "command.execute" {
-            // Members can run foreground commands, but cannot request human approval.
+            // Members can request approval for ordinary commands, not escalations.
             let command = &mut definition["function"];
             if !is_remote {
                 command["description"] = json!(crate::tools::LOCAL_COMMAND_DESCRIPTION);
@@ -211,6 +211,7 @@ struct Engine {
     model: ActiveModel,
     messages: Vec<Value>,
     definitions: Vec<Value>,
+    version: tool_description::Version,
     instructions: crate::instructions::InstructionLoad,
     settings: RuntimeSettings,
     token: CancellationToken,
@@ -225,7 +226,7 @@ struct Engine {
 /// Only write and command plans depend on the leader's workspace authority.
 struct MemberAuthority {
     mode: PermissionMode,
-    grant: Option<state::SessionGrantKey>,
+    grant: Option<Vec<state::SessionGrantKey>>,
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -240,7 +241,7 @@ impl MemberAuthority {
             && self
                 .grant
                 .as_ref()
-                .is_none_or(|key| session.session_grants.contains(key))
+                .is_none_or(|keys| session.has_grants(keys))
     }
 }
 
@@ -756,30 +757,196 @@ impl Engine {
         &self,
         step_index: u32,
         slot: &CallSlot,
-        code: &str,
+        code: &'static str,
         format_error: bool,
     ) -> Result<Value, RpcError> {
-        let mut normalized = json!({
-            "status":"failed",
-            "effect":"none",
-            "result":{"code":code,"format_error":format_error,"not_executed":true},
-            "artifacts":[],
-        });
-        if code == "member_tool_requires_approval" {
-            normalized["result"]["hint"] = json!(
+        self.reject_preparation(step_index, slot, ToolError::new(code, format_error))
+            .await
+    }
+
+    async fn reject_preparation(
+        &self,
+        step_index: u32,
+        slot: &CallSlot,
+        error: ToolError,
+    ) -> Result<Value, RpcError> {
+        let mut result =
+            super::tool_loop::preparation_result(slot, &error, Some(&self.definitions));
+        result["not_executed"] = json!(true);
+        if error.code == "member_tool_requires_approval" {
+            result["hint"] = json!(
                 "Needs operator approval. Report the blocked operation to the leader and continue other work."
             );
-        } else if let Some(hint) = crate::workspace_backend::remote_recovery_hint(code) {
-            normalized["result"]["hint"] = json!(hint);
-        } else if format_error
-            && super::tool_loop::has_format_hint(code)
-            && let Some(hint) = super::tool_loop::format_hint(&slot.name, code, &self.definitions)
-        {
-            normalized["result"]["hint"] = json!(hint);
+        } else if error.code == "approval_denied" {
+            result["hint"] = json!(
+                "Approval was not granted. The command did not run. Report this to the leader and do not retry."
+            );
         }
-        self.record_result(step_index, slot, &normalized, "none", format_error, true)
-            .await?;
+        self.member_feedback(slot, &mut result);
+        let normalized = json!({"status":"failed","effect":"none","result":result,"artifacts":[]});
+        self.record_result(
+            step_index,
+            slot,
+            &normalized,
+            "none",
+            error.format_error,
+            true,
+        )
+        .await?;
         Ok(normalized)
+    }
+
+    fn member_feedback(&self, slot: &CallSlot, result: &mut Value) {
+        self.runtime.tool_feedback(slot, result);
+        if slot.name != "command.execute" {
+            return;
+        }
+        // Members have no escalation fields. Preserve the actual failure
+        // and script index while directing scope changes to the leader.
+        if result["preflight"].is_object() {
+            result["preflight"]["hint"] = json!(
+                "Workspace preflight failed. No command ran. Use file tools for ordinary reads or report the blocked scope to the leader."
+            );
+        }
+        if let Some(rows) = result.get_mut("scripts").and_then(Value::as_array_mut) {
+            for row in rows {
+                if row.get("workspace_root_rejection").is_some() && row.get("hint").is_some() {
+                    row["hint"] = json!(
+                        "Only the requested cwd is mounted. The project root and its .git are absent. Report the limitation to the leader."
+                    );
+                }
+            }
+        }
+    }
+
+    async fn instruction_denial(
+        &self,
+        step_index: u32,
+        slot: &CallSlot,
+        scopes: &[crate::tools::InstructionScope],
+    ) -> Result<Option<Value>, RpcError> {
+        if let Some(mut outcome) = super::instructions::write_rejection_for_shown(
+            &self.runtime,
+            &[],
+            &self.instructions.snapshot().shown,
+            scopes,
+        )
+        .await?
+        {
+            outcome.result["retryable"] = json!(false);
+            outcome.result["retry_after"] = json!("leader_replan");
+            outcome.result["not_executed"] = json!(true);
+            outcome.result["message"] = json!(
+                "Rules for this target are not in the member's fixed prompt; the leader must perform this change or re-dispatch the task."
+            );
+            let normalized = json!({
+                "status":"failed",
+                "effect":"none",
+                "result":outcome.result,
+                "artifacts":[],
+            });
+            self.record_result(step_index, slot, &normalized, "none", false, true)
+                .await?;
+            return Ok(Some(normalized));
+        }
+        Ok(None)
+    }
+
+    /// The approval references the same prepared command the member will
+    /// consume. Only the member waits; the leader may be idle or doing work.
+    async fn approve_command(
+        &self,
+        step_index: u32,
+        slot: &CallSlot,
+        mode: PermissionMode,
+        plan: Value,
+        reason: &str,
+        scopes: &[crate::tools::InstructionScope],
+    ) -> Result<Option<Value>, RpcError> {
+        let session = self.session;
+        let member_id = self.member_id;
+        let id = Uuid::new_v4();
+        let call_id = slot.call_id;
+        let permitted = self
+            .runtime
+            .lock()
+            .sessions
+            .get(&session)
+            .is_some_and(|s| s.can_approve_member(mode));
+        if slot.name != "command.execute" || !permitted || plan.get("command_escalation").is_some()
+        {
+            return self
+                .denied(step_index, slot, "member_tool_requires_approval", false)
+                .await
+                .map(Some);
+        }
+        self.control()?;
+        let seconds = self.settings.approval_timeout_seconds;
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        let mut request = json!({
+            "member_id":member_id, "run_id":self.run_id, "member_step":step_index,
+            "generation":self.runtime.generation, "plan":plan, "phase":"human",
+            "display_description":super::approval::approval_purpose(slot, self.version),
+            "fallback_reason":reason, "risk_reasons":plan["risk_reasons"],
+            "deadline_utc":(Utc::now()+chrono::Duration::seconds(seconds as i64)).to_rfc3339()
+        });
+        if self.version == tool_description::Version::OptionalV2 {
+            request[tool_description::VERSION_FIELD] = json!(self.version as u8);
+        }
+        let record = self
+            .runtime
+            .db(move |s| {
+                request["member_name"] = json!(s.member(session, member_id)?.name);
+                s.create_approval(id, session, call_id, request)
+            })
+            .await?;
+        self.runtime
+            .append(
+                session,
+                "approval.requested",
+                json!({
+                    "approval":record,"approval_id":id,"run_id":self.run_id,
+                    "member_id":member_id,"call_id":call_id
+                }),
+            )
+            .await?;
+        if let Some(s) = self.runtime.lock().sessions.get_mut(&session) {
+            s.member_approvals.push(state::MemberApproval {
+                waiting: Waiting::new(id, self.run_id, deadline),
+                token: self.token.clone(),
+                mode,
+            });
+        }
+        self.emit_approval_state().await;
+        let approved = self
+            .runtime
+            .wait_approval_decision(session, id, deadline, &self.token)
+            .await;
+        if let Some(s) = self.runtime.lock().sessions.get_mut(&session) {
+            s.member_approvals.retain(|m| m.waiting.id != id);
+        }
+        if !approved {
+            self.runtime
+                .expire_approval(session, id, Some(member_id))
+                .await?;
+        }
+        self.emit_approval_state().await;
+        self.control()?;
+        if approved {
+            // The sealed command has not changed, but the instructions
+            // included in the member's fixed prompt may now be stale.
+            self.instruction_denial(step_index, slot, scopes).await
+        } else {
+            self.denied(step_index, slot, "approval_denied", false)
+                .await
+                .map(Some)
+        }
+    }
+
+    async fn emit_approval_state(&self) {
+        if let Ok(state) = self.runtime.state_window(self.session).await {
+            self.runtime.emit("session.state", state);
+        }
     }
 
     fn start_fn(
@@ -1040,6 +1207,15 @@ impl Engine {
                 .denied(step_index, slot, "invalid_tool_description", true)
                 .await;
         }
+        // The leader's escalation options are not part of the member's
+        // contract. Reject them before planning, prompting, or grant lookup.
+        if slot.name == "command.execute"
+            && (!arguments["escalate"].is_null() || !arguments["justification"].is_null())
+        {
+            return self
+                .denied(step_index, slot, "member_tool_requires_approval", false)
+                .await;
+        }
         if matches!(slot.name.as_str(), "file.edit" | "file.write") {
             // Results from sibling calls in this batch have not reached the model.
             let end = self
@@ -1107,9 +1283,7 @@ impl Engine {
             ) {
                 Some(Ok(plan)) => plan,
                 Some(Err(error)) => {
-                    return self
-                        .denied(step_index, slot, error.code, error.format_error)
-                        .await;
+                    return self.reject_preparation(step_index, slot, error).await;
                 }
                 None => {
                     return self
@@ -1126,17 +1300,19 @@ impl Engine {
             let plan_hash = prepared.digest.clone();
             self.record_prepared(step_index, slot, &plan_hash, risk, effect)
                 .await?;
-            let route = super::tool_loop::remote_approval_route(
-                &prepared,
-                mode,
-                authority.is_none(),
-                force_manual && mutating,
-                || self.runtime.eligible_review(self.session),
-            );
-            if matches!(route, ApprovalRoute::Human(_)) {
-                return self
-                    .denied(step_index, slot, "member_tool_requires_approval", false)
-                    .await;
+            let policy =
+                super::tool_loop::WorkspacePolicy::remote(&prepared, mode, authority.is_some());
+            let route = policy.route(force_manual && mutating, || {
+                self.runtime.eligible_review(self.session)
+            });
+            if let ApprovalRoute::Human(reason) = route {
+                let plan = self.runtime.remote_approval_plan(slot, &prepared, policy);
+                if let Some(denied) = self
+                    .approve_command(step_index, slot, mode, plan, reason, &[])
+                    .await?
+                {
+                    return Ok(denied);
+                }
             }
             self.control()?;
             let queued = Instant::now();
@@ -1196,9 +1372,7 @@ impl Engine {
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                return self
-                    .denied(step_index, slot, error.code, error.format_error)
-                    .await;
+                return self.reject_preparation(step_index, slot, error).await;
             }
         };
         if prepared.name != slot.name {
@@ -1207,29 +1381,11 @@ impl Engine {
                 .await;
         }
         if mutating
-            && let Some(mut outcome) = super::instructions::write_rejection_for_shown(
-                &self.runtime,
-                &[],
-                &self.instructions.snapshot().shown,
-                &prepared.instruction_scopes,
-            )
-            .await?
+            && let Some(denied) = self
+                .instruction_denial(step_index, slot, &prepared.instruction_scopes)
+                .await?
         {
-            outcome.result["retryable"] = json!(false);
-            outcome.result["retry_after"] = json!("leader_replan");
-            outcome.result["not_executed"] = json!(true);
-            outcome.result["message"] = json!(
-                "Rules for this target are not in the member's fixed prompt; the leader must perform this change or re-dispatch the task."
-            );
-            let normalized = json!({
-                "status":"failed",
-                "effect":"none",
-                "result":outcome.result,
-                "artifacts":[],
-            });
-            self.record_result(step_index, slot, &normalized, "none", false, true)
-                .await?;
-            return Ok(normalized);
+            return Ok(denied);
         }
         let risk = match prepared.risk {
             Risk::Allow => "allow",
@@ -1248,34 +1404,48 @@ impl Engine {
         let plan_hash = prepared.digest.clone();
         self.record_prepared(step_index, slot, &plan_hash, risk, effect)
             .await?;
-        // Members cannot request operator approval. Reuse the main policy to
-        // decide whether the current permission mode and sandbox already permit
-        // the call; every Human branch becomes a deterministic silent denial.
-        let route = super::tool_loop::prepared_approval_route(
-            &prepared,
-            mode,
-            authority.is_some(),
-            force_manual && mutating,
-            || self.runtime.eligible_review(self.session),
-        );
-        let (route, grant) =
-            if slot.name == "command.execute" && matches!(route, ApprovalRoute::Human(_)) {
-                let plan = super::tool_loop::local_policy_plan(
-                    &slot.name,
-                    &prepared,
-                    mode,
-                    authority.is_some(),
-                );
+        let policy = super::tool_loop::WorkspacePolicy::local(&prepared, mode, authority.is_some());
+        let route = policy.route(force_manual && mutating, || {
+            self.runtime.eligible_review(self.session)
+        });
+        let grant = if matches!(route, ApprovalRoute::Human(_)) {
+            let plan =
+                super::tool_loop::local_approval_plan(slot, &self.runtime.tools, &prepared, policy);
+            let (route, grant) = self
+                .runtime
+                .resolve_session_grant(self.session, &plan, route);
+            if grant.is_some()
+                && let ApprovalRoute::Rule { category, reason } = route
+            {
+                // Record the routing decision without changing the leader's approval state.
+                let audit = json!({
+                    "action":"member_session_grant", "member_id":self.member_id,
+                    "run_id":self.run_id, "member_step":step_index, "call_id":slot.call_id,
+                    "tool":slot.name, "plan_hash":plan_hash, "grant_scope":"session",
+                    "category":category, "reason":reason
+                });
                 self.runtime
-                    .resolve_session_grant(self.session, &plan, route)
-            } else {
-                (route, None)
-            };
-        if matches!(route, ApprovalRoute::Human(_)) {
-            return self
-                .denied(step_index, slot, "member_tool_requires_approval", false)
-                .await;
-        }
+                    .append(self.session, "audit.note", audit)
+                    .await?;
+            }
+            if let ApprovalRoute::Human(reason) = route
+                && let Some(denied) = self
+                    .approve_command(
+                        step_index,
+                        slot,
+                        mode,
+                        plan,
+                        reason,
+                        &prepared.instruction_scopes,
+                    )
+                    .await?
+            {
+                return Ok(denied);
+            }
+            grant
+        } else {
+            None
+        };
         self.control()?;
         let queued = Instant::now();
         self.record_started(step_index, slot).await?;
@@ -1363,7 +1533,7 @@ impl Engine {
         if outcome.effect == "none" && normalized["result"]["code"] == "admission_revoked" {
             normalized["result"]["not_executed"] = json!(true);
         }
-        self.runtime.tool_feedback(slot, &mut normalized["result"]);
+        self.member_feedback(slot, &mut normalized["result"]);
         let annotate = |result: &mut Value| {
             crate::tools::annotate_command_result(
                 &slot.name,
@@ -1842,7 +2012,7 @@ impl RuntimeService {
         let started = Instant::now();
         // Select once, before the first member step. Every subsequent request,
         // validation and help response uses the immutable engine definitions.
-        let definitions = match async {
+        let (definitions, version) = match async {
             settings.validate()?;
             let version = self.tool_description_version(session).await?;
             if model.capabilities.tools {
@@ -1856,9 +2026,9 @@ impl RuntimeService {
                     }
                 }
                 let can_send = self.db(move |store| store.team_mode(session)).await?;
-                member_tool_definitions_for(self, version, can_send)
+                member_tool_definitions_for(self, version, can_send).map(|defs| (defs, version))
             } else {
-                Ok(Vec::new())
+                Ok((Vec::new(), version))
             }
         }
         .await
@@ -1890,6 +2060,7 @@ impl RuntimeService {
             model,
             messages,
             definitions,
+            version,
             instructions,
             settings,
             token,

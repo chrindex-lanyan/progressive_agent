@@ -6,6 +6,8 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import io
+import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -45,6 +47,32 @@ class RemoteLinuxPackTests(unittest.TestCase):
         for bad in ("", "   ", "-oProxyCommand=evil", "host with space", "host\nname"):
             with self.assertRaises(mod.RemotePackError):
                 mod._validate_ssh_host(bad)
+
+    @unittest.skipUnless(shutil.which("sh"), "requires POSIX sh")
+    def test_probe_recognizes_migrated_checkout_and_prefers_github_directory(self) -> None:
+        mod = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+
+            def capture(host: str, command: str, desc: str) -> str:
+                return subprocess.check_output(
+                    ["sh", "-c", command], env={**os.environ, "HOME": str(home)}, text=True
+                )
+
+            def checkout(parent: str, origin: str) -> Path:
+                repo = home / parent / "progressive_agent"
+                subprocess.run(["git", "init", "-q", str(repo)], check=True)
+                subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", origin], check=True)
+                return repo
+
+            with mock.patch.object(mod, "_ssh_capture", side_effect=capture):
+                other = checkout("another", "https://github.com/other/progressive_agent.git")
+                self.assertEqual(mod._probe_remote_repo("box", None), (None, []))
+                old = checkout("old projects", "git@github.com:chrindex-lanyan/progressive_agent.git")
+                self.assertEqual(mod._probe_remote_repo("box", None), (str(old), []))
+                new = checkout("github", "https://github.com/chrindex-lanyan/progressive_agent")
+                self.assertEqual(mod._probe_remote_repo("box", None), (str(new), []))
+                self.assertEqual(mod._probe_remote_repo("box", str(other)), (str(other), []))
 
     def test_build_remote_pack_args_forwards_options(self) -> None:
         mod = _load_module()

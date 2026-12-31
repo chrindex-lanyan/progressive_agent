@@ -2300,6 +2300,8 @@ def _readme_text(ctx: BuildContext) -> str:
     )
     return f"""# Progressive Agent {ctx.release_version}
 
+[GitHub 仓库](https://github.com/chrindex-lanyan/progressive_agent) · [下载发布包](https://github.com/chrindex-lanyan/progressive_agent/releases)
+
 本目录是面向 Linux 的自包含发布包（目标 {ctx.target}）。可执行文件已经在包内构建完成，运行时不需要 Cargo、Rust 工具链或 Python 3。
 
 {debug_note}{rc_note}## 包内文件

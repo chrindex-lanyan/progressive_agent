@@ -124,6 +124,161 @@ fn runtime_full_history_verifies_one_snapshot_and_rejects_changed_prefix() {
 }
 
 #[tokio::test]
+async fn stopped_leader_does_not_hide_live_member_approvals() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let session = f.session;
+    f.runtime.hydrate(session).await.unwrap();
+    let ids = [Uuid::new_v4(), Uuid::new_v4()];
+    let tokens = [CancellationToken::new(), CancellationToken::new()];
+    {
+        let mut coord = f.runtime.lock();
+        let s = coord.sessions.get_mut(&session).unwrap();
+        s.controls.user_stopped = true;
+        s.ever_direct = true;
+        let mode = s.permission_mode();
+        for (id, token) in ids.into_iter().zip(&tokens) {
+            s.member_approvals.push(state::MemberApproval {
+                waiting: Waiting::new(id, Uuid::new_v4(), Instant::now() + Duration::from_secs(60)),
+                mode,
+                token: token.clone(),
+            });
+        }
+    }
+    assert_eq!(f.runtime.pending_approval_session_ids(), vec![session]);
+    let state = f.runtime.state_window(session).await.unwrap();
+    assert_eq!(state["pending_approval_count"], 2);
+    assert_eq!(state["pending_approval_id"], json!(ids[0]));
+    tokens[0].cancel();
+    let state = f.runtime.state_window(session).await.unwrap();
+    assert_eq!(state["pending_approval_count"], 1);
+    assert_eq!(state["pending_approval_id"], json!(ids[1]));
+    tokens[1].cancel();
+    assert!(f.runtime.pending_approval_session_ids().is_empty());
+}
+
+#[tokio::test]
+async fn leader_request_does_not_preempt_a_member_already_awaiting_review() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let (run, _) = admission_owner(&f).await;
+    let session = f.session;
+    let member = Uuid::new_v4();
+    let leader = Uuid::new_v4();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    {
+        let mut coord = f.runtime.lock();
+        let s = coord.sessions.get_mut(&session).unwrap();
+        s.ever_direct = true;
+        s.member_approvals.push(state::MemberApproval {
+            waiting: Waiting::new(member, Uuid::new_v4(), deadline),
+            mode: s.permission_mode(),
+            token: CancellationToken::new(),
+        });
+        assert_eq!(s.pending_approval_id(), Some(member));
+        s.owner.as_mut().unwrap().waiting = Some(Waiting::new(
+            leader,
+            run,
+            deadline - Duration::from_secs(30),
+        ));
+    }
+    let state = f.runtime.state_window(session).await.unwrap();
+    assert_eq!(state["pending_approval_count"], 2);
+    assert_eq!(state["pending_approval_id"], json!(member));
+    f.runtime
+        .lock()
+        .sessions
+        .get_mut(&session)
+        .unwrap()
+        .member_approvals[0]
+        .waiting
+        .decision = Some(false);
+    assert_eq!(
+        f.runtime.state_window(session).await.unwrap()["pending_approval_id"],
+        json!(leader)
+    );
+}
+
+#[tokio::test]
+async fn recovery_closes_pending_leader_approval_as_an_interruption() {
+    let mut f = fixture(vec![], RuntimeSettings::default()).await;
+    let session = f.session;
+    let id = Uuid::new_v4();
+    let run = Uuid::new_v4();
+    f.runtime
+        .db(move |s| {
+            s.create_run(session, run)?;
+            s.create_approval(
+                id,
+                session,
+                Uuid::new_v4(),
+                json!({"run_id":run,"plan":{"name":"command.execute","risk":"ask"}}),
+            )
+        })
+        .await
+        .unwrap();
+    f.runtime
+        .append(
+            session,
+            "approval.requested",
+            json!({"approval_id":id,"run_id":run}),
+        )
+        .await
+        .unwrap();
+    reopen_fixture(&mut f).await;
+    for window in [true, false] {
+        let state = f
+            .runtime
+            .state_for_client(session, window, true)
+            .await
+            .unwrap();
+        assert!(state["pending_approval_id"].is_null());
+        let approval = &state["approval_state"];
+        assert_eq!(approval["phase"], "interrupted");
+        assert_eq!(approval["source"], "system");
+        assert_eq!(approval["fallback_reason"], "owner_generation_ended");
+        assert_eq!(approval["last_decision"], "deny");
+    }
+}
+
+#[tokio::test]
+async fn recovery_denies_orphan_member_approval_without_changing_leader_phase() {
+    let mut f = fixture(vec![], RuntimeSettings::default()).await;
+    let session = f.session;
+    let id = Uuid::new_v4();
+    let member = Uuid::new_v4();
+    f.runtime
+        .db(move |store| {
+            store.create_approval(id,session,Uuid::new_v4(),json!({
+        "member_id":member, "member_name":"build", "plan":{"name":"command.execute","risk":"ask"}
+    }))
+        })
+        .await
+        .unwrap();
+    f.runtime
+        .append(
+            session,
+            "approval.requested",
+            json!({"approval_id":id,"member_id":member}),
+        )
+        .await
+        .unwrap();
+    let state = f.runtime.state_window(session).await.unwrap();
+    assert_eq!(state["approval_state"]["phase"], "idle");
+    reopen_fixture(&mut f).await;
+    let history = f
+        .runtime
+        .approval_window(session, true, None)
+        .await
+        .unwrap();
+    let row = &history["approvals"][0];
+    assert_eq!(row["status"], "denied");
+    assert_eq!(row["request"]["member_name"], "build");
+    assert_eq!(row["request"]["member_id"], json!(member));
+    let state = f.runtime.state_window(session).await.unwrap();
+    assert_eq!(state["approval_state"]["phase"], "idle");
+    assert!(state["pending_approval_id"].is_null());
+}
+
+#[tokio::test]
 async fn state_window_never_returns_approval_command_or_freeform_reason() {
     let f = fixture(vec![text("finished")], RuntimeSettings::default()).await;
     let run = Uuid::new_v4();

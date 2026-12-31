@@ -1,5 +1,7 @@
 # 文档导航
 
+[GitHub 仓库](https://github.com/chrindex-lanyan/progressive_agent) · [版本发布](https://github.com/chrindex-lanyan/progressive_agent/releases) · [问题反馈](https://github.com/chrindex-lanyan/progressive_agent/issues)
+
 文档库按 **5 大主题目录** 组织，仅保留长期维护的有效规范、设计与适配指南（一次性评审、旧版测试流水与已否决调研报告均已清理）。按你的目的直达对应文档：
 
 - **安装、启动、配模型用起来** → 项目首页 [readme.md](../readme.md)。
@@ -93,6 +95,6 @@
 - 新增或调整文档后，务必运行 `python3 -B scripts/check_docs.py` 验证全部本地链接、锚点、GFM 表格与代码块围栏。
 - 目录与文档统一使用简洁中文命名，不带临时日期后缀；一次性评审、本地临时测试记录与废弃草案不入库。
 
-<a id="pre-gitcode-history"></a>
+<a id="archive-history"></a>
 
-> **历史追溯说明**：部分早期文档提及的旧仓库提交与迁库前快照（2026-11-30 之前）位于本项目迁入 GitCode 前的历史仓库中；当前所有有效功能需求、系统规格与设计均以上述五大目录中的文档及现行源码为准。
+> **历史追溯说明**　部分早期文档引用的提交和快照保存在 2026-11-30 之前的历史仓库中。当前功能需求、系统规格和设计以上述文档及现行源码为准。

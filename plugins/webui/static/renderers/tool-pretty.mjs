@@ -112,11 +112,13 @@ function appendErrorCallout(doc,parent,error,fallbackObj){
   if(!error&&fallbackObj?.ok!==false)return false;
   const box=el(doc,'div','tool-pretty-error');
   const code=isObject(error)?error.code:fallbackObj?.code;
+  const preflight=error?.preflight;
+  const step=Number.isSafeInteger(preflight?.ordinal)&&preflight.ordinal>=0?preflight.ordinal+1:null;
   const message=typeof error==='string'?error
-    :isObject(error)?(error.message??error.reason??error.detail??error.error??error.hint??'')
+    :isObject(error)?(error.message??error.reason??error.detail??error.error??preflight?.hint??error.hint??'')
     :fallbackObj?.message??'';
   const head=el(doc,'div','tool-pretty-chips');
-  head.append(chip(doc,'失败','is-error'));
+  head.append(chip(doc,step?'步骤 #'+step+' 预检未通过':'失败','is-error'));
   if(typeof code==='string'&&code)head.append(chip(doc,code));
   box.append(head);
   if(message)box.append(el(doc,'pre','tool-pretty-pre is-stderr',clipped(String(message))));
@@ -151,15 +153,32 @@ function formatCmdParts(spec){
   else if(Array.isArray(spec?.command))parts.push(...spec.command.map(shellQuote));
   return parts;
 }
+function networkChip(doc,result){
+  const network=result?.network;
+  if(result?.business_success!==false||typeof network?.isolated!=='boolean')return null;
+  const boundary=Array.isArray(result.scripts)?result.scripts.at(-1)?.execution_boundary:null;
+  let target;
+  if(network.execution==='ssh')target='SSH 沙箱';
+  else if(network.execution==='local'){
+    target='本机';
+    if(boundary==='host_no_os_sandbox')target='本机宿主';
+    else if(boundary==='bubblewrap_masked_host')target='本机受限宿主';
+    else if(typeof boundary==='string'&&boundary.startsWith('bubblewrap_'))target='本机沙箱';
+  }else return null;
+  return chip(doc,target+' · '+(network.isolated?'网络隔离':'使用宿主网络'));
+}
 function renderCommand(doc,parent,key,args,env,interruption){
   const a=parseObject(args),p=env.payload;
   const jobId=p?.job?.id??p?.job?.job_id??p?.job_id??a?.job_id;
   const reqScripts=Array.isArray(a?.scripts)?a.scripts.filter(isObject):
     ['command_execute','job_start'].includes(key)&&typeof a?.executor==='string'?[a]:null;
   const resScripts=Array.isArray(p?.scripts)?p.scripts.filter(isObject):null;
+  const receipt=key==='job_read'?p?.job?.result:p;
+  const network=networkChip(doc,receipt);
   // Older single-command receipts keep exit_code and streams at the top level.
   if(resScripts?.length||Array.isArray(a?.scripts)||(key==='job_start'&&reqScripts?.length)){
     const topChips=[];
+    if(network)topChips.push(network);
     if(typeof jobId==='string'&&jobId)topChips.push(chip(doc,'作业 '+jobId));
     if(typeof p?.status==='string'&&key.startsWith('job_'))topChips.push(chip(doc,p.status));
     if(Number.isFinite(a?.timeout_ms))topChips.push(chip(doc,'限时 '+Math.round(a.timeout_ms/1000)+'s'));
@@ -210,6 +229,7 @@ function renderCommand(doc,parent,key,args,env,interruption){
     parent.append(bar);
   }
   const chips=[];
+  if(network)chips.push(network);
   const cwd=a?.cwd??p?.cwd;
   if(typeof cwd==='string'&&cwd)chips.push(chip(doc,'cwd: '+cwd));
   if(typeof a?.host==='string'&&a.host)chips.push(chip(doc,'host: '+a.host));
@@ -227,6 +247,10 @@ function renderCommand(doc,parent,key,args,env,interruption){
     const row=el(doc,'div','tool-pretty-chips');row.append(...chips);parent.append(row);
   }
   if((!interruption||env.error?.message)&&env.ok===false)appendErrorCallout(doc,parent,env.error,env.obj);
+  const jobHint=receipt?.hint??p?.hint;
+  if(key==='job_read'&&env.ok!==false&&typeof jobHint==='string'){
+    parent.append(el(doc,'p','hint',clipped(jobHint)));
+  }
   if(key==='job_read'&&Array.isArray(p?.output?.chunks)){
     for(const stream of ['stdout','stderr']){
       const text=p.output.chunks.filter(c=>c?.stream===stream&&typeof c.text==='string').map(c=>c.text).join('');

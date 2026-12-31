@@ -337,6 +337,21 @@ pub enum Risk {
     Manual,
 }
 
+/// Authority proved by the prepared command, shared by foreground and
+/// background execution. A missing proof never waives manual approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandAuthority {
+    Sandbox {
+        reason: &'static str,
+        project_files: bool,
+        nested_git: bool,
+    },
+    /// Explicit networking inside an otherwise ordinary workspace sandbox.
+    Network,
+    /// Only a local host plan accepted by the full-access policy.
+    FullAccess,
+}
+
 /// Codes are static, non-sensitive identifiers. Never wrap raw I/O/serde errors:
 /// those can contain paths, command arguments or secret contents.
 pub struct ToolError {
@@ -520,6 +535,65 @@ pub(crate) fn scripts_output_complete(scripts: &[Value]) -> bool {
         .all(|s| s["stdout_truncated"] != true && s["stderr_truncated"] != true)
 }
 
+// Only report facts known to the launcher. An arbitrary non-zero exit
+// (including a failed test) is not evidence of a sandbox denial.
+fn command_permission_hint(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "workspace_sandbox_unavailable" => {
+            "Local Bubblewrap workspace isolation is unavailable. Check the sandbox setup and workspace paths."
+        }
+        "workspace_sandbox_command_not_supported"
+        | "read_only_command_requires_verified_sandbox" => {
+            "This command cannot run in the requested local filesystem sandbox. Network approval does not change file access."
+        }
+        "read_only_host_escalation_denied" => "Read-only mode does not permit host execution.",
+        "command_escalation_unsupported" => {
+            "Local Windows commands use a Job Object and host permissions. Omit escalate and justification."
+        }
+        "remote_host_escalation_unsupported" => {
+            "SSH commands stay inside the remote workspace sandbox. Host execution is unavailable."
+        }
+        "bwrap_required" | "bwrap_spawn_failed" => {
+            "Check Bubblewrap on the SSH host. Remote commands require a working sandbox."
+        }
+        "spawn_permission_denied" => {
+            "The operating system denied process startup. Check the service account and executable permissions."
+        }
+        "spawn_program_not_found" => {
+            "The launcher or its interpreter was not found. Check the configured executable path."
+        }
+        "escalation_justification_required" | "invalid_escalation_justification" => {
+            "Include a short justification with each explicit escalation request."
+        }
+        "unexpected_escalation_justification" => "Omit justification unless requesting escalation.",
+        _ => return None,
+    })
+}
+
+pub(crate) fn add_command_permission_hint(result: &mut Value) {
+    if result.get("hint").is_none()
+        && let Some(hint) = result["code"].as_str().and_then(command_permission_hint)
+    {
+        result["hint"] = json!(hint);
+    }
+}
+
+#[test]
+fn command_feedback_distinguishes_execution_boundaries_from_normal_failures() {
+    for (code, expected) in [
+        ("read_only_host_escalation_denied", "Read-only"),
+        ("remote_host_escalation_unsupported", "SSH"),
+        ("workspace_sandbox_unavailable", "Bubblewrap"),
+        ("command_escalation_unsupported", "Windows"),
+        ("spawn_permission_denied", "operating system"),
+        ("spawn_program_not_found", "interpreter"),
+    ] {
+        assert!(command_permission_hint(code).unwrap().contains(expected));
+    }
+    assert!(command_permission_hint("timeout").is_none());
+    assert!(command_permission_hint("approval_denied").is_none());
+}
+
 #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
 fn command_not_started(
     error: ToolError,
@@ -599,6 +673,13 @@ fn hash(bytes: &[u8]) -> String {
 }
 fn err(code: &'static str) -> ToolError {
     ToolError::new(code, false)
+}
+fn spawn_error(error: std::io::Error) -> ToolError {
+    err(match error.kind() {
+        std::io::ErrorKind::PermissionDenied => "spawn_permission_denied",
+        std::io::ErrorKind::NotFound => "spawn_program_not_found",
+        _ => "spawn_failed",
+    })
 }
 fn format_err(code: &'static str) -> ToolError {
     ToolError::new(code, true)
@@ -1210,7 +1291,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
             json!({
                 "type": "string",
                 "enum": ["network", "host"],
-                "description": "One-shot escalation (manual approval; keeps sensitive masks)."
+                "description": "network: request sandbox networking. host: one-time host access. Give justification each time."
             }),
         );
         props.insert(
@@ -1402,8 +1483,9 @@ mod unsupported {
             false
         }
 
-        pub(crate) fn workspace_command_rule_reason(&self) -> Option<&'static str> {
-            None
+        pub(crate) fn command_authority(&self) -> Option<CommandAuthority> {
+            self.allows_full_access_host_command()
+                .then_some(CommandAuthority::FullAccess)
         }
 
         pub(crate) fn confined_builtin_mutation_reason(&self) -> Option<&'static str> {

@@ -354,9 +354,58 @@ impl PreparedTool {
             })
     }
 
-    /// A standing workspace rule can only endorse the private, frozen plan.
-    /// Legacy plans, one-shot approvals, and host execution are never eligible.
+    pub(crate) fn command_authority(&self) -> Option<CommandAuthority> {
+        use workspace_sandbox::Scope;
+        if self.allows_full_access_host_command() {
+            return Some(CommandAuthority::FullAccess);
+        }
+        if let Plan::Command {
+            scripts,
+            mode: Some(PermissionMode::WorkspaceWrite),
+            escalation: Some(escalation),
+            ..
+        } = &self.plan
+        {
+            // The typed plan already checked the reason. Every script must
+            // keep ordinary file isolation and have no additional risks.
+            return (escalation.scope == CommandEscalation::Network
+                && self.risk == Risk::Manual
+                && !scripts.is_empty()
+                && scripts.iter().all(|s| {
+                    s.allow_network
+                        && s.risk_reasons.is_empty()
+                        && matches!(
+                            s.sandbox_scope,
+                            Some(
+                                Scope::RuntimeOnly
+                                    | Scope::ReadOnlyWorkspace
+                                    | Scope::ReadOnlyView
+                                    | Scope::StrictWorkspace
+                                    | Scope::Workspace
+                                    | Scope::BashWorkspace
+                                    | Scope::WorkingDirectory
+                                    | Scope::BashWorkingDirectory
+                            )
+                        )
+                }))
+            .then_some(CommandAuthority::Network);
+        }
+        let scope = self.workspace_command_scope()?;
+        Some(CommandAuthority::Sandbox {
+            reason: scope.rule_reason(),
+            project_files: matches!(scope, Scope::ProjectFiles { .. }),
+            nested_git: scope.includes_nested_git(),
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn workspace_command_rule_reason(&self) -> Option<&'static str> {
+        self.workspace_command_scope()
+            .map(workspace_sandbox::Scope::rule_reason)
+    }
+
+    /// Only an offline sandbox plan can qualify for a standing workspace rule.
+    fn workspace_command_scope(&self) -> Option<workspace_sandbox::Scope> {
         use workspace_sandbox::Scope;
         let Plan::Command {
             scripts,
@@ -386,13 +435,10 @@ impl PreparedTool {
             .clone()
             .any(|scope| matches!(scope, Scope::ProjectFiles { .. }))
         {
-            return Some(
-                Scope::ProjectFiles {
-                    bash: false,
-                    nested_git: scopes.clone().any(Scope::includes_nested_git),
-                }
-                .rule_reason(),
-            );
+            return Some(Scope::ProjectFiles {
+                bash: false,
+                nested_git: scopes.clone().any(Scope::includes_nested_git),
+            });
         }
         [
             Scope::WorkspaceRepositories,
@@ -411,7 +457,6 @@ impl PreparedTool {
                 .iter()
                 .any(|script| script.sandbox_scope == Some(*scope))
         })
-        .map(Scope::rule_reason)
     }
 
     pub(crate) fn confined_builtin_mutation_reason(&self) -> Option<&'static str> {

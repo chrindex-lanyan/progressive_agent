@@ -10,17 +10,17 @@ import {
 const wsAlpha = {
   id: '11111111-1111-4111-8111-111111111111',
   name: 'AlphaRepo',
-  path: '/home/lanyan/gitcode/AlphaRepo',
+  path: '/home/lanyan/github/AlphaRepo',
 };
 const wsPA = {
   id: '22222222-2222-4222-8222-222222222222',
   name: 'ProgressiveAgent',
-  path: '/home/lanyan/gitcode/ProgressiveAgent',
+  path: '/home/lanyan/github/ProgressiveAgent',
 };
 const wsAndren = {
   id: '3cb9ceff-7301-4594-8728-81c51c5f64d6',
   name: 'andren',
-  path: '/home/lanyan/gitcode/andren',
+  path: '/home/lanyan/github/andren',
 };
 const wsSsh = {
   id: '44444444-4444-4444-8444-444444444444',
@@ -31,7 +31,7 @@ const wsSsh = {
 
 test('matchesWorkspace handles uppercase names, full-width IME, CamelCase initials, paths, and IDs without 1-char path/UUID noise', () => {
   assert.equal(normalizeSearchText('Ａｌｐｈａ'), 'alpha');
-  for (const q of ['Alpha', 'alpha', 'ALPHA', 'Ａｌｐｈａ', 'AR', 'alrp', '/gitcode/alpha', '11111111']) {
+  for (const q of ['Alpha', 'alpha', 'ALPHA', 'Ａｌｐｈａ', 'AR', 'alrp', '/github/alpha', '11111111']) {
     assert.equal(matchesWorkspace(wsAlpha, q), true, `expected AlphaRepo to match ${q}`);
   }
   assert.equal(matchesWorkspace(wsPA, 'PA'), true);

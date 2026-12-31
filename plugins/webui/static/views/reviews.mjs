@@ -44,7 +44,10 @@ export function approvalRisk(a) {
   return clipped(String(value), 60);
 }
 function approvalTitle(a) {
-  return toolTitle({function:{name:approvalTool(a)}});
+  const title=toolTitle({function:{name:approvalTool(a)}});
+  const {member_id:id,member_name:name}=requestOf(a);
+  if(!id)return title;
+  return '子智能体 '+(name||String(id).slice(0,8))+' · '+title;
 }
 function formatToolSource(source) {
   if (!source || typeof source !== 'object' || Array.isArray(source)) return '';
@@ -123,9 +126,12 @@ function appendApprovalOperation(document, body, a, state, history) {
     const scopeLabel=display.escalation.scope==='host'
       ?'单次宿主机提权（保留敏感目录与受保护路径屏蔽，无工作区路径隔离）'
       :(display.escalation.scope==='network'
-        ?'本次执行可使用工作区主机网络，保留文件沙箱与敏感目录屏蔽'
+        ?'使用工作区主机网络，保留文件沙箱和敏感目录屏蔽'
         :String(display.escalation.scope??''));
     if(scopeLabel) body.append(el(document,'strong','approval-facts is-warn','提权范围：'+scopeLabel));
+    if(display.escalation.scope==='network'&&a.can_remember_session===true&&state.capabilities.has('approval.session_grant')){
+      fact('会话授权','本工作区内，后续明确申请联网的普通命令和后台作业可访问任意网络地址。');
+    }
     if(typeof display.escalation.justification==='string' && display.escalation.justification) {
       fact('模型申请理由（仅供参考）',display.escalation.justification);
     }
@@ -155,8 +161,8 @@ function appendApprovalOperation(document, body, a, state, history) {
     } else if(argvCommand||boundary!=null) {
       fact('执行边界',boundaryLabel??'未知（无法确认隔离或挂载范围）');
     }
-    if(command.network_access===true && !host && !maskedHost) {
-      body.append(el(document,'strong','approval-facts is-warn','网络访问：本次单次开启（工作区文件系统仍受沙箱约束）'));
+    if(command.network_access===true && !host && !maskedHost && !display.escalation) {
+      body.append(el(document,'strong','approval-facts is-warn','网络访问：已申请联网，仍受工作区文件沙箱约束'));
     }
     if (typeof command.command==='string') {
       body.append(approvalCommand(document,command.command,history));
@@ -237,7 +243,7 @@ const approvalSource = row => sourceLabels.get(row?.source) ?? '来源未知';
 const statusLabels = new Map(Object.entries({pending:'待处理',approved:'已允许',allowed:'已允许',denied:'已拒绝',expired:'已过期',cancelled:'已取消'}));
 const reasonLabels = new Map(Object.entries({
   command_without_os_sandbox:'命令没有操作系统隔离',
-  command_escalated_network:'命令申请单次联网（保留工作区文件沙箱与敏感目录屏蔽）',
+  command_escalated_network:'命令申请联网（保留工作区文件沙箱与敏感目录屏蔽）',
   command_escalated_host:'命令申请单次宿主机提权（保留敏感目录与受保护路径屏蔽）',
   os_sandboxed_working_directory_command:'仅挂载所选工作目录，不能访问父仓库',
   workspace_sandbox_git_metadata_requires_approval:'项目包含 Git 元数据',
@@ -344,10 +350,10 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     if(target&&typeof target.focus==='function')target.focus();
     return target??null;
   }
-  function announcePending(id,approval){
+  function announcePending(id,approval,count){
     if(announcedPending===id)return;
     announcedPending=id;
-    status('approvals-status','收到待审批操作，有 1 条待审批：'+approvalTitle(approval)+'。请选择允许或拒绝。');
+    status('approvals-status','收到待审批操作，有 '+count+' 条待审批：'+approvalTitle(approval)+'。请选择允许或拒绝。');
   }
   function addInspection(body,li,id,{active=false,evaluation=false,collapse=null,header=null}={}){
     const note=el(document,'p',active?'approval-note':'approval-facts');
@@ -377,6 +383,11 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       setNote(active&&result.can_allow!==true?'审批状态可能已变化；详情仅供查看，允许保持禁用。':'');
       if(active&&result.can_allow===true){
         li.dataset.inspected='true';
+        if(result.display.escalation?.scope==='network'){
+          li.dataset.networkGrant='true';
+          const once=buttonsOf(li).find(button=>button.dataset?.decision==='allow');
+          if(once)once.textContent='仅允许本次';
+        }
         const origin = approvalOrigin(result.display);
         if(origin)li.dataset.approvalOrigin=origin;
         const boundaries=new Set(result.display.commands?.map(command=>command.execution_boundary));
@@ -401,6 +412,9 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       inspect.textContent='查看本条审批详情';inspect.disabled=false;inspect.onclick=loadDetails;
       delete li.dataset.inspected;
       delete li.dataset.workspaceGrant;
+      delete li.dataset.networkGrant;
+      const once=buttonsOf(li).find(button=>button.dataset?.decision==='allow');
+      if(once)once.textContent='允许';
       delete li.dataset.canRememberSession;
       delete li.dataset.approvalOrigin;
       setNote('查看完整操作后才能允许；仍可直接拒绝。');
@@ -476,18 +490,19 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     const canDecide=state.capabilities.has('approval.decide')&&e.active&&e.settled&&!state.busy.has('action')&&!(pendingCheck&&pendingCheck.result!=='pending');
     const evaluations=d?.approval_state?.evaluations??[];
     $('approvals-note').textContent=pending?'待审批 '+pending:'';
+    const count=pending?String(d.pending_approval_count||1):'0';
     $('approvals-count').hidden=!pending;
-    $('approvals-count').textContent=pending?'1':'0';
+    $('approvals-count').textContent=count;
     const attention=$('attention-count');
-    attention.textContent=pending?'1':'0';attention.hidden=!pending;
+    attention.textContent=count;attention.hidden=!pending;
     const realPending=pending?state.approvals.find(a=>a.id===pending&&a.status==='pending')??null:null;
     const activeApproval=realPending??(pending?{id:pending,status:'pending'}:null);
     syncTimer(!!(activeApproval&&approvalDeadline(activeApproval)));
     const newPendingApproval=!!activeApproval&&previousPending!==pending;
     $('pending-approval-dock').hidden=!activeApproval;
     $('handle-approval').hidden=!activeApproval;
-    $('inspector-toggle').setAttribute('aria-label',pending?'会话工具，待审批 1':'会话工具');
-    $('inspector-toggle').title=pending?'会话工具，待审批 1':'会话工具';
+    $('inspector-toggle').setAttribute('aria-label',pending?'会话工具，待审批 '+count:'会话工具');
+    $('inspector-toggle').title=pending?'会话工具，待审批 '+count:'会话工具';
     const approvalsList=$('approvals-list'),pendingList=$('pending-approval-list');
     const key=scope(), sameApprovalEpoch=approvalEpoch===key;
     approvalEpoch=key;
@@ -606,7 +621,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
           if(riskReasons.includes('command_escalated_host')){
             badges.append(el(document,'span','approval-chip is-warn','单次宿主机提权'));
           } else if(riskReasons.includes('command_escalated_network')){
-            badges.append(el(document,'span','approval-chip is-warn','单次联网'));
+            badges.append(el(document,'span','approval-chip is-warn','沙箱联网'));
           }
           const remaining=deadlineNode(document,value);
           if(remaining)badges.append(remaining);
@@ -651,10 +666,10 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
         const denyBtn=actionButtons.find(b=>b.dataset?.decision==='deny')??null;
         const reasonInput=actions.querySelector('textarea');
         const origin=row.node.dataset.approvalOrigin;
-        const grant=row.node.dataset.workspaceGrant;
-        rememberBtn=el(document,'button','secondary',grant?'本会话允许读写'+grant:origin?'本次会话允许该站点':'本会话允许');
+        const grant=row.node.dataset.workspaceGrant,network=row.node.dataset.networkGrant==='true';
+        rememberBtn=el(document,'button','secondary',network?'本会话允许联网':grant?'本会话允许读写'+grant:origin?'本次会话允许该站点':'本会话允许');
         rememberBtn.dataset.decision='allow_session';
-        rememberBtn.setAttribute('aria-label',grant?'本会话允许隔离命令和后台作业读写工作区内的'+grant:origin?'本次会话允许该站点 '+origin:'允许并在本会话记住该工具');
+        rememberBtn.setAttribute('aria-label',network?'本会话允许明确申请联网的沙箱命令和后台作业访问网络':grant?'本会话允许隔离命令和后台作业读写工作区内的'+grant:origin?'本次会话允许该站点 '+origin:'允许并在本会话记住该工具');
         rememberBtn.onclick=()=>{
           if(rememberBtn.disabled)return;
           decide(pending,true,reasonInput?.value??'',{rememberSession:true});
@@ -680,7 +695,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     if(activeApproval){
       // Announce once per pending ID; a later connection epoch or card refresh
       // must not clear the polite announcement while the approval stays open.
-      if(newPendingApproval)announcePending(pending,activeApproval);
+      if(newPendingApproval)announcePending(pending,activeApproval,count);
       const focus=currentFocus();
       if(newPendingApproval){
         // Move focus to the first usable decision control, unless the operator

@@ -132,14 +132,13 @@ impl RuntimeService {
                 }
                 let pending = self.db(move |s| s.pending_approval_ids(session)).await?;
                 for id in pending {
-                    self.db(move |s| s.decide_approval(id, false, "owner generation ended"))
+                    let record = self.db(move |s| s.decide_approval(id, false, "owner generation ended"))
                         .await?;
-                    self.append(
-                    session,
-                    "approval.decided",
-                    json!({"approval_id":id,"approved":false,"reason":"owner_generation_ended"}),
-                )
-                .await?;
+                    let mut payload = json!({"approval_id":id,"approved":false,"reason":"owner_generation_ended"});
+                    if let Some(member) = record.request.get("member_id") {
+                        payload["member_id"] = member.clone();
+                    }
+                    self.append(session, "approval.decided", payload).await?;
                 }
                 // Reconciliation can commit a successful tool result (for example
                 // an already answered question). Rebuild counters from those new

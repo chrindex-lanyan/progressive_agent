@@ -198,7 +198,8 @@ async fn run_process(
         .map_err(ProcessFailure::BeforeSpawn)?;
     let child = command.spawn();
     drop(command); // Release any parent-side sandbox mount handles after the spawn attempt.
-    let child = child.map_err(|_| ProcessFailure::BeforeSpawn(err("spawn_failed")))?;
+    let child =
+        child.map_err(|error| ProcessFailure::BeforeSpawn(crate::tools::spawn_error(error)))?;
     let mut owned = OwnedProcess::with_observation(child, observation)?;
     #[cfg(test)]
     record_test_spawn(hook, ordinal);

@@ -1,0 +1,12 @@
+[package]
+name = "pa-linux-sandbox"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+license = "MIT"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.30", default-features = false, features = ["fs", "user"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile = "3"

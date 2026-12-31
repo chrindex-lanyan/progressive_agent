@@ -706,6 +706,10 @@ test('unified 3-column header reclaims topbar height, About panel ships logo/lic
   const aboutPanel = html.match(/<section id="settings-panel-about"[\s\S]*?<\/section>/)?.[0] ?? '';
   assert.match(aboutPanel, /<img class="brand-mark about-logo" src="\/static\/icon\.svg"/);
   assert.match(aboutPanel, /MIT License/);
+  const repository = aboutPanel.match(/<a class="about-repository"[^>]+>/)?.[0] ?? '';
+  assert.ok(repository.includes('href="https://github.com/chrindex-lanyan/progressive_agent"'));
+  assert.match(repository, /target="_blank"/);
+  assert.match(repository, /rel="noopener noreferrer"/);
   assert.match(aboutPanel, /Permission is hereby granted, free of charge/);
   for (const id of ['settings-about-version', 'settings-about-shell', 'about-copy']) {
     assert.ok(aboutPanel.includes(`id="${id}"`), `about panel should include #${id}`);

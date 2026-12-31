@@ -247,6 +247,42 @@ pub struct RemoteToolPlan {
     action: RemoteAction,
 }
 
+impl RemoteToolPlan {
+    pub(crate) fn command_authority(&self) -> Option<crate::tools::CommandAuthority> {
+        use crate::tools::CommandAuthority;
+        match &self.action {
+            RemoteAction::CommandExecute {
+                read_only,
+                allow_network,
+                ..
+            }
+            | RemoteAction::JobStart {
+                read_only,
+                allow_network,
+                ..
+            } => {
+                if *allow_network {
+                    return (!read_only
+                        && self.risk == Risk::Manual
+                        && self
+                            .command_escalation
+                            .as_ref()
+                            .is_some_and(|e| e.scope == crate::tools::CommandEscalation::Network))
+                    .then_some(CommandAuthority::Network);
+                }
+                (!read_only && self.confined_remote_workspace).then_some(
+                    CommandAuthority::Sandbox {
+                        reason: "remote_bwrap_sandbox",
+                        project_files: false,
+                        nested_git: false,
+                    },
+                )
+            }
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Debug for RemoteToolPlan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RemoteToolPlan")
@@ -317,7 +353,7 @@ pub fn remote_tool_definitions(
                         "escalate": {
                             "type": "string",
                             "enum": ["network"],
-                            "description": "Optional one-shot network escalation requiring human approval (never remembered). Keeps Bubblewrap workspace filesystem isolation and sensitive directory masks active."
+                            "description": "Request network access for this SSH sandbox. Give justification each time. File isolation remains active."
                         },
                         "justification": {
                             "type": "string",
@@ -337,7 +373,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "job.start",
-                "description": "Start one Bubblewrap job. Completion wakes Core; avoid polling job_read. For browser preview outside private loopback bind 127.0.0.1 and request one-time approval via top-level escalate=\"network\" with justification.",
+                "description": "Start one Bubblewrap job. Completion wakes Core; avoid polling job_read. For browser preview outside private loopback bind 127.0.0.1 and request access via top-level escalate=\"network\" with justification.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -349,7 +385,7 @@ pub fn remote_tool_definitions(
                         "escalate": {
                             "type": "string",
                             "enum": ["network"],
-                            "description": "Optional one-shot network escalation requiring human approval (never remembered). Keeps Bubblewrap workspace filesystem isolation and sensitive directory masks active."
+                            "description": "Request network access for this SSH sandbox. Give justification each time. File isolation remains active."
                         },
                         "justification": {
                             "type": "string",
@@ -769,7 +805,7 @@ pub fn prepare_remote_tool(
             let allow_network = escalation.is_some();
             let summary = if allow_network {
                 format!(
-                    "Execute {} remote command(s) in bwrap sandbox ({}, one-shot network escalation; requires human approval)",
+                    "Execute {} remote command(s) in bwrap sandbox ({}, network access requested)",
                     scripts.len(),
                     if read_only { "read-only" } else { "writable" }
                 )
@@ -824,7 +860,7 @@ pub fn prepare_remote_tool(
                 if read_only { "read-only" } else { "writable" },
                 script.timeout_ms,
                 if allow_network {
-                    ", one-shot network escalation; requires human approval"
+                    ", network access requested"
                 } else {
                     ""
                 }
@@ -1129,7 +1165,7 @@ fn unknown_job(code: &str) -> ToolOutcome {
     }
 }
 
-fn job_terminal(page: &JobReadResult, truncated: bool) -> ToolOutcome {
+fn job_terminal(page: &JobReadResult, truncated: bool, allow_network: bool) -> ToolOutcome {
     // pa-helper publishes these states only after waiting for the child and
     // draining the output pipes. A cancellation acknowledgement alone is not a receipt.
     let (status, effect, code) = match page.state.as_str() {
@@ -1151,6 +1187,8 @@ fn job_terminal(page: &JobReadResult, truncated: bool) -> ToolOutcome {
     });
     if let Some(code) = code {
         result["code"] = json!(code);
+    } else if !success {
+        result["network"] = json!({"execution":"ssh","isolated":!allow_network});
     }
     ToolOutcome {
         status: status.into(),
@@ -1293,7 +1331,7 @@ pub(super) async fn execute_remote_job(
         }
         truncated |= page.has_more;
         if page.state != "running" {
-            return job_terminal(&page, truncated);
+            return job_terminal(&page, truncated, allow_network);
         }
         tokio::select! {
             _=cancel.cancelled(), if !cancelling=>{},
@@ -2191,6 +2229,21 @@ pub(crate) mod tests {
         assert_eq!(plan.command_cwds, ["/srv/app/src"]);
         assert_eq!(plan.command_network_access, [true]);
         assert_eq!(plan.risk, Risk::Manual);
+        assert_eq!(
+            plan.command_authority(),
+            Some(crate::tools::CommandAuthority::Network)
+        );
+        let read_only = prepare_remote_tool(
+            &hs,
+            &location,
+            id,
+            "command.execute",
+            batch.clone(),
+            PermissionMode::ReadOnly,
+            DEFAULT_JOB_TIMEOUT_MS,
+        )
+        .unwrap();
+        assert_eq!(read_only.command_authority(), None);
         for field in ["executor", "args", "cwd", "env"] {
             let mut mixed = batch.clone();
             mixed[field] = single[field].clone();
@@ -2651,10 +2704,16 @@ for raw in sys.stdin:
         if p["program"].startswith("managed-"):
             assert p["timeout_ms"] == 42123 and not p["allow_network"]
             assert p["program"] != "managed-must-not-start"
+            if p["program"] == "managed-start-denied":
+                reply(rid, error={"code":-32010,"message":"launch failed","data":{"code":"bwrap_spawn_failed","effect":"none"}})
+                continue
             if p["program"] == "managed-start-lost":
                 reply(rid, error={"code":-32010,"message":"start reply lost","data":{"code":"remote_effect_unknown","effect":"unknown"}})
                 continue
             jobs[jid] = {"program": p["program"], "reads": 0}
+        elif p["program"] in ("network-wake","network-failure"):
+            assert p["allow_network"] and not p["read_only"]
+            jobs[jid] = {"program":"managed-wake" if p["program"]=="network-wake" else "managed-lossy","reads":0}
         elif p["program"] == "timed-out":
             assert p["timeout_ms"] == 150 and p["allow_network"] and not p["read_only"]
             jobs[jid] = {"state": "failed", "reason": "timeout", "exit_code": None, "output": "partial\n"}
@@ -3119,6 +3178,7 @@ for raw in sys.stdin:
             assert_eq!(expired.effect, effect);
             assert_eq!(expired.result["scripts"][0]["timed_out"], true);
             assert_eq!(expired.result["scripts"][0]["reaped"], true);
+            assert!(expired.result.get("network").is_none());
             assert_eq!(expired.result["scripts"][0]["stdout"], "last output");
         }
 
@@ -3282,9 +3342,25 @@ for raw in sys.stdin:
         assert_eq!(out, "partial");
         assert_eq!(lossy.result["business_success"], false);
         assert_eq!(lossy.result["output_complete"], false);
+        assert_eq!(
+            lossy.result["network"],
+            json!({"execution":"ssh","isolated":true})
+        );
+        let (online, _) = managed(
+            json!({"scripts":[{"executor":"network-failure","args":[]}],
+            "escalate":"network","justification":"test a networked job"}),
+            CancellationToken::new(),
+            false,
+        )
+        .await;
+        assert_eq!(
+            online.result["network"],
+            json!({"execution":"ssh","isolated":false})
+        );
         let (quiet, out) = managed(args("managed-quiet"), CancellationToken::new(), false).await;
         assert!(out.is_empty());
         assert_eq!(quiet.result["business_success"], true);
+        assert!(quiet.result.get("network").is_none());
         let (expired,out)=managed(json!({"timeout_ms":300, "scripts":[{"executor":"timed-out","args":[],"timeout_ms":150}],
                 "escalate":"network", "justification":"test a preview server"}),CancellationToken::new(),false).await;
         assert_eq!(out, "partial\n");

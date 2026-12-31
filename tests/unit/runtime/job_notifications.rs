@@ -81,6 +81,76 @@ async fn ssh_job_completion_wakes_without_model_polling() {
 }
 
 #[tokio::test]
+async fn ssh_explicit_network_grant_is_shared_by_commands_and_jobs_only_in_session() {
+    let network = |executor| {
+        json!({
+            "description":"Check remote network",
+            "scripts":[{"executor":executor,"args":[]}],
+            "escalate":"network", "justification":"Test remote connectivity"
+        })
+    };
+    let mut f = fixture(
+        vec![
+            calls(&[("foreground", "command.execute", network("echo"))]),
+            calls(&[("background", "job.start", network("network-wake"))]),
+            text("Waiting for completion."),
+            text("Finished."),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    let (backend, supervisor) = crate::workspace_backend::mock_remote_backend(&f._temp).await;
+    Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
+    let jobs = crate::jobs::JobService::new(
+        f.runtime.store.clone(),
+        f.runtime.tools.clone(),
+        f.runtime.events.clone(),
+        Arc::new(|| {}),
+    );
+    jobs.install_runtime(Arc::downgrade(&f.runtime));
+    f.runtime.install_jobs(jobs.clone());
+    submit(&f).await;
+    let id = waiting(&f, None).await;
+    let inspection = f.runtime.inspect_approval(f.session, id).await.unwrap();
+    assert_eq!(inspection["can_remember_session"], true, "{inspection}");
+    assert_eq!(inspection["display"]["tool_source"]["location"], "remote");
+    let decision = f
+        .runtime
+        .approve_with_options(f.session, id, true, String::new(), true, true)
+        .await
+        .unwrap();
+    assert_eq!(decision["remembered"], true);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.mock.requests.lock().unwrap().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        done(&f).await;
+    })
+    .await
+    .expect("one approval should cover the explicit network job");
+    let history = events(&f).await;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.kind == "approval.requested")
+            .count(),
+        1
+    );
+    // The client projection joins the audit decision to its sealed intent.
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    let evaluations = state["approval_state"]["evaluations"].as_array().unwrap();
+    assert!(
+        evaluations
+            .iter()
+            .any(|e| e["grant_scope"] == "session" && e["tool"] == "job.start"),
+        "{evaluations:?}"
+    );
+    assert!(history.iter().any(|e| e.kind == "job.finished"));
+    assert!(jobs.drain(Duration::from_secs(5)).await);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
 async fn ssh_job_output_cancel_and_timeout_are_session_owned() {
     let f = fixture(vec![], RuntimeSettings::default()).await;
     let (backend, supervisor) = crate::workspace_backend::mock_remote_backend(&f._temp).await;
@@ -168,6 +238,21 @@ async fn ssh_job_output_cancel_and_timeout_are_session_owned() {
     assert_eq!(page["job"]["effect"], "unknown");
     assert_eq!(page["job"]["result"].get("spawned"), Some(&Value::Null));
     assert_eq!(page["job"]["result"]["reaped"], false);
+    let denied_id = Uuid::new_v4();
+    start("managed-start-denied", denied_id).await.unwrap();
+    let page = jobs
+        .read(f.session, denied_id, 0, 8, Duration::from_secs(5), false)
+        .await
+        .unwrap();
+    assert_eq!(page["job"]["result"]["code"], "bwrap_spawn_failed");
+    assert_eq!(page["job"]["result"]["spawned"], false);
+    assert!(
+        page["job"]["result"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Bubblewrap")
+    );
+    assert!(page["job"]["result"].get("network").is_none());
     let failed_id = Uuid::new_v4();
     start("managed-lossy", failed_id).await.unwrap();
     let page = jobs
@@ -175,6 +260,11 @@ async fn ssh_job_output_cancel_and_timeout_are_session_owned() {
         .await
         .unwrap();
     assert_eq!(page["job"]["reason"], "nonzero_exit");
+    assert_eq!(
+        page["job"]["result"]["network"],
+        json!({"execution":"ssh","isolated":true})
+    );
+    assert!(page["job"]["result"].get("hint").is_none());
     let (_, notice) = f
         .runtime
         .store
@@ -190,7 +280,7 @@ async fn ssh_job_output_cancel_and_timeout_are_session_owned() {
     supervisor.shutdown().await;
     let history = events(&f).await;
     for kind in ["job.started", "job.finished"] {
-        assert_eq!(history.iter().filter(|e| e.kind == kind).count(), 5);
+        assert_eq!(history.iter().filter(|e| e.kind == kind).count(), 6);
     }
 }
 

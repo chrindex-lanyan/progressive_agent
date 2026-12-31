@@ -750,6 +750,8 @@ impl JobService {
                 };
             }
         }
+        // A job can fail to launch after job.start has already been accepted.
+        crate::tools::add_command_permission_hint(&mut outcome.result);
         let truncated = outcome.result["output_complete"] != true;
         let status = match outcome.status.as_str() {
             "completed" => "completed",

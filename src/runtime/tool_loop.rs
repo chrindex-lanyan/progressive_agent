@@ -2,7 +2,7 @@
 use super::approval::{ApprovalOutcome, ApprovalRoute};
 use super::*;
 use crate::permission::PermissionMode;
-use crate::tools::{PreparedTool, StartFn};
+use crate::tools::{CommandAuthority, PreparedTool, StartFn};
 use crate::workspace_backend::RemoteToolPlan;
 
 /// Only successful file receipts visible to this model count. Tool ids can
@@ -169,9 +169,8 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
                 "invalid_item_timeout" => return Some(format!("Use a positive timeout_ms within the {wire} schema limit, or omit it.")),
                 "remote_job_single_script_only" => "Start one job per call.",
                 "invalid_batch" => "Check scripts count and timeout_ms against the schema.",
-                "unknown_executor" | "invalid_executor" => {
-                    "Use an available executor name."
-                }
+                "unknown_executor" => return Some("Unregistered local executor. Use an executor listed in the schema or ask the user to register it in Tools settings. No approval is pending.".into()),
+                "invalid_executor" => return Some("Use a program name or path on the SSH host without whitespace. Pass arguments separately.".into()),
                 _ if crate::prompts::supports_shell_text(params) => "Use command for shell code or args for literal argv, never both.",
                 _ if params["properties"]["command"].is_object() => "Use executor with args or shell command, or scripts. Do not mix forms.",
                 _ if params["properties"]["executor"].is_object() => {
@@ -266,6 +265,26 @@ fn signature(name: &str, params: &Value) -> String {
     } else {
         format!("{name}({})", fields.join(", "))
     }
+}
+
+/// Preserve the full preflight receipt for both leader and member calls.
+/// Format examples must use the definitions from the caller's own request.
+pub(super) fn preparation_result(
+    slot: &CallSlot,
+    error: &ToolError,
+    tools: Option<&[Value]>,
+) -> Value {
+    let mut result = error.rejection_result();
+    if error.code == "not_directory" && matches!(slot.name.as_str(), "file.list" | "file.glob") {
+        result["hint"] = json!("path must be a directory. Omit it for the workspace root.");
+    } else if error.format_error
+        && has_format_hint(error.code)
+        && let Some(tools) = tools
+        && let Some(hint) = format_hint(&slot.name, error.code, tools)
+    {
+        result["hint"] = json!(hint);
+    }
+    result
 }
 
 // A nonzero exit can also come from a real script. Advise only, never re-run it.
@@ -417,120 +436,139 @@ fn repeat_reminder_text(tool: &str, count: u32) -> String {
     )
 }
 
-pub(super) fn remote_approval_route(
-    plan: &crate::workspace_backend::RemoteToolPlan,
+/// Both backends describe the authority proved by preparation. The same
+/// policy selects the route and the grant scope for the leader and members.
+#[derive(Clone, Copy)]
+pub(super) struct WorkspacePolicy {
+    risk: Risk,
     mode: PermissionMode,
-    read_only_session: bool,
-    force_manual: bool,
-    eligible_review: impl FnOnce() -> ApprovalRoute,
-) -> ApprovalRoute {
-    if plan.risk == Risk::Manual {
-        ApprovalRoute::Human("core_manual_policy")
-    } else if force_manual {
-        ApprovalRoute::Human("format_failure_escalation")
-    } else if read_only_session && plan.risk != Risk::Allow {
-        ApprovalRoute::Human("cross_workspace_policy")
-    } else if plan.risk == Risk::Allow {
-        ApprovalRoute::Allow
-    } else if matches!(
-        mode,
-        PermissionMode::WorkspaceWrite | PermissionMode::DangerFullAccess
-    ) && plan.confined_remote_workspace
-    {
-        if matches!(plan.name.as_str(), "command.execute" | "job.start") {
-            ApprovalRoute::Rule {
-                category: "workspace_sandbox_policy",
-                reason: "remote_bwrap_sandbox",
-            }
-        } else {
-            ApprovalRoute::Rule {
-                category: "workspace_builtin_policy",
-                reason: "remote_workspace_file_write",
-            }
-        }
-    } else {
-        eligible_review()
-    }
+    in_scope: bool,
+    command: Option<CommandAuthority>,
+    builtin: Option<&'static str>,
 }
 
-/// Local grants come from the sealed sandbox scope, never from model arguments.
-/// Escalated commands have no workspace_command_rule_reason.
-pub(super) fn local_policy_plan(
-    name: &str,
-    prepared: &PreparedTool,
-    mode: PermissionMode,
-    local: bool,
-) -> Value {
-    let mut plan = json!({
-        "name": name, "risk": prepared.risk, "permission_mode": mode,
-        "tool_source": super::approval::tool_source_value("workspace", "local", "local")
-    });
-    if local && mode == PermissionMode::WorkspaceWrite {
-        match prepared.workspace_command_rule_reason() {
-            Some("workspace_sandbox_git_metadata_requires_approval") => {
-                plan["workspace_git_grant"] = json!(true)
-            }
-            Some(reason @ ("workspace_project_files" | "workspace_project_files_and_git")) => {
-                plan["workspace_files_grant"] = json!(true);
-                if reason == "workspace_project_files_and_git" {
+impl WorkspacePolicy {
+    pub(super) fn local(prepared: &PreparedTool, mode: PermissionMode, in_scope: bool) -> Self {
+        Self {
+            risk: prepared.risk,
+            mode,
+            in_scope,
+            command: prepared.command_authority(),
+            builtin: prepared.confined_builtin_mutation_reason(),
+        }
+    }
+
+    pub(super) fn remote(prepared: &RemoteToolPlan, mode: PermissionMode, in_scope: bool) -> Self {
+        Self {
+            risk: prepared.risk,
+            mode,
+            in_scope,
+            command: prepared.command_authority(),
+            builtin: (prepared.confined_remote_workspace
+                && matches!(prepared.name.as_str(), "file.write" | "file.edit"))
+            .then_some("remote_workspace_file_write"),
+        }
+    }
+
+    fn attach_grants(self, plan: &mut Value) {
+        if !self.in_scope || !self.mode.is_workspace_write() {
+            return;
+        }
+        match self.command {
+            Some(CommandAuthority::Sandbox {
+                project_files,
+                nested_git,
+                ..
+            }) => {
+                if project_files {
+                    plan["workspace_files_grant"] = json!(true);
+                }
+                if nested_git {
                     plan["workspace_git_grant"] = json!(true);
                 }
             }
+            Some(CommandAuthority::Network) => plan["workspace_network_grant"] = json!(true),
             _ => {}
         }
     }
-    plan
+
+    pub(super) fn route(
+        self,
+        force_manual: bool,
+        eligible_review: impl FnOnce() -> ApprovalRoute,
+    ) -> ApprovalRoute {
+        let full_access = self.in_scope
+            && self.mode == PermissionMode::DangerFullAccess
+            && self.command == Some(CommandAuthority::FullAccess);
+        if self.risk == Risk::Manual && !full_access {
+            ApprovalRoute::Human("core_manual_policy")
+        } else if force_manual {
+            ApprovalRoute::Human("format_failure_escalation")
+        } else if !self.in_scope && self.risk != Risk::Allow {
+            ApprovalRoute::Human("cross_workspace_policy")
+        } else if full_access {
+            ApprovalRoute::Rule {
+                category: "full_access_policy",
+                reason: "local_full_access",
+            }
+        } else if self.risk == Risk::Allow {
+            ApprovalRoute::Allow
+        } else if let Some(CommandAuthority::Sandbox {
+            reason,
+            project_files,
+            nested_git,
+        }) = self.command
+        {
+            if project_files || nested_git {
+                return ApprovalRoute::Human("session_permission_policy");
+            }
+            ApprovalRoute::Rule {
+                category: "workspace_sandbox_policy",
+                reason,
+            }
+        } else if self.mode != PermissionMode::ReadOnly
+            && let Some(reason) = self.builtin
+        {
+            ApprovalRoute::Rule {
+                category: "workspace_builtin_policy",
+                reason,
+            }
+        } else {
+            eligible_review()
+        }
+    }
 }
 
-pub(super) fn prepared_approval_route(
+pub(super) fn local_approval_plan(
+    slot: &CallSlot,
+    host: &ToolHost,
     prepared: &PreparedTool,
-    mode: PermissionMode,
-    local: bool,
-    force_manual: bool,
-    eligible_review: impl FnOnce() -> ApprovalRoute,
-) -> ApprovalRoute {
-    let full_access_command = local
-        && mode == PermissionMode::DangerFullAccess
-        && prepared.allows_full_access_host_command();
-    if prepared.risk == Risk::Manual && !full_access_command {
-        ApprovalRoute::Human("core_manual_policy")
-    } else if force_manual {
-        ApprovalRoute::Human("format_failure_escalation")
-    } else if !local && prepared.risk != Risk::Allow {
-        // The local mode never expands attached roots, remote SSH or members.
-        ApprovalRoute::Human("cross_workspace_policy")
-    } else if full_access_command {
-        ApprovalRoute::Rule {
-            category: "full_access_policy",
-            reason: "local_full_access",
-        }
-    } else if prepared.risk == Risk::Allow {
-        ApprovalRoute::Allow
-    } else if let Some(reason) = prepared.workspace_command_rule_reason() {
-        if matches!(
-            reason,
-            "workspace_sandbox_git_metadata_requires_approval"
-                | "workspace_project_files"
-                | "workspace_project_files_and_git"
-        ) {
-            return ApprovalRoute::Human("session_permission_policy");
-        }
-        ApprovalRoute::Rule {
-            category: "workspace_sandbox_policy",
-            reason,
-        }
-    } else if matches!(
-        mode,
-        PermissionMode::WorkspaceWrite | PermissionMode::DangerFullAccess
-    ) && let Some(reason) = prepared.confined_builtin_mutation_reason()
-    {
-        ApprovalRoute::Rule {
-            category: "workspace_builtin_policy",
-            reason,
-        }
-    } else {
-        eligible_review()
+    policy: WorkspacePolicy,
+) -> Value {
+    let mut plan = json!({
+        "name":slot.name, "risk":policy.risk, "permission_mode":policy.mode,
+        "tool_source": super::approval::tool_source_value("workspace", "local", "local")
+    });
+    policy.attach_grants(&mut plan);
+    plan["call_id"] = json!(slot.call_id);
+    plan["arguments"] = prepared.arguments.clone();
+    plan["risk_reasons"] = json!(prepared.risk_reasons);
+    plan["summary"] = json!(prepared.summary);
+    plan["plan_hash"] = json!(prepared.digest);
+    // The prepared command seal already binds these resolved directories and execution boundaries.
+    if let Some(boundaries) = host.approval_command_execution_boundaries(prepared) {
+        plan["command_execution_boundaries"] = json!(boundaries);
     }
+    if let Some(cwds) = host.approval_command_cwds(prepared) {
+        plan["command_cwds"] = json!(cwds.iter().map(|p| p.to_str()).collect::<Vec<_>>());
+    }
+    if let Some(escalation) = host.approval_command_escalation(prepared) {
+        plan["command_escalation"] = json!(escalation);
+    }
+    if let Some(network_access) = host.approval_command_network_access(prepared) {
+        plan["command_network_access"] = json!(network_access);
+    }
+    plan
 }
 
 /// Extra Skills roots authorize only `skill.read`; they never widen ordinary
@@ -1270,18 +1308,12 @@ impl RuntimeService {
         Ok(outcome)
     }
 
-    async fn admit_remote(
-        self: &Arc<Self>,
-        session: Uuid,
-        run: Uuid,
-        step: &Step,
+    pub(super) fn remote_approval_plan(
+        &self,
         slot: &CallSlot,
         prepared: &RemoteToolPlan,
-        mode: PermissionMode,
-    ) -> Result<Option<(StartFn, Instant)>, RpcError> {
-        let call_id = slot.call_id;
-        let read_only_session = self.session_team_read_only(session);
-        let hash = prepared.digest.clone();
+        policy: WorkspacePolicy,
+    ) -> Value {
         let remote_source_id = match self.backend.location() {
             crate::workspace_backend::WorkspaceLocation::Ssh { connection_id, .. } => {
                 format!("ssh:{connection_id}")
@@ -1289,17 +1321,18 @@ impl RuntimeService {
             other => other.backend_kind().to_owned(),
         };
         let mut plan = json!({
-            "call_id": call_id,
+            "call_id": slot.call_id,
             "name": slot.name,
             "arguments": prepared.arguments,
             "risk": prepared.risk,
             "risk_reasons": prepared.risk_reasons,
             "summary": prepared.summary,
-            "plan_hash": hash,
-            "permission_mode": mode,
+            "plan_hash": prepared.digest,
+            "permission_mode": policy.mode,
             "location": self.backend.location().wire_location(),
             "tool_source": super::approval::tool_source_value("workspace", &remote_source_id, "remote"),
         });
+        policy.attach_grants(&mut plan);
         if !prepared.command_execution_boundaries.is_empty() {
             plan["command_execution_boundaries"] = json!(prepared.command_execution_boundaries);
         }
@@ -1312,67 +1345,31 @@ impl RuntimeService {
         if !prepared.command_network_access.is_empty() {
             plan["command_network_access"] = json!(prepared.command_network_access);
         }
-        let intent = json!({
-            "run_id": run,
-            "step_id": step.id,
-            "call_id": call_id,
-            "plan_hash": hash,
-            "instruction_scopes": [],
-            "plan": plan,
-        });
-        self.append(session, "tool.intent", intent).await?;
+        plan
+    }
 
-        let force_manual = {
-            let c = self.lock();
-            c.sessions.get(&session).is_some_and(|s| s.force_manual)
-        };
-        let route = remote_approval_route(prepared, mode, read_only_session, force_manual, || {
-            self.eligible_review(session)
-        });
-        let ApprovalOutcome {
-            allowed,
-            human,
-            format_rejected,
-        } = self
-            .approve_plan(session, run, step, slot, &plan, route)
-            .await?;
-        if !allowed {
-            return self
-                .settle(
-                    session,
-                    slot,
-                    synthetic(
-                        if format_rejected {
-                            "approval_format_rejected"
-                        } else {
-                            "approval_denied"
-                        },
-                        "none",
-                    ),
-                    format_rejected,
-                    false,
-                )
-                .await
-                .map(|()| None);
-        }
-        let manual = {
-            let c = self.lock();
-            c.sessions.get(&session).is_some_and(|s| s.force_manual)
-        };
-        if human && slot.name != "help" && manual {
-            self.append(
-                session,
-                "audit.note",
-                json!({"action": "manual_escalation_cleared", "call_id": call_id, "run_id": run}),
-            )
-            .await?;
-            let mut c = self.lock();
-            let s = c.sessions.get_mut(&session).unwrap();
-            s.force_manual = false;
-            s.format_failures = 0;
-        }
-        self.wait_control(session, run, step.id).await?;
-        self.admit_start(session, run, step, slot, hash).await
+    async fn admit_remote(
+        self: &Arc<Self>,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        slot: &CallSlot,
+        prepared: &RemoteToolPlan,
+        mode: PermissionMode,
+    ) -> Result<Option<(StartFn, Instant)>, RpcError> {
+        let policy = WorkspacePolicy::remote(prepared, mode, !self.session_team_read_only(session));
+        let plan = self.remote_approval_plan(slot, prepared, policy);
+        self.admit_workspace(
+            session,
+            run,
+            step,
+            slot,
+            policy,
+            plan,
+            &prepared.digest,
+            None,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1387,7 +1384,6 @@ impl RuntimeService {
         is_blackboard: bool,
         external_dir_display: Option<&str>,
     ) -> Result<Option<(StartFn, Instant)>, RpcError> {
-        let call_id = slot.call_id;
         let read_only = self.session_team_read_only(session);
         // Fail closed before intent or approval when the target introduces a
         // new/changed/removed rule set. This denial has no execution effect.
@@ -1397,52 +1393,58 @@ impl RuntimeService {
                 .await
                 .map(|()| None);
         }
-        let hash = prepared.digest.clone();
-        let mut display_args = prepared.arguments.clone();
-        if is_blackboard && let Some(obj) = display_args.as_object_mut() {
+        let mode = self.session_permission_mode(session);
+        let policy = WorkspacePolicy::local(prepared, mode, !read_only);
+        let mut plan = local_approval_plan(slot, host, prepared, policy);
+        if is_blackboard && let Some(obj) = plan["arguments"].as_object_mut() {
             obj.insert("path".into(), json!(crate::blackboard::VIRTUAL_PATH));
         } else if let Some(external_dir) = external_dir_display
-            && let Some(obj) = display_args.as_object_mut()
+            && let Some(obj) = plan["arguments"].as_object_mut()
         {
             obj.insert("path".into(), json!(external_dir));
-        }
-        let mode = self.session_permission_mode(session);
-        let local = !read_only;
-        let mut plan = local_policy_plan(&slot.name, prepared, mode, local);
-        plan["call_id"] = json!(call_id);
-        plan["arguments"] = display_args;
-        plan["risk_reasons"] = json!(prepared.risk_reasons);
-        plan["summary"] = json!(prepared.summary);
-        plan["plan_hash"] = json!(hash);
-        let mut intent = json!({"run_id":run,"step_id":step.id,"call_id":call_id,"plan_hash":hash});
-        intent["instruction_scopes"] = json!(instructions::durable_scopes(prepared));
-        // The prepared command seal already binds these resolved directories and execution boundaries.
-        if let Some(boundaries) = host.approval_command_execution_boundaries(prepared) {
-            plan["command_execution_boundaries"] = json!(boundaries);
-        }
-        if let Some(cwds) = host.approval_command_cwds(prepared) {
-            plan["command_cwds"] = json!(cwds.iter().map(|p| p.to_str()).collect::<Vec<_>>());
-        }
-        if let Some(escalation) = host.approval_command_escalation(prepared) {
-            plan["command_escalation"] = json!(escalation);
-        }
-        if let Some(network_access) = host.approval_command_network_access(prepared) {
-            plan["command_network_access"] = json!(network_access);
         }
         if is_blackboard {
             plan["tool_source"] =
                 super::approval::tool_source_value("internal", "blackboard", "local");
         }
-        intent["plan"] = plan.clone();
+        self.admit_workspace(
+            session,
+            run,
+            step,
+            slot,
+            policy,
+            plan,
+            &prepared.digest,
+            Some(prepared),
+        )
+        .await
+    }
+
+    // Both backends commit the intent before deciding, and admit the sealed
+    // plan only after the decision and final project-instruction check.
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_workspace(
+        self: &Arc<Self>,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        slot: &CallSlot,
+        policy: WorkspacePolicy,
+        plan: Value,
+        hash: &str,
+        local: Option<&PreparedTool>,
+    ) -> Result<Option<(StartFn, Instant)>, RpcError> {
+        let call_id = slot.call_id;
+        let intent = json!({"run_id":run,"step_id":step.id,"call_id":call_id,"plan_hash":hash,
+            "instruction_scopes":local.map(instructions::durable_scopes).unwrap_or_default(),
+            "plan":plan});
         self.append(session, "tool.intent", intent).await?;
 
         let force_manual = {
             let c = self.lock();
             c.sessions.get(&session).is_some_and(|s| s.force_manual)
         };
-        let route = prepared_approval_route(prepared, mode, local, force_manual, || {
-            self.eligible_review(session)
-        });
+        let route = policy.route(force_manual, || self.eligible_review(session));
         let ApprovalOutcome {
             allowed,
             human,
@@ -1484,14 +1486,18 @@ impl RuntimeService {
             )
             .await?;
             let mut c = self.lock();
-            let s = c.sessions.get_mut(&session).unwrap();
+            let s = c
+                .sessions
+                .get_mut(&session)
+                .ok_or_else(|| problem("session ended"))?;
             s.force_manual = false;
             s.format_failures = 0;
         }
         self.wait_control(session, run, step.id).await?;
         // Approval authorizes the frozen plan. A rule can change while the
         // operator or approval model is deciding.
-        if (human || prepared.risk != Risk::Allow)
+        if (human || policy.risk != Risk::Allow)
+            && let Some(prepared) = local
             && let Some(outcome) = instructions::write_rejection(self, step, prepared).await?
         {
             return self
@@ -1499,7 +1505,8 @@ impl RuntimeService {
                 .await
                 .map(|()| None);
         }
-        self.admit_start(session, run, step, slot, hash).await
+        self.admit_start(session, run, step, slot, hash.to_owned())
+            .await
     }
 
     pub(super) async fn admit_start(
@@ -1852,29 +1859,24 @@ impl RuntimeService {
         snapshot: Option<Uuid>,
         error: ToolError,
     ) -> Result<(), RpcError> {
-        let mut result = error.rejection_result();
-        if error.code == "not_directory" && matches!(slot.name.as_str(), "file.list" | "file.glob")
-        {
-            result["hint"] = json!("path must be a directory. Omit it for the workspace root.");
-        }
-        if error.format_error
+        let tools = if error.format_error
             && has_format_hint(error.code)
-            && result.get("hint").is_none()
             && let Some(snapshot) = snapshot
         {
-            let tools = self
-                .db(move |store| {
+            Some(
+                self.db(move |store| {
                     let event = store
                         .event_status(session, snapshot)?
                         .filter(|event| event.kind == "request.snapshot")
                         .ok_or_else(|| problem("missing tool request snapshot"))?;
                     tool_description::frozen_tools(store, &event)
                 })
-                .await?;
-            if let Some(hint) = format_hint(&slot.name, error.code, &tools) {
-                result["hint"] = json!(hint);
-            }
-        }
+                .await?,
+            )
+        } else {
+            None
+        };
+        let result = preparation_result(slot, &error, tools.as_deref());
         self.settle_tool_rejection(session, slot, result, error.format_error)
             .await
     }
@@ -1899,15 +1901,9 @@ impl RuntimeService {
         &self,
         session: Uuid,
         slot: &CallSlot,
-        mut result: Value,
+        result: Value,
         format_error: bool,
     ) -> Result<(), RpcError> {
-        if let Some(hint) = result["code"]
-            .as_str()
-            .and_then(crate::workspace_backend::remote_recovery_hint)
-        {
-            result["hint"] = json!(hint);
-        }
         self.settle(
             session,
             slot,
@@ -1962,6 +1958,16 @@ impl RuntimeService {
         if !result.is_object() {
             return;
         }
+        if result.get("hint").is_none()
+            && let Some(hint) = result["code"]
+                .as_str()
+                .and_then(crate::workspace_backend::remote_recovery_hint)
+        {
+            result["hint"] = json!(hint);
+        }
+        if matches!(slot.name.as_str(), "command.execute" | "job.start") {
+            crate::tools::add_command_permission_hint(result);
+        }
         if matches!(slot.name.as_str(), "file.write" | "file.edit")
             && result["code"] == "conflict"
             && result.get("hint").is_none()
@@ -1995,11 +2001,7 @@ impl RuntimeService {
             return;
         }
         let coverage = self.proxy_routes().status();
-        if coverage == "direct" {
-            if let Some(fields) = result.as_object_mut() {
-                fields.remove("network");
-            }
-        } else {
+        if coverage != "direct" {
             result["network"]["pa_proxy"] = json!(coverage);
             result["network"]["pa_proxy_applied"] = json!(false);
         }
@@ -2151,6 +2153,7 @@ impl RuntimeService {
                 s.format_failures = s.format_failures.saturating_add(1);
                 if s.format_failures >= super::approval::FORMAT_FAILURE_ESCALATION_THRESHOLD {
                     s.force_manual = true;
+                    s.revoke_member_approvals(&self.changed);
                 }
             } else if !s.force_manual && s.format_failures > 0 {
                 s.format_failures = 0;
@@ -2348,7 +2351,7 @@ mod tests {
             .unwrap()
         };
         let route = |plan: &PreparedTool, mode, local, force_manual| {
-            prepared_approval_route(plan, mode, local, force_manual, || {
+            WorkspacePolicy::local(plan, mode, local).route(force_manual, || {
                 panic!("a Core policy route, not AI review, must decide")
             })
         };
@@ -2380,6 +2383,30 @@ mod tests {
             ));
         }
         let mode = PermissionMode::WorkspaceWrite;
+        for tool in ["job.start", "command.execute"] {
+            for scope in ["network", "host"] {
+                let plan = host
+                    .prepare_with_mode(
+                        Uuid::new_v4(),
+                        tool,
+                        json!({"scripts":[bash],"escalate":scope,"justification":"Check scope"}),
+                        mode,
+                        &CancellationToken::new(),
+                        Instant::now() + Duration::from_secs(10),
+                    )
+                    .unwrap();
+                let mut body = json!({});
+                WorkspacePolicy::local(&plan, mode, true).attach_grants(&mut body);
+                assert_eq!(body["workspace_network_grant"] == true, scope == "network");
+                let mut external = json!({});
+                WorkspacePolicy::local(&plan, mode, false).attach_grants(&mut external);
+                assert!(external["workspace_network_grant"].is_null());
+                assert!(matches!(
+                    route(&plan, mode, true, false),
+                    ApprovalRoute::Human("core_manual_policy")
+                ));
+            }
+        }
         // Mix sandboxed bash with a workspace-local executable outside RO runtime trees,
         // which stays Risk::Manual and must force human approval for the whole batch.
         let local_bin = project.path().join("local-helper");
@@ -2460,9 +2487,8 @@ echo hi
                 .iter()
                 .any(|reason| reason == "command_without_os_sandbox")
         );
-        let route = prepared_approval_route(&prepared, mode, true, false, || {
-            panic!("host command must not reach AI review")
-        });
+        let route = WorkspacePolicy::local(&prepared, mode, true)
+            .route(false, || panic!("host command must not reach AI review"));
         assert!(matches!(route, ApprovalRoute::Human("core_manual_policy")));
     }
 
@@ -2494,7 +2520,7 @@ echo hi
             .unwrap()
         };
         let route = |plan: &PreparedTool, local, force_manual| {
-            prepared_approval_route(plan, mode, local, force_manual, || {
+            WorkspacePolicy::local(plan, mode, local).route(force_manual, || {
                 panic!("fixture must take a Core policy route")
             })
         };

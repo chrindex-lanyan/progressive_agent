@@ -49,7 +49,7 @@ test('browser forwarding failures show the original destination and actionable e
 
 test('remote service, forwarding policy and workspace failures give distinct actions', () => {
   for(const [code,action] of [
-    ['browser_remote_unreachable', /远端服务不可达.*单次联网授权/],
+    ['browser_remote_unreachable', /远端服务不可达.*联网授权/],
     ['browser_forward_denied', /拒绝端口转发/],
     ['browser_ssh_disconnected', /重新连接/],
     ['remote_disconnected', /重新连接/],
@@ -64,6 +64,45 @@ test('remote service, forwarding policy and workspace failures give distinct act
     assert.match(allText(root),action);
     assert.doesNotMatch(allText(root),/model hint|plugin_tool_failed/);
   }
+});
+
+test('command failures show the execution location and actual network boundary only when known',()=>{
+  const label=(network,execution_boundary)=>allText(renderToolPretty(makeDoc(),{
+    call:{function:{name:'command_execute'}},args:{scripts:[{executor:'bash'}]},hasResult:true,
+    resultValue:{status:'completed',result:{business_success:false,network,scripts:[{exit_code:1,execution_boundary}]}},
+  }));
+  assert.match(label({execution:'ssh',isolated:true}),/SSH 沙箱 · 网络隔离/);
+  assert.match(label({execution:'local',isolated:false},'host_no_os_sandbox'),/本机宿主 · 使用宿主网络/);
+  assert.match(label({execution:'local',isolated:true},'bubblewrap_writable_workspace'),/本机沙箱 · 网络隔离/);
+  assert.match(label({execution:'local',isolated:false}),/本机 · 使用宿主网络/);
+  assert.doesNotMatch(label({execution:'legacy',isolated:false}),/本机|SSH 沙箱/);
+  assert.doesNotMatch(label(),/网络隔离|使用宿主网络/);
+});
+
+test('preflight rejection names the affected step and shows its guidance once',()=>{
+  const root=renderToolPretty(makeDoc(),{
+    call:{function:{name:'command_execute'}},args:{scripts:[{executor:'one'},{executor:'two'}]},hasResult:true,
+    resultValue:{status:'failed',effect:'none',result:{code:'workspace_sandbox_protected_workspace_overlap',
+      preflight:{ordinal:1,hint:'No command ran.'}}},
+  });
+  const text=allText(root);
+  assert.match(text,/步骤 #2 预检未通过/);
+  assert.equal(text.split('No command ran.').length,2);
+  assert.match(text,/步骤 #1.*one.*步骤 #2.*two/);
+});
+
+test('job reads show known failure diagnostics without hiding the log or guessing a network boundary',()=>{
+  const render=(result,hint)=>allText(renderToolPretty(makeDoc(),{
+    call:{function:{name:'job_read'}},args:{job_id:'j'},hasResult:true,
+    resultValue:{status:'completed',result:{hint,job:{id:'j',status:'completed',result},
+      output:{chunks:[{stream:'stdout',text:'still visible'}]}}},
+  }));
+  const local={business_success:false,scripts:[{exit_code:7,execution_boundary:'bubblewrap_writable_workspace'}]};
+  assert.match(render({...local,network:{execution:'local',isolated:true}}),/本机沙箱 · 网络隔离.*still visible/);
+  assert.match(render({...local,network:{execution:'ssh',isolated:false}}),/SSH 沙箱 · 使用宿主网络.*still visible/);
+  assert.doesNotMatch(render(local),/网络隔离|使用宿主网络/);
+  assert.match(render({scripts:[{exit_code:127}]},'Use command.'),/Use command\..*still visible/);
+  assert.match(render({code:'bwrap_spawn_failed',business_success:false,hint:'Check Bubblewrap.'}),/Check Bubblewrap\..*still visible/);
 });
 
 test('SSH timeout distinguishes a terminated script from an expired batch', () => {

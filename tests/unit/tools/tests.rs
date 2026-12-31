@@ -3533,6 +3533,7 @@ fn command_and_job_definitions_explain_linux_bash_boundaries() {
     let command = function("command.execute");
     let description = command["description"].as_str().unwrap();
     for guidance in [
+        "fresh /tmp per script",
         "read-only uses a filtered project view",
         "Workspace-write provides a writable project mount",
         "clean explicit child cwd may be mounted alone",

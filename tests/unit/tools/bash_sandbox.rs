@@ -105,28 +105,26 @@ fn host_once_local_is_always_manual_and_binds_account_and_timeout() {
     let root = tempfile::tempdir().unwrap();
     let host = bash_view_host(root.path(), Some(false));
     let uid = pa_linux_sandbox::host_env::effective_uid();
-    for (mode, item_timeout) in [
-        (PermissionMode::WorkspaceWrite, 2000u64),
-        (PermissionMode::DangerFullAccess, 500u64),
+    for (mode, outer, item_timeout, expected) in [
+        (PermissionMode::WorkspaceWrite, Some(1000), 2000, 1000),
+        (PermissionMode::DangerFullAccess, Some(1000), 500, 500),
+        (PermissionMode::WorkspaceWrite, None, 240_000, 240_000),
     ] {
         let mut item = bash_view_item("-c", "true", ".");
         item["timeout_ms"] = json!(item_timeout);
-        let plan = local_host_once(
-            &host,
-            mode,
-            json!({
-                "scripts":[item], "timeout_ms":1000,
-                "escalate":"host_once", "justification":"Use the local development environment"
-            }),
-        )
-        .unwrap();
+        let mut args = json!({
+            "scripts":[item],
+            "escalate":"host_once", "justification":"Use the local development environment"
+        });
+        if let Some(timeout) = outer {
+            args["timeout_ms"] = json!(timeout);
+        }
+        let plan = local_host_once(&host, mode, args.clone()).unwrap();
+        assert_eq!(plan.arguments, args);
         assert_eq!(plan.risk, Risk::Manual);
         assert!(plan.command_authority().is_none());
         assert!(!plan.allows_full_access_host_command());
-        assert_eq!(
-            host.approval_host_once(&plan),
-            Some((uid, item_timeout.min(1000)))
-        );
+        assert_eq!(host.approval_host_once(&plan), Some((uid, expected)));
         assert_eq!(host.approval_command_network_access(&plan).unwrap(), [true]);
         assert_eq!(
             host.approval_command_execution_boundaries(&plan).unwrap(),

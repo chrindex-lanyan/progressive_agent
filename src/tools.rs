@@ -467,29 +467,45 @@ pub(crate) fn annotate_command_result(
     effect: &str,
     result: &mut Value,
 ) -> bool {
-    if name != "command.execute" || !result.is_object() {
+    if !result.is_object() {
         return false;
     }
-    let code = result["code"].as_str();
+    // A foreground command can finish after handoff. The outer job.read
+    // timeout only limits polling, so inspect the actual script receipt.
+    let receipt = match name {
+        "command.execute" => &*result,
+        "job.read" => &result["job"]["result"],
+        _ => return false,
+    };
+    let code = receipt["code"].as_str();
     if matches!(
         code,
         Some("output_persistence_failed" | "artifact_persistence_failed")
     ) {
         return false;
     }
-    let uncertain = effect == "unknown" || matches!(status, "unknown" | "outcome_unknown");
-    let scripts = result["scripts"]
+    let uncertain = name == "command.execute"
+        && (effect == "unknown" || matches!(status, "unknown" | "outcome_unknown"));
+    let scripts = receipt["scripts"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let hint = if uncertain {
+    // A previous successful script is not a receipt for a lost SSH call.
+    // The legacy masked-host scope binds the host root, including /tmp.
+    let reaped = scripts.last().filter(|row| row["reaped"] == true);
+    let interrupted = reaped.filter(|row| row["timed_out"] == true || row["cancelled"] == true);
+    let hint = if interrupted.is_some_and(|row| {
+        row["execution_boundary"].as_str().is_some_and(|boundary| {
+            boundary.starts_with("bubblewrap_") && boundary != "bubblewrap_masked_host"
+        })
+    }) {
+        "The command process was reaped. Each workspace sandbox script gets a fresh /tmp. Check persistent changes before retrying. Clean up only confirmed leftovers from this attempt."
+    } else if name == "job.read" {
+        return false;
+    } else if uncertain {
         if result["reaped"] == true
-            || scripts.last().is_some_and(|last| {
-                last["reaped"] == true
-                    && (last["timed_out"] == true
-                        || last["cancelled"] == true
-                        || last["code"].is_string())
-            })
+            || interrupted.is_some()
+            || reaped.is_some_and(|row| row["code"].is_string())
         {
             "The command process was reaped. Check for partial changes and verify outputs before retrying. Clean up only artifacts known to belong to this attempt."
         } else {
@@ -1038,6 +1054,35 @@ pub(crate) struct CommandArgs {
 }
 
 impl CommandArgs {
+    /// A sole foreground script can specify its deadline at either level.
+    /// Keep the original arguments intact for approval and history.
+    pub(crate) fn batch_timeout_ms(
+        &self,
+        foreground: bool,
+        default_ms: u64,
+    ) -> Result<u64, ToolError> {
+        let limit = if foreground {
+            MAX_TIMEOUT_MS
+        } else {
+            MAX_JOB_TIMEOUT_MS
+        };
+        let batch = self.timeout_ms.unwrap_or(default_ms);
+        if !(1..=MAX_SCRIPTS).contains(&self.scripts.len()) || !(1..=limit).contains(&batch) {
+            return Err(format_err("invalid_batch"));
+        }
+        if self
+            .scripts
+            .iter()
+            .any(|s| s.timeout_ms.is_some_and(|ms| !(1..=limit).contains(&ms)))
+        {
+            return Err(format_err("invalid_item_timeout"));
+        }
+        match (foreground, self.timeout_ms, self.scripts.as_slice()) {
+            (true, None, [script]) => Ok(script.timeout_ms.unwrap_or(batch)),
+            _ => Ok(batch),
+        }
+    }
+
     pub(crate) fn validate_host_once(
         &self,
         name: &str,
@@ -1165,9 +1210,15 @@ pub(crate) fn normalize_command_args(arguments: &mut Value) {
 /// Keep platform limits and the registered executor list identical in both
 /// forms. Do not inject optional cwd/env defaults alongside a scripts batch.
 pub(crate) fn add_single_command_fields(command: &mut Value) {
+    let foreground = command["function"]["name"] == "command.execute";
     let parameters = &mut command["function"]["parameters"];
     parameters["required"] = json!(["description"]);
     let props = &mut parameters["properties"];
+    props["scripts"]["items"]["properties"]["timeout_ms"]["description"] = json!(if foreground {
+        "Per script. Sets the total only for one script with no top-level timeout_ms."
+    } else {
+        "May shorten job limit."
+    });
     let shell = |name: &Value| matches!(name.as_str(), Some("bash" | "sh" | "zsh"));
     if props["scripts"]["items"]["properties"]["executor"]["enum"]
         .as_array()
@@ -1341,7 +1392,7 @@ pub(crate) fn file_definitions(read_max: usize, write_max: usize) -> [Value; 6] 
 pub(crate) const LOCAL_COMMAND_DESCRIPTION: &str = if cfg!(windows) {
     "One executor with args or shell command, or a scripts batch. Never mix forms. Windows host, no OS sandbox. A Job Object supervises the process tree. Use a workspace-relative cwd and paths relative to it. Batches stop on failure. A timeout may leave side effects."
 } else {
-    "One executor with args or shell command, or a scripts batch. Never mix forms. Batches stop on failure. System Bash (-c/-lc): read-only uses a filtered project view. Workspace-write provides a writable project mount. Use cwd=. for Git branches and commits. If root checks fail, a clean explicit child cwd may be mounted alone without the root .git. Sensitive files require approval. Unverified Bash fails without host fallback. Root or cwd is mounted at /workspace, with private /tmp and no network. Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths. Unknown shell shapes are not auto-approved by workspace rules. A timeout may leave side effects."
+    "Use executor with command or args, or scripts for a batch. Never mix forms. Workspace sandboxes get a fresh /tmp per script. Keep shared files in a writable workspace. Bash (-c/-lc): read-only uses a filtered project view. Workspace-write provides a writable project mount. Use cwd=. for Git branches and commits. If root checks fail, a clean explicit child cwd may be mounted alone without the root .git. Sensitive files require approval. Unverified Bash fails without host fallback. Root or cwd is mounted at /workspace, offline by default. Batches stop on failure. Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths. Unknown shell shapes are not auto-approved by workspace rules. A timeout may leave side effects."
 };
 
 pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
@@ -1351,7 +1402,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
     let job_description = if cfg!(windows) {
         "Windows host job supervised by a Job Object, command_execute policy, no OS sandbox or stdin. Use workspace-relative paths. For browser preview bind 127.0.0.1. Completion wakes Core."
     } else {
-        "Background job, command_execute policy. Bash /workspace. Sandbox loopback is private. For browser preview bind 127.0.0.1 and request escalate=\"network\" with justification. Completion wakes Core."
+        "command_execute policy. Bash /workspace. Sandbox loopback is private. Workspace sandboxes get fresh /tmp. For browser preview bind 127.0.0.1 and request escalate=\"network\" with justification. Completion wakes Core."
     };
     let path = json!({"type":"string","minLength":1,"maxLength":MAX_PATH});
     let mut directory_path = path.clone();
@@ -1369,10 +1420,10 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
             "executor":{"type":"string","enum":executors},
             "args":{"type":"array","maxItems":MAX_ARGS,"items":{"type":"string","maxLength":MAX_ARG},"description":"Literal argv without NUL. Batch max 131072 bytes."},
             "cwd":directory_path,
-            "timeout_ms":{"type":"integer","minimum":1,"maximum":s.timeout_ms.max(MAX_TIMEOUT_MS),"description":"Shortens batch deadline."},
+            "timeout_ms":{"type":"integer","minimum":1,"maximum":s.timeout_ms.max(MAX_TIMEOUT_MS)},
             "env":{"type":"object","default":{},"maxProperties":MAX_ENV,
                 "propertyNames":{"type":"string","maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"additionalProperties":{"type":"string","maxLength":MAX_ARG},"description":"Allowlisted keys only."}}}},
-        "timeout_ms":{"type":"integer","minimum":1,"maximum":s.timeout_ms.max(MAX_TIMEOUT_MS),"default":s.timeout_ms,"description":"Whole batch. For long builds or tests set e.g. 180000."}
+        "timeout_ms":{"type":"integer","minimum":1,"maximum":s.timeout_ms.max(MAX_TIMEOUT_MS),"default":s.timeout_ms,"description":"Total limit. For long builds set top-level timeout_ms, e.g. 180000."}
     });
     if !cfg!(windows)
         && let Some(props) = command_props.as_object_mut()
@@ -1832,6 +1883,60 @@ pub(crate) fn preview_head_tail(text: &str, limit: usize) -> (String, bool) {
 #[cfg(test)]
 mod preview_head_tail_tests {
     use super::preview_head_tail;
+
+    #[test]
+    fn command_timeout_hint_uses_the_interrupted_scripts_actual_boundary() {
+        use serde_json::json;
+        for (boundary, effect, private_tmp) in [
+            ("bubblewrap_workspace_repositories", "unknown", true),
+            ("bubblewrap_read_only_workspace_view", "none", true),
+            ("bubblewrap_masked_host", "unknown", false),
+            ("host_no_os_sandbox", "unknown", false),
+        ] {
+            let mut result = json!({"code":"timeout","scripts":[{
+                "execution_boundary":boundary,"timed_out":true,"reaped":true
+            }]});
+            assert_eq!(
+                super::annotate_command_result("command.execute", "failed", effect, &mut result),
+                effect == "unknown"
+            );
+            let hint = result["hint"].as_str().unwrap();
+            assert!(hint.contains("was reaped"));
+            assert_eq!(hint.contains("fresh /tmp"), private_tmp);
+        }
+
+        let mut job = json!({"timed_out":true,"job":{"status":"running"}});
+        assert!(!super::annotate_command_result(
+            "job.read",
+            "completed",
+            "read",
+            &mut job
+        ));
+        assert!(job.get("hint").is_none());
+        job = json!({"timed_out":false,"job":{"status":"cancelled","result":{"scripts":[{
+            "execution_boundary":"bubblewrap_writable_workspace","cancelled":true,"reaped":true
+        }]}}});
+        assert!(!super::annotate_command_result(
+            "job.read",
+            "completed",
+            "read",
+            &mut job
+        ));
+        assert!(job["hint"].as_str().unwrap().contains("fresh /tmp"));
+
+        // A lost SSH receipt may leave only a previous script's successful result.
+        let mut lost = json!({"code":"plugin_disconnected","scripts":[{
+            "execution_boundary":"bubblewrap_writable_workspace","reaped":true,"exit_code":0
+        }]});
+        assert!(super::annotate_command_result(
+            "command.execute",
+            "failed",
+            "unknown",
+            &mut lost
+        ));
+        let hint = lost["hint"].as_str().unwrap();
+        assert!(hint.contains("may still be running") && !hint.contains("/tmp"));
+    }
 
     #[test]
     fn shell_command_is_explicit_and_never_rewrites_literal_argv() {

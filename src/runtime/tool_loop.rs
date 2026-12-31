@@ -89,7 +89,7 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
         }
         "file_read" => json!({"path":"README.md"}),
         "file_write" if matches!(code, "expected_sha256_required" | "missing_expected_sha256" | "invalid_sha256" | "create_with_version") => {
-            return Some("For file_write, use expected_sha256 from the latest read to update, or create_new=true alone to create.".into());
+            return Some("file_write: create_new=true to create, or expected_sha256 from the latest read or successful change to update.".into());
         }
         "file_write" => json!({"path":"new.txt","content":"...","create_new":true}),
         "file_edit" => {
@@ -108,7 +108,7 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
     }
     let mut hint = format!("Call {wire}. Example: {example}");
     if wire == "file_write" {
-        hint.push_str(" To update, replace create_new with expected_sha256 from the latest read.");
+        hint.push_str(" To update, replace create_new with expected_sha256 from the latest read or successful change.");
     }
     Some(hint)
 }

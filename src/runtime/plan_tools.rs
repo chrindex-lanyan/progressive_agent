@@ -89,6 +89,9 @@ fn add_file_help_tips(tools: &mut [Value]) {
             Some("file.read") => {
                 " Use workspace-relative paths. For source, request a small start_line/end_line window. If the preview is clipped and next_offset is present, resume with offset=next_offset and limit=end minus next_offset, without line parameters."
             }
+            Some("file.write" | "file.edit") => {
+                " For updates, copy sha256 from the latest read or successful change to expected_sha256."
+            }
             Some("file.list") => " Use this instead of ls to inspect one directory.",
             Some("file.glob") => " Use **/*.rs (not *.rs) to find Rust files recursively.",
             Some("file.search") => {
@@ -109,6 +112,8 @@ fn file_help_tips_only_enrich_visible_descriptions() {
         json!({"function":{"name":"file.read","description":"Read text.","parameters":{"type":"object"}}}),
         json!({"function":{"name":"file.search","description":"Search text."}}),
         json!({"function":{"name":"command.execute","description":"Run a command."}}),
+        json!({"function":{"name":"file_write","description":"Write."}}),
+        json!({"function":{"name":"file_edit","description":"Edit."}}),
     ];
     let original = tools.clone();
     add_file_help_tips(&mut tools);
@@ -129,6 +134,14 @@ fn file_help_tips_only_enrich_visible_descriptions() {
         original[0]["function"]["parameters"]
     );
     assert_eq!(tools[2], original[2]);
+    for tool in &tools[3..] {
+        assert!(
+            tool["function"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("expected_sha256")
+        );
+    }
 }
 
 /// Add runtime-owned definitions to the generic help index after a normal

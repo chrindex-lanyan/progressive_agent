@@ -786,6 +786,33 @@ struct Edit {
     old: String,
     new: String,
 }
+
+pub(crate) const EDIT_MATCH_HINT: &str = "No edits applied. Use file_read, then file_edit with the latest sha256. Each old must match once after earlier edits.";
+pub(crate) const FILE_CONFLICT_HINT: &str =
+    "Recheck the file with file_read before updating. Use its latest sha256 as expected_sha256.";
+
+pub(crate) enum EditMismatch {
+    Missing,
+    NotUnique,
+}
+
+// Forward and reverse search also catch overlapping matches, e.g. "aa" in "aaa".
+pub(crate) fn unique_edit_offset(text: &str, old: &str) -> Result<usize, EditMismatch> {
+    let first = text.find(old).ok_or(EditMismatch::Missing)?;
+    if text.rfind(old) != Some(first) {
+        return Err(EditMismatch::NotUnique);
+    }
+    Ok(first)
+}
+
+#[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
+pub(crate) fn local_edit_offset(text: &str, old: &str) -> Result<usize, &'static str> {
+    unique_edit_offset(text, old).map_err(|error| match error {
+        EditMismatch::Missing => "edit_match_missing",
+        EditMismatch::NotUnique => "edit_match_not_unique",
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CommandEscalation {

@@ -1358,6 +1358,14 @@ fn outcome_from_rpc_error(err: RpcError, default_effect: &str) -> ToolOutcome {
     let message = super::remote_recovery_hint(&code).unwrap_or(&err.message);
     let mut result =
         json!({"code":code,"message":message,"format_error":code=="invalid_utf8_boundary"});
+    if effect == "none"
+        && matches!(
+            code.as_str(),
+            "workspace_file_conflict" | "workspace_file_exists" | "version_conflict"
+        )
+    {
+        result["hint"] = json!(crate::tools::FILE_CONFLICT_HINT);
+    }
     if code == "file_too_large"
         && let Some(bytes) = err.data.as_ref().and_then(|d| d["bytes"].as_u64())
     {
@@ -1887,6 +1895,7 @@ pub async fn execute_remote_tool(
                     effect: "none".into(),
                     result: json!({
                         "code": "version_conflict",
+                        "hint": crate::tools::FILE_CONFLICT_HINT,
                         "expected_sha256": expected_sha256,
                         "actual_sha256": actual_sha,
                         "format_error": false,
@@ -1895,31 +1904,24 @@ pub async fn execute_remote_tool(
                 };
             }
             for (index, (old, new_text)) in edits.iter().enumerate() {
-                let mut matches = current.match_indices(old.as_str());
-                let Some((pos, _)) = matches.next() else {
-                    return ToolOutcome {
-                        status: "failed".into(),
-                        effect: "none".into(),
-                        result: json!({
-                            "code": "match_not_found",
-                            "edit_index": index,
-                            "format_error": false,
-                        }),
-                        artifacts: Vec::new(),
-                    };
+                let pos = match crate::tools::unique_edit_offset(&current, old) {
+                    Ok(pos) => pos,
+                    Err(error) => {
+                        let code = match error {
+                            crate::tools::EditMismatch::Missing => "match_not_found",
+                            crate::tools::EditMismatch::NotUnique => "match_not_unique",
+                        };
+                        return ToolOutcome {
+                            status: "failed".into(),
+                            effect: "none".into(),
+                            result: json!({
+                                "code": code, "edit_index": index, "format_error": false,
+                                "hint": crate::tools::EDIT_MATCH_HINT,
+                            }),
+                            artifacts: Vec::new(),
+                        };
+                    }
                 };
-                if matches.next().is_some() {
-                    return ToolOutcome {
-                        status: "failed".into(),
-                        effect: "none".into(),
-                        result: json!({
-                            "code": "match_not_unique",
-                            "edit_index": index,
-                            "format_error": false,
-                        }),
-                        artifacts: Vec::new(),
-                    };
-                }
                 let mut updated = String::with_capacity(current.len() - old.len() + new_text.len());
                 updated.push_str(&current[..pos]);
                 updated.push_str(new_text);
@@ -3182,6 +3184,19 @@ for raw in sys.stdin:
         assert_eq!(bytes.result["next_offset"], 10);
         assert_eq!(bytes.result["sha256"], sha);
 
+        // A prior edit can introduce overlapping matches. Never publish a partial batch.
+        let overlap = run_tool(
+            "file.edit",
+            json!({"path":"hello.txt","expected_sha256":sha,
+                "edits":[{"old":"beta","new":"aaa"},{"old":"aa","new":"x"}]}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(overlap.effect, "none");
+        assert_eq!(overlap.result["code"], "match_not_unique");
+        assert_eq!(overlap.result["edit_index"], 1);
+        assert_eq!(overlap.result["hint"], crate::tools::EDIT_MATCH_HINT);
+
         // 2. file.edit exact single match + CAS conflict
         let edited = run_tool(
             "file.edit",
@@ -3209,6 +3224,7 @@ for raw in sys.stdin:
         assert_eq!(stale_edit.status, "failed");
         assert_eq!(stale_edit.effect, "none");
         assert_eq!(stale_edit.result["code"], "version_conflict");
+        assert_eq!(stale_edit.result["hint"], crate::tools::FILE_CONFLICT_HINT);
 
         // 3. file.write create_new & mid-write disconnect unknown effect
         let created = run_tool(
@@ -3219,6 +3235,15 @@ for raw in sys.stdin:
         .await;
         assert_eq!(created.status, "completed");
         assert_eq!(created.effect, "confirmed");
+
+        let stale_write = run_tool(
+            "file.write",
+            json!({"path":"hello.txt","content":"stale","expected_sha256":sha}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(stale_write.effect, "none");
+        assert_eq!(stale_write.result["hint"], crate::tools::FILE_CONFLICT_HINT);
 
         let unknown_write = run_tool(
             "file.write",

@@ -516,12 +516,12 @@ async fn edit_validates_all_matches_before_single_conditional_publication() {
             assert_eq!(out.result["edit_number"], number);
             assert_eq!(out.result["published"], false);
             let hint = out.result["hint"].as_str().unwrap();
-            assert!(hint.contains("file.read") && hint.contains("current SHA-256"));
+            assert!(hint.contains("file_read") && hint.contains("file_edit"));
             assert_eq!(out.result.as_object().unwrap().len(), 5);
             assert!(!out.result.to_string().contains("alpha"));
             assert!(!out.result.to_string().contains("private untouched text"));
         } else {
-            assert_eq!(out.result, json!({"code":"conflict","format_error":false}));
+            assert_eq!(out.result["hint"], crate::tools::FILE_CONFLICT_HINT);
         }
         assert_eq!(fs::read_to_string(d.path().join("doc")).unwrap(), original);
         assert_eq!(entries(d.path()), before);

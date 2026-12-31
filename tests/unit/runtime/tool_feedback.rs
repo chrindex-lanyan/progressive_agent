@@ -42,6 +42,61 @@ fn local_and_remote_file_version_errors_suggest_the_same_fix() {
 }
 
 #[tokio::test]
+async fn short_write_is_rejected_then_the_exact_call_creates_one_file() {
+    for remote in [false, true] {
+        let args = json!({"path":"new.txt","content":"one write","create_new":true});
+        let mut f = fixture(
+            vec![
+                calls(&[("short", "write", args.clone())]),
+                calls(&[("correct", "file.write", args)]),
+                text("Done"),
+            ],
+            RuntimeSettings::default(),
+        )
+        .await;
+        let supervisor = if remote {
+            let (backend, supervisor) =
+                crate::workspace_backend::mock_remote_backend(&f._temp).await;
+            Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
+            Some(supervisor)
+        } else {
+            None
+        };
+        submit(&f).await;
+        done(&f).await;
+        let history = events(&f).await;
+        let receipts: Vec<_> = history.iter().filter(|e| e.kind == "tool.result").collect();
+        assert_eq!(receipts.len(), 2);
+        let result = |event| {
+            let message = message_from(&f.runtime.store.lock().unwrap(), event).unwrap();
+            serde_json::from_str::<Value>(message["content"].as_str().unwrap()).unwrap()
+        };
+        let rejected = result(receipts[0]);
+        assert_eq!(rejected["effect"], "none");
+        assert_eq!(rejected["result"]["code"], "unknown_tool");
+        assert!(
+            rejected["result"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("file_write")
+        );
+        assert_eq!(
+            history.iter().filter(|e| e.kind == "tool.started").count(),
+            1
+        );
+        assert_eq!(result(receipts[1])["status"], "completed");
+        if let Some(supervisor) = supervisor {
+            supervisor.shutdown().await;
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(f.workspace.join("new.txt")).unwrap(),
+                "one write"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn malformed_commands_receive_feedback_without_dispatch_locally_and_over_ssh() {
     for remote in [false, true] {
         let mut f = fixture(

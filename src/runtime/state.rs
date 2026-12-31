@@ -80,6 +80,19 @@ pub(super) struct Waiting {
     pub(super) run: Uuid,
     pub(super) decision: Option<bool>,
     pub(super) deadline: Instant,
+    queued_at: Instant,
+}
+
+impl Waiting {
+    pub(super) fn new(id: Uuid, run: Uuid, deadline: Instant) -> Self {
+        Self {
+            id,
+            run,
+            decision: None,
+            deadline,
+            queued_at: Instant::now(),
+        }
+    }
 }
 
 /// A member owns its own run. An approval never pauses or replaces the leader.
@@ -265,7 +278,11 @@ impl Session {
     }
 
     pub(super) fn pending_approval_id(&self) -> Option<Uuid> {
-        self.pending_approvals().next().map(|w| w.id)
+        // Keep the card being reviewed in place when another run asks.
+        // Deadlines may differ across runs and are not queue positions.
+        self.pending_approvals()
+            .min_by_key(|w| w.queued_at)
+            .map(|w| w.id)
     }
 
     pub(super) fn waiting_for_team(&self) -> bool {

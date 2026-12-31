@@ -912,12 +912,7 @@ impl Engine {
             .await?;
         if let Some(s) = self.runtime.lock().sessions.get_mut(&session) {
             s.member_approvals.push(state::MemberApproval {
-                waiting: Waiting {
-                    id,
-                    run: self.run_id,
-                    deadline,
-                    decision: None,
-                },
+                waiting: Waiting::new(id, self.run_id, deadline),
                 token: self.token.clone(),
                 mode,
             });
@@ -1419,6 +1414,20 @@ impl Engine {
             let (route, grant) = self
                 .runtime
                 .resolve_session_grant(self.session, &plan, route);
+            if grant.is_some()
+                && let ApprovalRoute::Rule { category, reason } = route
+            {
+                // Record the routing decision without changing the leader's approval state.
+                let audit = json!({
+                    "action":"member_session_grant", "member_id":self.member_id,
+                    "run_id":self.run_id, "member_step":step_index, "call_id":slot.call_id,
+                    "tool":slot.name, "plan_hash":plan_hash, "grant_scope":"session",
+                    "category":category, "reason":reason
+                });
+                self.runtime
+                    .append(self.session, "audit.note", audit)
+                    .await?;
+            }
             if let ApprovalRoute::Human(reason) = route
                 && let Some(denied) = self
                     .approve_command(

@@ -25,7 +25,7 @@ function seq(value) {
 const readable = lifecycle => lifecycle === 'active' || lifecycle === 'archived';
 const isUuid = value => typeof value === 'string' && UUID.test(value);
 const NOTE_ACTIONS = new Set([
-  'approval_started', 'approval_evaluation', 'approval_response', 'manual_escalation_cleared', 'model_not_sent',
+  'approval_started', 'approval_evaluation', 'approval_response', 'member_session_grant', 'manual_escalation_cleared', 'model_not_sent',
 ]);
 const NOTE_TYPES = new Set(['export_operation','operator_verification_controls_closed']);
 const APPROVAL_CATEGORIES = new Set(['normal','high_risk','format_error','policy_denied','uncertain','workspace_builtin_policy']);
@@ -55,6 +55,10 @@ function auditRow(event) {
   if (event.type === 'audit.note') {
     if (NOTE_ACTIONS.has(payload?.action)) row.action = payload.action;
     else if (NOTE_TYPES.has(payload?.type)) row.action = payload.type;
+    if (row.action === 'member_session_grant' && isUuid(payload.member_id)) row.member_id = payload.member_id;
+    if ((row.action === 'approval_evaluation' || row.action === 'member_session_grant') && payload.grant_scope === 'session') {
+      row.grant_scope = 'session';
+    }
     if (row.action === 'approval_evaluation') {
       if (APPROVAL_PHASES.has(payload.phase)) row.phase = payload.phase;
       if (APPROVAL_CATEGORIES.has(payload.category)) row.category = payload.category;

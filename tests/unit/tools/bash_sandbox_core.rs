@@ -339,6 +339,12 @@ async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
     }
     let outcome = member_command(&f, step.clone(), "test -r .env.example && test -f marker").await;
     assert_eq!(outcome["result"]["business_success"], true, "{outcome}");
+    assert!(events(&f).await.iter().any(|e| e.kind == "audit.note"
+        && e.payload["member_id"].is_string()
+        && e.payload["run_id"].is_string()
+        && e.payload["call_id"].is_string()
+        && e.payload["grant_scope"] == "session"
+        && e.payload["reason"] == "session_remembered_approval"));
     revoked_member_command(&f, step.clone(), async {
         f.runtime
             .lock()

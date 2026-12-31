@@ -2002,7 +2002,7 @@ impl RuntimeService {
                     json!({"call_id":p["call_id"],"run_id":p["run_id"],"step_id":p["step_id"],"plan":fields(&p["plan"], &["name", "risk", "tool_source"])})
                 }
                 "approval.requested" => fields(p, &["member_id"]),
-                "approval.decided" => fields(p, &["approved", "member_id"]),
+                "approval.decided" => fields(p, &["approved", "member_id", "reason"]),
                 _ => return,
             };
             history.push((seq, fact(event, payload)));
@@ -3174,8 +3174,19 @@ fn approval_projection(history: &[JournalEvent]) -> Value {
             state["source"] = json!("human");
         }
         if event.kind == "approval.decided" && p["member_id"].is_null() {
-            state["phase"] = json!("human_decided");
-            state["source"] = json!("human");
+            if p["approved"] == false
+                && matches!(
+                    p["reason"].as_str(),
+                    Some("owner_generation_ended" | "expired_or_cancelled")
+                )
+            {
+                state["phase"] = json!("interrupted");
+                state["source"] = json!("system");
+                state["fallback_reason"] = p["reason"].clone();
+            } else {
+                state["phase"] = json!("human_decided");
+                state["source"] = json!("human");
+            }
             state["last_decision"] = json!(if p["approved"] == true {
                 "allow"
             } else {

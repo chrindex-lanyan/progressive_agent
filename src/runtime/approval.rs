@@ -1322,36 +1322,38 @@ impl RuntimeService {
             json!({"approval":record,"approval_id":id,"run_id":run,"call_id":call_id}),
         )
         .await?;
-        {
-            let mut c = self.lock();
-            let o = c
-                .sessions
-                .get_mut(&session)
-                .and_then(|s| s.owner.as_mut())
-                .ok_or_else(|| problem("owner ended"))?;
-            if o.run != run || o.cancel.is_cancelled() {
-                return Err(problem("approval owner ended"));
-            }
-            o.paused = true;
-            o.waiting = Some(Waiting {
-                id,
-                run,
-                decision: None,
-                deadline,
+        #[cfg(all(test, target_os = "linux"))]
+        super::tests::pause_notify_race(self, super::tests::NotifyRaceSite::ApprovalRegistration)
+            .await;
+        let cancel = self
+            .lock()
+            .sessions
+            .get_mut(&session)
+            .and_then(|s| s.owner.as_mut())
+            .filter(|o| o.run == run && !o.cancel.is_cancelled())
+            .map(|o| {
+                o.paused = true;
+                o.waiting = Some(Waiting::new(id, run, deadline));
+                o.cancel.clone()
             });
-        }
+        let Some(cancel) = cancel else {
+            // A stop may have raced the durable request, before a waiter existed.
+            self.expire_approval(session, id, None).await?;
+            return Err(problem("approval owner ended"));
+        };
         self.save_run(session, run, "waiting_approval", None)
             .await?;
         if let Ok(state) = self.state_window(session).await {
             self.emit("session.state", state);
         }
-        let cancel = self.token(session, run)?;
         let decision = self
             .wait_approval_decision(session, id, deadline, &cancel)
             .await;
         {
             let mut c = self.lock();
-            if let Some(o) = c.sessions.get_mut(&session).and_then(|s| s.owner.as_mut()) {
+            if let Some(o) = c.sessions.get_mut(&session).and_then(|s| s.owner.as_mut())
+                && o.run == run
+            {
                 o.waiting = None;
                 o.paused = false;
             }
@@ -1379,28 +1381,33 @@ impl RuntimeService {
             // Register before inspecting the waiter so notify_waiters cannot fall
             // between the state check and the first poll of this future.
             changed.as_mut().enable();
-            let decision = {
+            {
                 let c = self.lock();
-                let waiting = c
+                let Some(waiting) = c
                     .sessions
                     .get(&session)
-                    .and_then(|s| s.live_approvals().find(|w| w.id == id));
-                let Some(waiting) = waiting else {
+                    .and_then(|s| s.live_approvals().find(|w| w.id == id))
+                else {
                     break false;
                 };
-                waiting.decision
-            };
-            if let Some(value) = decision {
-                break value;
-            }
-            if Instant::now() >= deadline || cancel.is_cancelled() {
-                break false;
+                // The same lock protects accepting a decision and observing expiry.
+                if let Some(value) = waiting.decision {
+                    break value;
+                }
+                if Instant::now() >= deadline || cancel.is_cancelled() {
+                    break false;
+                }
             }
             #[cfg(all(test, target_os = "linux"))]
             super::tests::pause_notify_race(self, super::tests::NotifyRaceSite::ApprovalWait).await;
-            tokio::select! {biased; _=cancel.cancelled()=>break false,
-            _=tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))=>break false,
-            _=changed=>{} }
+            // The decision may have been accepted before the deadline even if
+            // we were scheduled later. Only cancellation overrides that decision.
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break false,
+                _ = tokio::time::sleep_until(deadline.into()) => {},
+                _ = changed => {},
+            }
         }
     }
 

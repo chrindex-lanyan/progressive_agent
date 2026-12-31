@@ -111,7 +111,9 @@ test('permits a still-readable archived session and projects only enumerated app
     row(2,'approval.decided',{payload:{approved:false,approval_id:approval,record:{request:'PRIVATE REQUEST'}}}),
     row(3,'audit.note',{payload:{action:'approval_evaluation',phase:'automatic_decided',category:'workspace_builtin_policy',decision:'allow',plan_hash:'PRIVATE PLAN',risk_reasons:['RISK DETAIL']}}),
     row(4,'audit.note',{payload:{action:'UNKNOWN ACTION',type:'UNKNOWN TYPE',decision:'UNKNOWN DECISION',category:'UNKNOWN CATEGORY',call_id:'FAKE UUID'}}),
-    row(5,'audit.note',{payload:{action:'approval_evaluation',category:'normal',decision:'allow'}})];
+    row(5,'audit.note',{payload:{action:'approval_evaluation',category:'normal',decision:'allow'}}),
+    row(6,'audit.note',{payload:{action:'member_session_grant',member_id:uuid(24),run_id:run,call_id:call,grant_scope:'session',plan_hash:'PRIVATE PLAN',reason:'CREDENTIAL'}}),
+    row(7,'audit.note',{payload:{action:'member_session_grant',member_id:'FAKE UUID',grant_scope:'UNKNOWN'}})];
   const rpc={async callAt(scope,method){assert.equal(scope,workspaceId);return method==='session.events'?page(evidence):{session_id:sessionId,lifecycle:'archived'};}};
   let report;
   const ui=createAuditExport({state:f.state,rpc,button:f.button,status:f.status,download:value=>{report=value;return true;}}).bind();
@@ -125,6 +127,8 @@ test('permits a still-readable archived session and projects only enumerated app
   assert.equal(report.events[2].phase,'automatic_decided');
   assert.equal(report.events[2].category,'workspace_builtin_policy');
   assert.equal(report.events[4].decision,undefined,'without a recorded phase, it is not an effective approval');
+  assert.deepEqual(report.events[5],{event_id:uuid(16),seq:'6',type:'audit.note',created_at:evidence[5].created_at,
+    action:'member_session_grant',member_id:uuid(24),run_id:run,call_id:call,grant_scope:'session'});
   assert.doesNotMatch(JSON.stringify(report),/CREDENTIAL|RAW ARGS|TOKEN|PRIVATE REQUEST|PRIVATE PLAN|RISK DETAIL|UNKNOWN|FAKE UUID|nested|authorization|payload|reason|record/);
 });
 

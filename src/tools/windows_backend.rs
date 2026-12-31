@@ -1195,8 +1195,9 @@ impl PreparedTool {
             })
     }
 
-    pub(crate) fn workspace_command_rule_reason(&self) -> Option<&'static str> {
-        None
+    pub(crate) fn command_authority(&self) -> Option<CommandAuthority> {
+        self.allows_full_access_host_command()
+            .then_some(CommandAuthority::FullAccess)
     }
 
     pub(crate) fn confined_builtin_mutation_reason(&self) -> Option<&'static str> {
@@ -3401,7 +3402,7 @@ async fn run_windows_process(
 
     let child = command
         .spawn()
-        .map_err(|_| ProcessFailure::BeforeSpawn(err("spawn_failed")))?;
+        .map_err(|error| ProcessFailure::BeforeSpawn(crate::tools::spawn_error(error)))?;
     let mut owned = OwnedWindowsProcess::new(child, observation);
     let mut stdout = owned
         .child

@@ -64,6 +64,9 @@ async fn bash_writable_preflight_names_the_rejected_script_without_approving_or_
             )
             .await
             .unwrap();
+        f.mock.replies.lock().unwrap().push_back(text("ready"));
+        submit(&f).await;
+        done(&f).await;
         let (run, step) = admission_owner(&f).await;
         let slot = CallSlot {
             index: 0,
@@ -107,9 +110,96 @@ async fn bash_writable_preflight_names_the_rejected_script_without_approving_or_
             event.kind.as_str(),
             "tool.intent" | "tool.started" | "approval.requested"
         )));
+        let member = member_command(&f, step, "printf root > root.txt").await;
+        assert_eq!(member["result"]["code"], code, "{member}");
+        assert_eq!(member["result"]["preflight"]["ordinal"], 0, "{member}");
+        let guidance = member["result"]["preflight"]["hint"].as_str().unwrap();
+        assert!(
+            !guidance.is_empty() && !guidance.contains("escalate="),
+            "{guidance}"
+        );
         assert!(!f.workspace.join("src/child.txt").exists());
         assert!(!f.workspace.join("root.txt").exists());
     }
+}
+
+#[tokio::test]
+async fn explicit_network_grant_is_reused_without_changing_the_offline_default() {
+    let mut f = fixture(vec![text("ready")], RuntimeSettings::default()).await;
+    if f.runtime.tools.context_info()["local_command_os_sandbox_available"] != true {
+        return;
+    }
+    let host = fixture_bash_host(&f.workspace);
+    install_bash_host(&mut f, host).await;
+    submit(&f).await;
+    done(&f).await;
+    let session = f.session;
+    let (run, step) = admission_owner(&f).await;
+    // Confirm that the process actually joins the requested namespace, in
+    // addition to checking the runtime receipt. No connections are made.
+    let host_network = std::fs::read_link("/proc/self/ns/net").unwrap();
+    let script = r#"set -e
+        id -un >/dev/null
+        id -gn >/dev/null
+        test "$(getent passwd "$(id -u)" | cut -d: -f6)" = "$HOME"
+        test "$HOME" = /tmp/home
+        test ! -e /run/docker.sock
+        if command -v ssh >/dev/null; then ssh -G -F /dev/null localhost >/dev/null; fi
+        readlink /proc/self/ns/net
+        exit 3"#;
+    for i in 0..4 {
+        let mut args = json!({"description":"Check network scope",
+            "scripts":[{"executor":"bash-fixture","args":["-c",script]}]});
+        if i != 3 {
+            args["escalate"] = json!("network");
+            args["justification"] = json!("Verify sandbox network policy");
+        }
+        let slot = CallSlot {
+            index: 0,
+            provider_tool_id: format!("network-{i}"),
+            call_id: Uuid::new_v4(),
+            primary_result_event_id: Uuid::new_v4(),
+            name: "command.execute".into(),
+            provider_tool_name: wire_tool_name("command.execute").into(),
+            raw_arguments: args.to_string(),
+        };
+        record_artifact_call(&f, run, &step, &slot).await;
+        let operator = async {
+            if i < 2 {
+                let id = waiting(&f, None).await;
+                let detail = f.runtime.inspect_approval(session, id).await.unwrap();
+                assert_eq!(detail["can_remember_session"], true, "{detail}");
+                let decision = f
+                    .runtime
+                    .approve_with_options(session, id, true, String::new(), true, i == 1)
+                    .await
+                    .unwrap();
+                assert_eq!(decision["remembered"], i == 1);
+            }
+        };
+        let (call, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(f.runtime.call(session, run, &step, &slot), operator)
+        })
+        .await
+        .expect("no extra approval");
+        call.unwrap();
+        let history = events(&f).await;
+        let data = result(&history, slot.call_id);
+        assert_eq!(data["result"]["network"]["isolated"], i == 3, "{data}");
+        let row = &data["result"]["scripts"][0];
+        assert_eq!(row["exit_code"], 3, "{data}");
+        let ns = row["stdout"]["preview"].as_str().unwrap().trim();
+        assert_eq!(ns == host_network.to_str().unwrap(), i != 3, "{data}");
+    }
+    let history = events(&f).await;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.kind == "approval.requested")
+            .count(),
+        2
+    );
+    assert!(history.iter().any(|e|e.kind=="audit.note"&&e.payload["reason"]=="session_remembered_approval"));
 }
 
 #[tokio::test]
@@ -544,7 +634,14 @@ async fn bash_03_core_returns_ambiguous_exits_and_timeouts_for_model_inspection(
             assert!(stderr.contains(diagnostic), "{outcome}");
         }
         assert_eq!(data["business_success"], expected == Ok(0));
-        assert!(data.get("network").is_none());
+        if matches!(expected, Ok(code) if code != 0) {
+            assert_eq!(
+                data["network"],
+                json!({"execution":"local","isolated":true})
+            );
+        } else {
+            assert!(data.get("network").is_none());
+        }
         assert_eq!(data["output_complete"], expected.is_ok());
         if let Ok(code) = expected {
             assert_eq!(outcome["status"], "completed", "{outcome}");

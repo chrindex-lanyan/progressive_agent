@@ -247,6 +247,42 @@ pub struct RemoteToolPlan {
     action: RemoteAction,
 }
 
+impl RemoteToolPlan {
+    pub(crate) fn command_authority(&self) -> Option<crate::tools::CommandAuthority> {
+        use crate::tools::CommandAuthority;
+        match &self.action {
+            RemoteAction::CommandExecute {
+                read_only,
+                allow_network,
+                ..
+            }
+            | RemoteAction::JobStart {
+                read_only,
+                allow_network,
+                ..
+            } => {
+                if *allow_network {
+                    return (!read_only
+                        && self.risk == Risk::Manual
+                        && self
+                            .command_escalation
+                            .as_ref()
+                            .is_some_and(|e| e.scope == crate::tools::CommandEscalation::Network))
+                    .then_some(CommandAuthority::Network);
+                }
+                (!read_only && self.confined_remote_workspace).then_some(
+                    CommandAuthority::Sandbox {
+                        reason: "remote_bwrap_sandbox",
+                        project_files: false,
+                        nested_git: false,
+                    },
+                )
+            }
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Debug for RemoteToolPlan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RemoteToolPlan")
@@ -317,7 +353,7 @@ pub fn remote_tool_definitions(
                         "escalate": {
                             "type": "string",
                             "enum": ["network"],
-                            "description": "Optional one-shot network escalation requiring human approval (never remembered). Keeps Bubblewrap workspace filesystem isolation and sensitive directory masks active."
+                            "description": "Request network access for this SSH sandbox. Give justification each time. File isolation remains active."
                         },
                         "justification": {
                             "type": "string",
@@ -337,7 +373,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "job.start",
-                "description": "Start one Bubblewrap job. Completion wakes Core; avoid polling job_read. For browser preview outside private loopback bind 127.0.0.1 and request one-time approval via top-level escalate=\"network\" with justification.",
+                "description": "Start one Bubblewrap job. Completion wakes Core; avoid polling job_read. For browser preview outside private loopback bind 127.0.0.1 and request access via top-level escalate=\"network\" with justification.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -349,7 +385,7 @@ pub fn remote_tool_definitions(
                         "escalate": {
                             "type": "string",
                             "enum": ["network"],
-                            "description": "Optional one-shot network escalation requiring human approval (never remembered). Keeps Bubblewrap workspace filesystem isolation and sensitive directory masks active."
+                            "description": "Request network access for this SSH sandbox. Give justification each time. File isolation remains active."
                         },
                         "justification": {
                             "type": "string",
@@ -769,7 +805,7 @@ pub fn prepare_remote_tool(
             let allow_network = escalation.is_some();
             let summary = if allow_network {
                 format!(
-                    "Execute {} remote command(s) in bwrap sandbox ({}, one-shot network escalation; requires human approval)",
+                    "Execute {} remote command(s) in bwrap sandbox ({}, network access requested)",
                     scripts.len(),
                     if read_only { "read-only" } else { "writable" }
                 )
@@ -824,7 +860,7 @@ pub fn prepare_remote_tool(
                 if read_only { "read-only" } else { "writable" },
                 script.timeout_ms,
                 if allow_network {
-                    ", one-shot network escalation; requires human approval"
+                    ", network access requested"
                 } else {
                     ""
                 }
@@ -2191,6 +2227,21 @@ pub(crate) mod tests {
         assert_eq!(plan.command_cwds, ["/srv/app/src"]);
         assert_eq!(plan.command_network_access, [true]);
         assert_eq!(plan.risk, Risk::Manual);
+        assert_eq!(
+            plan.command_authority(),
+            Some(crate::tools::CommandAuthority::Network)
+        );
+        let read_only = prepare_remote_tool(
+            &hs,
+            &location,
+            id,
+            "command.execute",
+            batch.clone(),
+            PermissionMode::ReadOnly,
+            DEFAULT_JOB_TIMEOUT_MS,
+        )
+        .unwrap();
+        assert_eq!(read_only.command_authority(), None);
         for field in ["executor", "args", "cwd", "env"] {
             let mut mixed = batch.clone();
             mixed[field] = single[field].clone();
@@ -2655,6 +2706,9 @@ for raw in sys.stdin:
                 reply(rid, error={"code":-32010,"message":"start reply lost","data":{"code":"remote_effect_unknown","effect":"unknown"}})
                 continue
             jobs[jid] = {"program": p["program"], "reads": 0}
+        elif p["program"] == "network-wake":
+            assert p["allow_network"] and not p["read_only"]
+            jobs[jid] = {"program":"managed-wake","reads":0}
         elif p["program"] == "timed-out":
             assert p["timeout_ms"] == 150 and p["allow_network"] and not p["read_only"]
             jobs[jid] = {"state": "failed", "reason": "timeout", "exit_code": None, "output": "partial\n"}

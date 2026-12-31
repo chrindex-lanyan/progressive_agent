@@ -757,34 +757,66 @@ impl Engine {
         &self,
         step_index: u32,
         slot: &CallSlot,
-        code: &str,
+        code: &'static str,
         format_error: bool,
     ) -> Result<Value, RpcError> {
-        let mut normalized = json!({
-            "status":"failed",
-            "effect":"none",
-            "result":{"code":code,"format_error":format_error,"not_executed":true},
-            "artifacts":[],
-        });
-        if code == "member_tool_requires_approval" {
-            normalized["result"]["hint"] = json!(
+        self.reject_preparation(step_index, slot, ToolError::new(code, format_error))
+            .await
+    }
+
+    async fn reject_preparation(
+        &self,
+        step_index: u32,
+        slot: &CallSlot,
+        error: ToolError,
+    ) -> Result<Value, RpcError> {
+        let mut result =
+            super::tool_loop::preparation_result(slot, &error, Some(&self.definitions));
+        result["not_executed"] = json!(true);
+        if error.code == "member_tool_requires_approval" {
+            result["hint"] = json!(
                 "Needs operator approval. Report the blocked operation to the leader and continue other work."
             );
-        } else if code == "approval_denied" {
-            normalized["result"]["hint"] = json!(
+        } else if error.code == "approval_denied" {
+            result["hint"] = json!(
                 "Approval was not granted. The command did not run. Report this to the leader and do not retry."
             );
-        } else if let Some(hint) = crate::workspace_backend::remote_recovery_hint(code) {
-            normalized["result"]["hint"] = json!(hint);
-        } else if format_error
-            && super::tool_loop::has_format_hint(code)
-            && let Some(hint) = super::tool_loop::format_hint(&slot.name, code, &self.definitions)
-        {
-            normalized["result"]["hint"] = json!(hint);
         }
-        self.record_result(step_index, slot, &normalized, "none", format_error, true)
-            .await?;
+        self.member_feedback(slot, &mut result);
+        let normalized = json!({"status":"failed","effect":"none","result":result,"artifacts":[]});
+        self.record_result(
+            step_index,
+            slot,
+            &normalized,
+            "none",
+            error.format_error,
+            true,
+        )
+        .await?;
         Ok(normalized)
+    }
+
+    fn member_feedback(&self, slot: &CallSlot, result: &mut Value) {
+        self.runtime.tool_feedback(slot, result);
+        if slot.name != "command.execute" {
+            return;
+        }
+        // Members have no escalation fields. Preserve the actual failure
+        // and script index while directing scope changes to the leader.
+        if result["preflight"].is_object() {
+            result["preflight"]["hint"] = json!(
+                "Workspace preflight failed. No command ran. Use file tools for ordinary reads or report the blocked scope to the leader."
+            );
+        }
+        if let Some(rows) = result.get_mut("scripts").and_then(Value::as_array_mut) {
+            for row in rows {
+                if row.get("workspace_root_rejection").is_some() && row.get("hint").is_some() {
+                    row["hint"] = json!(
+                        "Only the requested cwd is mounted. The project root and its .git are absent. Report the limitation to the leader."
+                    );
+                }
+            }
+        }
     }
 
     async fn instruction_denial(
@@ -1180,6 +1212,15 @@ impl Engine {
                 .denied(step_index, slot, "invalid_tool_description", true)
                 .await;
         }
+        // The leader's escalation options are not part of the member's
+        // contract. Reject them before planning, prompting, or grant lookup.
+        if slot.name == "command.execute"
+            && (!arguments["escalate"].is_null() || !arguments["justification"].is_null())
+        {
+            return self
+                .denied(step_index, slot, "member_tool_requires_approval", false)
+                .await;
+        }
         if matches!(slot.name.as_str(), "file.edit" | "file.write") {
             // Results from sibling calls in this batch have not reached the model.
             let end = self
@@ -1247,9 +1288,7 @@ impl Engine {
             ) {
                 Some(Ok(plan)) => plan,
                 Some(Err(error)) => {
-                    return self
-                        .denied(step_index, slot, error.code, error.format_error)
-                        .await;
+                    return self.reject_preparation(step_index, slot, error).await;
                 }
                 None => {
                     return self
@@ -1266,15 +1305,13 @@ impl Engine {
             let plan_hash = prepared.digest.clone();
             self.record_prepared(step_index, slot, &plan_hash, risk, effect)
                 .await?;
-            let route = super::tool_loop::remote_approval_route(
-                &prepared,
-                mode,
-                authority.is_none(),
-                force_manual && mutating,
-                || self.runtime.eligible_review(self.session),
-            );
+            let policy =
+                super::tool_loop::WorkspacePolicy::remote(&prepared, mode, authority.is_some());
+            let route = policy.route(force_manual && mutating, || {
+                self.runtime.eligible_review(self.session)
+            });
             if let ApprovalRoute::Human(reason) = route {
-                let plan = self.runtime.remote_approval_plan(slot, &prepared, mode);
+                let plan = self.runtime.remote_approval_plan(slot, &prepared, policy);
                 if let Some(denied) = self
                     .approve_command(step_index, slot, mode, plan, reason, &[])
                     .await?
@@ -1340,9 +1377,7 @@ impl Engine {
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                return self
-                    .denied(step_index, slot, error.code, error.format_error)
-                    .await;
+                return self.reject_preparation(step_index, slot, error).await;
             }
         };
         if prepared.name != slot.name {
@@ -1374,21 +1409,13 @@ impl Engine {
         let plan_hash = prepared.digest.clone();
         self.record_prepared(step_index, slot, &plan_hash, risk, effect)
             .await?;
-        let route = super::tool_loop::prepared_approval_route(
-            &prepared,
-            mode,
-            authority.is_some(),
-            force_manual && mutating,
-            || self.runtime.eligible_review(self.session),
-        );
+        let policy = super::tool_loop::WorkspacePolicy::local(&prepared, mode, authority.is_some());
+        let route = policy.route(force_manual && mutating, || {
+            self.runtime.eligible_review(self.session)
+        });
         let grant = if matches!(route, ApprovalRoute::Human(_)) {
-            let plan = super::tool_loop::local_approval_plan(
-                slot,
-                &self.runtime.tools,
-                &prepared,
-                mode,
-                authority.is_some(),
-            );
+            let plan =
+                super::tool_loop::local_approval_plan(slot, &self.runtime.tools, &prepared, policy);
             let (route, grant) = self
                 .runtime
                 .resolve_session_grant(self.session, &plan, route);
@@ -1497,7 +1524,7 @@ impl Engine {
         if outcome.effect == "none" && normalized["result"]["code"] == "admission_revoked" {
             normalized["result"]["not_executed"] = json!(true);
         }
-        self.runtime.tool_feedback(slot, &mut normalized["result"]);
+        self.member_feedback(slot, &mut normalized["result"]);
         let annotate = |result: &mut Value| {
             crate::tools::annotate_command_result(
                 &slot.name,

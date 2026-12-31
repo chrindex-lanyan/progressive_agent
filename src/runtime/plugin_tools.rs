@@ -402,7 +402,7 @@ pub(super) async fn call(
 fn browser_recovery_hint(code: &str) -> Option<&'static str> {
     match code {
         "browser_remote_unreachable" => Some(
-            "Check the service and port on the SSH host. A sandboxed server with private loopback cannot be previewed. For a new preview job use job_start with top-level escalate=\"network\" and justification for one-time approval. Check existing jobs first.",
+            "Check the service and port on the SSH host. A sandboxed server with private loopback cannot be previewed. For a new preview job use job_start with top-level escalate=\"network\" and justification. Check existing jobs first.",
         ),
         "browser_forward_denied" => Some(
             "The SSH server denied forwarding. Ask the user to check SSH forwarding permissions. Do not restart the service or retry unchanged.",

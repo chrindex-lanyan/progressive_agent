@@ -160,6 +160,18 @@ function renderCommand(doc,parent,key,args,env,interruption){
   // Older single-command receipts keep exit_code and streams at the top level.
   if(resScripts?.length||Array.isArray(a?.scripts)||(key==='job_start'&&reqScripts?.length)){
     const topChips=[];
+    if(p?.business_success===false&&typeof p.network?.isolated==='boolean'){
+      const boundary=resScripts?.at(-1)?.execution_boundary;
+      let target='';
+      if(p.network.execution==='ssh')target='SSH 沙箱';
+      if(p.network.execution==='local'){
+        target='本机';
+        if(boundary==='host_no_os_sandbox')target='本机宿主';
+        else if(boundary==='bubblewrap_masked_host')target='本机受限宿主';
+        else if(typeof boundary==='string'&&boundary.startsWith('bubblewrap_'))target='本机沙箱';
+      }
+      if(target)topChips.push(chip(doc,target+' · '+(p.network.isolated?'网络隔离':'使用宿主网络')));
+    }
     if(typeof jobId==='string'&&jobId)topChips.push(chip(doc,'作业 '+jobId));
     if(typeof p?.status==='string'&&key.startsWith('job_'))topChips.push(chip(doc,p.status));
     if(Number.isFinite(a?.timeout_ms))topChips.push(chip(doc,'限时 '+Math.round(a.timeout_ms/1000)+'s'));

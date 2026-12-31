@@ -64,7 +64,7 @@ fn command_summary(
     if let Some(esc) = escalation {
         match esc.scope {
             CommandEscalation::Network => summary.push_str(
-                ". One-shot network escalation enabled inside the Bubblewrap workspace sandbox (sensitive directory masks remain active); requires human approval",
+                ". Network access requested inside the Bubblewrap workspace sandbox (sensitive directory masks remain active)",
             ),
             CommandEscalation::Host => summary.push_str(
                 ". One-shot masked-host Bubblewrap escalation (host filesystem and network accessible, while sensitive home directories and protected paths remain masked); requires human approval",
@@ -83,7 +83,7 @@ fn command_summary(
         .any(|script| script.sandbox_scope == Some(workspace_sandbox::Scope::ReadOnlyView))
     {
         if scripts.iter().any(|script| script.allow_network) {
-            summary.push_str(". Bash uses a filtered, read-only project view, private temporary space, and one-shot network access");
+            summary.push_str(". Bash uses a filtered, read-only project view, private temporary space, and network access");
         } else {
             summary.push_str(". Bash uses a filtered, read-only project view, private temporary space, and no network");
         }

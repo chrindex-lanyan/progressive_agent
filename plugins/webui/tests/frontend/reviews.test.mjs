@@ -979,6 +979,30 @@ test('a same-scope summary refresh keeps the automatic inspection without a seco
   assert.equal(rebuilt.querySelector('[aria-label="允许当前待审批操作"]').disabled,false);
 });
 
+for (const remember of [false,true]) test('network approval distinguishes one-time and session grants '+remember,async t=>{
+  const decisions=[];
+  const f=fixture(t,{inspectApproval:async approval_id=>({
+    session_id:'session-1',approval_id,can_allow:true,can_remember_session:remember,
+    display:{escalation:{scope:'network',justification:'fetch packages'},commands:[{
+      executor:'bash',argv:['-c','cargo fetch'],cwd:'/repo',execution_boundary:'bubblewrap_writable_workspace',network_access:true
+    }]},
+  }),decide:(...args)=>decisions.push(args)});
+  f.state.capabilities.add('approval.inspect');
+  f.state.capabilities.add('approval.session_grant');
+  f.view();
+  for(let n=0;n<4;n++)await Promise.resolve();
+  const row=firstApproval(f);
+  assert.equal(descendants(row).find(n=>n.dataset?.decision==='allow').textContent,'仅允许本次');
+  const button=descendants(row).find(n=>n.dataset?.decision==='allow_session');
+  assert.equal(!!button,remember);
+  if(remember){
+    assert.equal(button.textContent,'本会话允许联网');
+    assert.match(descendants(row).map(n=>n.textContent).join(' '),/明确申请联网.*后台作业.*任意网络地址/);
+    button.onclick();
+    assert.deepEqual(decisions,[['approval-1',true,'',{rememberSession:true}]]);
+  }
+});
+
 test('escalated command approval renders scope badge, masked-host boundary, network warning, and justification', async t => {
   const f = fixture(t, {
     inspectApproval: async id => ({

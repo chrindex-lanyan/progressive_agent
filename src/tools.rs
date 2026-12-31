@@ -337,6 +337,21 @@ pub enum Risk {
     Manual,
 }
 
+/// Authority proved by the prepared command, shared by foreground and
+/// background execution. A missing proof never waives manual approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandAuthority {
+    Sandbox {
+        reason: &'static str,
+        project_files: bool,
+        nested_git: bool,
+    },
+    /// Explicit networking inside an otherwise ordinary workspace sandbox.
+    Network,
+    /// Only a local host plan accepted by the full-access policy.
+    FullAccess,
+}
+
 /// Codes are static, non-sensitive identifiers. Never wrap raw I/O/serde errors:
 /// those can contain paths, command arguments or secret contents.
 pub struct ToolError {
@@ -599,6 +614,13 @@ fn hash(bytes: &[u8]) -> String {
 }
 fn err(code: &'static str) -> ToolError {
     ToolError::new(code, false)
+}
+fn spawn_error(error: std::io::Error) -> ToolError {
+    err(match error.kind() {
+        std::io::ErrorKind::PermissionDenied => "spawn_permission_denied",
+        std::io::ErrorKind::NotFound => "spawn_program_not_found",
+        _ => "spawn_failed",
+    })
 }
 fn format_err(code: &'static str) -> ToolError {
     ToolError::new(code, true)
@@ -1210,7 +1232,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
             json!({
                 "type": "string",
                 "enum": ["network", "host"],
-                "description": "One-shot escalation (manual approval; keeps sensitive masks)."
+                "description": "network: request sandbox networking. host: one-time host access. Give justification each time."
             }),
         );
         props.insert(
@@ -1402,8 +1424,9 @@ mod unsupported {
             false
         }
 
-        pub(crate) fn workspace_command_rule_reason(&self) -> Option<&'static str> {
-            None
+        pub(crate) fn command_authority(&self) -> Option<CommandAuthority> {
+            self.allows_full_access_host_command()
+                .then_some(CommandAuthority::FullAccess)
         }
 
         pub(crate) fn confined_builtin_mutation_reason(&self) -> Option<&'static str> {

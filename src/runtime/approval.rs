@@ -137,6 +137,22 @@ fn session_grant_keys_for_plan(plan: &Value) -> Option<Vec<state::SessionGrantKe
         tool_name: name.to_owned(),
     };
     match tool_name {
+        // Grant flags come from WorkspacePolicy, never from tool arguments
+        // or the operator-facing command description. The runtime is scoped
+        // to one immutable workspace; SSH keys include the connection ID.
+        "command.execute" | "job.start"
+            if source_kind == "workspace"
+                && plan["permission_mode"] == "workspace-write"
+                && plan["risk"] == "manual"
+                && plan["workspace_network_grant"] == true
+                && plan["command_escalation"]["scope"] == "network"
+                && ((source["location"] == "local" && source_id == "local")
+                    || (source["location"] == "remote"
+                        && source_id.starts_with("ssh:")
+                        && source_id.len() > 4)) =>
+        {
+            Some(vec![key("workspace.network")])
+        }
         "command.execute" | "job.start"
             if source_kind == "workspace"
                 && source_id == "local"
@@ -188,8 +204,14 @@ fn session_grant_keys_for_route(
     mode: crate::permission::PermissionMode,
     reason: &str,
 ) -> Option<Vec<state::SessionGrantKey>> {
-    if mode == crate::permission::PermissionMode::ReadOnly
-        || plan.get("risk").and_then(Value::as_str) == Some("manual")
+    if matches!(plan["name"].as_str(), Some("command.execute" | "job.start")) {
+        if !mode.is_workspace_write() {
+            return None;
+        }
+        return session_grant_keys_for_plan(plan);
+    }
+    if plan["risk"] == "manual"
+        || mode == crate::permission::PermissionMode::ReadOnly
         || (plan["permission_mode"] == "workspace-write" && !mode.is_workspace_write())
         || !matches!(
             reason,
@@ -208,7 +230,11 @@ fn session_grant_keys_for_request(
     if request["force_manual"] == true {
         return None;
     }
-    session_grant_keys_for_route(&request["plan"], mode, request["fallback_reason"].as_str()?)
+    session_grant_keys_for_route(
+        &request["plan"],
+        mode,
+        request["fallback_reason"].as_str().unwrap_or_default(),
+    )
 }
 
 impl state::Session {
@@ -1562,6 +1588,67 @@ mod escalation_inspection_tests {
         ] {
             assert!(session_grant_keys_for_plan(&plan(url, "https://example.org")).is_none());
         }
+    }
+
+    #[test]
+    fn session_network_grants_are_explicit_and_target_specific() {
+        use crate::permission::PermissionMode;
+        let mut plan = json!({
+            "name":"command.execute","permission_mode":"workspace-write","risk":"manual",
+            "tool_source":tool_source_value("workspace","local","local"),
+            "workspace_network_grant":true,
+            "arguments":{"scripts":[{"executor":"bash","args":["-c","true"]}],
+                "escalate":"network","justification":"Fetch dependencies"},
+            "command_escalation":{"scope":"network","justification":"Fetch dependencies"},
+            "command_network_access":[true],"command_cwds":["/repo"],
+            "command_execution_boundaries":["bubblewrap_writable_bash_workspace"]
+        });
+        let grant = |p: &Value| {
+            session_grant_keys_for_route(p, PermissionMode::WorkspaceWrite, "core_manual_policy")
+        };
+        let local = grant(&plan).unwrap();
+        plan["name"] = json!("job.start");
+        assert_eq!(grant(&plan).unwrap(), local);
+        plan["command_execution_boundaries"] = json!(["bubblewrap_writable_workspace"]);
+        plan["tool_source"] = tool_source_value("workspace", "ssh:one", "remote");
+        let remote = grant(&plan).unwrap();
+        assert_ne!(remote, local);
+        plan["name"] = json!("command.execute");
+        assert_eq!(grant(&plan).unwrap(), remote);
+        plan["tool_source"] = tool_source_value("workspace", "ssh:two", "remote");
+        assert_ne!(grant(&plan).unwrap(), remote);
+        for mode in [PermissionMode::ReadOnly, PermissionMode::DangerFullAccess] {
+            assert!(session_grant_keys_for_route(&plan, mode, "core_manual_policy").is_none());
+        }
+        assert!(
+            session_grant_keys_for_request(
+                &json!({"force_manual":true,
+            "fallback_reason":"core_manual_policy","plan":plan}),
+                PermissionMode::WorkspaceWrite
+            )
+            .is_none()
+        );
+        for (field, value) in [
+            ("workspace_network_grant", Value::Null),
+            ("command_escalation", Value::Null),
+            ("command_escalation", json!({"scope":"host"})),
+            ("permission_mode", json!("read-only")),
+            (
+                "tool_source",
+                tool_source_value("workspace", "local", "remote"),
+            ),
+            (
+                "tool_source",
+                tool_source_value("workspace", "ssh:one", "local"),
+            ),
+        ] {
+            let mut changed = plan.clone();
+            changed[field] = value;
+            assert!(grant(&changed).is_none(), "{field}");
+        }
+        plan["workspace_network_grant"] = Value::Null;
+        plan["arguments"]["workspace_network_grant"] = json!(true);
+        assert!(grant(&plan).is_none());
     }
 
     #[test]

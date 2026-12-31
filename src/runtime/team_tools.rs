@@ -741,7 +741,11 @@ impl Engine {
             "result":{"code":code,"format_error":format_error,"not_executed":true},
             "artifacts":[],
         });
-        if let Some(hint) = crate::workspace_backend::remote_recovery_hint(code) {
+        if code == "member_tool_requires_approval" {
+            normalized["result"]["hint"] = json!(
+                "Needs operator approval. Report the blocked operation to the leader and continue other work."
+            );
+        } else if let Some(hint) = crate::workspace_backend::remote_recovery_hint(code) {
             normalized["result"]["hint"] = json!(hint);
         } else if format_error
             && super::tool_loop::has_format_hint(code)
@@ -1005,9 +1009,16 @@ impl Engine {
         if slot.name == super::team_messaging::SEND {
             return self.execute_message(step_index, slot, arguments).await;
         }
-        let mode = self.runtime.session_permission_mode(self.session);
-        let force_manual = self.runtime.session_force_manual(self.session);
         let mutating = MEMBER_MUTATING_TOOL_NAMES.contains(&slot.name.as_str());
+        let (authority, force_manual) = {
+            let c = self.runtime.lock();
+            let state = c.sessions.get(&self.session);
+            (
+                state.and_then(state::Session::workspace_mode),
+                state.is_some_and(|s| s.force_manual),
+            )
+        };
+        let mode = authority.unwrap_or(PermissionMode::ReadOnly);
         let (arguments, help) = if slot.name == "help" {
             // Members can query exactly the wire names in their own request.
             // Runtime tools such as team_message are not ToolHost entries.
@@ -1069,13 +1080,11 @@ impl Engine {
             let route = super::tool_loop::remote_approval_route(
                 &prepared,
                 mode,
-                false,
+                authority.is_none(),
                 force_manual && mutating,
-                || ApprovalRoute::Human("member_approval_unavailable"),
+                || self.runtime.eligible_review(self.session),
             );
-            if (mutating && mode == PermissionMode::ReadOnly)
-                || matches!(route, ApprovalRoute::Human(_))
-            {
+            if matches!(route, ApprovalRoute::Human(_)) {
                 return self
                     .denied(step_index, slot, "member_tool_requires_approval", false)
                     .await;
@@ -1191,13 +1200,24 @@ impl Engine {
         let route = super::tool_loop::prepared_approval_route(
             &prepared,
             mode,
-            true,
+            authority.is_some(),
             force_manual && mutating,
-            || ApprovalRoute::Human("member_approval_unavailable"),
+            || self.runtime.eligible_review(self.session),
         );
-        if (mutating && mode == PermissionMode::ReadOnly)
-            || matches!(route, ApprovalRoute::Human(_))
-        {
+        let route = if slot.name == "command.execute" && matches!(route, ApprovalRoute::Human(_)) {
+            let plan = super::tool_loop::local_policy_plan(
+                &slot.name,
+                &prepared,
+                mode,
+                authority.is_some(),
+            );
+            self.runtime
+                .resolve_session_grant(self.session, &plan, route)
+                .0
+        } else {
+            route
+        };
+        if matches!(route, ApprovalRoute::Human(_)) {
             return self
                 .denied(step_index, slot, "member_tool_requires_approval", false)
                 .await;

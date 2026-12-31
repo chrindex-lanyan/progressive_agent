@@ -150,9 +150,9 @@ async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
         };
         record_artifact_call(&f, run, &step, &slot).await;
         let rt = f.runtime.clone();
-        let step = step.clone();
+        let call_step = step.clone();
         let id = slot.call_id;
-        let call = tokio::spawn(async move { rt.call(session, run, &step, &slot).await });
+        let call = tokio::spawn(async move { rt.call(session, run, &call_step, &slot).await });
         if matches!(i, 0 | 2 | 3) {
             let pending = waiting(&f, None).await;
             let detail = f.runtime.inspect_approval(session, pending).await.unwrap();
@@ -190,6 +190,14 @@ async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
         let history = events(&f).await;
         let outcome = result(&history, id);
         assert_eq!(outcome["result"]["business_success"], true, "{outcome}");
+        if i == 2 {
+            // The operator approved project files just once. The remembered
+            // nested Git grant alone cannot authorize this combined scope.
+            let denied = member_command(&f, step.clone(), "echo denied > forbidden").await;
+            assert_eq!(denied["result"]["code"], "member_tool_requires_approval");
+            assert_eq!(denied["result"]["not_executed"], true);
+            assert!(!f.workspace.join("forbidden").exists());
+        }
     }
     assert_eq!(
         std::fs::read_to_string(f.workspace.join(".git/HEAD"))
@@ -211,9 +219,107 @@ async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
         .await
         .unwrap();
     f.runtime.hydrate(other).await.unwrap();
-    let state = f.runtime.lock();
-    assert_eq!(state.sessions[&session].session_grants.len(), 2);
-    assert!(state.sessions[&other].session_grants.is_empty());
+    {
+        let state = f.runtime.lock();
+        assert_eq!(state.sessions[&session].session_grants.len(), 2);
+        assert!(state.sessions[&other].session_grants.is_empty());
+    }
+    let outcome = member_command(&f, step.clone(), "test -r .env.example && test -f marker").await;
+    assert_eq!(outcome["result"]["business_success"], true, "{outcome}");
+    f.runtime
+        .lock()
+        .sessions
+        .get_mut(&session)
+        .unwrap()
+        .force_manual = true;
+    let denied = member_command(&f, step, "echo blocked > forbidden").await;
+    assert_eq!(denied["result"]["code"], "member_tool_requires_approval");
+    assert!(
+        denied["result"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("leader")
+    );
+    assert!(!f.workspace.join("forbidden").exists());
+}
+
+// Run the member through real model projection, admission and the sandbox.
+async fn member_command(f: &Fixture, step: Step, script: &str) -> Value {
+    let session = f.session;
+    let run = Uuid::new_v4();
+    let selection = step.model.selection.clone();
+    let limits = json!(step.settings);
+    let member = f
+        .runtime
+        .db(move |store| {
+            store.ensure_team(session)?;
+            let member =
+                store.create_member(session, &format!("worker-{run}"), Some(&selection), "test")?;
+            store.start_member_tool_run_with_id(
+                session,
+                run,
+                member.id,
+                Some(&selection),
+                "test",
+                None,
+                None,
+                &limits,
+            )?;
+            Ok(member.id)
+        })
+        .await
+        .unwrap();
+    let runs = ActiveRunRegistry::new();
+    let token = CancellationToken::new();
+    assert!(runs.register(run, session, member, None, token.clone()));
+    f.mock.replies.lock().unwrap().extend([
+        calls(&[(
+            "cmd",
+            "command.execute",
+            json!({"executor":"bash-fixture","args":["-c",script]}),
+        )]),
+        text("done"),
+    ]);
+    f.runtime
+        .member_tool_loop_with_cancel(
+            runs,
+            session,
+            run,
+            member,
+            step.model,
+            step.settings,
+            vec![json!({"role":"user","content":"test"})],
+            step.instructions,
+            token,
+            None,
+        )
+        .await
+        .map_err(|err| err.error)
+        .unwrap();
+    let requests = f.mock.requests.lock().unwrap();
+    let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+    let reply = messages
+        .iter()
+        .find(|m| m["tool_call_id"] == "cmd")
+        .unwrap();
+    serde_json::from_str(reply["content"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn member_runs_commands_in_the_leaders_read_only_sandbox() {
+    let mut f = fixture(Vec::new(), RuntimeSettings::default()).await;
+    if f.runtime.tools.context_info()["local_command_os_sandbox_available"] != true
+        || !crate::sandbox_launch_fds::bwrap_advertises_read_only_fd_mounts()
+    {
+        return;
+    }
+    let host = fixture_bash_host(&f.workspace);
+    install_bash_host(&mut f, host).await;
+    set_fixture_read_only(&f).await;
+    let (_, step) = admission_owner(&f).await;
+    let outcome = member_command(&f, step, "test ! -w . && printf readonly-ok").await;
+    assert_eq!(outcome["result"]["business_success"], true, "{outcome}");
+    assert!(outcome.to_string().contains("readonly-ok"));
 }
 
 #[tokio::test]

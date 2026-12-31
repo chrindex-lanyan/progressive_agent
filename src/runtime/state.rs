@@ -232,16 +232,21 @@ impl Session {
             .as_ref()
             .is_some_and(|metadata| matches!(metadata.lifecycle, SessionLifecycle::Active))
     }
-    pub(super) fn permission_mode(&self) -> PermissionMode {
-        if !self.hydrated || self.team_read_only {
-            return PermissionMode::ReadOnly;
-        }
+    // An explicit read-only mode can still authorize sandboxed commands.
+    // Missing authority and team-only triage cannot.
+    pub(super) fn workspace_mode(&self) -> Option<PermissionMode> {
         self.metadata
             .as_ref()
-            .filter(|metadata| metadata.lifecycle == SessionLifecycle::Active)
-            .map_or(PermissionMode::ReadOnly, |metadata| {
-                metadata.permission_mode
+            .filter(|metadata| {
+                self.hydrated
+                    && !self.team_read_only
+                    && metadata.lifecycle == SessionLifecycle::Active
             })
+            .map(|metadata| metadata.permission_mode)
+    }
+
+    pub(super) fn permission_mode(&self) -> PermissionMode {
+        self.workspace_mode().unwrap_or(PermissionMode::ReadOnly)
     }
 
     // Called only under coord, after changing the desired flags. Pending blocks

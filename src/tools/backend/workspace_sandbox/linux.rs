@@ -4,6 +4,10 @@ use nix::fcntl::{OFlag, open, openat};
 use nix::sys::memfd::{MFdFlags, memfd_create};
 use nix::sys::stat::Mode;
 use nix::unistd::pipe2;
+use pa_linux_sandbox::toolchains::{
+    ResolvedHostHome, SENSITIVE_HOME_DIRS, SENSITIVE_HOME_FILES, build_sandbox_path,
+    resolve_opt_mount, usable_host_home,
+};
 use std::ffi::OsStr;
 use std::io::{Seek, Write};
 use std::os::fd::AsFd;
@@ -54,7 +58,7 @@ fn program_in_ro_runtime(program: &Path, workspace_root: Option<&Path>) -> bool 
     if workspace_root.is_some_and(|root| program.starts_with(root)) {
         return false;
     }
-    if program.starts_with("/usr") || program.starts_with("/bin") {
+    if pa_linux_sandbox::in_system_runtime(program) {
         return true;
     }
     if let Some(opt_canon) = resolve_opt_mount()
@@ -177,445 +181,6 @@ pub(in crate::tools::backend) fn scope(
     .then_some(Scope::ReadOnlyWorkspace)
 }
 
-/// Pragmatic blacklist of sensitive directories under host `$HOME`.
-/// Host `$HOME` is mounted read-only so user-installed toolchains (`xmake`,
-/// `cargo`, `node`, `pyenv`, `go`, etc.) work inside the sandbox while common
-/// credential stores and PA's own data directories remain inaccessible.
-const SENSITIVE_HOME_DIRS: &[&str] = &[
-    ".ssh",
-    ".gnupg",
-    ".aws",
-    ".azure",
-    ".kube",
-    ".docker",
-    ".gcloud",
-    ".config/gcloud",
-    ".config/gh",
-    ".password-store",
-    ".local/share/keyrings",
-    ".local/share/kwalletd",
-    ".local/share/kcookiejar",
-    ".mozilla",
-    ".config/google-chrome",
-    ".config/chromium",
-    ".config/BraveSoftware",
-    ".config/microsoft-edge",
-    ".local/share/app.progressiveagent.desktop",
-    ".local/state/progressive-agent",
-    ".progressive-agent",
-    ".progressive-agent-server",
-    ".progressive_agent",
-];
-
-/// Pragmatic blacklist of sensitive files under host `$HOME`.
-const SENSITIVE_HOME_FILES: &[&str] = &[
-    ".netrc",
-    ".git-credentials",
-    ".npmrc",
-    ".pypirc",
-    ".cargo/credentials",
-    ".cargo/credentials.toml",
-    ".gem/credentials",
-    ".docker/config.json",
-    ".bash_history",
-    ".zsh_history",
-    ".python_history",
-    ".config/hub",
-    ".config/gh/hosts.yml",
-    ".env",
-];
-
-/// Standard user-level toolchain bin directories appended as PATH fallbacks
-/// when PA is launched from a non-login environment (desktop/systemd).
-const USER_BIN_FALLBACKS: &[&str] = &[
-    ".local/bin",
-    ".cargo/bin",
-    "bin",
-    "go/bin",
-    ".bun/bin",
-    ".deno/bin",
-    ".pyenv/shims",
-    ".pyenv/bin",
-    ".volta/bin",
-    ".local/share/mise/shims",
-    ".xmake",
-    ".asdf/shims",
-    ".asdf/bin",
-    ".rbenv/shims",
-    ".rbenv/bin",
-    "miniconda3/bin",
-    "miniforge3/bin",
-    "mambaforge/bin",
-    "anaconda3/bin",
-    ".npm-global/bin",
-];
-
-fn compare_version_names(a: &str, b: &str) -> std::cmp::Ordering {
-    let parse = |s: &str| {
-        s.trim_start_matches('v')
-            .split(['.', '-', '_'])
-            .map(|part| part.parse::<u64>().ok())
-            .collect::<Vec<_>>()
-    };
-    parse(a).cmp(&parse(b)).then_with(|| a.cmp(b))
-}
-
-fn latest_versioned_bin(versions_dir: &Path, sub_rel: &str) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(versions_dir).ok()?;
-    let mut names: Vec<String> = Vec::new();
-    for entry in entries.take(64).flatten() {
-        if let Some(name) = entry.file_name().to_str()
-            && !name.starts_with('.')
-            && versions_dir.join(name).join(sub_rel).is_dir()
-        {
-            names.push(name.to_owned());
-        }
-    }
-    names.sort_by(|a, b| compare_version_names(a, b));
-    names
-        .pop()
-        .map(|name| versions_dir.join(name).join(sub_rel))
-}
-
-/// Bounded discovery for version-manager toolchain bin directories under `$HOME`
-/// (`nvm`, `fnm`, `sdkman`) when launched without login shell init.
-fn discover_versioned_home_bins(home: &ResolvedHostHome) -> Vec<PathBuf> {
-    let mut bins = Vec::new();
-    let nvm_versions = home.raw.join(".nvm/versions/node");
-    if nvm_versions.is_dir() {
-        let mut pushed = false;
-        if let Ok(raw_alias) = std::fs::read_to_string(home.raw.join(".nvm/alias/default")) {
-            let alias = raw_alias.trim();
-            if !alias.is_empty()
-                && !alias.contains('/')
-                && !alias.contains('\\')
-                && !alias.contains("..")
-            {
-                let direct = nvm_versions.join(alias).join("bin");
-                if direct.is_dir() {
-                    bins.push(direct);
-                    pushed = true;
-                } else {
-                    let prefix = if alias.starts_with('v') {
-                        alias.to_owned()
-                    } else {
-                        format!("v{alias}")
-                    };
-                    if let Ok(entries) = std::fs::read_dir(&nvm_versions) {
-                        let mut matched: Vec<String> = entries
-                            .take(64)
-                            .flatten()
-                            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-                            .filter(|name| {
-                                (name == &prefix
-                                    || name
-                                        .strip_prefix(&prefix)
-                                        .is_some_and(|r| r.starts_with('.')))
-                                    && nvm_versions.join(name).join("bin").is_dir()
-                            })
-                            .collect();
-                        matched.sort_by(|a, b| compare_version_names(a, b));
-                        if let Some(best) = matched.pop() {
-                            bins.push(nvm_versions.join(best).join("bin"));
-                            pushed = true;
-                        }
-                    }
-                }
-            }
-        }
-        if !pushed && let Some(latest) = latest_versioned_bin(&nvm_versions, "bin") {
-            bins.push(latest);
-        }
-    }
-    for fnm_root_rel in [".fnm", ".local/share/fnm"] {
-        let fnm_root = home.raw.join(fnm_root_rel);
-        let default_bin = fnm_root.join("aliases/default/bin");
-        if default_bin.is_dir() {
-            bins.push(default_bin);
-        } else if let Some(latest) =
-            latest_versioned_bin(&fnm_root.join("node-versions"), "installation/bin")
-        {
-            bins.push(latest);
-        }
-    }
-    let sdkman_candidates = home.raw.join(".sdkman/candidates");
-    if let Ok(entries) = std::fs::read_dir(&sdkman_candidates) {
-        let mut dirs: Vec<PathBuf> = entries
-            .take(32)
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name();
-                let name = name.to_str()?;
-                if name.starts_with('.') {
-                    return None;
-                }
-                let bin = sdkman_candidates.join(name).join("current/bin");
-                bin.is_dir().then_some(bin)
-            })
-            .collect();
-        dirs.sort();
-        bins.extend(dirs);
-    }
-    bins
-}
-
-#[derive(Debug)]
-struct ResolvedHostHome {
-    raw: PathBuf,
-    canon: PathBuf,
-}
-
-fn is_disallowed_home_path(path: &Path) -> bool {
-    !path.is_absolute()
-        || path == Path::new("/")
-        || path == Path::new("/tmp")
-        || path == Path::new("/var")
-        || path.starts_with("/tmp/home")
-        || [
-            "/usr",
-            "/bin",
-            "/sbin",
-            "/lib",
-            "/lib64",
-            "/lib32",
-            "/etc",
-            "/dev",
-            "/proc",
-            "/sys",
-            "/run",
-            "/opt",
-            "/workspace",
-        ]
-        .iter()
-        .map(Path::new)
-        .any(|sys| path.starts_with(sys))
-}
-
-fn resolve_opt_mount() -> Option<PathBuf> {
-    std::fs::canonicalize("/opt")
-        .ok()
-        .filter(|path| path.is_dir() && !is_disallowed_home_path(path))
-}
-
-fn usable_host_home(raw: Option<&Path>) -> Option<ResolvedHostHome> {
-    let raw = raw?;
-    if is_disallowed_home_path(raw) || !raw.is_dir() {
-        return None;
-    }
-    let canon = std::fs::canonicalize(raw).ok()?;
-    if is_disallowed_home_path(&canon) || !canon.is_dir() {
-        return None;
-    }
-    Some(ResolvedHostHome {
-        raw: raw.to_path_buf(),
-        canon,
-    })
-}
-
-fn canonicalize_masks(extra_masks: &[PathBuf]) -> Vec<PathBuf> {
-    let mut masks = Vec::with_capacity(extra_masks.len());
-    for mask in extra_masks {
-        let canon = std::fs::canonicalize(mask).unwrap_or_else(|_| mask.clone());
-        if !masks.contains(&canon) {
-            masks.push(canon);
-        }
-    }
-    masks
-}
-
-fn is_under_mounted_ro_root(path: &Path, ro_roots: &[PathBuf]) -> bool {
-    ro_roots
-        .iter()
-        .any(|root| path != root && path.starts_with(root))
-}
-
-fn mount_ro_tree(cmd: &mut std::process::Command, raw: &Path, canon: &Path) {
-    cmd.arg("--ro-bind").arg(canon).arg(canon);
-    if raw != canon
-        && !raw.starts_with(canon)
-        && !raw
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        cmd.arg("--symlink").arg(canon).arg(raw);
-    }
-}
-
-fn apply_ro_blacklist_and_masks(
-    cmd: &mut std::process::Command,
-    host_home: Option<&ResolvedHostHome>,
-    canonical_masks: &[PathBuf],
-    mount_opt: Option<&Path>,
-    allow_network: bool,
-) {
-    let mut ro_roots: Vec<PathBuf> = Vec::new();
-    if let Ok(usr_local) = std::fs::canonicalize("/usr/local")
-        && usr_local.is_dir()
-    {
-        ro_roots.push(usr_local);
-    }
-    if let Some(opt_canon) = mount_opt {
-        mount_ro_tree(cmd, Path::new("/opt"), opt_canon);
-        ro_roots.push(opt_canon.to_path_buf());
-    }
-    if let Some(home) = host_home {
-        mount_ro_tree(cmd, &home.raw, &home.canon);
-        ro_roots.push(home.canon.clone());
-    }
-    if allow_network {
-        for net_dir in ["/etc/ssl", "/etc/ca-certificates", "/etc/pki"] {
-            if let Ok(canon) = std::fs::canonicalize(net_dir)
-                && canon.is_dir()
-            {
-                ro_roots.push(canon);
-            }
-        }
-    }
-
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(home) = host_home {
-        for rel in SENSITIVE_HOME_DIRS {
-            candidates.push(home.canon.join(rel));
-        }
-        for rel in SENSITIVE_HOME_FILES {
-            candidates.push(home.canon.join(rel));
-        }
-    }
-    candidates.extend(canonical_masks.iter().cloned());
-
-    // Canonicalize every candidate against canonical mounted RO roots so
-    // symlinked sensitive directories (e.g. ~/.docker -> ~/dotfiles/docker) and
-    // external-symlink parents (e.g. ~/.cargo -> /data/cargo) never emit
-    // invalid child mounts or bypass workspace/protected-path masking.
-    let mut dir_masks: Vec<PathBuf> = Vec::new();
-    let mut file_masks: Vec<PathBuf> = Vec::new();
-    for candidate in candidates {
-        let Ok(canon) = std::fs::canonicalize(&candidate) else {
-            continue;
-        };
-        if !is_under_mounted_ro_root(&canon, &ro_roots) {
-            continue;
-        }
-        let Ok(meta) = std::fs::metadata(&canon) else {
-            continue;
-        };
-        if meta.is_dir() {
-            dir_masks.push(canon);
-        } else if meta.is_file() {
-            file_masks.push(canon);
-        }
-    }
-
-    // Mask shallowest directories first so children inside an already-masked
-    // empty read-only tmpfs are skipped cleanly instead of hitting EROFS.
-    dir_masks.sort_by(|a, b| {
-        a.components()
-            .count()
-            .cmp(&b.components().count())
-            .then(a.cmp(b))
-    });
-    dir_masks.dedup();
-    let mut applied_dirs: Vec<PathBuf> = Vec::new();
-    for dir in dir_masks {
-        if applied_dirs.iter().any(|parent| dir.starts_with(parent)) {
-            continue;
-        }
-        cmd.arg("--tmpfs").arg(&dir).arg("--remount-ro").arg(&dir);
-        applied_dirs.push(dir);
-    }
-
-    file_masks.sort();
-    file_masks.dedup();
-    for file in file_masks {
-        if applied_dirs.iter().any(|parent| file.starts_with(parent)) {
-            continue;
-        }
-        cmd.arg("--ro-bind").arg("/dev/null").arg(&file);
-    }
-}
-
-fn build_sandbox_path(
-    host_home: Option<&ResolvedHostHome>,
-    host_path: Option<&OsStr>,
-    canonical_masks: &[PathBuf],
-    mount_opt: Option<&Path>,
-) -> String {
-    let sensitive_dir_canons: Vec<PathBuf> = host_home
-        .into_iter()
-        .flat_map(|home| {
-            SENSITIVE_HOME_DIRS
-                .iter()
-                .filter_map(move |rel| std::fs::canonicalize(home.canon.join(rel)).ok())
-        })
-        .collect();
-    let mut entries: Vec<String> = Vec::new();
-    let mut push_if_valid = |dir: &Path| {
-        if !dir.is_absolute() || !dir.is_dir() {
-            return;
-        }
-        let Some(text) = dir.to_str() else {
-            return;
-        };
-        if text.is_empty() || text.contains(':') || text.contains('\0') {
-            return;
-        }
-        let Ok(canon) = std::fs::canonicalize(dir) else {
-            return;
-        };
-        let mounted = dir.starts_with("/usr")
-            || dir == Path::new("/bin")
-            || mount_opt.is_some_and(|opt| dir.starts_with("/opt") || canon.starts_with(opt))
-            || host_home.is_some_and(|home| {
-                dir.starts_with(&home.raw)
-                    || dir.starts_with(&home.canon)
-                    || canon.starts_with(&home.canon)
-            });
-        if !mounted {
-            return;
-        }
-        if canonical_masks.iter().any(|mask| canon.starts_with(mask)) {
-            return;
-        }
-        if sensitive_dir_canons
-            .iter()
-            .any(|sens| canon.starts_with(sens))
-        {
-            return;
-        }
-        if !entries.iter().any(|existing| existing == text) {
-            entries.push(text.to_owned());
-        }
-    };
-
-    // Keep user and /opt toolchains ahead of system /usr/local/bin:/usr/bin:/bin
-    // so user-level installs (e.g. ~/.local/bin/xmake) shadow older distro copies
-    // even when PA was started from a minimal non-login PATH.
-    if let Some(raw_path) = host_path {
-        for dir in std::env::split_paths(raw_path) {
-            if !matches!(dir.to_str(), Some("/usr/local/bin" | "/usr/bin" | "/bin")) {
-                push_if_valid(&dir);
-            }
-        }
-    }
-    if let Some(home) = host_home {
-        for rel in USER_BIN_FALLBACKS {
-            push_if_valid(&home.raw.join(rel));
-        }
-        for dir in discover_versioned_home_bins(home) {
-            push_if_valid(&dir);
-        }
-    }
-    if Path::new("/usr/local/bin").is_dir() && !entries.iter().any(|e| e == "/usr/local/bin") {
-        entries.push("/usr/local/bin".into());
-    }
-    for base_bin in ["/usr/bin", "/bin"] {
-        if !entries.iter().any(|e| e == base_bin) {
-            entries.push(base_bin.into());
-        }
-    }
-    entries.join(":")
-}
-
 fn base() -> Result<std::process::Command, ToolError> {
     let host_home = std::env::var_os("HOME").map(PathBuf::from);
     let host_path = std::env::var_os("PATH");
@@ -649,31 +214,11 @@ fn verify_bwrap_binary() -> Result<(), ToolError> {
 fn bwrap_supports_disable_userns() -> bool {
     static BWRAP_DISABLE_USERNS: OnceLock<bool> = OnceLock::new();
     *BWRAP_DISABLE_USERNS.get_or_init(|| {
-        let mut probe = std::process::Command::new(BWRAP);
-        probe.env_clear().args([
-            "--unshare-user",
-            "--disable-userns",
-            "--ro-bind",
-            "/usr/bin",
-            "/usr/bin",
-            "--ro-bind",
-            "/usr/lib",
-            "/usr/lib",
-            "--ro-bind-try",
-            "/usr/lib64",
-            "/usr/lib64",
-        ]);
-        for (mount_path, usr_target) in [
-            ("/bin", "usr/bin"),
-            ("/lib", "usr/lib"),
-            ("/lib64", "usr/lib64"),
-        ] {
-            if std::fs::symlink_metadata(mount_path).is_ok_and(|m| m.is_dir()) {
-                probe.args(["--ro-bind", mount_path, mount_path]);
-            } else {
-                probe.args(["--symlink", usr_target, mount_path]);
-            }
-        }
+        let Ok(mut probe) =
+            pa_linux_sandbox::workspace_command(Path::new(BWRAP), None, None, &[], false, true)
+        else {
+            return false;
+        };
         probe
             .args(["--", host_true_path()])
             .stdin(Stdio::null())
@@ -682,33 +227,6 @@ fn bwrap_supports_disable_userns() -> bool {
             .status()
             .is_ok_and(|s| s.success())
     })
-}
-
-fn apply_network_mounts(cmd: &mut std::process::Command) {
-    // Resolve /etc/resolv.conf symlinks (e.g. systemd-resolved under /run)
-    // so DNS works without exposing /run inside the sandbox.
-    if let Ok(canon) = std::fs::canonicalize("/etc/resolv.conf")
-        && canon.is_file()
-    {
-        cmd.arg("--ro-bind-try").arg(canon).arg("/etc/resolv.conf");
-    }
-    cmd.args([
-        "--ro-bind-try",
-        "/etc/hosts",
-        "/etc/hosts",
-        "--ro-bind-try",
-        "/etc/nsswitch.conf",
-        "/etc/nsswitch.conf",
-        "--ro-bind-try",
-        "/etc/ssl",
-        "/etc/ssl",
-        "--ro-bind-try",
-        "/etc/ca-certificates",
-        "/etc/ca-certificates",
-        "--ro-bind-try",
-        "/etc/pki",
-        "/etc/pki",
-    ]);
 }
 
 fn masked_host_unmaskable_path(path: &Path) -> bool {
@@ -959,9 +477,8 @@ fn build_masked_host_command_from_plan(
     verify_bwrap_binary()?;
     let toolchain_home = usable_host_home(Some(&plan.masked_home.raw))
         .filter(|home| !plan.applied_dirs.iter().any(|m| home.canon.starts_with(m)));
-    let mount_opt = std::fs::canonicalize("/opt")
-        .ok()
-        .filter(|opt| opt.is_dir() && !plan.applied_dirs.iter().any(|m| opt.starts_with(m)));
+    let mount_opt =
+        resolve_opt_mount().filter(|opt| !plan.applied_dirs.iter().any(|m| opt.starts_with(m)));
     let sandbox_path = build_sandbox_path(
         toolchain_home.as_ref(),
         plan.host_path.as_deref(),
@@ -1049,139 +566,15 @@ fn base_with_host_env(
     allow_network: bool,
 ) -> Result<std::process::Command, ToolError> {
     verify_bwrap_binary()?;
-    let canonical_masks = canonicalize_masks(extra_masks);
-    let host_home = usable_host_home(raw_home)
-        .filter(|home| !canonical_masks.iter().any(|m| home.canon.starts_with(m)));
-    let mount_opt = std::fs::canonicalize("/opt")
-        .ok()
-        .filter(|opt| opt.is_dir() && !canonical_masks.iter().any(|m| opt.starts_with(m)));
-    let sandbox_path = build_sandbox_path(
-        host_home.as_ref(),
+    pa_linux_sandbox::workspace_command(
+        Path::new(BWRAP),
+        raw_home,
         host_path,
-        &canonical_masks,
-        mount_opt.as_deref(),
-    );
-    let mut cmd = std::process::Command::new(BWRAP);
-    cmd.env_clear().current_dir("/").arg("--unshare-user");
-    if bwrap_supports_disable_userns() {
-        cmd.arg("--disable-userns");
-    }
-    cmd.arg("--unshare-pid");
-    if !allow_network {
-        cmd.arg("--unshare-net");
-    }
-    cmd.args([
-        "--unshare-ipc",
-        "--unshare-uts",
-        "--cap-drop",
-        "ALL",
-        "--die-with-parent",
-        "--new-session",
-        "--clearenv",
-        "--ro-bind",
-        "/usr/bin",
-        "/usr/bin",
-        "--ro-bind",
-        "/usr/lib",
-        "/usr/lib",
-        "--ro-bind-try",
-        "/usr/lib64",
-        "/usr/lib64",
-        "--ro-bind-try",
-        "/usr/lib32",
-        "/usr/lib32",
-        "--ro-bind-try",
-        "/usr/libexec",
-        "/usr/libexec",
-        "--ro-bind-try",
-        "/usr/share",
-        "/usr/share",
-        "--ro-bind-try",
-        "/usr/include",
-        "/usr/include",
-        "--ro-bind-try",
-        "/usr/local",
-        "/usr/local",
-        "--ro-bind-try",
-        "/etc/alternatives",
-        "/etc/alternatives",
-        "--ro-bind-try",
-        "/etc/ld.so.cache",
-        "/etc/ld.so.cache",
-        "--ro-bind-try",
-        "/etc/ld.so.conf",
-        "/etc/ld.so.conf",
-        "--ro-bind-try",
-        "/etc/ld.so.conf.d",
-        "/etc/ld.so.conf.d",
-    ]);
-    for (mount_path, usr_target) in [
-        ("/bin", "usr/bin"),
-        ("/lib", "usr/lib"),
-        ("/lib64", "usr/lib64"),
-        ("/lib32", "usr/lib32"),
-    ] {
-        if std::fs::symlink_metadata(mount_path).is_ok_and(|m| m.is_dir()) {
-            cmd.args(["--ro-bind", mount_path, mount_path]);
-        } else {
-            cmd.args(["--symlink", usr_target, mount_path]);
-        }
-    }
-    cmd.args([
-        "--dev",
-        "/dev",
-        // argv[0] resolved through PATH is commonly only a bare name. Tools
-        // such as xmake find their install prefix through /proc/self/exe;
-        // without a private procfs they exit silently before printing help.
-        "--proc",
-        "/proc",
-        "--tmpfs",
-        "/tmp",
-        "--dir",
-        "/tmp/home",
-    ]);
-    if allow_network {
-        apply_network_mounts(&mut cmd);
-    }
-    apply_ro_blacklist_and_masks(
-        &mut cmd,
-        host_home.as_ref(),
-        &canonical_masks,
-        mount_opt.as_deref(),
+        extra_masks,
         allow_network,
-    );
-    cmd.arg("--setenv").arg("PATH").arg(&sandbox_path).args([
-        "--setenv",
-        "HOME",
-        "/tmp/home",
-        "--setenv",
-        "TMPDIR",
-        "/tmp",
-        "--setenv",
-        "LANG",
-        "C",
-        "--setenv",
-        "GIT_CONFIG_NOSYSTEM",
-        "1",
-    ]);
-    if let Some(home) = host_home.as_ref() {
-        for (env_name, rel_dir) in [
-            ("RUSTUP_HOME", ".rustup"),
-            ("CARGO_HOME", ".cargo"),
-            ("GOPATH", "go"),
-            ("PYENV_ROOT", ".pyenv"),
-        ] {
-            let dir = home.canon.join(rel_dir);
-            if let Ok(canon_dir) = std::fs::canonicalize(&dir)
-                && canon_dir.is_dir()
-                && canon_dir.starts_with(&home.canon)
-                && !canonical_masks.iter().any(|m| canon_dir.starts_with(m))
-            {
-                cmd.arg("--setenv").arg(env_name).arg(&canon_dir);
-            }
-        }
-    }
-    Ok(cmd)
+        bwrap_supports_disable_userns(),
+    )
+    .map_err(|_| err("workspace_sandbox_unavailable"))
 }
 
 const SCAN_LIMIT: Duration = Duration::from_secs(2);
@@ -1536,7 +929,7 @@ pub(in crate::tools::backend) async fn prepare_launch(
         let host_home = host_home_env();
         let host_path = std::env::var_os("PATH");
         // Mask the workspace root and any PA protected paths inside host `$HOME`
-        // (or `/usr/local`, `/opt`) so workspace scopes (`ReadOnlyView`,
+        // (or `/usr`, `/opt`) so workspace scopes (`ReadOnlyView`,
         // `WorkingDirectory`, `RuntimeOnly`) cannot be bypassed via the RO host
         // toolchain bind.
         let mut extra_masks = vec![inner.root_path.clone()];
@@ -2278,6 +1671,26 @@ mod tests {
     }
 
     #[test]
+    fn runtime_candidates_match_the_mounted_system_and_opt_trees() {
+        assert!(program_in_ro_runtime(Path::new("/usr/bin/true"), None));
+        assert!(program_in_ro_runtime(
+            Path::new("/usr/aarch64-linux-gnu/bin/ld"),
+            None
+        ));
+        assert!(!program_in_ro_runtime(
+            Path::new("/usr/project/bin/tool"),
+            Some(Path::new("/usr/project"))
+        ));
+        if std::fs::canonicalize("/opt").as_deref().ok() == Some(Path::new("/opt")) {
+            assert!(program_in_ro_runtime(Path::new("/opt/bin/tool"), None));
+            assert!(!program_in_ro_runtime(
+                Path::new("/opt/bin/tool"),
+                Some(Path::new("/opt/bin"))
+            ));
+        }
+    }
+
+    #[test]
     fn workspace_sandbox_mounts_reject_only_strict_descendants() {
         let root = mount_path(br"/media/project\040one").unwrap();
         assert_eq!(root, Path::new("/media/project one"));
@@ -2668,73 +2081,5 @@ echo MASKED_HOST_OK
                 .code,
             "workspace_sandbox_unavailable"
         );
-    }
-
-    #[test]
-    fn discover_versioned_home_bins_resolves_nvm_fnm_and_sdkman() {
-        let tmp = tempfile::tempdir().unwrap();
-        let raw = tmp.path().to_path_buf();
-        let canon = std::fs::canonicalize(&raw).unwrap();
-        std::fs::create_dir_all(raw.join(".nvm/alias")).unwrap();
-        std::fs::create_dir_all(raw.join(".nvm/versions/node/v18.20.0/bin")).unwrap();
-        std::fs::create_dir_all(raw.join(".nvm/versions/node/v20.11.1/bin")).unwrap();
-        std::fs::create_dir_all(raw.join(".nvm/versions/node/v20.9.0/bin")).unwrap();
-        std::fs::write(raw.join(".nvm/alias/default"), "20\n").unwrap();
-        std::fs::create_dir_all(raw.join(".fnm/aliases/default/bin")).unwrap();
-        std::fs::create_dir_all(raw.join(".sdkman/candidates/java/current/bin")).unwrap();
-
-        let home = ResolvedHostHome {
-            raw: raw.clone(),
-            canon,
-        };
-        let bins = discover_versioned_home_bins(&home);
-        assert!(
-            bins.contains(&raw.join(".nvm/versions/node/v20.11.1/bin")),
-            "{bins:?}"
-        );
-        assert!(
-            bins.contains(&raw.join(".fnm/aliases/default/bin")),
-            "{bins:?}"
-        );
-        assert!(
-            bins.contains(&raw.join(".sdkman/candidates/java/current/bin")),
-            "{bins:?}"
-        );
-        assert!(bash_view_candidate(
-            Path::new("/bin/bash"),
-            &["-c".into(), "echo ok".into()],
-            &BTreeMap::new()
-        ));
-
-        // Verify strict total-order transitivity on mixed numeric/non-numeric names.
-        let mut mixed = [
-            "v20.0.1",
-            "system-1.0",
-            "v18.2.0",
-            "v20.10.0-rc.1",
-            "v20.10.0-0.2",
-            "v20.10.0-1.0",
-            "v20.1.0",
-            "v20.1.0-alpha",
-        ];
-        mixed.sort_by(|a, b| compare_version_names(a, b));
-        for i in 0..mixed.len() {
-            for j in 0..mixed.len() {
-                for k in 0..mixed.len() {
-                    let ab = compare_version_names(mixed[i], mixed[j]);
-                    let bc = compare_version_names(mixed[j], mixed[k]);
-                    let ac = compare_version_names(mixed[i], mixed[k]);
-                    if ab.is_le() && bc.is_le() {
-                        assert!(
-                            ac.is_le(),
-                            "non-transitive: {} <= {} <= {}",
-                            mixed[i],
-                            mixed[j],
-                            mixed[k]
-                        );
-                    }
-                }
-            }
-        }
     }
 }

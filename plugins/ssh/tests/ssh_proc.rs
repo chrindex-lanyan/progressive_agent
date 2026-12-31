@@ -3,7 +3,7 @@
 //! Real end-to-end SSHv2 tests for Phase 5 remote `bwrap` commands and jobs.
 //!
 //! Exercises:
-//! 1. Sandboxed `proc.exec` over SSH: workspace rw, external host path & `/etc/passwd`
+//! 1. Sandboxed `proc.exec` over SSH: workspace rw, private identity, external host path
 //!    inaccessible, `read_only: true` denies writes, and command timeout terminates cleanly.
 //! 2. Concurrent `proc.cancel` cancelling a 30s remote command in real time over the
 //!    same `HelperChannel`.
@@ -339,7 +339,7 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
     );
     assert_eq!(opened["result"]["bwrap_available"], true);
 
-    // 1. Sandboxed proc.exec writes inside /workspace and cannot see outside host files or /etc/passwd.
+    // 1. Sandboxed proc.exec uses the helper's private identity and can write only inside the mounted project.
     let outside_file = outside.join("secret.txt");
     let exec_res = rpc(
         &rt,
@@ -354,7 +354,18 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
                 args: vec![
                     "-c".into(),
                     format!(
-                        "pwd && echo hello_bwrap > greeting.txt && (cat '{}' 2>&1 || echo NO_OUTSIDE) && (cat /etc/passwd 2>&1 || echo NO_PASSWD)",
+                        r#"set -e
+                        pwd
+                        echo hello_bwrap > greeting.txt
+                        test ! -e '{}' && echo NO_OUTSIDE
+                        test "$(wc -l < /etc/passwd)" -eq 1
+                        test "$(wc -l < /etc/group)" -eq 1
+                        id -un >/dev/null
+                        id -gn >/dev/null
+                        test "$(getent passwd "$(id -u)" | cut -d: -f6)" = "$HOME"
+                        test "$HOME" = /tmp/home
+                        test ! -e /run/docker.sock
+                        echo PRIVATE_ACCOUNT"#,
                         outside_file.display()
                     ),
                 ],
@@ -373,7 +384,7 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
     let stdout = exec_res["result"]["stdout"].as_str().unwrap();
     assert!(stdout.contains("/workspace"));
     assert!(stdout.contains("NO_OUTSIDE"));
-    assert!(stdout.contains("NO_PASSWD"));
+    assert!(stdout.contains("PRIVATE_ACCOUNT"));
     assert!(!stdout.contains("host-only-secret"));
     assert_eq!(
         fs::read_to_string(workspace.join("greeting.txt")).unwrap(),
@@ -433,7 +444,10 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
     // 3. Cancel and timeout must remain distinct over the same SSH session.
     let job = JobStartParams {
         program: "/bin/sh".into(),
-        args: vec!["-c".into(), "echo job_boot; sleep 20".into()],
+        args: vec![
+            "-c".into(),
+            "id -un >/dev/null && id -gn >/dev/null && echo job_boot; sleep 20".into(),
+        ],
         cwd: None,
         env: BTreeMap::new(),
         timeout_ms: None,

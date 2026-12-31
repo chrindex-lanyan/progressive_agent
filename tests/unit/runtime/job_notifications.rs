@@ -238,6 +238,21 @@ async fn ssh_job_output_cancel_and_timeout_are_session_owned() {
     assert_eq!(page["job"]["effect"], "unknown");
     assert_eq!(page["job"]["result"].get("spawned"), Some(&Value::Null));
     assert_eq!(page["job"]["result"]["reaped"], false);
+    let denied_id = Uuid::new_v4();
+    start("managed-start-denied", denied_id).await.unwrap();
+    let page = jobs
+        .read(f.session, denied_id, 0, 8, Duration::from_secs(5), false)
+        .await
+        .unwrap();
+    assert_eq!(page["job"]["result"]["code"], "bwrap_spawn_failed");
+    assert_eq!(page["job"]["result"]["spawned"], false);
+    assert!(
+        page["job"]["result"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Bubblewrap")
+    );
+    assert!(page["job"]["result"].get("network").is_none());
     let failed_id = Uuid::new_v4();
     start("managed-lossy", failed_id).await.unwrap();
     let page = jobs
@@ -245,6 +260,11 @@ async fn ssh_job_output_cancel_and_timeout_are_session_owned() {
         .await
         .unwrap();
     assert_eq!(page["job"]["reason"], "nonzero_exit");
+    assert_eq!(
+        page["job"]["result"]["network"],
+        json!({"execution":"ssh","isolated":true})
+    );
+    assert!(page["job"]["result"].get("hint").is_none());
     let (_, notice) = f
         .runtime
         .store
@@ -260,7 +280,7 @@ async fn ssh_job_output_cancel_and_timeout_are_session_owned() {
     supervisor.shutdown().await;
     let history = events(&f).await;
     for kind in ["job.started", "job.finished"] {
-        assert_eq!(history.iter().filter(|e| e.kind == kind).count(), 5);
+        assert_eq!(history.iter().filter(|e| e.kind == kind).count(), 6);
     }
 }
 

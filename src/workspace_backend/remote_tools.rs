@@ -1165,7 +1165,7 @@ fn unknown_job(code: &str) -> ToolOutcome {
     }
 }
 
-fn job_terminal(page: &JobReadResult, truncated: bool) -> ToolOutcome {
+fn job_terminal(page: &JobReadResult, truncated: bool, allow_network: bool) -> ToolOutcome {
     // pa-helper publishes these states only after waiting for the child and
     // draining the output pipes. A cancellation acknowledgement alone is not a receipt.
     let (status, effect, code) = match page.state.as_str() {
@@ -1187,6 +1187,8 @@ fn job_terminal(page: &JobReadResult, truncated: bool) -> ToolOutcome {
     });
     if let Some(code) = code {
         result["code"] = json!(code);
+    } else if !success {
+        result["network"] = json!({"execution":"ssh","isolated":!allow_network});
     }
     ToolOutcome {
         status: status.into(),
@@ -1329,7 +1331,7 @@ pub(super) async fn execute_remote_job(
         }
         truncated |= page.has_more;
         if page.state != "running" {
-            return job_terminal(&page, truncated);
+            return job_terminal(&page, truncated, allow_network);
         }
         tokio::select! {
             _=cancel.cancelled(), if !cancelling=>{},
@@ -2702,13 +2704,16 @@ for raw in sys.stdin:
         if p["program"].startswith("managed-"):
             assert p["timeout_ms"] == 42123 and not p["allow_network"]
             assert p["program"] != "managed-must-not-start"
+            if p["program"] == "managed-start-denied":
+                reply(rid, error={"code":-32010,"message":"launch failed","data":{"code":"bwrap_spawn_failed","effect":"none"}})
+                continue
             if p["program"] == "managed-start-lost":
                 reply(rid, error={"code":-32010,"message":"start reply lost","data":{"code":"remote_effect_unknown","effect":"unknown"}})
                 continue
             jobs[jid] = {"program": p["program"], "reads": 0}
-        elif p["program"] == "network-wake":
+        elif p["program"] in ("network-wake","network-failure"):
             assert p["allow_network"] and not p["read_only"]
-            jobs[jid] = {"program":"managed-wake","reads":0}
+            jobs[jid] = {"program":"managed-wake" if p["program"]=="network-wake" else "managed-lossy","reads":0}
         elif p["program"] == "timed-out":
             assert p["timeout_ms"] == 150 and p["allow_network"] and not p["read_only"]
             jobs[jid] = {"state": "failed", "reason": "timeout", "exit_code": None, "output": "partial\n"}
@@ -3173,6 +3178,7 @@ for raw in sys.stdin:
             assert_eq!(expired.effect, effect);
             assert_eq!(expired.result["scripts"][0]["timed_out"], true);
             assert_eq!(expired.result["scripts"][0]["reaped"], true);
+            assert!(expired.result.get("network").is_none());
             assert_eq!(expired.result["scripts"][0]["stdout"], "last output");
         }
 
@@ -3336,9 +3342,25 @@ for raw in sys.stdin:
         assert_eq!(out, "partial");
         assert_eq!(lossy.result["business_success"], false);
         assert_eq!(lossy.result["output_complete"], false);
+        assert_eq!(
+            lossy.result["network"],
+            json!({"execution":"ssh","isolated":true})
+        );
+        let (online, _) = managed(
+            json!({"scripts":[{"executor":"network-failure","args":[]}],
+            "escalate":"network","justification":"test a networked job"}),
+            CancellationToken::new(),
+            false,
+        )
+        .await;
+        assert_eq!(
+            online.result["network"],
+            json!({"execution":"ssh","isolated":false})
+        );
         let (quiet, out) = managed(args("managed-quiet"), CancellationToken::new(), false).await;
         assert!(out.is_empty());
         assert_eq!(quiet.result["business_success"], true);
+        assert!(quiet.result.get("network").is_none());
         let (expired,out)=managed(json!({"timeout_ms":300, "scripts":[{"executor":"timed-out","args":[],"timeout_ms":150}],
                 "escalate":"network", "justification":"test a preview server"}),CancellationToken::new(),false).await;
         assert_eq!(out, "partial\n");

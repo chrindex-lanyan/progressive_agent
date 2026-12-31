@@ -79,6 +79,32 @@ test('command failures show the execution location and actual network boundary o
   assert.doesNotMatch(label(),/网络隔离|使用宿主网络/);
 });
 
+test('preflight rejection names the affected step and shows its guidance once',()=>{
+  const root=renderToolPretty(makeDoc(),{
+    call:{function:{name:'command_execute'}},args:{scripts:[{executor:'one'},{executor:'two'}]},hasResult:true,
+    resultValue:{status:'failed',effect:'none',result:{code:'workspace_sandbox_protected_workspace_overlap',
+      preflight:{ordinal:1,hint:'No command ran.'}}},
+  });
+  const text=allText(root);
+  assert.match(text,/步骤 #2 预检未通过/);
+  assert.equal(text.split('No command ran.').length,2);
+  assert.match(text,/步骤 #1.*one.*步骤 #2.*two/);
+});
+
+test('job reads show known failure diagnostics without hiding the log or guessing a network boundary',()=>{
+  const render=(result,hint)=>allText(renderToolPretty(makeDoc(),{
+    call:{function:{name:'job_read'}},args:{job_id:'j'},hasResult:true,
+    resultValue:{status:'completed',result:{hint,job:{id:'j',status:'completed',result},
+      output:{chunks:[{stream:'stdout',text:'still visible'}]}}},
+  }));
+  const local={business_success:false,scripts:[{exit_code:7,execution_boundary:'bubblewrap_writable_workspace'}]};
+  assert.match(render({...local,network:{execution:'local',isolated:true}}),/本机沙箱 · 网络隔离.*still visible/);
+  assert.match(render({...local,network:{execution:'ssh',isolated:false}}),/SSH 沙箱 · 使用宿主网络.*still visible/);
+  assert.doesNotMatch(render(local),/网络隔离|使用宿主网络/);
+  assert.match(render({scripts:[{exit_code:127}]},'Use command.'),/Use command\..*still visible/);
+  assert.match(render({code:'bwrap_spawn_failed',business_success:false,hint:'Check Bubblewrap.'}),/Check Bubblewrap\..*still visible/);
+});
+
 test('SSH timeout distinguishes a terminated script from an expired batch', () => {
   const render=(status,scripts)=>allText(renderToolPretty(makeDoc(),{
     call:{function:{name:'command_execute'}},args:{scripts:[{executor:'first'},{executor:'second'}]},hasResult:true,

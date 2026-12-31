@@ -287,41 +287,6 @@ pub(super) fn preparation_result(
     result
 }
 
-// Only report facts known to the launcher. An arbitrary non-zero exit
-// (including a failed test) is not evidence of a sandbox denial.
-fn command_permission_hint(code: &str) -> Option<&'static str> {
-    Some(match code {
-        "workspace_sandbox_unavailable" => {
-            "Local Bubblewrap workspace isolation is unavailable. Check the sandbox setup and workspace paths."
-        }
-        "workspace_sandbox_command_not_supported"
-        | "read_only_command_requires_verified_sandbox" => {
-            "This command cannot run in the requested local filesystem sandbox. Network approval does not change file access."
-        }
-        "read_only_host_escalation_denied" => "Read-only mode does not permit host execution.",
-        "command_escalation_unsupported" => {
-            "Local Windows commands use a Job Object and host permissions. Omit escalate and justification."
-        }
-        "remote_host_escalation_unsupported" => {
-            "SSH commands stay inside the remote workspace sandbox. Host execution is unavailable."
-        }
-        "bwrap_required" | "bwrap_spawn_failed" => {
-            "Check Bubblewrap on the SSH host. Remote commands require a working sandbox."
-        }
-        "spawn_permission_denied" => {
-            "The operating system denied process startup. Check the service account and executable permissions."
-        }
-        "spawn_program_not_found" => {
-            "The launcher or its interpreter was not found. Check the configured executable path."
-        }
-        "escalation_justification_required" | "invalid_escalation_justification" => {
-            "Include a short justification with each explicit escalation request."
-        }
-        "unexpected_escalation_justification" => "Omit justification unless requesting escalation.",
-        _ => return None,
-    })
-}
-
 // A nonzero exit can also come from a real script. Advise only, never re-run it.
 fn shell_usage_hint(name: &str, raw: &str, result: &Value) -> Option<&'static str> {
     let scripts = match name {
@@ -352,22 +317,6 @@ fn shell_usage_hint(name: &str, raw: &str, result: &Value) -> Option<&'static st
     .then_some(
         "The first argument is a script path. For inline code use command if available, or args=[\"-c\",\"code\"].",
     )
-}
-
-#[test]
-fn command_feedback_distinguishes_execution_boundaries_from_normal_failures() {
-    for (code, expected) in [
-        ("read_only_host_escalation_denied", "Read-only"),
-        ("remote_host_escalation_unsupported", "SSH"),
-        ("workspace_sandbox_unavailable", "Bubblewrap"),
-        ("command_escalation_unsupported", "Windows"),
-        ("spawn_permission_denied", "operating system"),
-        ("spawn_program_not_found", "interpreter"),
-    ] {
-        assert!(command_permission_hint(code).unwrap().contains(expected));
-    }
-    assert!(command_permission_hint("timeout").is_none());
-    assert!(command_permission_hint("approval_denied").is_none());
 }
 
 #[test]
@@ -2016,11 +1965,8 @@ impl RuntimeService {
         {
             result["hint"] = json!(hint);
         }
-        if matches!(slot.name.as_str(), "command.execute" | "job.start")
-            && result.get("hint").is_none()
-            && let Some(hint) = result["code"].as_str().and_then(command_permission_hint)
-        {
-            result["hint"] = json!(hint);
+        if matches!(slot.name.as_str(), "command.execute" | "job.start") {
+            crate::tools::add_command_permission_hint(result);
         }
         if matches!(slot.name.as_str(), "file.write" | "file.edit")
             && result["code"] == "conflict"

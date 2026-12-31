@@ -640,29 +640,29 @@ const NAMES: [&str; 11] = [
     "job.read",
     "help",
 ];
-const MAX_LIST_ENTRIES: usize = 256;
-const MAX_LIST_SCAN: usize = 10_000;
-const MAX_GLOB_ENTRIES: usize = 256;
+pub(crate) const MAX_LIST_ENTRIES: usize = 256;
+pub(crate) const MAX_LIST_SCAN: usize = 10_000;
+pub(crate) const MAX_GLOB_ENTRIES: usize = 256;
 const MAX_SEARCH_ENTRIES: usize = 10_000;
 const MAX_SEARCH_DEPTH: usize = 64;
-const MAX_SEARCH_OFFSET: usize = 10_000;
-const MAX_SEARCH_QUERY_BYTES: usize = 1_024;
-const MAX_SEARCH_PATTERN_BYTES: usize = 1_024;
+pub(crate) const MAX_SEARCH_OFFSET: usize = 10_000;
+pub(crate) const MAX_SEARCH_QUERY_BYTES: usize = 1_024;
+pub(crate) const MAX_SEARCH_PATTERN_BYTES: usize = 1_024;
 const MAX_SEARCH_LINE_BYTES: usize = 1_024;
-const MAX_SEARCH_CONTEXT: usize = 3;
-const MAX_SEARCH_EXCLUDES: usize = 8;
-const SEARCH_LIMIT: usize = 100;
-const SEARCH_DEFAULT_LIMIT: usize = 20;
-const GLOB_DEFAULT_LIMIT: usize = 100;
-const SEARCH_DEFAULT_CONTEXT: usize = 2;
-const MAX_EDITS: usize = 64;
-const MAX_ENV: usize = 64;
-const MAX_ENV_BYTES: usize = 32_768;
-const MAX_PATH: usize = 4096;
-const MAX_SCRIPTS: usize = 16;
-const MAX_ARGS: usize = 128;
-const MAX_ARG: usize = 16_384;
-const MAX_ARG_BYTES: usize = 131_072;
+pub(crate) const MAX_SEARCH_CONTEXT: usize = 3;
+pub(crate) const MAX_SEARCH_EXCLUDES: usize = 8;
+pub(crate) const SEARCH_LIMIT: usize = 100;
+pub(crate) const SEARCH_DEFAULT_LIMIT: usize = 20;
+pub(crate) const GLOB_DEFAULT_LIMIT: usize = 100;
+pub(crate) const SEARCH_DEFAULT_CONTEXT: usize = 2;
+pub(crate) const MAX_EDITS: usize = 64;
+pub(crate) const MAX_ENV: usize = 64;
+pub(crate) const MAX_ENV_BYTES: usize = 32_768;
+pub(crate) const MAX_PATH: usize = 4096;
+pub(crate) const MAX_SCRIPTS: usize = 16;
+pub(crate) const MAX_ARGS: usize = 128;
+pub(crate) const MAX_ARG: usize = 16_384;
+pub(crate) const MAX_ARG_BYTES: usize = 131_072;
 
 // Missing is optional; explicit null is not. This matches the published schemas.
 fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
@@ -674,56 +674,74 @@ where
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReadArgs {
-    path: String,
+pub(crate) struct ReadArgs {
+    pub(crate) path: String,
     #[serde(default, deserialize_with = "present")]
-    offset: Option<usize>,
+    pub(crate) offset: Option<usize>,
     #[serde(default, deserialize_with = "present")]
-    limit: Option<usize>,
+    pub(crate) limit: Option<usize>,
     #[serde(default, deserialize_with = "present")]
-    start_line: Option<usize>,
+    pub(crate) start_line: Option<usize>,
     #[serde(default, deserialize_with = "present")]
-    end_line: Option<usize>,
+    pub(crate) end_line: Option<usize>,
     #[serde(default)]
-    metadata_only: bool,
+    pub(crate) metadata_only: bool,
 }
 
 impl ReadArgs {
+    pub(crate) fn validate_range(&self, max: usize) -> Result<(), ToolError> {
+        let bytes = self.offset.is_some() || self.limit.is_some();
+        let lines = self.line_mode();
+        let valid_line = |n| (1..=max).contains(&n);
+        if (bytes && lines)
+            || (self.metadata_only && (bytes || lines))
+            || self.start_line.is_some_and(|n| !valid_line(n))
+            || self
+                .end_line
+                .is_some_and(|n| !valid_line(n) || n < self.start_line.unwrap_or(1))
+            || self.offset.unwrap_or(0) > max
+            || self.limit.is_some_and(|n| n == 0 || n > max)
+        {
+            return Err(format_err("invalid_range"));
+        }
+        Ok(())
+    }
+
     fn line_mode(&self) -> bool {
         self.start_line.is_some() || self.end_line.is_some()
     }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WriteArgs {
-    path: String,
-    content: String,
+pub(crate) struct WriteArgs {
+    pub(crate) path: String,
+    pub(crate) content: String,
     #[serde(default, deserialize_with = "present")]
-    expected_sha256: Option<String>,
+    pub(crate) expected_sha256: Option<String>,
     #[serde(default)]
-    create_new: bool,
+    pub(crate) create_new: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ScriptArgs {
-    executor: String,
-    args: Vec<String>,
+pub(crate) struct ScriptArgs {
+    pub(crate) executor: String,
+    pub(crate) args: Vec<String>,
     #[serde(default, deserialize_with = "present")]
-    cwd: Option<String>,
+    pub(crate) cwd: Option<String>,
     #[serde(default, deserialize_with = "present")]
-    timeout_ms: Option<u64>,
+    pub(crate) timeout_ms: Option<u64>,
     #[serde(default, deserialize_with = "present")]
-    env: Option<BTreeMap<String, String>>,
+    pub(crate) env: Option<BTreeMap<String, String>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ListArgs {
+pub(crate) struct ListArgs {
     #[serde(default, deserialize_with = "present")]
-    path: Option<String>,
+    pub(crate) path: Option<String>,
     #[serde(default, deserialize_with = "present")]
-    offset: Option<usize>,
+    pub(crate) offset: Option<usize>,
     #[serde(default, deserialize_with = "present")]
-    limit: Option<usize>,
+    pub(crate) limit: Option<usize>,
 }
 #[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -739,53 +757,80 @@ pub(crate) enum SearchMode {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GlobArgs {
-    pattern: String,
+pub(crate) struct GlobArgs {
+    pub(crate) pattern: String,
     #[serde(default, deserialize_with = "present")]
-    path: Option<String>,
+    pub(crate) path: Option<String>,
     #[serde(default, deserialize_with = "present")]
-    kind: Option<GlobKind>,
+    pub(crate) kind: Option<GlobKind>,
     #[serde(default, deserialize_with = "present")]
-    offset: Option<usize>,
+    pub(crate) offset: Option<usize>,
     #[serde(default, deserialize_with = "present")]
-    limit: Option<usize>,
+    pub(crate) limit: Option<usize>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SearchArgs {
-    query: String,
+pub(crate) struct SearchArgs {
+    pub(crate) query: String,
     #[serde(default, deserialize_with = "present")]
-    mode: Option<SearchMode>,
+    pub(crate) mode: Option<SearchMode>,
     #[serde(default, deserialize_with = "present")]
-    path: Option<String>,
+    pub(crate) path: Option<String>,
     #[serde(default, deserialize_with = "present")]
-    glob: Option<String>,
+    pub(crate) glob: Option<String>,
     #[serde(default, deserialize_with = "present")]
-    context_lines: Option<usize>,
+    pub(crate) context_lines: Option<usize>,
     #[serde(default, deserialize_with = "present")]
-    case_mode: Option<CaseMode>,
+    pub(crate) case_mode: Option<CaseMode>,
     #[serde(default, deserialize_with = "present")]
-    exclude_globs: Option<Vec<String>>,
+    pub(crate) exclude_globs: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
-    output: Option<SearchOutput>,
+    pub(crate) output: Option<SearchOutput>,
     #[serde(default, deserialize_with = "present")]
-    offset: Option<usize>,
+    pub(crate) offset: Option<usize>,
     #[serde(default, deserialize_with = "present")]
-    limit: Option<usize>,
+    pub(crate) limit: Option<usize>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EditArgs {
-    path: String,
-    expected_sha256: String,
-    edits: Vec<Edit>,
+pub(crate) struct EditArgs {
+    pub(crate) path: String,
+    pub(crate) expected_sha256: String,
+    pub(crate) edits: Vec<Edit>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Edit {
-    old: String,
-    new: String,
+pub(crate) struct Edit {
+    pub(crate) old: String,
+    pub(crate) new: String,
 }
+
+pub(crate) const EDIT_MATCH_HINT: &str = "No edits applied. Use file_read, then file_edit with the latest sha256. Each old must match once after earlier edits.";
+pub(crate) const FILE_CONFLICT_HINT: &str =
+    "Recheck the file with file_read before updating. Use its latest sha256 as expected_sha256.";
+
+pub(crate) enum EditMismatch {
+    Missing,
+    NotUnique,
+}
+
+// Forward and reverse search also catch overlapping matches, e.g. "aa" in "aaa".
+pub(crate) fn unique_edit_offset(text: &str, old: &str) -> Result<usize, EditMismatch> {
+    let first = text.find(old).ok_or(EditMismatch::Missing)?;
+    if text.rfind(old) != Some(first) {
+        return Err(EditMismatch::NotUnique);
+    }
+    Ok(first)
+}
+
+#[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
+pub(crate) fn local_edit_offset(text: &str, old: &str) -> Result<usize, &'static str> {
+    unique_edit_offset(text, old).map_err(|error| match error {
+        EditMismatch::Missing => "edit_match_missing",
+        EditMismatch::NotUnique => "edit_match_not_unique",
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CommandEscalation {
@@ -846,17 +891,17 @@ pub(crate) fn validate_command_escalation(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CommandArgs {
-    scripts: Vec<ScriptArgs>,
+pub(crate) struct CommandArgs {
+    pub(crate) scripts: Vec<ScriptArgs>,
     // Existing callers and frozen records may not have a presentation label.
     #[serde(default, deserialize_with = "present")]
-    description: Option<String>,
+    pub(crate) description: Option<String>,
     #[serde(default, deserialize_with = "present")]
-    timeout_ms: Option<u64>,
+    pub(crate) timeout_ms: Option<u64>,
     #[serde(default, deserialize_with = "present")]
-    escalate: Option<CommandEscalation>,
+    pub(crate) escalate: Option<CommandEscalation>,
     #[serde(default, deserialize_with = "present")]
-    justification: Option<String>,
+    pub(crate) justification: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -864,7 +909,7 @@ struct HelpArgs {
     #[serde(default, deserialize_with = "present")]
     names: Option<Vec<String>>,
 }
-fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, ToolError> {
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, ToolError> {
     serde_json::from_value(v.clone()).map_err(|_| format_err("invalid_arguments"))
 }
 const SINGLE_COMMAND_FIELDS: [&str; 4] = ["executor", "args", "cwd", "env"];
@@ -900,12 +945,127 @@ pub(crate) fn add_single_command_fields(command: &mut Value) {
     }
 }
 
-pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
-    let command_description = if cfg!(windows) {
-        "Use executor + args for one command, or scripts for a batch. Never mix forms. Windows host, no OS sandbox. A Job Object supervises the process tree. Use a workspace-relative cwd and paths relative to it. Batches stop on failure. After the 10-second foreground wait, track job_accepted via job_read. A timeout may leave side effects."
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JobReadArgs {
+    pub(crate) job_id: Uuid,
+    #[serde(default, deserialize_with = "present")]
+    pub(crate) after_seq: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    pub(crate) limit: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    pub(crate) timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) inspect_process: bool,
+}
+
+impl JobReadArgs {
+    pub(crate) fn parse(args: &Value) -> Result<Self, ToolError> {
+        let parsed: Self = decode(args)?;
+        if parsed.job_id.is_nil()
+            || parsed.limit.is_some_and(|n| !(1..=32).contains(&n))
+            || parsed.timeout_ms.unwrap_or(0) > 30_000
+        {
+            return Err(format_err("invalid_range"));
+        }
+        Ok(parsed)
+    }
+}
+
+pub(crate) fn job_read_definition(remote: bool) -> Value {
+    let inspection = if remote {
+        "Unavailable over SSH. Leave false."
     } else {
-        "Use executor + args for one command, or scripts for a batch. Never mix forms. Batches stop on failure. System Bash (-c/-lc): read-only uses a filtered project view. Workspace-write provides a writable project mount. Use cwd=. for Git branches and commits. If root checks fail, a clean explicit child cwd may be mounted alone without the root .git. Sensitive files require approval. Unverified Bash fails without host fallback. Root or cwd is mounted at /workspace, with private /tmp and no network. Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths. Unknown shell shapes are not auto-approved by workspace rules. After the 10-second foreground wait, track job_accepted via job_read. A timeout may leave side effects."
+        "Read-only check of process leaders owned by this Core. Cannot prove group exit."
     };
+    json!({"type":"function","function":{"name":"job.read",
+    "description":"Read a session job with job_id from job.id. Resume logs with after_seq=output.next_seq. Cancelling a read does not stop the job.",
+    "parameters":{"type":"object","additionalProperties":false,"required":["job_id"],"properties":{
+        "job_id":{"type":"string","format":"uuid"},
+        "inspect_process":{"type":"boolean","default":false,"description":inspection},
+        "after_seq":{"type":"integer","minimum":0,"default":0},
+        "limit":{"type":"integer","minimum":1,"maximum":32,"default":8},
+        "timeout_ms":{"type":"integer","minimum":0,"maximum":30000,"default":0}
+    }}}})
+}
+
+pub(crate) fn append_help(definitions: &mut Vec<Value>) {
+    let mut names = definitions
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect::<Vec<_>>();
+    names.push("help");
+    definitions.push(json!({"type":"function","function":{"name":"help","description":"List visible tools or pass exact names for full schemas.",
+        "parameters":{"type":"object","additionalProperties":false,"properties":{
+            "names":{"type":"array","maxItems":names.len(),"items":{"type":"string","enum":names}}}}}}));
+}
+
+// Both backends accept the same arguments but have different byte limits.
+pub(crate) fn file_definitions(read_max: usize, write_max: usize) -> [Value; 6] {
+    let path = json!({"type":"string","minLength":1,"maxLength":MAX_PATH});
+    let mut directory_path = path.clone();
+    directory_path["default"] = json!(".");
+    [
+        json!({"type":"function","function":{"name":"file.read",
+            "description":"Read UTF-8 workspace text. Choose a byte range, inclusive 1-based lines, or metadata_only.",
+            "parameters":{"type":"object","additionalProperties":false,"required":["path"],"properties":{
+                "path":path,"offset":{"type":"integer","minimum":0,"maximum":read_max,"description":"Byte offset at a UTF-8 boundary; default 0. Do not combine with line ranges."},
+                "limit":{"type":"integer","minimum":1,"maximum":read_max,"description":"Byte count. Omit for the default window."},
+                "start_line":{"type":"integer","minimum":1,"maximum":read_max,"description":"First line, default 1."},
+                "end_line":{"type":"integer","minimum":1,"maximum":read_max,"description":"Last line, default EOF."},
+                "metadata_only":{"type":"boolean","description":"Return only size, line count, encoding and SHA-256. Do not combine with a range."}}}}}),
+        json!({"type":"function","function":{"name":"file.write",
+            "description":"Write a whole UTF-8 file (content limit in bytes). Set create_new=true for a new file or expected_sha256 from the latest read or change for an update. Never combine them.",
+            "parameters":{"type":"object","additionalProperties":false,"required":["path","content"],"properties":{
+                "path":path,"content":{"type":"string","maxLength":write_max},
+                "expected_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+                "create_new":{"type":"boolean","default":false}}}}}),
+        json!({"type":"function","function":{"name":"file.list",
+            "description":"List a workspace directory by name. Omit path for the root.",
+            "parameters":{"type":"object","additionalProperties":false,"properties":{
+                "path":directory_path,"offset":{"type":"integer","minimum":0,"maximum":MAX_LIST_SCAN,"default":0},
+                "limit":{"type":"integer","minimum":1,"maximum":MAX_LIST_ENTRIES,"default":100}}}}}),
+        json!({"type":"function","function":{"name":"file.glob",
+            "description":"Find workspace paths by glob. Use **/*.rs for recursive matches.",
+            "parameters":{"type":"object","additionalProperties":false,"required":["pattern"],"properties":{
+                "pattern":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_PATTERN_BYTES,"description":"Slash-separated: * within a component, ? one scalar, ** whole components."},
+                "path":directory_path,
+                "kind":{"type":"string","enum":["file","directory"],"default":"file"},
+                "offset":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_OFFSET,"default":0},
+                "limit":{"type":"integer","minimum":1,"maximum":MAX_GLOB_ENTRIES,"default":GLOB_DEFAULT_LIMIT}}}}}),
+        json!({"type":"function","function":{"name":"file.search",
+            "description":"Search workspace text with a single-line literal or regex. Returns matching lines, files or counts.",
+            "parameters":{"type":"object","additionalProperties":false,"required":["query"],"properties":{
+                "query":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_QUERY_BYTES,"description":"Literal text or regex source; no CR, LF or NUL."},
+                "mode":{"type":"string","enum":["literal","regex"],"default":"literal"},
+                "path":directory_path,
+                "glob":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_PATTERN_BYTES,"description":"File filter relative to path. See file_glob syntax."},
+                "context_lines":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_CONTEXT,"default":SEARCH_DEFAULT_CONTEXT},
+                "case_mode":{"type":"string","enum":["sensitive","insensitive"],"default":"sensitive"},
+                "exclude_globs":{"type":"array","maxItems":MAX_SEARCH_EXCLUDES,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_PATTERN_BYTES}},
+                "output":{"type":"string","enum":["matches","files","count"],"default":"matches"},
+                "offset":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_OFFSET,"default":0},
+                "limit":{"type":"integer","minimum":1,"maximum":SEARCH_LIMIT,"default":SEARCH_DEFAULT_LIMIT}}}}}),
+        json!({"type":"function","function":{"name":"file.edit",
+            "description":"Edit a UTF-8 file using the latest sha256 as expected_sha256. Apply old/new pairs in order. Each old must match exactly once after prior edits.",
+            "parameters":{"type":"object","additionalProperties":false,"required":["path","expected_sha256","edits"],"properties":{
+                "path":path,"expected_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+                "edits":{"type":"array","minItems":1,"maxItems":MAX_EDITS,"items":{"type":"object","additionalProperties":false,"required":["old","new"],"properties":{
+                    "old":{"type":"string","minLength":1,"maxLength":write_max},
+                    "new":{"type":"string","maxLength":write_max}}},"description":"Combined old/new bytes and each result must fit the file limit."}}}}}),
+    ]
+}
+
+pub(crate) const LOCAL_COMMAND_DESCRIPTION: &str = if cfg!(windows) {
+    "Use executor + args for one command, or scripts for a batch. Never mix forms. Windows host, no OS sandbox. A Job Object supervises the process tree. Use a workspace-relative cwd and paths relative to it. Batches stop on failure. A timeout may leave side effects."
+} else {
+    "Use executor + args for one command, or scripts for a batch. Never mix forms. Batches stop on failure. System Bash (-c/-lc): read-only uses a filtered project view. Workspace-write provides a writable project mount. Use cwd=. for Git branches and commits. If root checks fail, a clean explicit child cwd may be mounted alone without the root .git. Sensitive files require approval. Unverified Bash fails without host fallback. Root or cwd is mounted at /workspace, with private /tmp and no network. Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths. Unknown shell shapes are not auto-approved by workspace rules. A timeout may leave side effects."
+};
+
+pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
+    let command_description = format!(
+        "{LOCAL_COMMAND_DESCRIPTION} After the 10-second foreground wait, track job_accepted via job_read."
+    );
     let job_description = if cfg!(windows) {
         "Background job on the Windows host with no OS sandbox (command_execute policy, 30m max, no PTY/stdin). A Windows Job Object supervises the process tree. Use workspace-relative paths. For browser preview bind 127.0.0.1. Track the ID via job_read. Core requests a wake for unread terminal results."
     } else {
@@ -929,8 +1089,8 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
             "cwd":directory_path,
             "timeout_ms":{"type":"integer","minimum":1,"maximum":s.timeout_ms.max(MAX_TIMEOUT_MS),"description":"Can only shorten the batch deadline."},
             "env":{"type":"object","default":{},"maxProperties":MAX_ENV,
-                "propertyNames":{"type":"string","maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"additionalProperties":{"type":"string","maxLength":MAX_ARG},"description":"Allowlisted keys only, no host inheritance. Max 32768 bytes."}}}},
-        "timeout_ms":{"type":"integer","minimum":1,"maximum":s.timeout_ms.max(MAX_TIMEOUT_MS),"default":s.timeout_ms,"description":"Whole batch. For long builds/tests set e.g. 180000 or use job_start if available."}
+                "propertyNames":{"type":"string","maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"additionalProperties":{"type":"string","maxLength":MAX_ARG},"description":"Only allowlisted keys can be inherited or set. Max 32768 bytes."}}}},
+        "timeout_ms":{"type":"integer","minimum":1,"maximum":s.timeout_ms.max(MAX_TIMEOUT_MS),"default":s.timeout_ms,"description":"Whole batch. For long builds or tests set e.g. 180000."}
     });
     if !cfg!(windows)
         && let Some(props) = command_props.as_object_mut()
@@ -957,68 +1117,14 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
         json!({"type":"function","function":{"name":SYSTEM_TIME_TOOL,
             "description":"Read the current system time on the harness host, in RFC3339 UTC and host-local time with its UTC offset. Takes no arguments.",
             "parameters":{"type":"object","additionalProperties":false,"properties":{}}}}),
-        json!({"type":"function","function":{"name":"file.read",
-            "description":"Read UTF-8 text in the workspace (Allow). Prefer this to cat, nl, sed or wc. Select bytes or 1-based inclusive lines. Long selections return an asset reference.",
-            "parameters":{"type":"object","additionalProperties":false,"required":["path"],"properties":{
-                "path":path,"offset":{"type":"integer","minimum":0,"maximum":s.max_file_bytes,"description":"Byte offset at a UTF-8 boundary; default 0. Do not combine with line ranges."},
-                "limit":{"type":"integer","minimum":1,"maximum":s.max_file_bytes,"description":"Byte limit; defaults to the file size limit. Do not combine with line ranges."},
-                "start_line":{"type":"integer","minimum":1,"maximum":s.max_file_bytes,"description":"First line, default 1."},
-                "end_line":{"type":"integer","minimum":1,"maximum":s.max_file_bytes,"description":"Last line, default EOF."},
-                "metadata_only":{"type":"boolean","description":"Return only size, line count, encoding and SHA-256. Do not combine with a range."}}}}}),
-        json!({"type":"function","function":{"name":"file.write",
-            "description":"Write UTF-8 text (Ask). Use the current SHA-256 to update. create_new refuses clobber. Conditional updates coordinate harness writers.",
-            "parameters":{"type":"object","additionalProperties":false,"required":["path","content"],"properties":{
-                "path":path,"content":{"type":"string","maxLength":s.max_file_bytes},
-                "expected_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},
-                "create_new":{"type":"boolean","default":false}},
-                "oneOf":[{"required":["create_new"],"properties":{"create_new":{"const":true}},"not":{"required":["expected_sha256"]}},
-                    {"required":["expected_sha256"],"properties":{"create_new":{"const":false}}}]}}}),
-        json!({"type":"function","function":{"name":"file.list",
-            "description":"List one directory by name (Allow). Scan max 10000. Skips hidden, sensitive, protected, symlink and special entries. Pages are live.",
-            "parameters":{"type":"object","additionalProperties":false,"properties":{
-                "path":directory_path,"offset":{"type":"integer","minimum":0,"maximum":MAX_LIST_SCAN,"default":0},
-                "limit":{"type":"integer","minimum":1,"maximum":MAX_LIST_ENTRIES,"default":100}}}}}),
-        json!({"type":"function","function":{"name":"file.glob",
-            "description":"Glob relative paths (Allow), case-sensitive. Skips hidden, sensitive, protected, linked and special entries. Check truncated before paging.",
-            "parameters":{"type":"object","additionalProperties":false,"required":["pattern"],"properties":{
-                "pattern":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_PATTERN_BYTES,"description":"Slash-separated: * within a component, ? one scalar, ** whole components."},
-                "path":directory_path,
-                "kind":{"type":"string","enum":["file","directory"],"default":"file"},
-                "offset":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_OFFSET,"default":0},
-                "limit":{"type":"integer","minimum":1,"maximum":MAX_GLOB_ENTRIES,"default":GLOB_DEFAULT_LIMIT}}}}}),
-        json!({"type":"function","function":{"name":"file.search",
-            "description":"Search workspace text (Allow). mode=literal (default) searches literal UTF-8; mode=regex uses a bounded Rust regex engine. case-sensitive by default; optional Unicode case folding, excluded globs, and matches/files/count output. Returns paths, 1-based lines, byte ranges and untrusted context; files/count page matching files instead of lines. Skips binary or oversized files; check truncated before paging.",
-            "parameters":{"type":"object","additionalProperties":false,"required":["query"],"properties":{
-                "query":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_QUERY_BYTES,"description":"Literal text or regex source; no CR, LF or NUL."},
-                "mode":{"type":"string","enum":["literal","regex"],"default":"literal"},
-                "path":directory_path,
-                "glob":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_PATTERN_BYTES,"description":"File filter relative to path. See file_glob syntax."},
-                "context_lines":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_CONTEXT,"default":SEARCH_DEFAULT_CONTEXT},
-                "case_mode":{"type":"string","enum":["sensitive","insensitive"],"default":"sensitive"},
-                "exclude_globs":{"type":"array","maxItems":MAX_SEARCH_EXCLUDES,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_PATTERN_BYTES}},
-                "output":{"type":"string","enum":["matches","files","count"],"default":"matches"},
-                "offset":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_OFFSET,"default":0},
-                "limit":{"type":"integer","minimum":1,"maximum":SEARCH_LIMIT,"default":SEARCH_DEFAULT_LIMIT}}}}}),
-        json!({"type":"function","function":{"name":"file.edit",
-            "description":"Edit UTF-8 text (Ask) using the current SHA-256. Each old must match once in the intermediate text. Publish once under file_write policy.",
-            "parameters":{"type":"object","additionalProperties":false,"required":["path","expected_sha256","edits"],"properties":{
-                "path":path,"expected_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},
-                "edits":{"type":"array","minItems":1,"maxItems":MAX_EDITS,"items":{"type":"object","additionalProperties":false,"required":["old","new"],"properties":{
-                    "old":{"type":"string","minLength":1,"maxLength":s.max_file_bytes},
-                    "new":{"type":"string","maxLength":s.max_file_bytes}}},"description":"Combined old/new bytes and each result obey max_file_bytes."}}}}}),
-        json!({"type":"function","function":{"name":"command.execute",
-            "description":command_description,
-            "parameters":{"type":"object","additionalProperties":false,"required":["description","scripts"],"properties":command_props}}}),
-        json!({"type":"function","function":{"name":"help","description":"List visible tools. Paths are workspace-relative or absolute within it. String limits count UTF-8 bytes.",
-            "parameters":{"type":"object","additionalProperties":false,"properties":{
-                "names":{"type":"array","maxItems":NAMES.len(),"items":{"type":"string","enum":NAMES}}}}}}),
     ];
-    let command = definitions
-        .iter_mut()
-        .find(|definition| definition["function"]["name"] == "command.execute")
-        .expect("command definition");
+    definitions.extend(file_definitions(s.max_file_bytes, s.max_file_bytes));
+    let mut command = json!({"type":"function","function":{"name":"command.execute",
+        "description":command_description,
+        "parameters":{"type":"object","additionalProperties":false,"required":["description","scripts"],"properties":command_props}}});
     let mut background = command.clone();
-    add_single_command_fields(command);
+    add_single_command_fields(&mut command);
+    definitions.push(command);
     let job_max_timeout = s.timeout_ms.max(MAX_JOB_TIMEOUT_MS);
     background["function"]["name"] = json!("job.start");
     background["function"]["description"] = json!(job_description);
@@ -1031,19 +1137,9 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
     });
     background["function"]["parameters"]["properties"]["scripts"]["items"]["properties"]["timeout_ms"]
         ["maximum"] = json!(job_max_timeout);
-    let help = definitions.pop().expect("help definition");
-    debug_assert_eq!(help["function"]["name"], "help");
     definitions.push(background);
-    definitions.push(json!({"type":"function","function":{"name":"job.read",
-        "description":"Read this session's job state and incremental logs. Cancelling a read does not stop the job. Cancelling a finished job cannot kill unverified survivors.",
-        "parameters":{"type":"object","additionalProperties":false,"required":["job_id"],"properties":{
-            "job_id":{"type":"string","format":"uuid"},
-            "inspect_process":{"type":"boolean","default":false,"description":"Read-only check of process leaders owned by this Core. Cannot prove group exit."},
-            "after_seq":{"type":"integer","minimum":0,"default":0},
-            "limit":{"type":"integer","minimum":1,"maximum":32,"default":8},
-            "timeout_ms":{"type":"integer","minimum":0,"maximum":30000,"default":0}
-        }}}}));
-    definitions.push(help);
+    definitions.push(job_read_definition(false));
+    append_help(&mut definitions);
     definitions
 }
 

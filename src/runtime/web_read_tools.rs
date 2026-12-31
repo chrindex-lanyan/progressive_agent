@@ -226,7 +226,11 @@ pub(super) async fn call(
     };
     let finished_at = Instant::now();
     let externally_cancelled = cancel.is_cancelled();
-    let outcome = if externally_cancelled {
+    let route = result
+        .as_ref()
+        .err()
+        .and_then(|error| error.network_route());
+    let mut outcome = if externally_cancelled {
         failure("web_read_cancelled", "cancelled")
     } else if finished_at >= deadline {
         failure("web_read_timeout", "failed")
@@ -257,6 +261,9 @@ pub(super) async fn call(
         }
     };
     let failed = outcome.status == "failed";
+    if failed && let Some(route) = route {
+        outcome.result["network"] = json!({"execution":"local","route":route});
+    }
     runtime.settle(session, slot, outcome, failed, false).await
 }
 

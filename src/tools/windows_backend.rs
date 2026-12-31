@@ -2911,20 +2911,11 @@ impl Inner {
                     let mut text = String::from_utf8(old).map_err(|_| err("not_utf8"))?;
                     for (ordinal, edit) in edits.iter().enumerate() {
                         check_start(cancel, not_after)?;
-                        let Some(offset) = text.find(&edit.old) else {
-                            failed_edit_number = Some(ordinal + 1);
-                            return Err(err("edit_match_missing"));
-                        };
-                        let next = offset
-                            + text[offset..]
-                                .chars()
-                                .next()
-                                .expect("nonempty old")
-                                .len_utf8();
-                        if text[next..].contains(&edit.old) {
-                            failed_edit_number = Some(ordinal + 1);
-                            return Err(err("edit_match_not_unique"));
-                        }
+                        let offset =
+                            crate::tools::local_edit_offset(&text, &edit.old).map_err(|code| {
+                                failed_edit_number = Some(ordinal + 1);
+                                err(code)
+                            })?;
                         let size = text.len() - edit.old.len();
                         if size
                             .checked_add(edit.new.len())
@@ -3042,13 +3033,14 @@ impl Inner {
             Err(error) if publication_may_have_effect => failure(error, "unknown"),
             Err(error) if error.code == "cancelled" => cancelled("none"),
             Err(error) => {
+                let conflict = error.code == "conflict";
                 let mut outcome = failure(error, "none");
                 if let Some(number) = failed_edit_number {
                     outcome.result["edit_number"] = json!(number);
                     outcome.result["published"] = json!(false);
-                    outcome.result["hint"] = json!(
-                        "No edits were written. Re-read the file with file.read and use its current SHA-256. Retry the full edit list so each old text matches exactly once after the preceding edits."
-                    );
+                    outcome.result["hint"] = json!(crate::tools::EDIT_MATCH_HINT);
+                } else if conflict {
+                    outcome.result["hint"] = json!(crate::tools::FILE_CONFLICT_HINT);
                 }
                 outcome
             }
@@ -3189,6 +3181,7 @@ impl Inner {
                     result: json!({
                         "business_success": false,
                         "scripts": results,
+                        "network": {"execution":"local","isolated":false},
                         "not_started": not_started_rows(ordinal + 1, total, "previous_business_failure"),
                         "output_complete": scripts_output_complete(&results),
                     }),
@@ -3945,18 +3938,7 @@ impl ToolHost {
             }
             "file.read" => {
                 let a: ReadArgs = decode(&arguments)?;
-                let byte_range = a.offset.is_some() || a.limit.is_some();
-                let valid_line = |n| (1..=s.max_file_bytes).contains(&n);
-                if (byte_range && a.line_mode())
-                    || (a.metadata_only && (byte_range || a.line_mode()))
-                    || a.start_line.is_some_and(|n| !valid_line(n))
-                    || a.end_line
-                        .is_some_and(|n| !valid_line(n) || n < a.start_line.unwrap_or(1))
-                    || a.offset.unwrap_or(0) > s.max_file_bytes
-                    || a.limit.is_some_and(|n| n == 0 || n > s.max_file_bytes)
-                {
-                    return Err(format_err("invalid_range"));
-                }
+                a.validate_range(s.max_file_bytes)?;
                 let target = self.inner.resolve(self.inner.relative(&a.path)?, false)?;
                 (
                     Plan::Read { args: a, target },

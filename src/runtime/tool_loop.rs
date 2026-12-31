@@ -21,6 +21,15 @@ pub(super) fn has_format_hint(code: &str) -> bool {
             | "invalid_sha256"
             | "create_with_version"
             | "invalid_edits"
+            | "empty_edit_old"
+            | "invalid_range"
+            | "invalid_glob"
+            | "invalid_pattern"
+            | "invalid_exclude_glob"
+            | "invalid_query"
+            | "invalid_regex"
+            | "regex_too_complex"
+            | "remote_job_single_script_only"
             | "invalid_tool_description"
     )
 }
@@ -69,9 +78,11 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
     }
     let mut example = match wire {
         "help" => return Some("Omit names to list available tools, then copy exact function names into the names array.".into()),
+        "job_read" => return Some("Use job_read with job_id from job.id. Set after_seq to output.next_seq for more logs. Omit limit and timeout_ms for defaults.".into()),
         "command_execute" | "job_start" => {
             let shape = match code {
                 "invalid_item_timeout" => return Some(format!("Use a positive timeout_ms within the {wire} schema limit, or omit it.")),
+                "remote_job_single_script_only" => "Use exactly one scripts entry with executor and args.",
                 "invalid_batch" => "Check scripts count and timeout_ms against the schema.",
                 "unknown_executor" | "invalid_executor" => {
                     "Use an available executor name, with its arguments in args."
@@ -87,14 +98,34 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
             }
             return Some(hint);
         }
+        "file_read" if code == "invalid_range" => return Some(
+            "Use file_read with path and one mode: offset/limit in bytes, 1-based start_line/end_line in order, or metadata_only=true.".into()
+        ),
+        "file_list" | "file_glob" | "file_search" if code == "invalid_range" => {
+            let fields = &params["properties"];
+            let mut hint = format!("Use {wire} with offset 0..={} and limit 1..={}.", fields["offset"]["maximum"], fields["limit"]["maximum"]);
+            if let Some(max) = fields["context_lines"]["maximum"].as_u64() {
+                hint.push_str(&format!(" context_lines must be 0..={max}."));
+            }
+            return Some(hint);
+        }
+        "file_list" => return Some(format!("Use {}. Omit path for the workspace root, or pass a directory path.", signature(wire, params))),
+        "file_glob" => json!({"pattern":"**/*.rs"}),
+        "file_search" if matches!(code, "invalid_regex" | "regex_too_complex") => return Some(
+            "Simplify the file_search regex or use mode=literal for plain text.".into()
+        ),
+        "file_search" if matches!(code, "invalid_pattern" | "invalid_glob" | "invalid_exclude_glob") => return Some(
+            "Use relative patterns like **/*.rs in file_search. glob takes one string and exclude_globs takes an array.".into()
+        ),
+        "file_search" => json!({"query":"single line of text"}),
         "file_read" => json!({"path":"README.md"}),
         "file_write" if matches!(code, "expected_sha256_required" | "missing_expected_sha256" | "invalid_sha256" | "create_with_version") => {
-            return Some("For file_write, use expected_sha256 from the latest read to update, or create_new=true alone to create.".into());
+            return Some("file_write: create_new=true to create, or expected_sha256 from the latest read or successful change to update.".into());
         }
         "file_write" => json!({"path":"new.txt","content":"...","create_new":true}),
         "file_edit" => {
             return Some(format!(
-                "Use {} with the current expected_sha256 for the path and an edits array of old/new pairs.",
+                "Use {} with the current expected_sha256 for the path and an edits array of old/new pairs. Each old must be nonempty and match once.",
                 signature(wire, params)
             ));
         }
@@ -108,7 +139,7 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
     }
     let mut hint = format!("Call {wire}. Example: {example}");
     if wire == "file_write" {
-        hint.push_str(" To update, replace create_new with expected_sha256 from the latest read.");
+        hint.push_str(" To update, replace create_new with expected_sha256 from the latest read or successful change.");
     }
     Some(hint)
 }
@@ -267,6 +298,35 @@ pub(super) fn remote_approval_route(
     } else {
         eligible_review()
     }
+}
+
+/// Local grants come from the sealed sandbox scope, never from model arguments.
+/// Escalated commands have no workspace_command_rule_reason.
+pub(super) fn local_policy_plan(
+    name: &str,
+    prepared: &PreparedTool,
+    mode: PermissionMode,
+    local: bool,
+) -> Value {
+    let mut plan = json!({
+        "name": name, "risk": prepared.risk, "permission_mode": mode,
+        "tool_source": super::approval::tool_source_value("workspace", "local", "local")
+    });
+    if local && mode == PermissionMode::WorkspaceWrite {
+        match prepared.workspace_command_rule_reason() {
+            Some("workspace_sandbox_git_metadata_requires_approval") => {
+                plan["workspace_git_grant"] = json!(true)
+            }
+            Some(reason @ ("workspace_project_files" | "workspace_project_files_and_git")) => {
+                plan["workspace_files_grant"] = json!(true);
+                if reason == "workspace_project_files_and_git" {
+                    plan["workspace_git_grant"] = json!(true);
+                }
+            }
+            _ => {}
+        }
+    }
+    plan
 }
 
 pub(super) fn prepared_approval_route(
@@ -766,7 +826,8 @@ impl RuntimeService {
             return super::questions::call(self, session, run, step, slot, args).await;
         }
         if slot.name == "job.read" && self.backend.location().is_local() {
-            return super::job_tools::read(self, session, run, step, slot, args, None).await;
+            return super::job_tools::read(self, session, run, step, slot, args, snapshot, None)
+                .await;
         }
         let mut args = args;
         let is_blackboard = matches!(
@@ -984,6 +1045,7 @@ impl RuntimeService {
                 step,
                 slot,
                 prepared.arguments,
+                snapshot,
                 Some((start, queued)),
             )
             .await;
@@ -1171,7 +1233,14 @@ impl RuntimeService {
         {
             obj.insert("path".into(), json!(external_dir));
         }
-        let mut plan = json!({"call_id":call_id,"name":slot.name,"arguments":display_args,"risk":prepared.risk,"risk_reasons":prepared.risk_reasons,"summary":prepared.summary,"plan_hash":hash});
+        let mode = self.session_permission_mode(session);
+        let local = !read_only;
+        let mut plan = local_policy_plan(&slot.name, prepared, mode, local);
+        plan["call_id"] = json!(call_id);
+        plan["arguments"] = display_args;
+        plan["risk_reasons"] = json!(prepared.risk_reasons);
+        plan["summary"] = json!(prepared.summary);
+        plan["plan_hash"] = json!(hash);
         let mut intent = json!({"run_id":run,"step_id":step.id,"call_id":call_id,"plan_hash":hash});
         intent["instruction_scopes"] = json!(instructions::durable_scopes(prepared));
         // The prepared command seal already binds these resolved directories and execution boundaries.
@@ -1187,27 +1256,9 @@ impl RuntimeService {
         if let Some(network_access) = host.approval_command_network_access(prepared) {
             plan["command_network_access"] = json!(network_access);
         }
-        let mode = self.session_permission_mode(session);
-        plan["permission_mode"] = json!(mode);
-        plan["tool_source"] = if is_blackboard {
-            super::approval::tool_source_value("internal", "blackboard", "local")
-        } else {
-            super::approval::tool_source_value("workspace", "local", "local")
-        };
-        let local = !read_only;
-        if local && mode == PermissionMode::WorkspaceWrite {
-            match prepared.workspace_command_rule_reason() {
-                Some("workspace_sandbox_git_metadata_requires_approval") => {
-                    plan["workspace_git_grant"] = json!(true)
-                }
-                Some(reason @ ("workspace_project_files" | "workspace_project_files_and_git")) => {
-                    plan["workspace_files_grant"] = json!(true);
-                    if reason == "workspace_project_files_and_git" {
-                        plan["workspace_git_grant"] = json!(true);
-                    }
-                }
-                _ => {}
-            }
+        if is_blackboard {
+            plan["tool_source"] =
+                super::approval::tool_source_value("internal", "blackboard", "local");
         }
         intent["plan"] = plan.clone();
         self.append(session, "tool.intent", intent).await?;
@@ -1621,7 +1672,7 @@ impl RuntimeService {
         })
     }
 
-    async fn reject_preparation(
+    pub(super) async fn reject_preparation(
         &self,
         session: Uuid,
         slot: &CallSlot,
@@ -1730,6 +1781,23 @@ impl RuntimeService {
             .await
     }
 
+    // A nonzero exit alone says nothing about connectivity. Only explain
+    // the execution boundary when the workbench has a proxy to distinguish.
+    pub(super) fn command_proxy_feedback(&self, name: &str, result: &mut Value) {
+        if name != "command.execute" || !result["network"].is_object() {
+            return;
+        }
+        let coverage = self.proxy_routes().status();
+        if coverage == "direct" {
+            if let Some(fields) = result.as_object_mut() {
+                fields.remove("network");
+            }
+        } else {
+            result["network"]["pa_proxy"] = json!(coverage);
+            result["network"]["pa_proxy_applied"] = json!(false);
+        }
+    }
+
     pub(super) async fn settle_inner(
         &self,
         session: Uuid,
@@ -1757,6 +1825,7 @@ impl RuntimeService {
         let mut normalized =
             json!({"status":outcome.status,"effect":outcome.effect,"artifacts":assets});
         normalized["result"] = outcome.result;
+        self.command_proxy_feedback(&slot.name, &mut normalized["result"]);
         let annotate = |result: &mut Value| {
             crate::tools::annotate_command_result(
                 &slot.name,

@@ -133,23 +133,20 @@ fn member_tool_definitions_for(
             Some(code) => member_error(code, "tool", "remote workspace is unavailable"),
             None => problem("member tool definitions are unavailable"),
         })?;
-        if *allowed == "help" {
-            let name_count = {
-                let list = definition
-                    .pointer_mut("/function/parameters/properties/names/items/enum")
-                    .and_then(Value::as_array_mut)
-                    .ok_or_else(|| problem("member help schema is unavailable"))?;
-                *list = names.iter().map(|name| json!(name)).collect();
-                list.len()
-            };
-            if let Some(max) =
-                definition.pointer_mut("/function/parameters/properties/names/maxItems")
-            {
-                *max = json!(name_count);
+        if *allowed == "command.execute" {
+            // Members can run foreground commands, but cannot request human approval.
+            let command = &mut definition["function"];
+            if !is_remote {
+                command["description"] = json!(crate::tools::LOCAL_COMMAND_DESCRIPTION);
+            }
+            if let Some(fields) = command["parameters"]["properties"].as_object_mut() {
+                fields.remove("escalate");
+                fields.remove("justification");
             }
         }
         registry.push(definition);
     }
+    super::sync_visible_help(&mut registry, false);
     Ok(wire_definitions_with_version(registry, version))
 }
 
@@ -223,6 +220,28 @@ struct Engine {
     requests: u64,
     tools_used: u64,
     message_wake: bool,
+}
+
+/// Only write and command plans depend on the leader's workspace authority.
+struct MemberAuthority {
+    mode: PermissionMode,
+    grant: Option<state::SessionGrantKey>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+tokio::task_local! {
+    pub(super) static MEMBER_START_GATE: Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
+}
+
+impl MemberAuthority {
+    fn still_allowed(&self, session: &state::Session) -> bool {
+        session.member_workspace_mode() == Some(self.mode)
+            && !session.force_manual
+            && self
+                .grant
+                .as_ref()
+                .is_none_or(|key| session.session_grants.contains(key))
+    }
 }
 
 #[derive(Clone)]
@@ -614,6 +633,11 @@ impl Engine {
                 )
             })
             .await?;
+        #[cfg(all(test, target_os = "linux"))]
+        if let Ok(gate) = MEMBER_START_GATE.try_with(Arc::clone) {
+            gate.0.notify_one();
+            gate.1.notified().await;
+        }
         Ok(())
     }
 
@@ -741,7 +765,11 @@ impl Engine {
             "result":{"code":code,"format_error":format_error,"not_executed":true},
             "artifacts":[],
         });
-        if let Some(hint) = crate::workspace_backend::remote_recovery_hint(code) {
+        if code == "member_tool_requires_approval" {
+            normalized["result"]["hint"] = json!(
+                "Needs operator approval. Report the blocked operation to the leader and continue other work."
+            );
+        } else if let Some(hint) = crate::workspace_backend::remote_recovery_hint(code) {
             normalized["result"]["hint"] = json!(hint);
         } else if format_error
             && super::tool_loop::has_format_hint(code)
@@ -759,8 +787,9 @@ impl Engine {
         step_index: u32,
         slot: &CallSlot,
         plan_hash: String,
+        authority: Option<MemberAuthority>,
     ) -> crate::tools::StartFn {
-        let storage = self.runtime.store.clone();
+        let runtime = self.runtime.clone();
         let runs = self.runs.clone();
         let session = self.session;
         let run_id = self.run_id;
@@ -770,7 +799,8 @@ impl Engine {
         Box::new(move || {
             // Revalidate the durable run/dispatch at the actual execution
             // boundary. The started method is idempotent for this second check.
-            let mut store = storage
+            let mut store = runtime
+                .store
                 .lock()
                 .map_err(|_| ToolError::new("admission_revoked", false))?;
             store
@@ -784,7 +814,20 @@ impl Engine {
                 )
                 .map_err(|_| ToolError::new("admission_revoked", false))?;
             drop(store);
-            if runs.consume_tool_permit(run_id, call_id, &plan_hash) {
+            // Admission is the last point where a change can stop a prepared
+            // operation. Keep the session lock through one-shot permit consumption.
+            let consume = || runs.consume_tool_permit(run_id, call_id, &plan_hash);
+            let admitted = if let Some(expected) = authority {
+                let coord = runtime.lock();
+                let allowed = coord
+                    .sessions
+                    .get(&session)
+                    .is_some_and(|s| expected.still_allowed(s));
+                consume() && allowed
+            } else {
+                consume()
+            };
+            if admitted {
                 Ok(())
             } else {
                 Err(ToolError::new("admission_revoked", false))
@@ -889,7 +932,7 @@ impl Engine {
         if !self
             .runs
             .issue_tool_permit(self.run_id, slot.call_id, hash.clone())
-            || self.start_fn(step_index, slot, hash)().is_err()
+            || self.start_fn(step_index, slot, hash, None)().is_err()
         {
             return self
                 .record_small_outcome(
@@ -1005,9 +1048,16 @@ impl Engine {
         if slot.name == super::team_messaging::SEND {
             return self.execute_message(step_index, slot, arguments).await;
         }
-        let mode = self.runtime.session_permission_mode(self.session);
-        let force_manual = self.runtime.session_force_manual(self.session);
         let mutating = MEMBER_MUTATING_TOOL_NAMES.contains(&slot.name.as_str());
+        let (authority, force_manual) = {
+            let c = self.runtime.lock();
+            let state = c.sessions.get(&self.session);
+            (
+                state.and_then(state::Session::member_workspace_mode),
+                state.is_some_and(|s| s.force_manual),
+            )
+        };
+        let mode = authority.unwrap_or(PermissionMode::ReadOnly);
         let (arguments, help) = if slot.name == "help" {
             // Members can query exactly the wire names in their own request.
             // Runtime tools such as team_message are not ToolHost entries.
@@ -1069,13 +1119,11 @@ impl Engine {
             let route = super::tool_loop::remote_approval_route(
                 &prepared,
                 mode,
-                false,
+                authority.is_none(),
                 force_manual && mutating,
-                || ApprovalRoute::Human("member_approval_unavailable"),
+                || self.runtime.eligible_review(self.session),
             );
-            if (mutating && mode == PermissionMode::ReadOnly)
-                || matches!(route, ApprovalRoute::Human(_))
-            {
+            if matches!(route, ApprovalRoute::Human(_)) {
                 return self
                     .denied(step_index, slot, "member_tool_requires_approval", false)
                     .await;
@@ -1092,7 +1140,12 @@ impl Engine {
                     .await?;
                 return Ok(normalized);
             }
-            let start = self.start_fn(step_index, slot, plan_hash);
+            let start = self.start_fn(
+                step_index,
+                slot,
+                plan_hash,
+                mutating.then_some(MemberAuthority { mode, grant: None }),
+            );
             let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
             let started = Instant::now();
             let outcome = match self.runtime.backend.execute_remote_tool(
@@ -1191,13 +1244,24 @@ impl Engine {
         let route = super::tool_loop::prepared_approval_route(
             &prepared,
             mode,
-            true,
+            authority.is_some(),
             force_manual && mutating,
-            || ApprovalRoute::Human("member_approval_unavailable"),
+            || self.runtime.eligible_review(self.session),
         );
-        if (mutating && mode == PermissionMode::ReadOnly)
-            || matches!(route, ApprovalRoute::Human(_))
-        {
+        let (route, grant) =
+            if slot.name == "command.execute" && matches!(route, ApprovalRoute::Human(_)) {
+                let plan = super::tool_loop::local_policy_plan(
+                    &slot.name,
+                    &prepared,
+                    mode,
+                    authority.is_some(),
+                );
+                self.runtime
+                    .resolve_session_grant(self.session, &plan, route)
+            } else {
+                (route, None)
+            };
+        if matches!(route, ApprovalRoute::Human(_)) {
             return self
                 .denied(step_index, slot, "member_tool_requires_approval", false)
                 .await;
@@ -1215,7 +1279,12 @@ impl Engine {
             return Ok(normalized);
         }
 
-        let start = self.start_fn(step_index, slot, plan_hash);
+        let start = self.start_fn(
+            step_index,
+            slot,
+            plan_hash,
+            mutating.then_some(MemberAuthority { mode, grant }),
+        );
         let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
         let started = Instant::now();
         let outcome = if let Some(help) = help {
@@ -1281,6 +1350,11 @@ impl Engine {
             "artifacts":artifacts,
         });
         normalized["result"] = outcome.result;
+        if outcome.effect == "none" && normalized["result"]["code"] == "admission_revoked" {
+            normalized["result"]["not_executed"] = json!(true);
+        }
+        self.runtime
+            .command_proxy_feedback(&slot.name, &mut normalized["result"]);
         let annotate = |result: &mut Value| {
             crate::tools::annotate_command_result(
                 &slot.name,

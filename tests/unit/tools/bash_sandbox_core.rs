@@ -114,7 +114,7 @@ async fn bash_writable_preflight_names_the_rejected_script_without_approving_or_
 
 #[tokio::test]
 async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
-    let mut f = fixture(Vec::new(), RuntimeSettings::default()).await;
+    let mut f = fixture(vec![text("ready")], RuntimeSettings::default()).await;
     if f.runtime.tools.context_info()["local_command_os_sandbox_available"] != true {
         eprintln!("Bubblewrap unavailable");
         return;
@@ -122,6 +122,8 @@ async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
     std::fs::create_dir_all(f.workspace.join("module/.git")).unwrap();
     let host = fixture_bash_host(&f.workspace);
     install_bash_host(&mut f, host).await;
+    submit(&f).await;
+    done(&f).await;
     let session = f.session;
     let (run, step) = admission_owner(&f).await;
     for (i, script) in [
@@ -150,9 +152,9 @@ async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
         };
         record_artifact_call(&f, run, &step, &slot).await;
         let rt = f.runtime.clone();
-        let step = step.clone();
+        let call_step = step.clone();
         let id = slot.call_id;
-        let call = tokio::spawn(async move { rt.call(session, run, &step, &slot).await });
+        let call = tokio::spawn(async move { rt.call(session, run, &call_step, &slot).await });
         if matches!(i, 0 | 2 | 3) {
             let pending = waiting(&f, None).await;
             let detail = f.runtime.inspect_approval(session, pending).await.unwrap();
@@ -190,6 +192,14 @@ async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
         let history = events(&f).await;
         let outcome = result(&history, id);
         assert_eq!(outcome["result"]["business_success"], true, "{outcome}");
+        if i == 2 {
+            // The operator approved project files just once. The remembered
+            // nested Git grant alone cannot authorize this combined scope.
+            let denied = member_command(&f, step.clone(), "echo denied > forbidden").await;
+            assert_eq!(denied["result"]["code"], "member_tool_requires_approval");
+            assert_eq!(denied["result"]["not_executed"], true);
+            assert!(!f.workspace.join("forbidden").exists());
+        }
     }
     assert_eq!(
         std::fs::read_to_string(f.workspace.join(".git/HEAD"))
@@ -211,9 +221,197 @@ async fn nested_git_access_is_confirmed_once_and_reused_inside_the_sandbox() {
         .await
         .unwrap();
     f.runtime.hydrate(other).await.unwrap();
-    let state = f.runtime.lock();
-    assert_eq!(state.sessions[&session].session_grants.len(), 2);
-    assert!(state.sessions[&other].session_grants.is_empty());
+    {
+        let state = f.runtime.lock();
+        assert_eq!(state.sessions[&session].session_grants.len(), 2);
+        assert!(state.sessions[&other].session_grants.is_empty());
+    }
+    let outcome = member_command(&f, step.clone(), "test -r .env.example && test -f marker").await;
+    assert_eq!(outcome["result"]["business_success"], true, "{outcome}");
+    revoked_member_command(&f, step.clone(), async {
+        f.runtime
+            .lock()
+            .sessions
+            .get_mut(&session)
+            .unwrap()
+            .session_grants
+            .clear();
+    })
+    .await;
+    f.runtime
+        .lock()
+        .sessions
+        .get_mut(&session)
+        .unwrap()
+        .force_manual = true;
+    let denied = member_command(&f, step, "echo blocked > forbidden").await;
+    assert_eq!(denied["result"]["code"], "member_tool_requires_approval");
+    assert!(
+        denied["result"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("leader")
+    );
+    assert!(!f.workspace.join("forbidden").exists());
+}
+
+// Pause after the original policy decision and durable start record, before
+// ToolHost consumes the one-shot permit. No timing assumptions or sleeps.
+async fn revoked_member_command(
+    f: &Fixture,
+    step: Step,
+    revoke: impl std::future::Future<Output = ()>,
+) {
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    let command = crate::runtime::team_tools::MEMBER_START_GATE.scope(
+        gate.clone(),
+        member_command(f, step, "echo blocked > forbidden"),
+    );
+    let operator = async {
+        tokio::time::timeout(Duration::from_secs(10), gate.0.notified())
+            .await
+            .unwrap();
+        revoke.await;
+        gate.1.notify_one();
+    };
+    let (result, ()) = tokio::join!(command, operator);
+    assert_eq!(result["result"]["code"], "admission_revoked", "{result}");
+    assert_eq!(result["result"]["not_executed"], true);
+    assert_eq!(result["effect"], "none");
+    assert!(!f.workspace.join("forbidden").exists());
+}
+
+// Run the member through real model projection, admission and the sandbox.
+async fn member_command(f: &Fixture, step: Step, script: &str) -> Value {
+    let session = f.session;
+    let run = Uuid::new_v4();
+    let selection = step.model.selection.clone();
+    let limits = json!(step.settings);
+    let member = f
+        .runtime
+        .db(move |store| {
+            store.ensure_team(session)?;
+            let member =
+                store.create_member(session, &format!("worker-{run}"), Some(&selection), "test")?;
+            store.start_member_tool_run_with_id(
+                session,
+                run,
+                member.id,
+                Some(&selection),
+                "test",
+                None,
+                None,
+                &limits,
+            )?;
+            Ok(member.id)
+        })
+        .await
+        .unwrap();
+    let runs = ActiveRunRegistry::new();
+    let token = CancellationToken::new();
+    assert!(runs.register(run, session, member, None, token.clone()));
+    f.mock.replies.lock().unwrap().extend([
+        calls(&[(
+            "cmd",
+            "command.execute",
+            json!({"executor":"bash-fixture","args":["-c",script]}),
+        )]),
+        text("done"),
+    ]);
+    f.runtime
+        .member_tool_loop_with_cancel(
+            runs,
+            session,
+            run,
+            member,
+            step.model,
+            step.settings,
+            vec![json!({"role":"user","content":"test"})],
+            step.instructions,
+            token,
+            None,
+        )
+        .await
+        .map_err(|err| err.error)
+        .unwrap();
+    let requests = f.mock.requests.lock().unwrap();
+    let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+    let reply = messages
+        .iter()
+        .find(|m| m["tool_call_id"] == "cmd")
+        .unwrap();
+    serde_json::from_str(reply["content"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn member_runs_commands_in_the_leaders_read_only_sandbox() {
+    let mut f = fixture(vec![text("ready")], RuntimeSettings::default()).await;
+    if f.runtime.tools.context_info()["local_command_os_sandbox_available"] != true
+        || !crate::sandbox_launch_fds::bwrap_advertises_read_only_fd_mounts()
+    {
+        return;
+    }
+    let host = fixture_bash_host(&f.workspace);
+    install_bash_host(&mut f, host).await;
+    set_fixture_read_only(&f).await;
+    submit(&f).await;
+    done(&f).await;
+    let (_, step) = admission_owner(&f).await;
+    f.runtime
+        .set_web_read_proxy(Some("http://127.0.0.1:7834".into()));
+    let failed = member_command(&f, step.clone(), "exit 7").await;
+    assert_eq!(
+        failed["result"]["network"],
+        json!({"execution":"local","isolated":true,"pa_proxy":"both","pa_proxy_applied":false})
+    );
+    assert!(!failed.to_string().contains("7834"));
+    let outcome = member_command(&f, step, "test ! -w . && printf readonly-ok").await;
+    assert!(outcome["result"].get("network").is_none());
+    assert_eq!(outcome["result"]["business_success"], true, "{outcome}");
+    assert!(outcome.to_string().contains("readonly-ok"));
+}
+
+#[tokio::test]
+async fn member_authority_requires_direct_input_and_survives_only_until_revocation() {
+    let mut f = fixture(Vec::new(), RuntimeSettings::default()).await;
+    if f.runtime.tools.context_info()["local_command_os_sandbox_available"] != true {
+        return;
+    }
+    let host = fixture_bash_host(&f.workspace);
+    install_bash_host(&mut f, host).await;
+    f.runtime
+        .set_session_team_mode(f.session, true)
+        .await
+        .unwrap();
+    let (run, step) = admission_owner(&f).await;
+    f.runtime
+        .save_run(f.session, run, "completed", None)
+        .await
+        .unwrap();
+    f.runtime.lock().sessions.get_mut(&f.session).unwrap().owner = None;
+    let denied = member_command(&f, step.clone(), "echo blocked > forbidden").await;
+    assert_eq!(denied["result"]["code"], "member_tool_requires_approval");
+    assert!(!f.workspace.join("forbidden").exists());
+
+    f.mock.replies.lock().unwrap().push_back(text("ready"));
+    submit(&f).await;
+    done(&f).await;
+    revoked_member_command(&f, step.clone(), async {
+        f.runtime
+            .lock()
+            .sessions
+            .get_mut(&f.session)
+            .unwrap()
+            .force_manual = true;
+    })
+    .await;
+    f.runtime
+        .lock()
+        .sessions
+        .get_mut(&f.session)
+        .unwrap()
+        .force_manual = false;
+    revoked_member_command(&f, step, set_fixture_read_only(&f)).await;
 }
 
 #[tokio::test]
@@ -325,6 +523,7 @@ async fn bash_03_core_returns_ambiguous_exits_and_timeouts_for_model_inspection(
             assert!(stderr.contains(diagnostic), "{outcome}");
         }
         assert_eq!(data["business_success"], expected == Ok(0));
+        assert!(data.get("network").is_none());
         assert_eq!(data["output_complete"], expected.is_ok());
         if let Ok(code) = expected {
             assert_eq!(outcome["status"], "completed", "{outcome}");

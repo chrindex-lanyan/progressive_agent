@@ -1083,21 +1083,11 @@ impl Inner {
                     let mut text = String::from_utf8(old).map_err(|_| err("not_utf8"))?;
                     for (ordinal, edit) in edits.iter().enumerate() {
                         check_start(cancel, not_after)?;
-                        let Some(offset) = text.find(&edit.old) else {
-                            failed_edit_number = Some(ordinal + 1);
-                            return Err(err("edit_match_missing"));
-                        };
-                        // Include overlapping occurrences in the uniqueness test.
-                        let next = offset
-                            + text[offset..]
-                                .chars()
-                                .next()
-                                .expect("nonempty old")
-                                .len_utf8();
-                        if text[next..].contains(&edit.old) {
-                            failed_edit_number = Some(ordinal + 1);
-                            return Err(err("edit_match_not_unique"));
-                        }
+                        let offset =
+                            crate::tools::local_edit_offset(&text, &edit.old).map_err(|code| {
+                                failed_edit_number = Some(ordinal + 1);
+                                err(code)
+                            })?;
                         let size = text.len() - edit.old.len();
                         if size
                             .checked_add(edit.new.len())
@@ -1153,13 +1143,14 @@ impl Inner {
             Err(e) if publication_may_have_effect => failure(e, "unknown"),
             Err(e) if e.code == "cancelled" => cancelled("none"),
             Err(e) => {
+                let conflict = e.code == "conflict";
                 let mut outcome = failure(e, "none");
                 if let Some(number) = failed_edit_number {
                     outcome.result["edit_number"] = json!(number);
                     outcome.result["published"] = json!(false);
-                    outcome.result["hint"] = json!(
-                        "No edits were written. Re-read the file with file.read and use its current SHA-256. Retry the full edit list so each old text matches exactly once after the preceding edits."
-                    );
+                    outcome.result["hint"] = json!(crate::tools::EDIT_MATCH_HINT);
+                } else if conflict {
+                    outcome.result["hint"] = json!(crate::tools::FILE_CONFLICT_HINT);
                 }
                 outcome
             }

@@ -1185,6 +1185,34 @@ impl RuntimeService {
         }
     }
 
+    /// Resolve only an existing session grant. Members stop here, before any
+    /// operator interaction, and the leader records the usual approval audit.
+    pub(super) fn resolve_session_grant(
+        &self,
+        session: Uuid,
+        plan: &Value,
+        route: ApprovalRoute,
+    ) -> (ApprovalRoute, Option<state::SessionGrantKey>) {
+        if let ApprovalRoute::Human(reason) = route
+            && let Some(key) =
+                session_grant_key_for_route(plan, self.session_permission_mode(session), reason)
+            && self.lock().sessions.get(&session).is_some_and(|s| {
+                s.permission_mode() != crate::permission::PermissionMode::ReadOnly
+                    && !s.force_manual
+                    && s.session_grants.contains(&key)
+            })
+        {
+            return (
+                ApprovalRoute::Rule {
+                    category: "session_grant_policy",
+                    reason: "session_remembered_approval",
+                },
+                Some(key),
+            );
+        }
+        (route, None)
+    }
+
     pub(super) async fn approve_plan(
         &self,
         session: Uuid,
@@ -1199,34 +1227,7 @@ impl RuntimeService {
             human: false,
             format_rejected: false,
         };
-        let mut grant_scope: Option<&'static str> = None;
-        let route = match route {
-            ApprovalRoute::Human(reason) => {
-                let mode = self.session_permission_mode(session);
-                if let Some(grant_key) = session_grant_key_for_route(plan, mode, reason) {
-                    let remembered = {
-                        let c = self.lock();
-                        c.sessions.get(&session).is_some_and(|s| {
-                            s.permission_mode() != crate::permission::PermissionMode::ReadOnly
-                                && !s.force_manual
-                                && s.session_grants.contains(&grant_key)
-                        })
-                    };
-                    if remembered {
-                        grant_scope = Some("session");
-                        ApprovalRoute::Rule {
-                            category: "session_grant_policy",
-                            reason: "session_remembered_approval",
-                        }
-                    } else {
-                        ApprovalRoute::Human(reason)
-                    }
-                } else {
-                    ApprovalRoute::Human(reason)
-                }
-            }
-            other => other,
-        };
+        let (route, grant) = self.resolve_session_grant(session, plan, route);
         match route {
             ApprovalRoute::Allow => {}
             ApprovalRoute::Rule { category, reason } => {
@@ -1241,8 +1242,8 @@ impl RuntimeService {
                 if let Some(tool_source) = validate_tool_source(&plan["tool_source"]) {
                     audit["tool_source"] = tool_source;
                 }
-                if let Some(scope) = grant_scope {
-                    audit["grant_scope"] = json!(scope);
+                if grant.is_some() {
+                    audit["grant_scope"] = json!("session");
                 }
                 self.append(session, "audit.note", audit).await?;
             }

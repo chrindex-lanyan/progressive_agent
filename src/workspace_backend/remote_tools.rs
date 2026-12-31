@@ -24,7 +24,6 @@ use pa_plugin_protocol::{
         ProcExecParams, ProcExecResult, RemoteEffect,
     },
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -39,31 +38,18 @@ use crate::{
     workspace_backend::{PluginWorkspaceBackend, WorkspaceLocation},
 };
 
-const MAX_PATH: usize = 4096;
+use crate::tools::{
+    CaseMode, CommandArgs, EditArgs, GLOB_DEFAULT_LIMIT, GlobArgs, ListArgs, MAX_ARG,
+    MAX_ARG_BYTES, MAX_ARGS, MAX_EDITS, MAX_ENV, MAX_ENV_BYTES, MAX_GLOB_ENTRIES, MAX_LIST_ENTRIES,
+    MAX_LIST_SCAN, MAX_PATH, MAX_SCRIPTS, MAX_SEARCH_CONTEXT, MAX_SEARCH_EXCLUDES,
+    MAX_SEARCH_OFFSET, MAX_SEARCH_PATTERN_BYTES, MAX_SEARCH_QUERY_BYTES, MAX_TIMEOUT_MS, ReadArgs,
+    SEARCH_DEFAULT_CONTEXT, SEARCH_DEFAULT_LIMIT, SEARCH_LIMIT, SearchArgs, SearchMode, WriteArgs,
+    decode,
+};
 const MAX_REMOTE_EDIT_BYTES: usize = crate::workspace_backend::MAX_REMOTE_EDIT_BYTES as usize;
 const SEARCH_REGEX_SIZE_LIMIT: usize = 4 * 1024 * 1024;
 const SEARCH_REGEX_DFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
-const MAX_LIST_SCAN: usize = 10_000;
-const MAX_LIST_ENTRIES: usize = 256;
-const MAX_GLOB_ENTRIES: usize = 256;
-const MAX_SEARCH_OFFSET: usize = 10_000;
-const MAX_SEARCH_QUERY_BYTES: usize = 1_024;
-const MAX_SEARCH_PATTERN_BYTES: usize = 1_024;
-const MAX_SEARCH_CONTEXT: usize = 3;
-const MAX_SEARCH_EXCLUDES: usize = 8;
-const SEARCH_LIMIT: usize = 100;
-const SEARCH_DEFAULT_LIMIT: usize = 20;
-const GLOB_DEFAULT_LIMIT: usize = 100;
-const MAX_EDITS: usize = 64;
-const MAX_SCRIPTS: usize = 16;
-const MAX_ARGS: usize = 128;
-const MAX_ARG: usize = 16_384;
-const MAX_ARG_BYTES: usize = 131_072;
-const MAX_ENV: usize = 64;
-const MAX_ENV_BYTES: usize = 32_768;
-const MAX_TIMEOUT_MS: u64 = 300_000;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-const MAX_JOB_READ_WAIT_MS: u64 = 30_000;
 const REMOTE_FS_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const REMOTE_CANCEL_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -73,18 +59,6 @@ fn format_err(code: &'static str) -> ToolError {
 
 fn plain_err(code: &'static str) -> ToolError {
     ToolError::new(code, false)
-}
-
-fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(d).map(Some)
-}
-
-fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, ToolError> {
-    serde_json::from_value(v.clone()).map_err(|_| format_err("invalid_arguments"))
 }
 
 fn valid_sha256(value: &str) -> bool {
@@ -169,152 +143,6 @@ fn valid_remote_env_name(name: &str) -> bool {
             "COMSPEC",
         ]
         .contains(&upper.as_str())
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReadArgs {
-    path: String,
-    #[serde(default, deserialize_with = "present")]
-    offset: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
-    limit: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
-    start_line: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
-    end_line: Option<usize>,
-    #[serde(default)]
-    metadata_only: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WriteArgs {
-    path: String,
-    content: String,
-    #[serde(default, deserialize_with = "present")]
-    expected_sha256: Option<String>,
-    #[serde(default)]
-    create_new: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListArgs {
-    #[serde(default, deserialize_with = "present")]
-    path: Option<String>,
-    #[serde(default, deserialize_with = "present")]
-    offset: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GlobArgs {
-    pattern: String,
-    #[serde(default, deserialize_with = "present")]
-    path: Option<String>,
-    #[serde(default, deserialize_with = "present")]
-    kind: Option<GlobKind>,
-    #[serde(default, deserialize_with = "present")]
-    offset: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
-    limit: Option<usize>,
-}
-
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum CaseMode {
-    Sensitive,
-    Insensitive,
-}
-
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum SearchMode {
-    Literal,
-    Regex,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SearchArgs {
-    query: String,
-    #[serde(default, deserialize_with = "present")]
-    mode: Option<SearchMode>,
-    #[serde(default, deserialize_with = "present")]
-    path: Option<String>,
-    #[serde(default, deserialize_with = "present")]
-    glob: Option<String>,
-    #[serde(default, deserialize_with = "present")]
-    context_lines: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
-    case_mode: Option<CaseMode>,
-    #[serde(default, deserialize_with = "present")]
-    exclude_globs: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "present")]
-    output: Option<SearchOutput>,
-    #[serde(default, deserialize_with = "present")]
-    offset: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EditItem {
-    old: String,
-    new: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EditArgs {
-    path: String,
-    expected_sha256: String,
-    edits: Vec<EditItem>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ScriptArgs {
-    executor: String,
-    args: Vec<String>,
-    #[serde(default, deserialize_with = "present")]
-    cwd: Option<String>,
-    #[serde(default, deserialize_with = "present")]
-    timeout_ms: Option<u64>,
-    #[serde(default, deserialize_with = "present")]
-    env: Option<BTreeMap<String, String>>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CommandArgs {
-    scripts: Vec<ScriptArgs>,
-    #[serde(default, deserialize_with = "present")]
-    description: Option<String>,
-    #[serde(default, deserialize_with = "present")]
-    timeout_ms: Option<u64>,
-    #[serde(default, deserialize_with = "present")]
-    escalate: Option<crate::tools::CommandEscalation>,
-    #[serde(default, deserialize_with = "present")]
-    justification: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct JobReadToolArgs {
-    job_id: Uuid,
-    #[serde(default, rename = "after_seq", deserialize_with = "present")]
-    _after_seq: Option<u64>,
-    #[serde(default, deserialize_with = "present")]
-    limit: Option<usize>,
-    #[serde(default, deserialize_with = "present")]
-    timeout_ms: Option<u64>,
-    #[serde(default, rename = "inspect_process")]
-    _inspect_process: bool,
 }
 
 #[derive(Clone)]
@@ -448,133 +276,10 @@ pub fn remote_tool_definitions(
     })];
 
     if handshake.has_capability("fs") {
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "file.read",
-                "description": "Read UTF-8 text in the remote workspace (Allow). Paths are relative to remote_root.",
-                "parameters": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["path"],
-                    "properties": {
-                        "path": path,
-                        "offset": {"type": "integer", "minimum": 0, "maximum": MAX_REMOTE_READ_BYTES},
-                        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_REMOTE_READ_BYTES},
-                        "start_line": {"type": "integer", "minimum": 1, "maximum": MAX_REMOTE_READ_BYTES},
-                        "end_line": {"type": "integer", "minimum": 1, "maximum": MAX_REMOTE_READ_BYTES},
-                        "metadata_only": {"type": "boolean"}
-                    }
-                }
-            }
-        }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "file.write",
-                "description": "Write UTF-8 text in the remote workspace (Ask). Use expected_sha256 to update or create_new to create.",
-                "parameters": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["path", "content"],
-                    "properties": {
-                        "path": path,
-                        "content": {"type": "string", "maxLength": MAX_REMOTE_EDIT_BYTES},
-                        "expected_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                        "create_new": {"type": "boolean", "default": false}
-                    }
-                }
-            }
-        }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "file.list",
-                "description": "List one directory in the remote workspace by name (Allow).",
-                "parameters": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "path": directory_path,
-                        "offset": {"type": "integer", "minimum": 0, "maximum": MAX_LIST_SCAN, "default": 0},
-                        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIST_ENTRIES, "default": 100}
-                    }
-                }
-            }
-        }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "file.glob",
-                "description": "Glob relative paths in the remote workspace (Allow).",
-                "parameters": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["pattern"],
-                    "properties": {
-                        "pattern": {"type": "string", "minLength": 1, "maxLength": MAX_SEARCH_PATTERN_BYTES},
-                        "path": directory_path,
-                        "kind": {"type": "string", "enum": ["file", "directory"], "default": "file"},
-                        "offset": {"type": "integer", "minimum": 0, "maximum": MAX_SEARCH_OFFSET, "default": 0},
-                        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_GLOB_ENTRIES, "default": GLOB_DEFAULT_LIMIT}
-                    }
-                }
-            }
-        }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "file.search",
-                "description": "Search text in the remote workspace (Allow). Prefers remote rg with pure-Rust fallback.",
-                "parameters": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["query"],
-                    "properties": {
-                        "query": {"type": "string", "minLength": 1, "maxLength": MAX_SEARCH_QUERY_BYTES},
-                        "mode": {"type": "string", "enum": ["literal", "regex"], "default": "literal"},
-                        "path": directory_path,
-                        "glob": {"type": "string", "minLength": 1, "maxLength": MAX_SEARCH_PATTERN_BYTES},
-                        "context_lines": {"type": "integer", "minimum": 0, "maximum": MAX_SEARCH_CONTEXT, "default": 2},
-                        "case_mode": {"type": "string", "enum": ["sensitive", "insensitive"], "default": "sensitive"},
-                        "exclude_globs": {"type": "array", "maxItems": MAX_SEARCH_EXCLUDES, "items": {"type": "string", "minLength": 1, "maxLength": MAX_SEARCH_PATTERN_BYTES}},
-                        "output": {"type": "string", "enum": ["matches", "files", "count"], "default": "matches"},
-                        "offset": {"type": "integer", "minimum": 0, "maximum": MAX_SEARCH_OFFSET, "default": 0},
-                        "limit": {"type": "integer", "minimum": 1, "maximum": SEARCH_LIMIT, "default": SEARCH_DEFAULT_LIMIT}
-                    }
-                }
-            }
-        }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "file.edit",
-                "description": "Edit UTF-8 text in the remote workspace (Ask) using the current SHA-256. Each old must match once.",
-                "parameters": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["path", "expected_sha256", "edits"],
-                    "properties": {
-                        "path": path,
-                        "expected_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                        "edits": {
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": MAX_EDITS,
-                            "items": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["old", "new"],
-                                "properties": {
-                                    "old": {"type": "string", "minLength": 1, "maxLength": MAX_REMOTE_EDIT_BYTES},
-                                    "new": {"type": "string", "maxLength": MAX_REMOTE_EDIT_BYTES}
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }));
+        defs.extend(crate::tools::file_definitions(
+            MAX_REMOTE_READ_BYTES,
+            MAX_REMOTE_EDIT_BYTES,
+        ));
     }
 
     if handshake.has_capability("exec") {
@@ -600,7 +305,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "command.execute",
-                "description": "Use executor + args for one remote command, or scripts for a batch. Never mix forms. Bubblewrap required: workspace mounted at /workspace, private /tmp and no network. Use a workspace-relative cwd. Network escalation requires one-time approval.",
+                "description": "Use executor + args for one remote command, or scripts for a batch. Never mix forms. Bubblewrap required: workspace mounted at /workspace, private /tmp and no network. Use a workspace-relative cwd.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -608,7 +313,7 @@ pub fn remote_tool_definitions(
                     "properties": {
                         "description": {"type": "string", "minLength": 1, "maxLength": 80},
                         "scripts": {"type": "array", "minItems": 1, "maxItems": MAX_SCRIPTS, "items": script_schema},
-                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS, "description": "Whole batch (default 30s, max 300s). For long builds/tests set top-level timeout_ms (e.g. 180000) or use job_start if available. Inner timeouts cannot extend it. No automatic handoff."},
+                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS, "description": "Whole batch (default 30s, max 300s). For long builds/tests set top-level timeout_ms (e.g. 180000). Inner timeouts cannot extend it. No automatic handoff."},
                         "escalate": {
                             "type": "string",
                             "enum": ["network"],
@@ -659,45 +364,8 @@ pub fn remote_tool_definitions(
     }
 
     // Session job receipts remain available in Core even while SSH is offline.
-    defs.push(json!({
-        "type": "function",
-        "function": {
-            "name": "job.read",
-            "description": "Read a session job by job.id; resume with after_seq=output.next_seq. SSH process inspection unavailable.",
-            "parameters": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["job_id"],
-                "properties": {
-                    "job_id": {"type": "string", "format": "uuid"},
-                    "after_seq": {"type": "integer", "minimum": 0, "default": 0},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 32, "default": 8},
-                    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": MAX_JOB_READ_WAIT_MS, "default": 0},
-                    "inspect_process": {"type": "boolean", "default": false}
-                }
-            }
-        }
-    }));
-
-    let mut names: Vec<String> = defs
-        .iter()
-        .filter_map(|d| d["function"]["name"].as_str().map(str::to_string))
-        .collect();
-    names.push("help".into());
-    defs.push(json!({
-        "type": "function",
-        "function": {
-            "name": "help",
-            "description": "List visible tools for the current remote workspace.",
-            "parameters": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "names": {"type": "array", "maxItems": names.len(), "items": {"type": "string", "enum": names}}
-                }
-            }
-        }
-    }));
+    defs.push(crate::tools::job_read_definition(true));
+    crate::tools::append_help(&mut defs);
     defs
 }
 
@@ -875,19 +543,7 @@ pub fn prepare_remote_tool(
             if !valid_remote_rel_path(&a.path) {
                 return Err(format_err("invalid_path"));
             }
-            let byte_range = a.offset.is_some() || a.limit.is_some();
-            let line_mode = a.start_line.is_some() || a.end_line.is_some();
-            let valid_line = |n| (1..=MAX_REMOTE_READ_BYTES).contains(&n);
-            if (byte_range && line_mode)
-                || (a.metadata_only && (byte_range || line_mode))
-                || a.start_line.is_some_and(|n| !valid_line(n))
-                || a.end_line
-                    .is_some_and(|n| !valid_line(n) || n < a.start_line.unwrap_or(1))
-                || a.offset.unwrap_or(0) > MAX_REMOTE_READ_BYTES
-                || a.limit.is_some_and(|n| n == 0 || n > MAX_REMOTE_READ_BYTES)
-            {
-                return Err(format_err("invalid_range"));
-            }
+            a.validate_range(MAX_REMOTE_READ_BYTES)?;
             let summary = format!("Read remote file {}", a.path);
             (
                 RemoteAction::FileRead {
@@ -1037,7 +693,7 @@ pub fn prepare_remote_tool(
             }
             let offset = a.offset.unwrap_or(0);
             let limit = a.limit.unwrap_or(SEARCH_DEFAULT_LIMIT);
-            let context = a.context_lines.unwrap_or(2);
+            let context = a.context_lines.unwrap_or(SEARCH_DEFAULT_CONTEXT);
             if offset > MAX_SEARCH_OFFSET
                 || limit == 0
                 || limit > SEARCH_LIMIT
@@ -1211,12 +867,7 @@ pub fn prepare_remote_tool(
             )
         }
         "job.read" => {
-            let a: JobReadToolArgs = decode(&arguments)?;
-            let limit = a.limit.unwrap_or(8);
-            let wait_ms = a.timeout_ms.unwrap_or(0);
-            if a.job_id.is_nil() || limit == 0 || limit > 32 || wait_ms > MAX_JOB_READ_WAIT_MS {
-                return Err(format_err("invalid_range"));
-            }
+            let a = crate::tools::JobReadArgs::parse(&arguments)?;
             let summary = format!("Read remote background job {}", a.job_id);
             (
                 RemoteAction::JobRead,
@@ -1358,6 +1009,14 @@ fn outcome_from_rpc_error(err: RpcError, default_effect: &str) -> ToolOutcome {
     let message = super::remote_recovery_hint(&code).unwrap_or(&err.message);
     let mut result =
         json!({"code":code,"message":message,"format_error":code=="invalid_utf8_boundary"});
+    if effect == "none"
+        && matches!(
+            code.as_str(),
+            "workspace_file_conflict" | "workspace_file_exists" | "version_conflict"
+        )
+    {
+        result["hint"] = json!(crate::tools::FILE_CONFLICT_HINT);
+    }
     if code == "file_too_large"
         && let Some(bytes) = err.data.as_ref().and_then(|d| d["bytes"].as_u64())
     {
@@ -1887,6 +1546,7 @@ pub async fn execute_remote_tool(
                     effect: "none".into(),
                     result: json!({
                         "code": "version_conflict",
+                        "hint": crate::tools::FILE_CONFLICT_HINT,
                         "expected_sha256": expected_sha256,
                         "actual_sha256": actual_sha,
                         "format_error": false,
@@ -1895,31 +1555,24 @@ pub async fn execute_remote_tool(
                 };
             }
             for (index, (old, new_text)) in edits.iter().enumerate() {
-                let mut matches = current.match_indices(old.as_str());
-                let Some((pos, _)) = matches.next() else {
-                    return ToolOutcome {
-                        status: "failed".into(),
-                        effect: "none".into(),
-                        result: json!({
-                            "code": "match_not_found",
-                            "edit_index": index,
-                            "format_error": false,
-                        }),
-                        artifacts: Vec::new(),
-                    };
+                let pos = match crate::tools::unique_edit_offset(&current, old) {
+                    Ok(pos) => pos,
+                    Err(error) => {
+                        let code = match error {
+                            crate::tools::EditMismatch::Missing => "match_not_found",
+                            crate::tools::EditMismatch::NotUnique => "match_not_unique",
+                        };
+                        return ToolOutcome {
+                            status: "failed".into(),
+                            effect: "none".into(),
+                            result: json!({
+                                "code": code, "edit_index": index, "format_error": false,
+                                "hint": crate::tools::EDIT_MATCH_HINT,
+                            }),
+                            artifacts: Vec::new(),
+                        };
+                    }
                 };
-                if matches.next().is_some() {
-                    return ToolOutcome {
-                        status: "failed".into(),
-                        effect: "none".into(),
-                        result: json!({
-                            "code": "match_not_unique",
-                            "edit_index": index,
-                            "format_error": false,
-                        }),
-                        artifacts: Vec::new(),
-                    };
-                }
                 let mut updated = String::with_capacity(current.len() - old.len() + new_text.len());
                 updated.push_str(&current[..pos]);
                 updated.push_str(new_text);
@@ -2348,6 +2001,7 @@ pub async fn execute_remote_tool(
                                     "exit_code": parsed.exit_code,
                                     "signal": parsed.signal,
                                     "scripts": results,
+                                    "network": {"execution":"ssh","isolated":!allow_network},
                                     "not_started": not_started_rows(ordinal + 1, total, "previous_business_failure"),
                                     "output_complete": scripts_output_complete(&results),
                                 }),
@@ -3182,6 +2836,19 @@ for raw in sys.stdin:
         assert_eq!(bytes.result["next_offset"], 10);
         assert_eq!(bytes.result["sha256"], sha);
 
+        // A prior edit can introduce overlapping matches. Never publish a partial batch.
+        let overlap = run_tool(
+            "file.edit",
+            json!({"path":"hello.txt","expected_sha256":sha,
+                "edits":[{"old":"beta","new":"aaa"},{"old":"aa","new":"x"}]}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(overlap.effect, "none");
+        assert_eq!(overlap.result["code"], "match_not_unique");
+        assert_eq!(overlap.result["edit_index"], 1);
+        assert_eq!(overlap.result["hint"], crate::tools::EDIT_MATCH_HINT);
+
         // 2. file.edit exact single match + CAS conflict
         let edited = run_tool(
             "file.edit",
@@ -3209,6 +2876,7 @@ for raw in sys.stdin:
         assert_eq!(stale_edit.status, "failed");
         assert_eq!(stale_edit.effect, "none");
         assert_eq!(stale_edit.result["code"], "version_conflict");
+        assert_eq!(stale_edit.result["hint"], crate::tools::FILE_CONFLICT_HINT);
 
         // 3. file.write create_new & mid-write disconnect unknown effect
         let created = run_tool(
@@ -3219,6 +2887,15 @@ for raw in sys.stdin:
         .await;
         assert_eq!(created.status, "completed");
         assert_eq!(created.effect, "confirmed");
+
+        let stale_write = run_tool(
+            "file.write",
+            json!({"path":"hello.txt","content":"stale","expected_sha256":sha}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(stale_write.effect, "none");
+        assert_eq!(stale_write.result["hint"], crate::tools::FILE_CONFLICT_HINT);
 
         let unknown_write = run_tool(
             "file.write",
@@ -3371,6 +3048,10 @@ for raw in sys.stdin:
         assert_eq!(nz.status, "completed");
         assert_eq!(nz.result["business_success"], false);
         assert_eq!(nz.result["exit_code"], 7);
+        assert_eq!(
+            nz.result["network"],
+            json!({"execution":"ssh","isolated":true})
+        );
         assert_eq!(nz.result["output_complete"], true);
         for (executor, success) in [("clipped-success", true), ("clipped-failure", false)] {
             let out = run_tool(
@@ -3388,6 +3069,7 @@ for raw in sys.stdin:
             assert_eq!(out.result["scripts"][0]["reaped"], true);
             if success {
                 assert_eq!(out.result["scripts"][1]["exit_code"], 0);
+                assert!(out.result.get("network").is_none());
             } else {
                 assert_eq!(out.result["exit_code"], 7);
                 assert_eq!(out.result["not_started"][0]["ordinal"], 1);

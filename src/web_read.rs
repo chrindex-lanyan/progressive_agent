@@ -52,6 +52,7 @@ pub(crate) struct WebReadError {
     code: &'static str,
     status: Option<u16>,
     detail: Option<String>,
+    route: Option<&'static str>,
 }
 
 impl WebReadError {
@@ -60,22 +61,21 @@ impl WebReadError {
             code,
             status: None,
             detail: None,
+            route: None,
         }
     }
 
     fn with_detail(code: &'static str, detail: impl Into<String>) -> Self {
         Self {
-            code,
-            status: None,
             detail: Some(detail.into()),
+            ..Self::new(code)
         }
     }
 
     fn with_status(code: &'static str, status: StatusCode) -> Self {
         Self {
-            code,
             status: Some(status.as_u16()),
-            detail: None,
+            ..Self::new(code)
         }
     }
 
@@ -85,9 +85,8 @@ impl WebReadError {
         detail: impl Into<String>,
     ) -> Self {
         Self {
-            code,
-            status: Some(status.as_u16()),
             detail: Some(detail.into()),
+            ..Self::with_status(code, status)
         }
     }
 
@@ -101,6 +100,10 @@ impl WebReadError {
 
     pub(crate) fn detail(&self) -> Option<&str> {
         self.detail.as_deref()
+    }
+
+    pub(crate) fn network_route(&self) -> Option<&'static str> {
+        self.route
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -539,6 +542,7 @@ async fn read_entity(
     routes: &crate::network::ProxyRoutes,
     cancel: &CancellationToken,
     deadline: Instant,
+    active_route: &mut Option<&'static str>,
 ) -> Result<Entity, WebReadError> {
     let mut url = initial.clone();
     let mut current_target: Option<(String, u16, Arc<FixedDns>, Client)> = None;
@@ -546,7 +550,9 @@ async fn read_entity(
 
     for redirects in 0..=MAX_REDIRECTS {
         check_time(cancel, deadline)?;
-        let proxy_client = match routes.for_url(&url).map_err(WebReadError::new)? {
+        let proxy = routes.for_url(&url).map_err(WebReadError::new)?;
+        *active_route = Some(if proxy.is_some() { "proxy" } else { "direct" });
+        let proxy_client = match proxy {
             Some(raw) => {
                 let proxy = validate_proxy_url(raw).map_err(WebReadError::new)?;
                 Some(build_client(None, Some(&proxy))?)
@@ -612,6 +618,7 @@ async fn read_entity(
                 Some(detail) => WebReadError::with_status_detail(error.code, status, detail),
                 None => WebReadError::with_status(error.code, status),
             })?;
+            *active_route = None;
             continue;
         }
         if status != StatusCode::OK {
@@ -701,12 +708,16 @@ pub(crate) async fn fetch(
     deadline: Instant,
 ) -> Result<WebReadResult, WebReadError> {
     let deadline = deadline.min(Instant::now() + READ_TIMEOUT);
+    // Keep the current hop visible to the outer timeout even if it drops
+    // read_entity during DNS or I/O. No address or bypass rule is retained.
+    let mut active_route = None;
     within(cancel, deadline, async {
         // Bound both in-flight reads and accepted entities queued for parsing.
         let _permit = REQUEST_SLOTS
             .try_acquire()
             .map_err(|_| WebReadError::new(BUSY))?;
-        let entity = read_entity(&request.0, routes, cancel, deadline).await?;
+        let entity = read_entity(&request.0, routes, cancel, deadline, &mut active_route).await?;
+        active_route = None;
         check_time(cancel, deadline)?;
         let requested = request.url().to_owned();
         let cancel = cancel.clone();
@@ -716,6 +727,14 @@ pub(crate) async fn fetch(
         .await
     })
     .await
+    .map_err(|mut error| {
+        error.route = match error.code {
+            INVALID_PROXY => Some("unsupported"),
+            HTTP | DNS | TIMEOUT => active_route,
+            _ => None,
+        };
+        error
+    })
 }
 
 fn read_bounded_decoder(

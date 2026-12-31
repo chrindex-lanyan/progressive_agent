@@ -25,6 +25,32 @@ fn definition<'a>(tools: &'a Value, name: &str) -> &'a Value {
 }
 
 #[tokio::test]
+async fn disconnected_read_only_ssh_help_omits_unavailable_file_tools() {
+    let mut f = fixture(vec![], RuntimeSettings::default()).await;
+    let (backend, opening) = crate::workspace_backend::tests::pending_ssh_fixture(&f._temp);
+    backend.apply_ssh_open_outcome(None);
+    drop(opening);
+    Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
+    let (_, step) = admission_owner(&f).await;
+    f.runtime
+        .lock()
+        .sessions
+        .get_mut(&f.session)
+        .unwrap()
+        .team_read_only = true;
+    let prefix = f.runtime.main_prefix(f.session, &step).await.unwrap();
+    let tools = Value::Array(prefix.tools);
+    let names = &definition(&tools, "help")["function"]["parameters"]["properties"]["names"];
+    let keys = names["items"]["enum"].as_array().unwrap();
+    assert_eq!(keys.len(), tools.as_array().unwrap().len());
+    assert_eq!(names["maxItems"], keys.len());
+    assert!(!keys.contains(&json!("file_read")));
+    for key in keys {
+        definition(&tools, key.as_str().unwrap());
+    }
+}
+
+#[tokio::test]
 async fn snapshot_help_lists_actual_tools_and_resolves_named_team_schema() {
     let f = fixture(
         vec![
@@ -85,10 +111,40 @@ async fn snapshot_help_lists_actual_tools_and_resolves_named_team_schema() {
     assert_eq!(index["status"], "completed");
     assert_eq!(index["result"]["index"], true);
     assert_eq!(index_names(visible), full_names(frozen));
+    let names = &definition(frozen, "help")["function"]["parameters"]["properties"]["names"];
+    assert_eq!(names["items"]["enum"], json!(full_names(frozen)));
+    assert_eq!(names["maxItems"], frozen.as_array().unwrap().len());
+    let offered = frozen.as_array().unwrap();
+    let mapping = RuntimeService::tool_name_mapping(offered);
     for card in visible.as_array().unwrap() {
         assert!(card.get("function").is_none(), "index must stay a summary");
         let name = card["name"].as_str().unwrap();
-        definition(frozen, name);
+        let params = &definition(frozen, name)["function"]["parameters"];
+        assert_eq!(wire_tool_name(core_tool_name(name)), name);
+        assert_eq!(
+            card["required"],
+            params.get("required").cloned().unwrap_or(json!([])),
+            "{name}"
+        );
+        for key in card["required"].as_array().unwrap() {
+            assert!(
+                params["properties"].get(key.as_str().unwrap()).is_some(),
+                "{name}: {key}"
+            );
+        }
+        let help = plan_tools::select_frozen_help(
+            offered.clone(),
+            &mapping,
+            &json!({"names":[name]}),
+            &[],
+        )
+        .unwrap();
+        let selected = &help.outcome.result["tools"];
+        assert_eq!(
+            definition(selected, name)["function"]["parameters"],
+            *params,
+            "{name}"
+        );
         assert!(card["description"].as_str().is_some());
         assert!(card["required"].is_array());
     }

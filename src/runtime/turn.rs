@@ -404,9 +404,9 @@ impl RuntimeService {
                     .as_str()
                     .is_some_and(|name| allowed.contains(&name))
             });
-            if step.model.capabilities.tools {
-                super::restrict_help_names(&mut registry, &allowed);
-            }
+            // Keep the established read-only order, dropping unavailable backend capabilities.
+            allowed.retain(|name| registry.iter().any(|t| t["function"]["name"] == *name));
+            super::restrict_help_names(&mut registry, &allowed);
         }
         let layout = if crate::providers::continuation::enabled(&step.model.config) {
             let current = step.model.config.clone();
@@ -444,23 +444,12 @@ impl RuntimeService {
                     .chain(super::mcp_tools::definitions(self))
                     .map(|(_, tool)| tool),
             );
-            // Build named help from the same registry as dispatch. Dynamic
-            // Responses keeps transient messaging tools out of the pinned enum.
-            let dynamic = super::team::dynamic_team_tools(&step.model.config);
-            let names: Vec<_> = registry
-                .iter()
-                .filter_map(|tool| tool["function"]["name"].as_str())
-                .filter(|name| !dynamic || !super::team_messaging::LEADER_NAMES.contains(name))
-                .map(serde_json::Value::from)
-                .collect();
-            if let Some(help) = registry
-                .iter_mut()
-                .find(|tool| tool["function"]["name"] == "help")
-            {
-                let field = &mut help["function"]["parameters"]["properties"]["names"];
-                field["maxItems"] = json!(names.len());
-                field["items"]["enum"] = Value::Array(names);
-            }
+        }
+        if !read_only {
+            super::sync_visible_help(
+                &mut registry,
+                super::team::dynamic_team_tools(&step.model.config),
+            );
         }
         let tools = layout.wire_tools(registry.clone());
         #[cfg(test)]

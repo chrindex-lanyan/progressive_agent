@@ -166,9 +166,10 @@ fn append_tool_examples(text: &mut String, tools: &[serde_json::Value]) {
                 text.push_str(&format!("First-call example: file_read {args}\n"));
             }
             Some("command_execute") => {
-                text.push_str(
-                    "Prefer file tools for inspection. Run one command with executor and args",
-                );
+                if tools.iter().any(|t| t["function"]["name"] == "file_read") {
+                    text.push_str("Prefer file tools for inspection. ");
+                }
+                text.push_str("Run one command with executor and args");
                 if let Some(sample) = command_example(params) {
                     text.push_str(&format!(": command_execute {sample}"));
                 }

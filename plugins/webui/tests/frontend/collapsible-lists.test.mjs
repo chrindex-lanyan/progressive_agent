@@ -64,6 +64,12 @@ function installFakeDom(t) {
   return {doc, get, nodes};
 }
 
+function toggleActivity(get){
+  const panel=get('activity-details');
+  panel.open=!panel.open;
+  panel.ontoggle();
+}
+
 test('run history starts collapsed, expands newest first and resets on session switch', t => {
   const {get} = installFakeDom(t);
   const state = createState();
@@ -96,12 +102,11 @@ test('run history starts collapsed, expands newest first and resets on session s
   assert.equal(get('runs-history').hidden,true);
   assert.equal(get('input-queue').hidden, true);
   assert.equal(get('runs-count').hidden, true);
-  assert.equal(get('runs-toggle-btn').disabled, false);
-  assert.equal(get('runs-toggle-btn').getAttribute('aria-expanded'), 'false');
-  get('runs-toggle-btn').onclick();
+  assert.equal(get('activity-details').open, false);
+  toggleActivity(get);
   assert.equal(get('runs-history').hidden,false);
   assert.equal(get('runs-list').children.length,7);
-  assert.equal(get('runs-toggle-btn').getAttribute('aria-expanded'), 'true');
+  assert.equal(get('activity-details').open, true);
   assert.match(get('runs-list').children[0].className, /is-active/);
   const current = get('runs-list').children[0].children[0];
   assert.equal(current.tagName,'DETAILS');
@@ -114,26 +119,27 @@ test('run history starts collapsed, expands newest first and resets on session s
   view.render();
   assert.equal(get('runs-list').children[0].children[0].open,true);
 
-  get('runs-toggle-btn').onclick();
+  toggleActivity(get);
   assert.equal(get('runs-list').children.length, 0);
   assert.equal(get('runs-history').hidden,true);
-  assert.equal(get('runs-toggle-btn').getAttribute('aria-expanded'), 'false');
+  assert.equal(get('activity-details').open, false);
 
   // Re-expand then switch session (epoch++) -> resets to collapsed.
-  get('runs-toggle-btn').onclick();
+  toggleActivity(get);
   assert.equal(get('runs-list').children.length, 7);
+  get('activity-details').open=false; // The inspector restores the destination session's disclosures.
   state.epoch = 2;
   state.session = {id: 's2', title: 'Another Session', lifecycle: 'active'};
   state.data = {...state.data, session: state.session};
   view.render();
   assert.equal(get('runs-list').children.length, 0);
-  assert.equal(get('runs-toggle-btn').getAttribute('aria-expanded'), 'false');
-  get('runs-toggle-btn').onclick();
+  assert.equal(get('activity-details').open, false);
+  toggleActivity(get);
   assert.equal(get('runs-list').children[0].children[0].open,false);
   state.data={...state.data,active_run_id:null,runs:[],window:{pending_inputs:0,rounds:0}};
   view.render();
   assert.equal(get('runs-history').hidden,true);
-  assert.equal(get('runs-toggle-btn').disabled,true);
+  assert.equal(get('runs-empty').hidden,false);
 });
 
 test('activity timeline keeps review diagnostics and pending inputs accessible across updates', t => {
@@ -148,7 +154,7 @@ test('activity timeline keeps review diagnostics and pending inputs accessible a
   const view=createWorkspaceView(state,()=>{});
   view.render();
   assert.equal(get('runs-list').children.length,0);
-  get('runs-toggle-btn').onclick();
+  toggleActivity(get);
   const row=get('runs-list').children[0];
   assert.match(row.className,/is-warning/);
   const detail=row.children[0],head=detail.children[0];
@@ -165,7 +171,7 @@ test('activity timeline keeps review diagnostics and pending inputs accessible a
   assert.equal(get('queue-count').textContent,'待处理 1');
   assert.match(get('queue-list').textContent,/继续/);
   assert.equal(get('runs-list').children[0].children[0].open,true);
-  get('runs-toggle-btn').onclick();
+  toggleActivity(get);
   assert.equal(get('input-queue').hidden,false);
   assert.equal(get('runs-history').hidden,true);
 });
@@ -379,13 +385,16 @@ test('team subagent roster prioritizes running members, folds excess members, an
 test('static index.html and styles.css wire all collapsible list toggles without hardcoded hex', () => {
   const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
   const styles = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
-  assert.match(html,/id="runs-toggle-btn"[^>]*aria-controls="runs-history"[^>]*aria-expanded="false"/);
+  assert.doesNotMatch(html,/id="runs-toggle-btn"/);
+  const group=html.split('<div class="overview-tools">')[1];
+  const rows=[...group.matchAll(/<details id="([^"]+)" data-tab-collapsible="true"[^>]*><summary[^>]*><svg class="ui-icon"/g)];
+  assert.deepEqual(rows.map(m=>m[1]),['activity-details','approvals-panel','task-panel','jobs-section','session-team-panel','blackboard-panel']);
+  assert.doesNotMatch(styles,/#activity-details[^{}]*> summary\s*\{\s*display:none/);
   assert.match(html,/<div id="runs-history" hidden>[^]*?id="runs-list"[^]*?<\/details>[^]*?<details id="jobs-section"/);
   for (const id of ["jobs-section","task-panel","session-team-panel","blackboard-panel"]) {
     assert.ok(html.includes(`<details id="${id}" data-tab-collapsible="true" hidden><summary>`));
   }
   for (const id of [
-    'runs-toggle-btn',
     'jobs-toggle-btn',
     'task-plan-more-btn',
     'task-plan-bar-more',

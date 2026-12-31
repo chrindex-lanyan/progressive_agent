@@ -24,7 +24,7 @@ async function until(condition, label) {
   do {if(pageError) throw pageError; if(condition()) return; await waits(20);} while(performance.now() < deadline);
   throw Error(label + ' (login=' + $('login-message').textContent + '; chat=' + $('chat-status').textContent + ')');
 }
-const durable = JSON.parse(sessionStorage.getItem('permission-fixture') ?? 'null') ?? {mode:write, revision:7, ai:false, settingsRevision:3};
+const durable = JSON.parse(sessionStorage.getItem('permission-fixture') ?? 'null') ?? {mode:write, revision:7, team:true, settingsRevision:3};
 const persist = () => sessionStorage.setItem('permission-fixture', JSON.stringify(durable));
 const phase = sessionStorage.getItem('permission-fixture-phase') ?? 'global';
 let active = false, pending = false, deny = null, stream, answer = false, losePermissionReply = false;
@@ -49,12 +49,7 @@ const evaluations = [
   {event_id:'fixture-policy', source:'policy', tool:'edit_file', outcome:'allowed', created_at:'2026-01-01T00:00:01Z'},
   {event_id:'fixture-ai', source:'ai', tool:'run_scripts', outcome:'denied', created_at:'2026-01-01T00:00:02Z'},
 ];
-const initialReminders = {clock_notice_enabled:true,clock_notice_interval_minutes:30,
-  progress_reminder_enabled:true,progress_reminder_minutes:30,progress_reminder_rounds:10,progress_reminder_steps:100};
-const reminderBounds = {clock_notice_interval_minutes:{min:10,max:120},progress_reminder_minutes:{min:10,max:120},
-  progress_reminder_rounds:{min:1,max:10000},progress_reminder_steps:{min:1,max:100000}};
-const settings = () => ({revision:durable.settingsRevision, team_enabled_by_default:true, ai_approval:durable.ai,
-  reminders:durable.reminders??initialReminders,reminders_source:durable.reminders?'global':'runtime',reminder_bounds:reminderBounds});
+const settings = () => ({revision:durable.settingsRevision, team_enabled_by_default:durable.team});
 
 async function rpc(method, params, headers) {
   check(headers['X-PA-Workspace'] === (method.startsWith('workbench.') ? undefined : workspaceId), 'incorrect RPC workspace for ' + method);
@@ -77,18 +72,12 @@ async function rpc(method, params, headers) {
     case 'workbench.settings.get': return settings();
     case 'workbench.settings.save':
       settingsCalls.push(params);
-      check(params.expected_revision===durable.settingsRevision && typeof params.ai_approval==='boolean'
-        && Object.keys(params).sort().join(',')==='ai_approval,expected_revision,reminders', 'incorrect host CAS or included unedited keys');
-      check(params.reminders.clock_notice_enabled===false && params.reminders.clock_notice_interval_minutes===45
-        && params.reminders.progress_reminder_enabled===true && params.reminders.progress_reminder_minutes===40
-        && params.reminders.progress_reminder_rounds===12 && params.reminders.progress_reminder_steps===110, 'incorrect global reminder patch');
-      durable.ai=params.ai_approval; durable.reminders=params.reminders; durable.settingsRevision++; persist(); return settings();
+      check(params.expected_revision===durable.settingsRevision && params.team_enabled_by_default===false, 'incorrect host CAS');
+      durable.team=params.team_enabled_by_default; durable.settingsRevision++; persist(); return settings();
     case 'harness.settings.get':
       harnessReads++;
-      return {revision:1,reminders_managed:true,effective:{runtime:{max_turn_seconds:1800,compaction:{enabled:true},...initialReminders}},
-        schema:{fields:{'runtime.max_turn_seconds':{type:'integer',min:1,max:604800},
-          'runtime.clock_notice_enabled':{type:'boolean'},'runtime.progress_reminder_enabled':{type:'boolean'},
-          ...Object.fromEntries(Object.entries(reminderBounds).map(([key,bounds])=>['runtime.'+key,{type:'integer',...bounds}]))}}};
+      return {revision:1,effective:{runtime:{approval_timeout_seconds:1800,compaction:{enabled:true}}},
+        schema:{fields:{'runtime.approval_timeout_seconds':{type:'integer',min:1,max:604800}}}};
     case 'system.info': return {capabilities};
     case 'workspace.get':
       await startupLifecycle;
@@ -144,13 +133,13 @@ globalThis.fetch = async (path, options) => {
   }
   catch(error) {pageError=error; return result({jsonrpc:'2.0',id,error:{code:-32603,message:error.message}});}
 };
-const select = $('composer-permission-mode'), warning = $('composer-permission-warning'), ai = $('global-settings-ai-approval');
+const select = $('composer-permission-mode'), warning = $('composer-permission-warning'), team = $('global-settings-team-default');
 function choose(value) {select.value=value; select.dispatchEvent(new Event('change',{bubbles:true}));}
 async function report(result) {await realFetch('/result',{method:'POST',body:JSON.stringify(result)});}
 async function openGlobalSettings() {
   await until(() => !$('app-view').hidden && !$('settings-btn').hidden, 'settings not available in the workbench');
   $('app-menu-btn').click(); $('settings-btn').click(); $('settings-tab-global').click();
-  await until(() => !$('settings-panel-global').hidden && !ai.disabled, 'host settings did not load');
+  await until(() => !$('settings-panel-global').hidden && !team.disabled, 'host settings did not load');
 }
 const sidebarSession=id=>$('workbench-list').querySelector('button[data-session-id="'+id+'"]');
 const readsOf=method=>startupReads.filter(read=>read.method===method);
@@ -160,31 +149,21 @@ async function exerciseGlobalApproval() {
   check(!stream && $('chat-title').textContent==='选择或新建会话','a cold workbench selected a conversation');
   await openGlobalSettings();
   check(!$('settings-no-workspace').hidden && $('composer-permission').hidden, 'expected the global page without a selected workspace');
-  check(!ai.checked && ai.getAttribute('role')==='switch' && $('global-settings-team-default').checked, 'AI switch or team default did not hydrate');
+  check(team.checked && !$('global-settings-ai-approval'), 'team default or removed approval control');
   check(!$('settings-tab-approval') && !$('settings-panel-runtime').textContent.includes('AI 自动审批'), 'duplicate workspace approval controls remain');
-  const clock=$('global-settings-clock-notice-enabled'), interval=$('global-settings-clock-notice-minutes');
-  check(!$('global-settings-reminders').hidden && !clock.disabled && clock.checked && clock.getAttribute('role')==='switch'
-    && interval.value==='30' && interval.labels[0]?.textContent.includes('分钟') && interval.min==='10' && interval.max==='120', 'host reminder controls did not hydrate without workspace');
-  check(!$('global-settings-apply-reminders-field').hidden && $('global-settings-save').disabled,'legacy runtime source was not shown before explicit application');
-  const fill=(node,value)=>{node.value=value;node.dispatchEvent(new Event('input',{bubbles:true}));};
-  clock.click(); fill(interval,'121');
-  check($('global-settings-save').disabled && !$('global-settings-reminder-validation').hidden && settingsCalls.length===0,'invalid reminder reached the host');
-  fill(interval,'45'); fill($('global-settings-progress-reminder-minutes'),'40');
-  fill($('global-settings-progress-reminder-rounds'),'12'); fill($('global-settings-progress-reminder-steps'),'110');
-  ai.click(); $('global-settings-save').click();
-  await until(() => settingsCalls.length===1 && $('global-settings-status').textContent.includes('通用设置已保存'), 'global approval or reminder settings did not save');
-  check(durable.ai===true && durable.reminders.clock_notice_enabled===false && $('global-settings-apply-reminders-field').hidden, 'global save did not publish a typed configuration');
+  team.click(); $('global-settings-save').click();
+  await until(() => settingsCalls.length===1 && durable.team===false, 'global team settings did not save');
   sessionStorage.setItem('permission-fixture-phase','permission');
   history.replaceState(null,'','/#workspace='+workspaceId+'&session='+sessionId);
   location.reload();
 }
 async function exerciseRuntimeLock() {
   const panel=$('settings-panel-runtime'), toggle=$('settings-runtime-edit-toggle');
-  const seconds=$('settings-runtime-max-turn-seconds'), compaction=$('settings-compaction-enabled');
+  const seconds=$('settings-runtime-approval-timeout'), compaction=$('settings-compaction-enabled');
   const save=$('settings-save'), reset=$('settings-reset'), reload=$('settings-reload');
   $('settings-tab-runtime').click();
   await until(()=>!panel.hidden && !toggle.disabled && seconds.value==='1800','runtime values did not load');
-  check([...panel.querySelectorAll('input:not([type=checkbox]), textarea')].every(control=>control.readOnly), 'runtime text fields were not read-only');
+  check([...panel.querySelectorAll('input:not([type=checkbox]), textarea')].every(control=>control.readOnly||control.disabled), 'runtime text fields were editable');
   check([...panel.querySelectorAll('input[type=checkbox], select')].every(control=>control.disabled), 'runtime switches and selects were editable');
   check(save.disabled && reset.disabled && !reload.disabled,'runtime footer did not protect writes while allowing reload');
   save.click(); reset.click(); compaction.click();
@@ -192,8 +171,7 @@ async function exerciseRuntimeLock() {
   const advanced=$('settings-runtime-advanced');
   advanced.querySelector('summary').click();
   check(advanced.open,'locked runtime details could not be opened');
-  check(!$('settings-reminders-managed').hidden && $('settings-clock-notice').hidden && $('settings-progress-reminders').hidden,
-    'managed Runtime exposed a conflicting reminder editor');
+  check(!$('settings-clock-notice') && !$('settings-progress-reminders'),'retired reminder editors reappeared');
   const help=$('settings-runtime-context-budget-help-trigger');
   help.click();
   check(help.getAttribute('aria-expanded')==='true','field help stopped working while locked');
@@ -201,14 +179,15 @@ async function exerciseRuntimeLock() {
   await until(()=>harnessReads===2 && !toggle.disabled,'locked runtime reload did not settle');
   check(seconds.readOnly && save.disabled,'reload unlocked runtime editing');
   toggle.click();
-  check(!seconds.readOnly && !compaction.disabled && !save.disabled && !reset.disabled,'explicit unlock did not enable editing');
+  check(!seconds.readOnly && !compaction.disabled && !reset.disabled,'explicit unlock did not enable editing');
   seconds.value='2000'; seconds.dispatchEvent(new Event('input',{bubbles:true}));
-  $('settings-close').click();
-  $('app-menu-btn').click(); $('settings-btn').click();
+  check(!save.disabled,'valid changed draft could not be saved');
+  $('settings-tab-global').click(); $('settings-tab-runtime').click();
   check(!panel.hidden && seconds.value==='2000' && seconds.readOnly && save.disabled && toggle.textContent==='解锁编辑',
-    'reopen did not re-lock while keeping the runtime draft');
-  check($('settings-runtime-edit-status').textContent.includes('未保存的草稿'),'locked draft was not identified');
-  $('settings-close').click();
+    'returning to runtime did not re-lock while keeping the draft');
+  check($('settings-runtime-edit-status').textContent.includes('未保存草稿'),'locked draft was not identified');
+  answer=false; $('settings-close').click();check(!panel.hidden && seconds.value==='2000','cancelling discard lost the draft');
+  answer=true; $('settings-close').click();
 }
 async function exerciseTaskLayout(input,draft) {
   const bar=$('task-plan-bar'),rows=$('task-plan-rows'),toggle=$('task-plan-toggle');
@@ -223,17 +202,23 @@ async function exerciseTaskLayout(input,draft) {
   check(bar.open && document.activeElement===rows && rows.firstElementChild===first && rows.scrollTop===scroll && input.value===draft,'poll lost node, focus, scroll or draft');
   check($('inspector').hidden && !$('activity-details').open && $('queue-heading').getBoundingClientRect().height===0, 'activity must start collapsed behind session tools');
   check($('activity-details').closest('#inspector') && !$('chat-section').contains($('activity-content')), 'activity leaked below the composer');
-  $('inspector-toggle').click();const primary=[...document.querySelectorAll('#inspector-nav > [role=tab]:not([hidden])')];
+  $('inspector-toggle').click();$('inspector-space-session').click();const primary=[...document.querySelectorAll('#inspector-nav > [role=tab]:not([hidden])')];
   check(primary.map(node=>node.textContent).join('、')==='概览、搜索、会话','tab order or capability wrong');
   const key=(node,key)=>node.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}));
   primary[2].focus();key(primary[2],'ArrowRight');check(document.activeElement===primary[0] && !$('blackboard-panel').open,'keyboard navigation lost selected tab');
+  const rowsInGroup=[...document.querySelectorAll('.overview-tools > details')];
+  check(rowsInGroup.length===6 && rowsInGroup.every(row=>!row.open),'overview sections must start collapsed');
+  $('queue-heading').click();
+  check($('activity-details').open && $('queue-list').getClientRects().length>0,'one click should show queue');
+  $('queue-heading').click();
   $('task-panel').querySelector('summary').click();check($('task-panel').open,'tasks did not open');
   check(!$('inspector-more') && !$('inspector-extra-tabs'),'obsolete tab overflow controls remain');
+  $('task-plan-more-btn').click();$('task-plan-bar-more').click();
   check($('task-plan-items').children.length===rows.children.length && $('task-plan-items').textContent.includes('新的阻塞标题') && $('task-plan-items').textContent.includes('解除条件：报告返回'),'bar and task details divergent');
   const tab=id=>document.querySelector('#inspector-nav [aria-controls~="'+id+'"]');
   tab('history-panel').focus();key(tab('history-panel'),'ArrowLeft');check(document.activeElement===tab('task-panel') && $('task-panel').open,'tab keyboard navigation failed');
-  check($('session-pulse').parentElement?.id==='composer-form' && !$('activity-details').contains($('session-pulse')) && $('queue-list').textContent.includes('后台任务通知') && $('queue-list').textContent.includes('不是用户指令或团队授权'),'lost composer metrics or machine origin');
-  const pulseRect=$('session-pulse').getBoundingClientRect(),cardRect=$('composer-form .composer-card').getBoundingClientRect();
+  check($('session-pulse').parentElement?.id==='composer-form' && !$('activity-details').contains($('session-pulse')) && $('queue-list').textContent.includes('作业通知') && $('queue-list').querySelector('[data-input-origin=job_completion] .badge')?.title.includes('非用户指令'),'lost composer metrics or machine origin');
+  const pulseRect=$('session-pulse').getBoundingClientRect(),cardRect=document.querySelector('#composer-form .composer-card').getBoundingClientRect();
   check(pulseRect.width>0 && Math.abs((pulseRect.left+pulseRect.right)/2-(cardRect.left+cardRect.right)/2)<=2 && pulseRect.top>=cardRect.bottom-1 && pulseRect.bottom<=innerHeight+1,'quick usage is not centered below the composer input');
   $('jobs-section').querySelector('summary').click();
   const jobButton=cap=>$('jobs-list').querySelector('[data-cap="'+cap+'"]');
@@ -242,7 +227,7 @@ async function exerciseTaskLayout(input,draft) {
   jobButton('job.cancel').click();await until(()=>controls.includes('job.cancel') && jobButton('job.wait').disabled,'job cancel did not settle');
   $('stop-immediate-btn').click();await until(()=>!$('composer-resume-btn').hidden && $('chat-meta').textContent.includes('已停止'),'stopped state lost from chat');
   const note=$('composer-blocked-note');check(note.closest('.composer-controls') && note.getBoundingClientRect().top>=input.getBoundingClientRect().bottom,'stopped hint squeezed the message field');
-  check(primary[1].getAttribute('aria-selected')==='true' && !$('activity-details').open,'switching tabs did not keep the task pane active');
+  check(primary[0].getAttribute('aria-selected')==='true' && !$('activity-details').open,'switching tabs did not keep the task pane active');
   $('inspector-toggle').click();$('composer-resume-btn').click();await until(()=>$('composer-resume-btn').hidden,'composer resume did not settle');
   check(controls.join(',')==='job.wait,job.cancel,session.stop,session.resume','unexpected operation');
   check($('inspector').hidden && !$('activity-details').open && $('queue-heading').getBoundingClientRect().height===0, 'activity remained visible after closing session tools');
@@ -259,12 +244,12 @@ async function exerciseSidebarNames() {
   const popup=()=>document.querySelector('.workbench-name-tooltip:not([hidden])');
   hover(project);check(!popup(),'short workspace name should not open a popup');
   check(label.scrollWidth>label.clientWidth && getComputedStyle(label).textOverflow==='ellipsis','long session name did not ellipsize');
-  hover(button);
+  hover(label.parentElement);
   const content=popup()?.firstElementChild;
   check(content?.textContent===session.title && content.scrollHeight>content.clientHeight &&
     content.clientHeight<=Math.ceil(5*parseFloat(getComputedStyle(content).lineHeight)), 'full title is not capped at five scrollable lines');
   content.scrollTop=24;check(content.scrollTop>0,'full title could not scroll');
-  button.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+  label.parentElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
   check(!popup(),'Escape did not dismiss the full title');
   const visible=node=>!!node.querySelector('.workbench-running-spinner:not([hidden])');
   active=true;update();
@@ -290,11 +275,9 @@ async function exercisePermission(resume) {
   if(resume) {
     check(!warning.hidden && warning.getBoundingClientRect().width>0 && permissionCalls.length===0, 'restored full access lacks warning or attempted a write');
     await openGlobalSettings();
-    check(ai.checked && $('global-settings-team-default').checked && settingsCalls.length===0, 'global policy did not restore in a selected workspace');
-    check(!$('global-settings-clock-notice-enabled').checked && $('global-settings-clock-notice-minutes').value==='45'
-      && $('global-settings-progress-reminder-enabled').checked && $('global-settings-progress-reminder-steps').value==='110', 'published reminders did not restore in a selected workspace');
+    check(!team.checked && settingsCalls.length===0, 'global settings did not restore in a selected workspace');
     await exerciseRuntimeLock();
-    await report({ok:true,checks:'host-global reminder toggles and integer cadence, explicit save without a workspace and readback after reopen, no duplicate Runtime editor; cold directory does not start workers; verified link paints before lists and lifecycle while sending is fenced; runtime defaults to read-only and relocks after reopen; host-global CAS without a workspace, policy restored in workspace, uncertain session CAS blocks execution until an explicit replacement, dangerous confirmation, running approval gate, three sources, human denial and reload; sidebar name ellipsis, scrollable full title and workbench running marks; task row focus/scroll, ordered keyboard tabs, machine queue origin, job wait/cancel, stop and composer resume'});
+    await report({ok:true,checks:'host-global team default save and restore, grouped overview disclosures; cold directory does not start workers; verified link paints before lists and lifecycle while sending is fenced; runtime lock and draft confirmation; uncertain session CAS blocks execution until an explicit replacement, dangerous confirmation, running approval gate, three sources, human denial and reload; sidebar name ellipsis, scrollable full title and workbench running marks; task row focus/scroll, ordered keyboard tabs, machine queue origin, job wait/cancel, stop and composer resume'});
     return;
   }
   const input=$('composer-input'), send=$('send-btn'), resumeButton=$('resume-btn'), stop=$('stop-immediate-btn');
@@ -313,17 +296,19 @@ async function exercisePermission(resume) {
   await until(() => select.value===write && !send.disabled && !resumeButton.disabled, 'fresh CAS did not restore execution');
   check(permissionCalls.length===2 && permissionCalls[0].expected_revision===permissionCalls[1].expected_revision
     && permissionCalls[0].operation_id!==permissionCalls[1].operation_id && input.value===draft, 'recovery reused an operation or dropped the draft');
-  choose(read); await until(() => select.value===read, 'read-only selection did not commit');
+  choose(read); await until(() => select.value===read && !select.disabled, 'read-only selection did not commit');
+  const beforeFull=confirms.length;
   choose(full);
-  check(confirms.length===1 && confirms[0].includes('工作区外') && permissionCalls.length===3 && select.value===read, 'cancelled upgrade attempted a mutation');
+  check(confirms.length===beforeFull+1 && confirms.at(-1).includes('工作区外') && permissionCalls.length===3 && select.value===read, 'cancelled upgrade attempted a mutation');
   answer=true; choose(full);
-  await until(() => select.value===full && warning.getBoundingClientRect().width>0, 'full-access selection did not commit and warn');
+  await until(() => select.value===full && !select.disabled && warning.getBoundingClientRect().width>0, 'full-access selection did not commit and warn');
   active=true; pending=true; update();
   await until(() => select.disabled && !$('pending-approval-dock').hidden, 'running approval did not lock the permission mode');
   choose(write);
   check(permissionCalls.length===4 && select.value===full && !warning.hidden, 'run altered or concealed the active permission');
   const dock=$('pending-approval-dock'), allow=dock.querySelector('[data-decision="allow"]');
   await until(() => !allow.disabled, 'the pending operation detail did not load automatically');
+  check($('approvals-count').textContent==='待审批 1' && !$('approvals-count').hidden, 'collapsed overview lost its approval status');
   check(dock.textContent.includes('来源：人工审批'), 'human approval was mislabelled');
   check(evaluationCalls.length===1, 'the automatic detail load was requested more than once');
   check(dock.textContent.includes('未隔离的宿主机执行'), 'explicit host boundary was not highlighted');
@@ -331,8 +316,11 @@ async function exercisePermission(resume) {
   await until(() => !select.disabled && dock.hidden, 'human denial did not settle');
   $('inspector-toggle').click();
   check(!$('inspector-more') && !$('inspector-extra-tabs'), 'obsolete tab overflow controls present');
+  $('inspector-space-session').click();
   document.querySelector('#inspector-nav [aria-controls~="approvals-panel"]').click();
+  $('approvals-panel').querySelector('summary').click();
   await until(() => $('approvals-list').textContent.includes('人工审批 · 已拒绝'), 'human denial history not rendered');
+  check($('approvals-count').hidden && $('approvals-panel').open, 'pending count did not clear or history did not open');
   const history = $('approvals-list').textContent;
   check(history.includes('规则判定 · 已允许') && history.includes('自动判定 · 已拒绝') && evaluationCalls.length===1, 'rule, automatic and human history not distinct');
   sessionStorage.setItem('permission-fixture-phase','resumed'); location.reload();

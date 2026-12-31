@@ -130,7 +130,7 @@ function appendApprovalOperation(document, body, a, state, history) {
         :String(display.escalation.scope??''));
     if(scopeLabel) body.append(el(document,'strong','approval-facts is-warn','提权范围：'+scopeLabel));
     if(display.escalation.scope==='network'&&a.can_remember_session===true&&state.capabilities.has('approval.session_grant')){
-      fact('会话授权','本工作区内，后续明确申请联网的普通命令和后台作业可访问任意网络地址。');
+      fact('会话授权','本会话中，领队和成员明确申请联网的沙箱命令及后台作业可访问任意网络地址。');
     }
     if(typeof display.escalation.justification==='string' && display.escalation.justification) {
       fact('模型申请理由（仅供参考）',display.escalation.justification);
@@ -489,10 +489,9 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     const check=pendingCheck??(checks&&[...checks.values()].at(-1));
     const canDecide=state.capabilities.has('approval.decide')&&e.active&&e.settled&&!state.busy.has('action')&&!(pendingCheck&&pendingCheck.result!=='pending');
     const evaluations=d?.approval_state?.evaluations??[];
-    $('approvals-note').textContent=pending?'待审批 '+pending:'';
     const count=pending?String(d.pending_approval_count||1):'0';
     $('approvals-count').hidden=!pending;
-    $('approvals-count').textContent=count;
+    $('approvals-count').textContent=pending?'待审批 '+count:'';
     const attention=$('attention-count');
     attention.textContent=count;attention.hidden=!pending;
     const realPending=pending?state.approvals.find(a=>a.id===pending&&a.status==='pending')??null:null;

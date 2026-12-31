@@ -194,10 +194,11 @@
 <div class="usage-meta-footer"><p id="usage-requests" class="hint" hidden></p><p id="usage-missing" class="hint" hidden></p><p id="usage-source" class="hint"></p></div>
 </details>
 </div></details>
-<details id="activity-details"><summary>活动</summary>
-<h3 id="queue-heading"><button id="runs-toggle-btn" type="button" aria-controls="runs-history" aria-expanded="false" disabled>运行活动<span id="activity-state" data-state="unavailable"><span id="activity-status-label" class="activity-status-label">—</span></span></button></h3>
+<div class="overview-tools">
+<details id="activity-details" data-tab-collapsible="true"><summary id="queue-heading"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M1 8h3l2-6 4 12 2-6h3"/></svg>运行活动<span class="overview-meta"><span id="activity-state" data-state="unavailable"><span id="activity-status-label" class="activity-status-label">—</span></span></span></summary>
 <div id="activity-content"><div id="control-chips" class="control-strip" hidden></div>
 <section id="input-queue" hidden><h4>输入队列 <span id="queue-count" class="run-summary"></span></h4><ul id="queue-list"></ul></section>
+<p id="runs-empty" class="empty" hidden>暂无运行记录</p>
 <div id="runs-history" hidden>
 <p id="run-active-line" class="hint" hidden>当前 <span id="run-active">—</span></p>
 <ul id="runs-list" aria-label="运行记录"></ul>
@@ -205,8 +206,7 @@
 </div>
 </div>
 </details>
-<details id="approvals-panel" data-tab-collapsible="true"><summary>审批 <span id="approvals-count" class="badge" hidden>0</span></summary><p id="approvals-note" class="hint"></p><ul id="approvals-list" class="cards"></ul></details>
-<div class="overview-tools">
+<details id="approvals-panel" data-tab-collapsible="true"><summary><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 14 3v4c0 4-3 6-6 8-3-2-6-4-6-8V3z M5 8l2 2 4-4"/></svg>审批<span class="overview-meta"><span id="approvals-count" data-state="active" hidden></span></span></summary><ul id="approvals-list" class="cards"></ul></details>
 <details id="task-panel" data-tab-collapsible="true" hidden><summary><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2h12v12H2z M5 8l2 2 4-4"/></svg>个人任务<span class="overview-meta"><span id="task-progress"></span></span></summary>
 <div id="auto-continue-bar" class="auto-continue-bar" hidden><span id="auto-continue-badge" class="badge"></span><span id="auto-continue-meta" class="auto-continue-meta"></span><div class="auto-continue-actions"><button id="auto-continue-pause-btn" type="button" class="secondary"></button><button id="auto-continue-off-btn" type="button" class="secondary">关闭</button></div></div>
 <p id="task-plan-status" class="hint" role="status"></p>

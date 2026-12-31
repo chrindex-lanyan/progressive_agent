@@ -517,7 +517,7 @@ test('rule, automatic and human sources remain distinct without retired review w
   assert.ok(summaries.every(text => !/AI|评审/.test(text)), 'approval history must not mention the retired AI review feature');
   assert.match(history.querySelector('.approval-facts').textContent, /命令没有操作系统隔离/);
   assert.equal(history.querySelector('button'), null);
-  assert.equal(f.node('approvals-count').textContent, '1');
+  assert.equal(f.node('approvals-count').textContent, '待审批 1');
   assert.equal(firstApproval(f).querySelectorAll('button').length, 2);
   assert.ok(firstApproval(f).querySelectorAll('.approval-facts').some(node => node.textContent === '原因：核心策略要求人工审批'));
   const first = history.querySelector('details');
@@ -997,7 +997,7 @@ for (const remember of [false,true]) test('network approval distinguishes one-ti
   assert.equal(!!button,remember);
   if(remember){
     assert.equal(button.textContent,'本会话允许联网');
-    assert.match(descendants(row).map(n=>n.textContent).join(' '),/明确申请联网.*后台作业.*任意网络地址/);
+    assert.match(descendants(row).map(n=>n.textContent).join(' '),/领队和成员.*明确申请联网.*后台作业.*任意网络地址/);
     button.onclick();
     assert.deepEqual(decisions,[['approval-1',true,'',{rememberSession:true}]]);
   }

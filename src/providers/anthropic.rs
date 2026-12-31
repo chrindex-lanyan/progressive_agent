@@ -83,7 +83,7 @@ pub(super) fn build_request(
     messages: &[Value],
     tools: &[Value],
 ) -> Result<Value, ProviderError> {
-    build_request_with_fallback(config, messages, tools, false, 0)
+    build_request_with_fallback(config, messages, tools, false, Default::default())
 }
 
 pub(super) fn build_request_with_fallback(
@@ -91,17 +91,12 @@ pub(super) fn build_request_with_fallback(
     messages: &[Value],
     tools: &[Value],
     allow_canonical_fallback: bool,
-    checkpoint_history: usize,
+    options: super::responses::ProjectionOptions,
 ) -> Result<Value, ProviderError> {
     config.validate()?;
     let tools = messages_tools(tools)?;
-    let (system, messages) = project_messages(
-        messages,
-        config,
-        &tools,
-        allow_canonical_fallback,
-        checkpoint_history,
-    )?;
+    let (system, messages) =
+        project_messages(messages, config, &tools, allow_canonical_fallback, options)?;
     let body = request_body(config, &system, messages, &tools);
     if continuation::enabled(config) {
         validate_body(config, &body)?;
@@ -179,7 +174,7 @@ fn project_messages(
     config: &ProviderConfig,
     tools: &[Value],
     allow_canonical_fallback: bool,
-    checkpoint_history: usize,
+    options: super::responses::ProjectionOptions,
 ) -> Result<(String, Vec<Value>), ProviderError> {
     let Some((first, rest)) = messages.split_first() else {
         return Err(fail("configuration", "empty_messages"));
@@ -198,6 +193,7 @@ fn project_messages(
         .ok_or_else(|| message_content_error(first.get("content")))?
         .to_owned();
 
+    let omitted = options.rejections.omissions(rest);
     let mut turns: Vec<(&'static str, Vec<Value>)> = Vec::new();
     let mut pending: Vec<String> = Vec::new();
     let mut seen_calls: HashSet<String> = HashSet::new();
@@ -255,6 +251,9 @@ fn project_messages(
                     .get("content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| message_content_error(message.get("content")))?;
+                if omitted.contains(&index) {
+                    continue;
+                }
                 let tool_content = if images.is_empty() {
                     json!(content)
                 } else {
@@ -292,7 +291,7 @@ fn project_messages(
                     );
                     let mut body = request_body(config, &system, prefix, tools);
                     let original = Value::Object(message.clone());
-                    let projected = if index < checkpoint_history {
+                    let projected = if index < options.checkpoint_history {
                         // Signatures belong to the original content blocks. Only
                         // the request prefix was replaced by the checkpoint.
                         continuation::validate_config(&original, config).map(|()| {
@@ -439,7 +438,9 @@ fn project_messages(
                 if blocks.is_empty() {
                     return Err(fail("protocol", "empty_assistant_content"));
                 }
-                push_blocks(&mut turns, "assistant", blocks)?;
+                if !omitted.contains(&index) {
+                    push_blocks(&mut turns, "assistant", blocks)?;
+                }
                 pending.extend(ids);
             }
             _ => unreachable!("role checked above"),

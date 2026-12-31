@@ -1,6 +1,7 @@
 //! Runtime turn responsibilities.
 use super::tool_description::Version as TitleVersion;
 use super::*;
+use crate::providers::rejections::RejectionHistory;
 
 /// The frozen main-request prefix. Reusing the prepared prefix in the snapshot
 /// keeps the measured body and the persisted body identical even when a system
@@ -749,7 +750,7 @@ impl RuntimeService {
         let rebased = checkpoint_history > 0 && crate::providers::continuation::enabled(config);
         let options = crate::providers::responses::ProjectionOptions {
             checkpoint_history: if rebased { checkpoint_history } else { 0 },
-            omit_repeated_rejections: true,
+            rejections: RejectionHistory::live(config),
             ..Default::default()
         };
         let built = chat::build_request_for_snapshot(config, messages, tools, rebased, options);
@@ -4219,12 +4220,7 @@ impl RuntimeService {
         }
         payload["request_body_asset"] = json!(request_asset);
         if purpose == "main" {
-            if matches!(
-                config.profile,
-                chat::Profile::OpenAi | chat::Profile::DeepSeek
-            ) {
-                payload["omit_repeated_rejections"] = json!(true);
-            }
+            RejectionHistory::live(&config).record(&mut payload);
             if prefix.title_version == TitleVersion::OptionalV2 {
                 payload[tool_description::VERSION_FIELD] = json!(prefix.title_version as u8);
             }

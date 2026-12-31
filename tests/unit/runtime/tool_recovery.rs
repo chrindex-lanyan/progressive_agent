@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn repeated_rejections_keep_the_current_feedback_and_replay_every_snapshot() {
+async fn observed_rejections_keep_the_current_feedback_and_replay_every_snapshot() {
     let bad = |id| calls(&[(id, "execute", json!({"scripts":["-lc"]}))]);
     let f = fixture(
         vec![
@@ -41,12 +41,18 @@ async fn repeated_rejections_keep_the_current_feedback_and_replay_every_snapshot
             .filter_map(|m| m["tool_call_id"].as_str())
             .collect::<Vec<_>>()
     };
-    assert_eq!(ids(2), ["bad1", "bad2"]);
-    assert_eq!(ids(3), ["bad1", "ok"]);
-    let prefix = requests[1]["messages"].as_array().unwrap();
-    assert_eq!(
-        &requests[3]["messages"].as_array().unwrap()[..prefix.len()],
-        prefix
+    assert_eq!(ids(1), ["bad1"]);
+    assert_eq!(ids(2), ["bad2"]);
+    assert_eq!(ids(3), ["ok"]);
+    let prefix = requests[0]["messages"].as_array().unwrap();
+    for body in &requests[1..] {
+        assert!(body["messages"].as_array().unwrap().starts_with(prefix));
+    }
+    assert!(
+        history
+            .iter()
+            .filter(|e| e.kind == "request.snapshot")
+            .all(|e| e.payload["omit_observed_rejections"] == true)
     );
 }
 

@@ -357,7 +357,7 @@ impl Engine {
                 definitions,
                 true,
                 crate::providers::responses::ProjectionOptions {
-                    omit_repeated_rejections: true,
+                    rejections: crate::providers::rejections::RejectionHistory::live(config),
                     ..Default::default()
                 },
             )
@@ -2124,7 +2124,7 @@ mod tests {
     }
 
     #[test]
-    fn member_projects_duplicate_format_errors_without_changing_history() {
+    fn member_keeps_only_unobserved_format_feedback_without_changing_history() {
         let config = ProviderConfig {
             profile: chat::Profile::OpenAi,
             ..Default::default()
@@ -2141,9 +2141,8 @@ mod tests {
         let budget = crate::compaction::ContextBudget::new(100_000, 128, None);
         let request = Engine::fitting_request(&mut history, &config, &[], budget, None).unwrap();
         assert_eq!(history, original);
-        assert_eq!(request["messages"].as_array().unwrap().len(), 5);
-        assert_eq!(request["messages"][2]["tool_call_id"], "first");
-        assert_eq!(request["messages"][4]["tool_call_id"], "current");
+        assert_eq!(request["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(request["messages"][2]["tool_call_id"], "current");
     }
 
     #[test]

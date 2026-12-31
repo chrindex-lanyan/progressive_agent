@@ -705,6 +705,17 @@ fn single_command_uses_batch_validation_and_approval_plan() {
                 json!({"scripts":[{"executor":"sh","args":["-c","pwd"],"cwd":"."}]}),
             )
             .unwrap();
+        let batch = host
+            .prepare(
+                id,
+                tool,
+                json!({"scripts":[{"executor":"sh","command":"pwd","cwd":"."}]}),
+            )
+            .unwrap();
+        assert_eq!(batch.digest, original.digest);
+        assert_eq!(batch.arguments, original.arguments);
+        assert_eq!(batch.risk, original.risk);
+        assert_eq!(batch.risk_reasons, original.risk_reasons);
         assert_eq!(compact.digest, original.digest);
         assert_eq!(compact.arguments, original.arguments);
         assert_eq!(compact.risk, original.risk);

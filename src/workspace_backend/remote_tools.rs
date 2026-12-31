@@ -40,7 +40,7 @@ use crate::{
 
 use crate::tools::{
     CaseMode, CommandArgs, EditArgs, GLOB_DEFAULT_LIMIT, GlobArgs, ListArgs, MAX_ARG,
-    MAX_ARG_BYTES, MAX_ARGS, MAX_EDITS, MAX_ENV, MAX_ENV_BYTES, MAX_GLOB_ENTRIES, MAX_LIST_ENTRIES,
+    MAX_ARG_BYTES, MAX_ARGS, MAX_ENV, MAX_ENV_BYTES, MAX_GLOB_ENTRIES, MAX_LIST_ENTRIES,
     MAX_LIST_SCAN, MAX_PATH, MAX_SCRIPTS, MAX_SEARCH_CONTEXT, MAX_SEARCH_EXCLUDES,
     MAX_SEARCH_OFFSET, MAX_SEARCH_PATTERN_BYTES, MAX_SEARCH_QUERY_BYTES, MAX_TIMEOUT_MS, ReadArgs,
     SEARCH_DEFAULT_CONTEXT, SEARCH_DEFAULT_LIMIT, SEARCH_LIMIT, SearchArgs, SearchMode, WriteArgs,
@@ -607,30 +607,15 @@ pub fn prepare_remote_tool(
         }
         "file.edit" => {
             require_fs()?;
-            let a: EditArgs = decode(&arguments)?;
+            let a = EditArgs::parse(&arguments, MAX_REMOTE_EDIT_BYTES)?;
             if !valid_remote_rel_path(&a.path) {
                 return Err(format_err("invalid_path"));
             }
-            if !valid_sha256(&a.expected_sha256) {
-                return Err(format_err("invalid_sha256"));
-            }
-            if a.edits.is_empty() || a.edits.len() > MAX_EDITS {
-                return Err(format_err("invalid_edits"));
-            }
-            let mut total_bytes = 0usize;
-            let mut edits = Vec::with_capacity(a.edits.len());
-            for item in a.edits {
-                if item.old.is_empty() {
-                    return Err(format_err("empty_edit_old"));
-                }
-                total_bytes = total_bytes
-                    .saturating_add(item.old.len())
-                    .saturating_add(item.new.len());
-                if total_bytes > MAX_REMOTE_EDIT_BYTES {
-                    return Err(format_err("content_too_large"));
-                }
-                edits.push((item.old, item.new));
-            }
+            let edits: Vec<_> = a
+                .edits
+                .into_iter()
+                .map(|item| (item.old, item.new))
+                .collect();
             let summary = format!("Edit remote file {} ({} edit(s))", a.path, edits.len());
             (
                 RemoteAction::FileEdit {
@@ -1570,7 +1555,7 @@ pub async fn execute_remote_tool(
                             status: "failed".into(),
                             effect: "none".into(),
                             result: json!({
-                                "code": code, "edit_index": index, "format_error": false,
+                                "code": code, "edit_index": index, "edit_number": index + 1, "published":false, "format_error": false,
                                 "hint": crate::tools::EDIT_MATCH_HINT,
                             }),
                             artifacts: Vec::new(),
@@ -2162,6 +2147,11 @@ pub(crate) mod tests {
             let short = prepare(json!({"executor":"bash","command":"pwd","cwd":"src"}));
             let literal =
                 prepare(json!({"scripts":[{"executor":"bash","args":["-c","pwd"],"cwd":"src"}]}));
+            let batch =
+                prepare(json!({"scripts":[{"executor":"bash","command":"pwd","cwd":"src"}]}));
+            assert_eq!(batch.digest, literal.digest);
+            assert_eq!(batch.arguments, literal.arguments);
+            assert_eq!(batch.risk, literal.risk);
             assert_eq!(short.digest, literal.digest);
             assert_eq!(short.arguments, literal.arguments);
             assert_eq!(short.risk, literal.risk);

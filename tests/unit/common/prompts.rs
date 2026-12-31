@@ -49,15 +49,18 @@ fn tool_label_layouts_round_trip_without_changing_prior_instructions() {
 #[test]
 fn concise_guidance_has_parseable_examples_without_repeating_the_catalog() {
     use crate::runtime::{tool_description::Version, wire_definitions_with_version};
+    let mut settings = crate::tools::ToolSettings::default();
+    settings.executors.insert(
+        "bash".into(),
+        crate::tools::ExecutorSpec {
+            program: "/bin/bash".into(),
+            env_allowlist: vec![],
+        },
+    );
     let mut tools = wire_definitions_with_version(
-        crate::tools::definitions_for(&crate::tools::ToolSettings::default()),
+        crate::tools::definitions_for(&settings),
         Version::OptionalV2,
     );
-    let command = tools
-        .iter_mut()
-        .find(|t| t["function"]["name"] == "command_execute")
-        .unwrap();
-    command["function"]["parameters"]["properties"]["executor"]["enum"] = json!(["bash"]);
     tools.push(json!({"function":{"name":"auto_continue"}}));
     let render = |layout| compose_system_with_examples("", &json!({}), &tools, layout);
     let old = render(ToolExampleLayout::OptionalActionLabel);
@@ -68,7 +71,7 @@ fn concise_guidance_has_parseable_examples_without_repeating_the_catalog() {
         ("file_read", json!({"path":"README.md"})),
         (
             "command_execute",
-            json!({"executor":"bash","args":["-c","pwd"]}),
+            json!({"executor":"bash","command":"pwd"}),
         ),
     ] {
         let args = new
@@ -130,6 +133,18 @@ fn command_examples_follow_visible_executors_and_the_frozen_schema() {
     assert_eq!(
         sample(&parameters),
         json!({"executor":"sh","args":["-c","pwd"]})
+    );
+    parameters["properties"]["command"] = json!({"type":"string"});
+    assert_eq!(
+        sample(&parameters)["args"],
+        json!(["-c", "pwd"]),
+        "frozen top-level command schema"
+    );
+    parameters["properties"]["scripts"] =
+        json!({"items":{"properties":{"command":{"type":"string"}}}});
+    assert_eq!(
+        sample(&parameters),
+        json!({"executor":"sh","command":"pwd"})
     );
     for name in ["bash", "pwsh", "cmd", "python3"] {
         parameters["properties"]["executor"]["enum"] = json!([name]);

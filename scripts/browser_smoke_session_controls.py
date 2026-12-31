@@ -1007,11 +1007,11 @@ def exercise_send_failure(ui, endpoint, token, fixture, output, report, observe)
     ui.click('#inspector-toggle')
     if ui.js("return document.querySelector('#inspector-space-session').getAttribute('aria-selected')!=='true';"):
         ui.click('#inspector-space-session')
-    ui.check('right sidebar exposes every session tool without a more toggle', "[...document.querySelectorAll('#inspector-nav > [role=tab]')].map(b=>b.textContent).join('、')==='用量、任务、搜索、团队、大黑板、会话'&&[...document.querySelectorAll('#inspector-nav > [role=tab]')].every(b=>b.getClientRects().length>0)&&!document.querySelector('#inspector-more')&&!document.querySelector('#inspector-extra-tabs')")
+    ui.check('right sidebar exposes every session tool without a more toggle', "[...document.querySelectorAll('#inspector-nav > [role=tab]')].map(b=>b.textContent).join('、')==='概览、搜索、会话'&&[...document.querySelectorAll('#inspector-nav > [role=tab]')].every(b=>b.getClientRects().length>0)&&!document.querySelector('#inspector-more')&&!document.querySelector('#inspector-extra-tabs')")
     ui.snapshot(output,'session-tools-primary',1440,1000,preserve_scroll=True)
     ui.click('[data-panel-target="management-panel"]')
     ui.check('session management group exposes export and model panels', "!!document.querySelector('#export-panel #audit-export-btn')&&!document.querySelector('#audit-panel')")
-    ui.click('[data-panel-target="task-panel"]')
+    ui.panel('#task-panel')
     ui.check('selecting task closes the management group', "document.querySelector('#task-panel').dataset.tabActive==='true'&&document.querySelector('#model-panel').dataset.tabActive==='false'")
     ui.click('#inspector-toggle')
     prompt = 'Synthetic send diagnostic'

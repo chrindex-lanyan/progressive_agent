@@ -523,7 +523,7 @@ test('session pulse hides without a session and degrades partial old-Core data',
   assert.equal(partial.node('pulse-steps').textContent, '—');
 });
 
-test('composer centers quick usage before send while activity keeps run controls and background jobs', () => {
+test('composer centers quick usage before send while overview separates activity and background jobs', () => {
   const html = readFileSync(new URL('../../static/index.html',import.meta.url),'utf8');
   const chat = html.slice(html.indexOf('<main id="chat-section"'),html.indexOf('</main>'));
   const inspector = html.slice(html.indexOf('<aside id="inspector"'), html.indexOf('</aside>', html.indexOf('<aside id="inspector"')));
@@ -537,8 +537,12 @@ test('composer centers quick usage before send while activity keeps run controls
     assert.equal(html.split('id="'+id+'"').length-1,1,id+' stays unique');
   }
   assert.ok(composerForm.indexOf('id="send-btn"')<composerForm.indexOf('id="session-pulse"'));
-  for (const id of ['queue-heading','activity-state','activity-content','jobs-list','jobs-refresh-btn','queue-list','runs-list']) {
+  for (const id of ['queue-heading','activity-state','activity-content','queue-list','runs-list']) {
     assert.ok(activity.includes('id="'+id+'"'),id);assert.ok(!chat.includes('id="'+id+'"'),id+' must not remain in chat');
+  }
+  const jobs=inspector.split('<details id="jobs-section"')[1].split('</details>')[0];
+  for (const id of ['jobs-list','jobs-refresh-btn']) {
+    assert.ok(jobs.includes('id="'+id+'"') && !activity.includes('id="'+id+'"'));
   }
   const sidebar = html.slice(html.indexOf('<aside id="session-sidebar"'), html.indexOf('</aside>', html.indexOf('<aside id="session-sidebar"')));
   const sidebarFooter = sidebar.slice(sidebar.indexOf('<div class="sidebar-footer"'));

@@ -97,7 +97,16 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
   const owns = (entry, id) => entry.id === id || entry.members.some(panel => panel.id === id);
   let selected = panels.find(entry => entry.members.some(panel => panel.open && !panel.hidden))?.id;
   const collapsible = panel => panel.dataset.tabCollapsible === 'true';
-  const expandedState = new WeakMap();
+  const folds = panels.flatMap(entry => entry.members.filter(collapsible));
+  let remembered = folds.filter(panel => panel.open).map(panel => panel.id);
+  // A native toggle event may still be queued when we switch tabs. Read the
+  // visible disclosures directly before hiding them; keep inactive ones by id.
+  function expanded() {
+    return folds.filter(panel => panel.dataset.tabActive === 'true' ? panel.open : remembered.includes(panel.id)).map(panel => panel.id);
+  }
+  function restoreExpanded(ids) {
+    sync(false, Array.isArray(ids) ? ids : []);
+  }
   nav.setAttribute('role', 'tablist');
   nav.replaceChildren();
   const visible = entry => !entryHidden(entry);
@@ -124,8 +133,7 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
     // Existing views may reveal a detail after an explicit user operation.
     for (const panel of entry.members) {
       panel.addEventListener?.('toggle', () => {
-        if (collapsible(panel) && panel.dataset.tabActive === 'true' && !panel.hidden) expandedState.set(panel, panel.open);
-        if (panel.open && !panel.hidden && selected !== entry.id) select(entry.id);
+        if (panel.open && !panel.hidden && selected !== entry.id) select(panel.id);
         else if (!collapsible(panel) && selected === entry.id && !panel.hidden && !panel.open) sync();
       });
     }
@@ -136,7 +144,8 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
     document: doc, scrollPrev, scrollNext, fallback,
   });
 
-  function sync(reveal = false) {
+  function sync(reveal = false, openIds = expanded()) {
+    remembered = openIds;
     const focused=doc.activeElement;
     const owner=panels.find(entry=>focused===entry.button||entry.members.some(panel=>panel.contains?.(focused)));
     const previous = selected;
@@ -150,8 +159,7 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
         panel.dataset.tabActive = String(panelActive);
         panel.setAttribute('aria-hidden', String(!panelActive));
         if (collapsible(panel)) {
-          if (!expandedState.has(panel)) expandedState.set(panel, panel.open);
-          panel.open = panelActive && expandedState.get(panel);
+          panel.open = panelActive && remembered.includes(panel.id);
         } else {
           panel.open = panelActive;
         }
@@ -168,7 +176,9 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
     const entry = panels.find(item => owns(item, id) && !entryHidden(item));
     if (!entry) return false;
     selected = entry.id;
-    sync(true);
+    const openIds = expanded();
+    if (id !== entry.id && folds.some(panel => panel.id === id)) openIds.push(id);
+    sync(true, openIds);
     if (focus) entry.button.focus();
     return true;
   }
@@ -177,5 +187,5 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
     ? new globalThis.MutationObserver(() => sync()) : null;
   for (const entry of panels) for (const panel of entry.members) observer?.observe(panel, {attributes: true, attributeFilter: ['hidden']});
   sync();
-  return {sync, select, selected: () => selected};
+  return {sync, select, expanded, restoreExpanded, selected: () => selected};
 }

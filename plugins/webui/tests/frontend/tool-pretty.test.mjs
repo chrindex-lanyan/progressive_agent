@@ -180,6 +180,13 @@ test('renderToolPretty renders Core file.edit old/new diffs, change_count, and d
     hasResult: true,
     resultValue: {status: 'completed', result: {change_count: 1}},
   });
+  const editFailure = effect => allText(renderToolPretty(doc, {
+    call: {function: {name: 'file_edit'}},
+    args: {path: 'a.txt', edits: [{old: 'before', new: 'after'}]},
+    hasResult: true, resultValue: {status:'failed', effect, result:{code:'conflict'}},
+  }));
+  assert.match(editFailure('none'),/本次修改未应用/);
+  assert.doesNotMatch(editFailure('unknown'),/未应用/);
   const editText = allText(editRoot);
   assert.match(editText, /修改 1 处/);
   assert.match(editText, /before/);

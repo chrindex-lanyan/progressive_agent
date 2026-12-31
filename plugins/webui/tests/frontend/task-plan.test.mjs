@@ -48,10 +48,12 @@ test('unchanged and changed snapshots preserve mounted rows, focused summary and
   const bar=$('task-plan-bar'),toggle=$('task-plan-toggle'),rows=$('task-plan-rows'),first=rows.children[0],card=$('task-plan-items').children[0];
   bar.open=true;rows.scrollTop=24;toggle.focus();await view.reconcile();
   assert.equal(rows.children[0],first);assert.equal($('task-plan-items').children[0],card);
+  assert.equal($('task-progress').textContent,'1 阻塞');
   reply(()=>({...plan,items:plan.items.map(i=>({...i,status:'done'}))}));await view.reconcile();
   assert.equal(rows.children[0],first);assert.equal(bar.open,true);assert.equal(toggle.focused,true);assert.equal(rows.scrollTop,24);
   assert.equal(bar.hidden,false);assert.match($('task-plan-counts').textContent,/阻塞 0 · 已完成 2/);
-  reply(()=>({...plan,items:[]}));await view.reconcile();assert.equal(bar.hidden,true);assert.equal($('task-plan-status').textContent,'暂无任务');
+  assert.equal($('task-progress').textContent,'2 / 2 已完成');
+  reply(()=>({...plan,items:[]}));await view.reconcile();assert.equal($('task-progress').textContent,'');assert.equal(bar.hidden,true);assert.equal($('task-plan-status').textContent,'暂无任务');
 });
 
 for (const change of ['session','workspace','logout','capability']) test(change+' scope clears the old plan and rejects late reads',async t=>{

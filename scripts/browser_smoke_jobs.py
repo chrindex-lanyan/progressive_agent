@@ -110,6 +110,7 @@ def exercise_jobs(ui, endpoint, token, workspace, fixture, output, report, obser
     base.require(isinstance(job_id, str) and job_id, 'running browser job id missing')
     report['jobs']['read_job_id'] = job_id
     card = '#jobs-list .job-item[data-job-id="' + job_id + '"]'
+    ui.panel('#jobs-section')
     ui.click(card + ' .job-output-details > summary')
     ui.check('running job incremental stdout is safe and incomplete', """(() => {
       const card=document.querySelector(""" + json.dumps(card) + """);
@@ -206,6 +207,7 @@ def exercise_jobs(ui, endpoint, token, workspace, fixture, output, report, obser
     base.require(isinstance(cancel_id, str) and cancel_id, 'cancel browser job id missing')
     report['jobs']['cancel_job_id'] = cancel_id
     cancel_card = '#jobs-list .job-item[data-job-id="' + cancel_id + '"]'
+    ui.panel('#jobs-section')
     cancel_cursor, _ = ui.click_with_rpc_cursor(cancel_card + ' .job-actions button[data-cap="job.cancel"]')
     ui.check('cancel returns terminal and reaped evidence', """(() => {
       const card=document.querySelector(""" + json.dumps(cancel_card) + """);

@@ -325,7 +325,7 @@ test('minimal harness WebUI consolidates usage/run inspector tab and removes dea
   const app = read('app.mjs');
   const styles = read('styles.css');
   const theme = read('theme.css');
-  assert.match(app, /id:'usage-panel',ids:\['usage-panel','activity-details','approvals-panel'\],label:'用量'/);
+  assert.match(app, /id:'usage-panel',ids:\['usage-panel','activity-details','approvals-panel','task-panel','jobs-section','session-team-panel','blackboard-panel'\],label:'概览'/);
   assert.match(html, /<details id="usage-panel" open>/);
   assert.doesNotMatch(html, /<details id="model-panel" open>/);
   assert.doesNotMatch(styles, /settings-kb|settings-panel-kb|--kb-/);

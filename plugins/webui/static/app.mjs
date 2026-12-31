@@ -380,6 +380,7 @@ function choose(session,confirmed){
     inspectorSpace.select(space,{notify:false});
   }
   rememberSessionDrafts();
+  inspectorTabs.restoreExpanded(inspector?.expanded);
   selectSession(state,session);composerSlash.reset();rememberSession(session);
   $('composer-input').value=state.drafts.get(session.id)??'';
   $('composer-images').value=state.imageDrafts.get(session.id)??'';
@@ -641,7 +642,7 @@ $('refresh-sessions-btn').onclick=loadSessions;
 let inspectorTrigger=$('inspector-toggle');
 function rememberInspector(){
   if(state.session)inspectorBySession.set(state.session.id,{
-    open:!$('inspector').hidden,space:inspectorSpace.current(),tab:inspectorTabs.selected()??'usage-panel',
+    open:!$('inspector').hidden,space:inspectorSpace.current(),tab:inspectorTabs.selected()??'usage-panel',expanded:inspectorTabs.expanded(),
   });
 }
 function closeInspector(){
@@ -716,11 +717,8 @@ $('inspector-toggle').onclick=()=>{
   syncTeam();
 };
 const inspectorTabs=createPanelTabs($('inspector-nav'), [
-  {id:'usage-panel',ids:['usage-panel','activity-details','approvals-panel'],label:'用量'},
-  {id:'task-panel',label:'任务'},
+  {id:'usage-panel',ids:['usage-panel','activity-details','approvals-panel','task-panel','jobs-section','session-team-panel','blackboard-panel'],label:'概览'},
   {id:'history-panel',label:'搜索'},
-  {id:'session-team-panel',label:'团队'},
-  {id:'blackboard-panel',label:'大黑板'},
   {id:'management-panel',ids:['management-panel','export-panel','model-panel'],label:'会话'},
 ], {fallback:$('inspector-toggle'),scrollPrev:$('inspector-nav-prev'),scrollNext:$('inspector-nav-next')});
 function openSessionTitleEditor(workspaceId,sessionId,session){

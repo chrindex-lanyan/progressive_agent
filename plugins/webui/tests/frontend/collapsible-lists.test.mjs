@@ -380,7 +380,10 @@ test('static index.html and styles.css wire all collapsible list toggles without
   const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
   const styles = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
   assert.match(html,/id="runs-toggle-btn"[^>]*aria-controls="runs-history"[^>]*aria-expanded="false"/);
-  assert.match(html,/<div id="runs-history" hidden>[^]*?id="runs-list"[^]*?<\/div>\s*<section id="jobs-section"/);
+  assert.match(html,/<div id="runs-history" hidden>[^]*?id="runs-list"[^]*?<\/details>[^]*?<details id="jobs-section"/);
+  for (const id of ["jobs-section","task-panel","session-team-panel","blackboard-panel"]) {
+    assert.ok(html.includes(`<details id="${id}" data-tab-collapsible="true" hidden><summary>`));
+  }
   for (const id of [
     'runs-toggle-btn',
     'jobs-toggle-btn',

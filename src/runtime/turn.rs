@@ -4661,6 +4661,7 @@ pub(super) mod legacy_prefix_fixture {
         PollingJobs,
         BatchCommands(CommandExample),
         BeforeConcise,
+        BeforeBatchShell,
     }
 
     static SESSIONS: LazyLock<Mutex<HashMap<Uuid, Version>>> = LazyLock::new(Default::default);
@@ -4690,6 +4691,10 @@ pub(super) mod legacy_prefix_fixture {
             Self::with_version(session, Version::BeforeConcise)
         }
 
+        pub(in crate::runtime) fn before_batch_shell(session: Uuid) -> Self {
+            Self::with_version(session, Version::BeforeBatchShell)
+        }
+
         pub(in crate::runtime) fn batch_commands(session: Uuid, example: CommandExample) -> Self {
             Self::with_version(session, Version::BatchCommands(example))
         }
@@ -4715,6 +4720,7 @@ pub(super) mod legacy_prefix_fixture {
                 Version::UnalignedExamples | Version::PollingJobs => {
                     PrefixLayout::for_version(TitleVersion::RequiredV1)
                 }
+                Version::BeforeBatchShell => return layout,
                 Version::BeforeConcise => {
                     layout.tool_examples = ToolExampleLayout::OptionalActionLabel;
                     return layout;
@@ -4737,6 +4743,25 @@ pub(super) mod legacy_prefix_fixture {
         mut tools: Vec<serde_json::Value>,
     ) -> Vec<serde_json::Value> {
         let version = SESSIONS.lock().unwrap().get(&session).copied();
+        if matches!(
+            version,
+            Some(Version::BeforeBatchShell | Version::BeforeConcise | Version::BatchCommands(_))
+        ) {
+            for tool in &mut tools {
+                if matches!(
+                    tool["function"]["name"].as_str(),
+                    Some("command_execute" | "job_start")
+                ) {
+                    let item =
+                        &mut tool["function"]["parameters"]["properties"]["scripts"]["items"];
+                    item["properties"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("command");
+                    item["required"] = serde_json::json!(["executor", "args"]);
+                }
+            }
+        }
         if matches!(version, Some(Version::BatchCommands(_))) {
             for tool in &mut tools {
                 if tool["function"]["name"] == "command_execute" {
@@ -4745,7 +4770,10 @@ pub(super) mod legacy_prefix_fixture {
                         .as_object_mut()
                         .unwrap()
                         .retain(|key, _| {
-                            !matches!(key.as_str(), "executor" | "args" | "env" | "cwd")
+                            !matches!(
+                                key.as_str(),
+                                "executor" | "args" | "env" | "cwd" | "command"
+                            )
                         });
                     params["required"]
                         .as_array_mut()

@@ -939,14 +939,12 @@ details[open]>summary{margin-bottom:8px}
 .queue-summary{margin:3px 0;white-space:pre-wrap}
 .queue-meta,.run-meta,.run-id,.run-reason{font-size:var(--text-xs);color:var(--muted);margin:2px 0;overflow-wrap:anywhere}
 .queue-ids summary,.queue-ids p{font-size:var(--text-xs);color:var(--muted)}
-#jobs-section{margin-top:6px;padding-top:6px;border-top:1px solid var(--line-soft);min-width:0}
+#jobs-section{min-width:0}
 #jobs-section .section-heading{margin:0;align-items:center}
 #jobs-section #jobs-refresh-btn{display:grid;place-items:center;width:28px;height:28px;min-height:28px;padding:0;border:0;border-radius:50%;box-shadow:none;background:transparent;color:var(--muted)}
 #jobs-section #jobs-refresh-btn:hover:not(:disabled){background:var(--state-hover);color:var(--blue)}
 #jobs-list:empty{display:none}
-#jobs-section #jobs-count{color:var(--muted);font-weight:400}
-#jobs-section h3:has(#jobs-empty:not([hidden])){color:var(--muted);font-weight:400}
-#jobs-section h3{font-size:12.5px;margin:0}
+
 .job-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .job-summary{white-space:pre-wrap;margin:6px 0}
 .job-meta{font-size:var(--text-xs);color:var(--muted);margin:3px 0;overflow-wrap:anywhere}
@@ -8560,3 +8558,19 @@ html[data-desktop-shell="true"] .workspace:has(> #inspector[hidden]) .chat-heade
 #history-back{flex:none}
 #history-citation[open]{max-height:32%;overflow:auto}
 #inspector #history-citation>summary{min-height:30px}
+
+/* One compact group for the four optional overview sections. */
+.overview-tools:not(:has(> [data-tab-active="true"])){display:none}
+.overview-tools{min-width:0;border:1px solid var(--line-soft);border-radius:12px;background:var(--card-bg);box-shadow:var(--shadow-sm)}
+#inspector-session-space .overview-tools > details[data-tab-panel]{
+  min-width:0;margin:0;padding:0 12px;background:transparent;border:0;border-radius:0;box-shadow:none;
+}
+#inspector-session-space .overview-tools > [data-tab-active="true"] ~ details[data-tab-active="true"]{border-top:1px solid var(--line-soft)}
+#inspector-session-space .overview-tools > details[open]{padding-bottom:12px}
+#inspector-session-space .overview-tools > details > summary{display:flex;align-items:center;gap:8px;min-height:42px;cursor:pointer}
+:root[data-style="material-design"] #inspector-session-space .overview-tools > details > summary::after{margin-inline-start:4px}
+.overview-tools > details > summary .ui-icon{color:var(--muted)}
+.overview-meta{flex:1;text-align:right;color:var(--muted);font-weight:400;font-size:12px;font-variant-numeric:tabular-nums}
+.overview-meta [data-state="active"]{color:var(--blue)}
+.overview-meta [data-state="blocked"]{color:var(--danger)}
+.overview-meta [data-state="done"]{color:var(--ok)}

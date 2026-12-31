@@ -41,10 +41,118 @@ fn local_and_remote_file_version_errors_suggest_the_same_fix() {
     }
 }
 
+#[test]
+fn observed_versions_are_scoped_to_matching_calls_and_preserve_explicit_hashes() {
+    let hash = "a".repeat(64);
+    let read = json!({"role":"assistant","tool_calls":[{"id":"read","function":{"name":"file_read","arguments":"{\"path\":\"one.txt\"}"}}]});
+    let receipt = json!({"role":"tool","tool_call_id":"read","content":json!({"status":"completed","result":{"sha256":hash}}).to_string()});
+    let versions = tool_loop::visible_file_versions(&[read.clone(), receipt.clone()]);
+    let mut observed = json!({"path":"one.txt"});
+    tool_loop::supply_file_defaults("file.edit", &mut observed, &versions);
+    assert_eq!(observed["expected_sha256"], hash);
+    for mut args in [
+        json!({"path":"one.txt","expected_sha256":"other"}),
+        json!({"path":"two.txt"}),
+    ] {
+        let original = args.clone();
+        tool_loop::supply_file_defaults("file.edit", &mut args, &versions);
+        assert_eq!(args, original);
+    }
+    let unrelated = json!({"role":"assistant","tool_calls":[{"id":"read","function":{"name":"web_read","arguments":"{}"}}]});
+    assert!(tool_loop::visible_file_versions(&[read, unrelated, receipt]).is_empty());
+}
+
+#[tokio::test]
+async fn implicit_file_versions_use_delivered_reads_and_never_guess_replacements() {
+    let path = "doc.txt";
+    let f = fixture(
+        vec![
+            calls(&[("new", "file.write", json!({"path":path,"content":"before"}))]),
+            calls(&[("read", "file.read", json!({"path":path}))]),
+            calls(&[(
+                "edit",
+                "file.edit",
+                json!({"path":path,"edits":[{"old":"before","new":"after"}]}),
+            )]),
+            calls(&[(
+                "overwrite",
+                "file.write",
+                json!({"path":path,"content":"lost"}),
+            )]),
+            text("Done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    submit(&f).await;
+    done(&f).await;
+    let history = events(&f).await;
+    let codes = history
+        .iter()
+        .filter(|e| e.kind == "tool.result")
+        .map(|e| {
+            let m = message_from(&f.runtime.store.lock().unwrap(), e).unwrap();
+            serde_json::from_str::<Value>(m["content"].as_str().unwrap()).unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(codes.len(), 4);
+    assert_eq!(codes[2]["status"], "completed", "{codes:?}");
+    assert_eq!(codes[3]["status"], "failed");
+    assert_eq!(
+        std::fs::read_to_string(f.workspace.join(path)).unwrap(),
+        "after"
+    );
+}
+
+#[tokio::test]
+async fn empty_board_is_writable_once_without_a_hash() {
+    for read_first in [false, true] {
+        let mut replies = vec![];
+        if read_first {
+            replies.push(calls(&[(
+                "read",
+                "file.read",
+                json!({"path":"@blackboard.md"}),
+            )]));
+        }
+        replies.extend([
+            calls(&[(
+                "first",
+                "file.write",
+                json!({"path":"@blackboard.md","content":"goal"}),
+            )]),
+            calls(&[(
+                "again",
+                "file.write",
+                json!({"path":"@blackboard.md","content":"overwrite"}),
+            )]),
+            text("Done"),
+        ]);
+        let f = fixture(replies, RuntimeSettings::default()).await;
+        f.runtime
+            .store
+            .lock()
+            .unwrap()
+            .set_blackboard_mode(f.session, true)
+            .unwrap();
+        submit(&f).await;
+        done(&f).await;
+        assert_eq!(
+            f.runtime
+                .store
+                .lock()
+                .unwrap()
+                .read_blackboard_file(f.session)
+                .unwrap(),
+            "goal"
+        );
+    }
+}
+
 #[tokio::test]
 async fn short_write_is_rejected_then_the_exact_call_creates_one_file() {
     for remote in [false, true] {
-        let args = json!({"path":"new.txt","content":"one write","create_new":true});
+        let args = json!({"path":"new.txt","content":"one write"});
         let mut f = fixture(
             vec![
                 calls(&[("short", "write", args.clone())]),

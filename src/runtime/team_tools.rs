@@ -1022,7 +1022,7 @@ impl Engine {
                 .await;
         }
         let (business, description) = tool_description::split(&slot.raw_arguments);
-        let arguments = match serde_json::from_str::<Value>(&business) {
+        let mut arguments = match serde_json::from_str::<Value>(&business) {
             Ok(arguments) => arguments,
             Err(_) => {
                 return self
@@ -1039,6 +1039,16 @@ impl Engine {
             return self
                 .denied(step_index, slot, "invalid_tool_description", true)
                 .await;
+        }
+        if matches!(slot.name.as_str(), "file.edit" | "file.write") {
+            // Results from sibling calls in this batch have not reached the model.
+            let end = self
+                .messages
+                .iter()
+                .rposition(|m| m["role"] == "assistant")
+                .unwrap_or(0);
+            let versions = super::tool_loop::visible_file_versions(&self.messages[..end]);
+            super::tool_loop::supply_file_defaults(&slot.name, &mut arguments, &versions);
         }
         if encode(&arguments)?.len() > MAX_MEMBER_TOOL_ARGUMENT_BYTES {
             return self
@@ -1353,8 +1363,7 @@ impl Engine {
         if outcome.effect == "none" && normalized["result"]["code"] == "admission_revoked" {
             normalized["result"]["not_executed"] = json!(true);
         }
-        self.runtime
-            .command_proxy_feedback(&slot.name, &mut normalized["result"]);
+        self.runtime.tool_feedback(slot, &mut normalized["result"]);
         let annotate = |result: &mut Value| {
             crate::tools::annotate_command_result(
                 &slot.name,

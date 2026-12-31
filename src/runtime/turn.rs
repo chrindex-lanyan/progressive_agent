@@ -2349,7 +2349,7 @@ impl RuntimeService {
         extension: Option<crate::compaction::L2Extension>,
         transport_instance_id: Uuid,
     ) -> Result<Result<L2SummaryRequest, L2AttemptFailure>, RpcError> {
-        let summary_snapshot = match self
+        let (summary_snapshot, _) = match self
             .snapshot_with(
                 session,
                 run,
@@ -3687,7 +3687,11 @@ impl RuntimeService {
                     .await
                 }
                 Err(error) => Err(error),
-            };
+            }
+            .map(|(snapshot, versions)| {
+                step.file_versions = versions;
+                snapshot
+            });
             if retried || !result.as_ref().is_err_and(skills::selection_changed) {
                 return result;
             }
@@ -3778,7 +3782,7 @@ impl RuntimeService {
         if pending.plan.gate.after_body_bytes >= failed_body_bytes {
             return Ok(None);
         }
-        let recovery = match self
+        let (recovery, versions) = match self
             .snapshot_with(
                 session,
                 run,
@@ -3814,6 +3818,7 @@ impl RuntimeService {
             }),
         )
         .await?;
+        step.file_versions = versions;
         Ok(Some(recovery))
     }
 
@@ -3889,6 +3894,7 @@ impl RuntimeService {
             session, run, step, purpose, input_ids, auxiliary, None, None,
         )
         .await
+        .map(|(snapshot, _)| snapshot)
     }
 
     // An idle Anthropic session may end in an assistant turn. Its unsent
@@ -3971,7 +3977,7 @@ impl RuntimeService {
         auxiliary: Option<Vec<Value>>,
         reminder: Option<Value>,
         compaction: Option<&PendingCompaction>,
-    ) -> Result<(Uuid, Value), RpcError> {
+    ) -> Result<((Uuid, Value), HashMap<String, String>), RpcError> {
         self.wait_control(session, run, step.id).await?;
         let config = if purpose == "context_summary" {
             crate::compaction::summary_request_config(&step.model.config)
@@ -4362,7 +4368,7 @@ impl RuntimeService {
             self.db(move |s| s.consume_inputs(session, &input_ids, id))
                 .await?;
         }
-        Ok((id, body))
+        Ok(((id, body), tool_loop::visible_file_versions(&messages)))
     }
 
     pub(super) async fn model(

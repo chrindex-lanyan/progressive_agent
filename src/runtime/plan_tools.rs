@@ -88,13 +88,25 @@ fn add_file_help_tips(tools: &mut [Value]) {
             Some("file.read") => {
                 " Use workspace-relative paths. For byte paging, resume at offset=next_offset without line parameters. When end is present, cap limit at end minus next_offset."
             }
+            Some("command.execute" | "job.start")
+                if tool["function"]["parameters"]["properties"]["command"].is_object() =>
+            {
+                r#" For bash/sh use command="pwd" or args=["-c","pwd"]."#
+            }
+            Some("file.edit")
+                if !tool["function"]["parameters"]["required"]
+                    .as_array()
+                    .is_some_and(|r| r.iter().any(|v| v == "expected_sha256")) =>
+            {
+                " Read the file first. The visible version supplies expected_sha256."
+            }
             Some("file.write" | "file.edit") => {
                 " For updates, copy sha256 from the latest read or successful change to expected_sha256."
             }
             Some("file.list") => " Use this instead of ls to inspect one directory.",
             Some("file.glob") => " Use **/*.rs (not *.rs) to find Rust files recursively.",
             Some("file.search") => {
-                " Omit path for the workspace root. Use glob to include paths, exclude_globs to skip paths and mode=regex for regular expressions."
+                " Omit path for the workspace root. Use path for one file, glob for a directory filter, mode=regex for regular expressions."
             }
             _ => continue,
         };
@@ -650,13 +662,13 @@ pub(super) fn definitions() -> Vec<Value> {
             "type":"function",
             "function":{
                 "name":"task.plan.set",
-                "description":"Use proactively for multi-step (3+) work: create a plan up front and update statuses as steps start, finish, or block. Replaces the leader's personal plan in full after a CAS check (expected_revision from task_plan_get; omitted items are deleted). Preserve id to update, omit id to add. status: pending|in_progress|done|blocked; depends_on must stay acyclic within this plan. blocked requires nonempty blocked_reason, waiting_for (alias waiting_on), and unblock_condition. Does not edit team tasks. Example: {\"expected_revision\":0,\"items\":[{\"title\":\"Inspect workspace\",\"status\":\"pending\"}]}",
+                "description":"Plan multi-step work. Replace all items, preserving id to update. Omit expected_revision only for a new plan, otherwise use task_plan_get. Omitted items are deleted. Blocked items require blocked_reason. Does not edit team tasks.",
                 "parameters":{
                     "type":"object",
                     "additionalProperties":false,
-                    "required":["expected_revision","items"],
+                    "required":["items"],
                     "properties":{
-                        "expected_revision":{"type":"integer","minimum":0},
+                        "expected_revision":{"type":"integer","minimum":0,"default":0},
                         "items":{
                             "type":"array",
                             "maxItems":MAX_PLAN_ITEMS,
@@ -672,9 +684,9 @@ pub(super) fn definitions() -> Vec<Value> {
                                     "depends_on":{"type":"array","maxItems":MAX_PLAN_DEPENDENCIES,"uniqueItems":true,"items":{"type":"string","format":"uuid"}},
                                     "revision":{"type":"integer","minimum":0,"description":"Optional echoed item revision; replacement CAS is on the plan-level expected_revision."},
                                     "blocked_reason":{"type":"string","maxLength":MAX_PLAN_BLOCKED_BYTES,"description":"Required nonempty when status is blocked; ignored/cleared otherwise."},
-                                    "waiting_for":{"type":"string","maxLength":MAX_PLAN_BLOCKED_BYTES,"description":"Required nonempty when status is blocked; canonical output field."},
+                                    "waiting_for":{"type":"string","maxLength":MAX_PLAN_BLOCKED_BYTES,"description":"Optional dependency when blocked."},
                                     "waiting_on":{"type":"string","maxLength":MAX_PLAN_BLOCKED_BYTES,"deprecated":true,"description":"Deprecated input alias for waiting_for; output is always waiting_for."},
-                                    "unblock_condition":{"type":"string","maxLength":MAX_PLAN_BLOCKED_BYTES,"description":"Required nonempty when status is blocked; ignored/cleared otherwise."}
+                                    "unblock_condition":{"type":"string","maxLength":MAX_PLAN_BLOCKED_BYTES,"description":"Optional condition to resume."}
                                 }
                             }
                         }
@@ -692,6 +704,7 @@ struct PlanGetArgs {}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PlanSetArgs {
+    #[serde(default)]
     expected_revision: u64,
     items: Vec<crate::plan::PlanItemInput>,
 }

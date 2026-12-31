@@ -5,6 +5,90 @@ use crate::permission::PermissionMode;
 use crate::tools::{PreparedTool, StartFn};
 use crate::workspace_backend::RemoteToolPlan;
 
+/// Only successful file receipts visible to this model count. Tool ids can
+/// repeat between assistant messages. Never obtain a replacement hash from disk.
+pub(super) fn visible_file_versions(messages: &[Value]) -> HashMap<String, String> {
+    #[derive(Deserialize)]
+    struct Receipt<'a> {
+        status: &'a str,
+        #[serde(borrow)]
+        result: Version<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Version<'a> {
+        sha256: &'a str,
+    }
+    let mut versions = HashMap::new();
+    let mut calls = &[][..];
+    for msg in messages {
+        match msg["role"].as_str() {
+            Some("assistant") => {
+                calls = msg["tool_calls"].as_array().map_or(&[][..], Vec::as_slice)
+            }
+            Some("tool") => {
+                let Some(id) = msg["tool_call_id"].as_str() else {
+                    continue;
+                };
+                let Some(call) = calls.iter().find(|c| c["id"] == id) else {
+                    continue;
+                };
+                let f = &call["function"];
+                if !matches!(
+                    f["name"].as_str().map(core_tool_name),
+                    Some("file.read" | "file.write" | "file.edit")
+                ) {
+                    continue;
+                }
+                #[derive(Deserialize)]
+                struct FilePath {
+                    path: String,
+                }
+                let Some(args) = f["arguments"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<FilePath>(s).ok())
+                else {
+                    continue;
+                };
+                if let Some(receipt) = msg["content"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Receipt>(s).ok())
+                    && receipt.status == "completed"
+                {
+                    versions.insert(args.path, receipt.result.sha256.to_owned());
+                } else {
+                    versions.remove(&args.path);
+                }
+            }
+            _ => calls = &[],
+        }
+    }
+    versions
+}
+
+pub(super) fn supply_file_defaults(
+    name: &str,
+    arguments: &mut Value,
+    versions: &HashMap<String, String>,
+) {
+    let Some(fields) = arguments.as_object_mut() else {
+        return;
+    };
+    if fields.contains_key("expected_sha256") {
+        return;
+    }
+    if name == "file.edit" {
+        if let Some(hash) = fields
+            .get("path")
+            .and_then(Value::as_str)
+            .and_then(|path| versions.get(path))
+        {
+            fields.insert("expected_sha256".into(), json!(hash));
+        }
+    } else if name == "file.write" && !fields.contains_key("create_new") {
+        fields.insert("create_new".into(), json!(true));
+    }
+}
+
 pub(super) fn has_format_hint(code: &str) -> bool {
     matches!(
         code,
@@ -78,7 +162,7 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
     }
     let mut example = match wire {
         "help" => return Some("Omit names to list available tools, then copy exact function names into the names array.".into()),
-        "job_read" => return Some("Use job_read with job_id from job.id. Set after_seq to output.next_seq for more logs. Omit limit and timeout_ms for defaults.".into()),
+        "job_read" => return Some("Use job_read with job_id from job.id. Set after_seq to output.next_seq for more logs. limit is 1..32; timeout_ms waits 0..30000 ms.".into()),
         "command_execute" | "job_start" => {
             let shape = match code {
                 "invalid_item_timeout" => return Some(format!("Use a positive timeout_ms within the {wire} schema limit, or omit it.")),
@@ -87,6 +171,7 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
                 "unknown_executor" | "invalid_executor" => {
                     "Use an available executor name, with its arguments in args."
                 }
+                _ if params["properties"]["command"].is_object() => "Use executor with args or shell command, or scripts. Do not mix forms.",
                 _ if params["properties"]["executor"].is_object() => {
                     "Use executor and args together, or scripts containing command objects. Do not mix forms."
                 }
@@ -125,7 +210,7 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
         "file_write" => json!({"path":"new.txt","content":"...","create_new":true}),
         "file_edit" => {
             return Some(format!(
-                "Use {} with the current expected_sha256 for the path and an edits array of old/new pairs. Each old must be nonempty and match once.",
+                "Use {} after reading the file. Each old must match once. For explicit version checks, copy sha256 to expected_sha256.",
                 signature(wire, params)
             ));
         }
@@ -250,7 +335,7 @@ fn repeat_reminder_exempt(name: &str) -> bool {
 fn normalized_tool_arguments(name: &str, raw_arguments: &str) -> String {
     serde_json::from_str::<Value>(raw_arguments)
         .and_then(|mut arguments| {
-            if name == "command.execute" {
+            if matches!(name, "command.execute" | "job.start") {
                 crate::tools::normalize_command_args(&mut arguments);
             }
             serde_json::to_string(&arguments)
@@ -830,6 +915,7 @@ impl RuntimeService {
                 .await;
         }
         let mut args = args;
+        supply_file_defaults(&slot.name, &mut args, &step.file_versions);
         let is_blackboard = matches!(
             slot.name.as_str(),
             "file.read" | "file.edit" | "file.write" | "file.search"
@@ -851,19 +937,25 @@ impl RuntimeService {
                     .tool_rejection(session, slot, "blackboard_disabled", false)
                     .await;
             };
-            let create_new = slot.name == "file.write" && args["create_new"] == true;
-            let bb_dir_for_host = bb_dir.clone();
-            match tokio::task::spawn_blocking(
-                move || -> Result<crate::tools::ToolHost, crate::tools::ToolError> {
-                    let target = bb_dir_for_host.join(crate::blackboard::FILE_NAME);
-                    if create_new {
-                        if let Ok(meta) = std::fs::metadata(&target)
-                            && meta.is_file()
-                            && meta.len() == 0
-                        {
-                            let _ = std::fs::remove_file(&target);
-                        }
-                    } else if !target.exists() {
+            let creating = slot.name == "file.write"
+                && args["create_new"] == true
+                && args.get("expected_sha256").is_none();
+            let reading = slot.name == "file.read";
+            if reading
+                && let Err(error) = crate::tools::decode::<crate::tools::ReadArgs>(&args)
+                    .and_then(|read| read.validate_range(crate::blackboard::MAX_BOARD_TEXT_BYTES))
+            {
+                return self
+                    .reject_preparation(session, slot, snapshot, error)
+                    .await;
+            }
+            let prepared =
+                tokio::task::spawn_blocking(move || -> Result<_, crate::tools::ToolError> {
+                    let target = bb_dir.join(crate::blackboard::FILE_NAME);
+                    // An empty board is the initial version. Never unlink a file to
+                    // simulate creation. The normal write path checks the hash again.
+                    let update_empty = creating && target.exists();
+                    if reading && !target.exists() {
                         let mut opts = std::fs::OpenOptions::new();
                         opts.write(true).create_new(true);
                         #[cfg(unix)]
@@ -871,16 +963,29 @@ impl RuntimeService {
                             use std::os::unix::fs::OpenOptionsExt;
                             opts.mode(0o600);
                         }
-                        let _ = opts.open(&target);
+                        if let Err(e) = opts.open(&target)
+                            && e.kind() != std::io::ErrorKind::AlreadyExists
+                        {
+                            return Err(ToolError::new("filesystem_error", false));
+                        }
                     }
-                    crate::tools::ToolHost::blackboard_host(&bb_dir_for_host)
-                },
-            )
-            .await
-            .map_err(|_| problem("blackboard host preparation failed"))?
-            {
-                Ok(bb_host) => {
+                    Ok((
+                        crate::tools::ToolHost::blackboard_host(&bb_dir)?,
+                        update_empty,
+                    ))
+                })
+                .await
+                .map_err(|_| problem("blackboard host preparation failed"))?;
+            match prepared {
+                Ok((bb_host, update_empty)) => {
                     if let Some(obj) = args.as_object_mut() {
+                        if update_empty {
+                            obj.remove("create_new");
+                            obj.insert(
+                                "expected_sha256".into(),
+                                json!(crate::blackboard::EMPTY_SHA256),
+                            );
+                        }
                         let mapped = if slot.name == "file.search" {
                             "."
                         } else {
@@ -1680,6 +1785,10 @@ impl RuntimeService {
         error: ToolError,
     ) -> Result<(), RpcError> {
         let mut result = error.rejection_result();
+        if error.code == "not_directory" && matches!(slot.name.as_str(), "file.list" | "file.glob")
+        {
+            result["hint"] = json!("path must be a directory. Omit it for the workspace root.");
+        }
         if error.format_error
             && has_format_hint(error.code)
             && result.get("hint").is_none()
@@ -1781,10 +1890,51 @@ impl RuntimeService {
             .await
     }
 
-    // A nonzero exit alone says nothing about connectivity. Only explain
-    // the execution boundary when the workbench has a proxy to distinguish.
-    pub(super) fn command_proxy_feedback(&self, name: &str, result: &mut Value) {
-        if name != "command.execute" || !result["network"].is_object() {
+    pub(super) fn tool_feedback(&self, slot: &CallSlot, result: &mut Value) {
+        if !result.is_object() {
+            return;
+        }
+        if matches!(slot.name.as_str(), "file.write" | "file.edit")
+            && result["code"] == "conflict"
+            && result.get("hint").is_none()
+        {
+            result["hint"] = json!(crate::tools::FILE_CONFLICT_HINT);
+        }
+        if matches!(
+            slot.name.as_str(),
+            "file.search"
+                | "file.glob"
+                | "file.list"
+                | "job.read"
+                | "context.search"
+                | "context.event.get"
+        ) && let Ok(mut args) = serde_json::from_str::<Value>(&slot.raw_arguments)
+        {
+            let effective = crate::tools::cap_read_args(&slot.name, &mut args);
+            if !effective.is_null() {
+                result["effective"] = effective;
+            }
+        }
+        if slot.name != "command.execute" {
+            return;
+        }
+        if let Some(row) = result["scripts"].as_array().and_then(|s| s.last())
+            && matches!(row["exit_code"].as_i64(), Some(126 | 127))
+            && let Ok(mut args) = serde_json::from_str::<Value>(&slot.raw_arguments)
+        {
+            crate::tools::normalize_command_args(&mut args);
+            let script = &args["scripts"][row["ordinal"].as_u64().unwrap_or(0) as usize];
+            if matches!(script["executor"].as_str(), Some("bash" | "sh" | "zsh"))
+                && let Some(first) = script["args"][0].as_str()
+                && !first.starts_with('-')
+                && !first.ends_with(".sh")
+            {
+                result["hint"] = json!(
+                    r#"A shell treats the first argument as a script path. For inline code use args=["-c","entire command"]."#
+                );
+            }
+        }
+        if !result["network"].is_object() {
             return;
         }
         let coverage = self.proxy_routes().status();
@@ -1825,7 +1975,7 @@ impl RuntimeService {
         let mut normalized =
             json!({"status":outcome.status,"effect":outcome.effect,"artifacts":assets});
         normalized["result"] = outcome.result;
-        self.command_proxy_feedback(&slot.name, &mut normalized["result"]);
+        self.tool_feedback(slot, &mut normalized["result"]);
         let annotate = |result: &mut Value| {
             crate::tools::annotate_command_result(
                 &slot.name,

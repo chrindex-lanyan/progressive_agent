@@ -428,9 +428,12 @@ async fn list_is_bounded_paginated_and_omits_hidden_sensitive_protected_and_link
     assert_eq!(next.result["entries"][0]["name"], "c");
     assert_eq!(next.result["has_more"], false);
     assert!(!next.result.to_string().contains("private"));
+    assert!(
+        host.prepare(Uuid::new_v4(), "file.list", json!({"limit":257}))
+            .is_ok()
+    );
     for args in [
         json!({"limit":0}),
-        json!({"limit":257}),
         json!({"offset":10001}),
         json!({"path":null}),
         json!({"recursive":true}),
@@ -690,9 +693,28 @@ fn single_command_uses_batch_validation_and_approval_plan() {
     assert_eq!(plan.digest, previous.digest);
     assert_eq!(plan.risk, previous.risk);
     assert_eq!(plan.risk_reasons, previous.risk_reasons);
-    assert!(host.prepare(id, "job.start", single).is_err());
+    assert!(host.prepare(id, "job.start", single).is_ok());
+    for tool in ["command.execute", "job.start"] {
+        let compact = host
+            .prepare(id, tool, json!({"executor":"sh","command":"pwd","cwd":"."}))
+            .unwrap();
+        let original = host
+            .prepare(
+                id,
+                tool,
+                json!({"scripts":[{"executor":"sh","args":["-c","pwd"],"cwd":"."}]}),
+            )
+            .unwrap();
+        assert_eq!(compact.digest, original.digest);
+        assert_eq!(compact.arguments, original.arguments);
+        assert_eq!(compact.risk, original.risk);
+    }
+    let no_args = host
+        .prepare(id, "command.execute", json!({"executor":"printf"}))
+        .unwrap();
+    assert_eq!(no_args.arguments["scripts"][0]["args"], json!([]));
     for invalid in [
-        json!({"executor":"printf"}),
+        json!({"executor":"printf","args":null}),
         json!({"args":["-lc"]}),
         json!({"executor":"printf","args":[],"env":null}),
         json!({"executor":"printf","args":[],"cwd":".."}),
@@ -3536,43 +3558,26 @@ fn command_and_job_definitions_explain_linux_bash_boundaries() {
         job["parameters"]["properties"]["scripts"]["items"]["properties"]["timeout_ms"]["maximum"],
         1_800_000
     );
-    let mut normalized_cmd = command["parameters"].clone();
-    let mut normalized_job = job["parameters"].clone();
+    let normalized_cmd = command["parameters"].clone();
+    let normalized_job = job["parameters"].clone();
     assert_eq!(normalized_cmd["required"], json!(["description"]));
-    assert_eq!(
-        normalized_job["required"],
-        json!(["description", "scripts"])
-    );
-    normalized_cmd["required"] = normalized_job["required"].clone();
-    for field in ["executor", "args", "cwd", "env"] {
-        let mut expected =
-            normalized_job["properties"]["scripts"]["items"]["properties"][field].clone();
-        expected.as_object_mut().unwrap().remove("default");
+    assert_eq!(normalized_job["required"], normalized_cmd["required"]);
+    for field in [
+        "executor",
+        "args",
+        "cwd",
+        "env",
+        "command",
+        "escalate",
+        "justification",
+    ] {
         assert_eq!(
-            normalized_cmd["properties"]
-                .as_object_mut()
-                .unwrap()
-                .remove(field),
-            Some(expected)
+            normalized_cmd["properties"][field],
+            normalized_job["properties"][field]
         );
     }
-    normalized_cmd["properties"]
-        .as_object_mut()
-        .unwrap()
-        .remove("timeout_ms");
-    normalized_job["properties"]
-        .as_object_mut()
-        .unwrap()
-        .remove("timeout_ms");
-    normalized_cmd["properties"]["scripts"]["items"]["properties"]
-        .as_object_mut()
-        .unwrap()
-        .remove("timeout_ms");
-    normalized_job["properties"]["scripts"]["items"]["properties"]
-        .as_object_mut()
-        .unwrap()
-        .remove("timeout_ms");
-    assert_eq!(normalized_cmd, normalized_job);
+    let batch = |p: &Value| p["properties"]["scripts"]["items"]["required"].clone();
+    assert_eq!(batch(&normalized_job), batch(&normalized_cmd));
 }
 
 #[path = "search_tests.rs"]

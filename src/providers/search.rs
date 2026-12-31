@@ -102,10 +102,14 @@ fn default_count() -> u32 {
 }
 
 impl SearchRequest {
-    pub(crate) fn parse(value: Value) -> Option<Self> {
+    pub(crate) fn parse(mut value: Value) -> Option<Self> {
+        if value["queries"].is_string() {
+            value["queries"] = json!([value["queries"]]);
+        }
         let mut request: Self = serde_json::from_value(value).ok()?;
+        request.count = request.count.min(20);
         if !(1..=4).contains(&request.queries.len())
-            || !(1..=20).contains(&request.count)
+            || request.count == 0
             || request.queries.iter().any(|query| {
                 query.trim().is_empty()
                     || query.chars().count() > 128
@@ -327,6 +331,9 @@ mod tests {
         let request = SearchRequest::parse(json!({"queries":[" b","a"," b","b"]})).unwrap();
         assert_eq!(request.queries(), [" b", "a", "b"]);
         assert_eq!(request.count(), 5);
+        let single = SearchRequest::parse(json!({"queries":"one","count":50})).unwrap();
+        assert_eq!(single.queries(), ["one"]);
+        assert_eq!(single.count(), 20);
         for invalid in [
             json!({"queries":[]}),
             json!({"queries":["a","a","a","a","a"]}),

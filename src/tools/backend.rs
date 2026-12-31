@@ -199,6 +199,11 @@ impl Script {
     }
 }
 
+enum SearchTarget {
+    Directory(DirectoryTarget),
+    File(Target),
+}
+
 enum Plan {
     GetSystemTime,
     List {
@@ -215,7 +220,7 @@ enum Plan {
         matcher: SearchMatcher,
         glob: Option<GlobPattern>,
         exclude_globs: Vec<GlobPattern>,
-        target: DirectoryTarget,
+        target: SearchTarget,
     },
     Edit {
         args: EditArgs,
@@ -488,12 +493,19 @@ fn target_binding(t: &Target) -> Value {
 }
 fn plan_binding(plan: &Plan) -> Value {
     match plan {
-        Plan::Read { target, .. } | Plan::Write { target, .. } | Plan::Edit { target, .. } => {
-            target_binding(target)
+        Plan::Search {
+            target: SearchTarget::File(target),
+            ..
         }
-        Plan::List { target, .. } | Plan::Glob { target, .. } | Plan::Search { target, .. } => {
-            directory_binding(target)
-        }
+        | Plan::Read { target, .. }
+        | Plan::Write { target, .. }
+        | Plan::Edit { target, .. } => target_binding(target),
+        Plan::List { target, .. }
+        | Plan::Glob { target, .. }
+        | Plan::Search {
+            target: SearchTarget::Directory(target),
+            ..
+        } => directory_binding(target),
         Plan::Command {
             scripts,
             timeout_ms,
@@ -522,10 +534,19 @@ fn instruction_scopes(plan: &Plan) -> Vec<InstructionScope> {
         dir: path.to_string_lossy().into_owned(),
     };
     match plan {
-        Plan::Read { target, .. } => {
+        Plan::Read { target, .. }
+        | Plan::Search {
+            target: SearchTarget::File(target),
+            ..
+        } => {
             scopes.insert(directory(InstructionScopeKind::Read, &target.parent));
         }
-        Plan::List { target, .. } | Plan::Glob { target, .. } | Plan::Search { target, .. } => {
+        Plan::List { target, .. }
+        | Plan::Glob { target, .. }
+        | Plan::Search {
+            target: SearchTarget::Directory(target),
+            ..
+        } => {
             scopes.insert(directory(InstructionScopeKind::Read, &target.resolved));
         }
         Plan::Write { target, .. } | Plan::Edit { target, .. } => {
@@ -947,6 +968,7 @@ fn check_regular(m: &Metadata, max: usize) -> Result<(), ToolError> {
 fn io_error(e: io::Error) -> ToolError {
     err(match e.kind() {
         io::ErrorKind::NotFound => "not_found",
+        io::ErrorKind::NotADirectory => "not_directory",
         io::ErrorKind::PermissionDenied => "path_or_permission_denied",
         io::ErrorKind::AlreadyExists => "conflict",
         _ => "filesystem_error",

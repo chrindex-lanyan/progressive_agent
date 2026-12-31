@@ -173,6 +173,9 @@ fn append_tool_examples(text: &mut String, tools: &[serde_json::Value]) {
                 if let Some(sample) = command_example(params) {
                     text.push_str(&format!(": command_execute {sample}"));
                 }
+                if params["properties"]["command"].is_object() {
+                    text.push_str(". For shell code, keep it in one argument after -c, or use command instead of args");
+                }
                 text.push_str(".\n");
             }
             Some("help") => text.push_str(

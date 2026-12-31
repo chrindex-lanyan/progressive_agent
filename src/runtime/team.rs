@@ -56,8 +56,8 @@ pub(super) fn spawn_definition(max_members: usize, models: &[Value]) -> Value {
     json!({"type":"function","function":{
         "name":SPAWN_TOOL,
         "description":description,
-        "parameters":{"type":"object","additionalProperties":false,"required":["name","task"],"properties":{
-            "name":{"type":"string","minLength":1,"maxLength":64,"description":"Unique active member name."},
+        "parameters":{"type":"object","additionalProperties":false,"required":["task"],"properties":{
+            "name":{"type":"string","minLength":1,"maxLength":64,"description":"Optional unique member name (64 UTF-8 bytes)."},
             "task":{"type":"string","minLength":1,"maxLength":262144,"description":"Initial task sent immediately to wake this child agent."},
             "context":{"type":"string","maxLength":8192,"description":"Optional leader task context. Appended as task data after the fixed member role; it cannot override approval or report rules."},
             "provider_id":{"type":"string","minLength":1,"maxLength":64,"description":"Optional provider ID (must be paired with model_id)."},
@@ -158,8 +158,16 @@ async fn call_team_spawn(
     run: Uuid,
     step: &Step,
     slot: &CallSlot,
-    args: Value,
+    mut args: Value,
 ) -> Result<(), RpcError> {
+    if let Some(fields) = args.as_object_mut() {
+        fields.entry("name").or_insert_with(|| {
+            json!(format!(
+                "agent-{}",
+                &slot.call_id.simple().to_string()[..12]
+            ))
+        });
+    }
     let Ok(req) = serde_json::from_value::<SpawnArgs>(args.clone()) else {
         return runtime
             .tool_rejection(session, slot, "invalid_team_spawn_arguments", true)
@@ -1066,7 +1074,7 @@ mod tests {
     }
 
     #[test]
-    fn spawn_definition_requires_name_and_task_and_lists_models() {
+    fn spawn_definition_requires_only_task_and_lists_models() {
         let def = spawn_definition(
             4,
             &[json!({
@@ -1077,10 +1085,7 @@ mod tests {
             })],
         );
         assert_eq!(def["function"]["name"], SPAWN_TOOL);
-        assert_eq!(
-            def["function"]["parameters"]["required"],
-            json!(["name", "task"])
-        );
+        assert_eq!(def["function"]["parameters"]["required"], json!(["task"]));
         let desc = def["function"]["description"].as_str().unwrap();
         assert!(desc.contains("up to 4 active members"));
         assert!(desc.contains("p/m (thinking:low|high)"));

@@ -630,7 +630,7 @@ impl Inner {
         matcher: SearchMatcher,
         glob: Option<GlobPattern>,
         exclude_globs: Vec<GlobPattern>,
-        target: DirectoryTarget,
+        target: SearchTarget,
         control: SearchControl<'_>,
     ) -> ToolOutcome {
         let SearchControl {
@@ -639,14 +639,40 @@ impl Inner {
             not_after,
         } = control;
         let result = (|| {
-            let protection = self.begin_directory_scan(&target, cancel, start, not_after)?;
-            let (walked, mut truncated) = self.walk_entries_with_excludes(
-                &target,
-                &protection,
-                &exclude_globs,
-                cancel,
-                not_after,
-            )?;
+            let (root, walked, mut truncated) = match target {
+                SearchTarget::Directory(dir) => {
+                    let protection = self.begin_directory_scan(&dir, cancel, start, not_after)?;
+                    let (entries, truncated) = self.walk_entries_with_excludes(
+                        &dir,
+                        &protection,
+                        &exclude_globs,
+                        cancel,
+                        not_after,
+                    )?;
+                    (dir.resolved, entries, truncated)
+                }
+                SearchTarget::File(file) => {
+                    check_start(cancel, not_after)?;
+                    self.verify(&file, false)?;
+                    start()?;
+                    check_start(cancel, not_after)?;
+                    self.verify(&file, false)?;
+                    let stamp = file.entry.ok_or_else(|| err("conflict"))?;
+                    let entry = WalkedEntry {
+                        relative: PathBuf::from(
+                            file.resolved
+                                .file_name()
+                                .ok_or_else(|| err("invalid_path"))?,
+                        ),
+                        display: file.resolved.clone(),
+
+                        kind: WalkKind::File,
+                        size: stamp.size,
+                        stamp,
+                    };
+                    (file.resolved, vec![entry], false)
+                }
+            };
             let mut files = Vec::new();
             for entry in walked {
                 if entry.kind != WalkKind::File {
@@ -734,7 +760,7 @@ impl Inner {
                 let mut has_more = end < matched.len();
                 loop {
                     let mut value = json!({
-                        "path": target.resolved.to_string_lossy(),
+                        "path": root.to_string_lossy(),
                         "query": args.query,
                         "glob": args.glob,
                         "output": if output == SearchOutput::Files {"files"} else {"count"},
@@ -812,7 +838,7 @@ impl Inner {
             loop {
                 let end = offset.saturating_add(page.len());
                 let value = json!({
-                    "path":target.resolved.to_string_lossy(),
+                    "path":root.to_string_lossy(),
                     "query":args.query,
                     "glob":args.glob,
                     "context_lines":context,

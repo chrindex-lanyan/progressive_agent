@@ -202,4 +202,14 @@ test('renderToolPretty renders Core file.edit old/new diffs, change_count, and d
     resultValue: {status: 'completed', result: {files: [{path: 'src/lib.rs', count: 3}]}},
   });
   assert.match(allText(searchRoot), /src\/lib\.rs\s+\(3 处\)/);
+  const failed=renderToolPretty(doc,{
+    call:{function:{name:'file.search'}},args:{query:'q',offset:12000},hasResult:true,
+    resultValue:{status:'failed',result:{code:'invalid_range',hint:'Use offset <= 10000'}},
+  });
+  assert.match(allText(failed),/offset=12000/);
+  assert.match(allText(failed),/Use offset <= 10000/);
+  for(const name of ['command_execute','job_start']){
+    const shell=renderToolPretty(doc,{call:{function:{name}},args:{executor:'bash',command:'pwd && date'},hasResult:false});
+    assert.match(allText(shell),/bash -c .*pwd && date/);
+  }
 });

@@ -305,7 +305,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "command.execute",
-                "description": "Use executor + args for one remote command, or scripts for a batch. Never mix forms. Bubblewrap required: workspace mounted at /workspace, private /tmp and no network. Use a workspace-relative cwd.",
+                "description": "Use executor + args or shell command for one remote command, or scripts for a batch. Never mix forms. Bubblewrap required: workspace mounted at /workspace, private /tmp and no network. Use a workspace-relative cwd.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -333,7 +333,7 @@ pub fn remote_tool_definitions(
         defs.push(command);
         let mut job_script_schema = script_schema;
         job_script_schema["properties"]["timeout_ms"]["maximum"] = json!(MAX_JOB_TIMEOUT_MS);
-        defs.push(json!({
+        let mut job = json!({
             "type": "function",
             "function": {
                 "name": "job.start",
@@ -360,7 +360,9 @@ pub fn remote_tool_definitions(
                     }
                 }
             }
-        }));
+        });
+        crate::tools::add_single_command_fields(&mut job);
+        defs.push(job);
     }
 
     // Session job receipts remain available in Core even while SSH is offline.
@@ -475,6 +477,7 @@ pub fn prepare_remote_tool(
     mode: PermissionMode,
     job_default_timeout_ms: u64,
 ) -> Result<RemoteToolPlan, ToolError> {
+    crate::tools::cap_read_args(name, &mut arguments);
     let require_fs = || -> Result<(), ToolError> {
         if handshake.has_capability("fs") {
             Ok(())
@@ -821,6 +824,7 @@ pub fn prepare_remote_tool(
         }
         "job.start" => {
             require_exec()?;
+            crate::tools::normalize_command_args(&mut arguments);
             let a: CommandArgs = decode(&arguments)?;
             let (mut scripts, batch_timeout_ms, escalation) =
                 prepare_scripts(a, Some(job_default_timeout_ms))?;
@@ -2135,6 +2139,33 @@ pub(crate) mod tests {
         .unwrap();
         assert!(!offline.mutating);
         assert_eq!(offline.arguments["after_seq"], 9);
+    }
+
+    #[test]
+    fn shell_text_seals_the_same_remote_plan_as_explicit_argv() {
+        let hs = handshake(&["exec", "job", "sandbox"]);
+        let location = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
+        let id = Uuid::new_v4();
+        for name in ["command.execute", "job.start"] {
+            let prepare = |args| {
+                prepare_remote_tool(
+                    &hs,
+                    &location,
+                    id,
+                    name,
+                    args,
+                    PermissionMode::WorkspaceWrite,
+                    DEFAULT_JOB_TIMEOUT_MS,
+                )
+                .unwrap()
+            };
+            let short = prepare(json!({"executor":"bash","command":"pwd","cwd":"src"}));
+            let literal =
+                prepare(json!({"scripts":[{"executor":"bash","args":["-c","pwd"],"cwd":"src"}]}));
+            assert_eq!(short.digest, literal.digest);
+            assert_eq!(short.arguments, literal.arguments);
+            assert_eq!(short.risk, literal.risk);
+        }
     }
 
     #[test]

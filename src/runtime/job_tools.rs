@@ -129,10 +129,11 @@ pub(super) async fn read(
     run: Uuid,
     step: &Step,
     slot: &CallSlot,
-    args: Value,
+    mut args: Value,
     snapshot: Option<Uuid>,
     remote_permit: Option<(crate::tools::StartFn, Instant)>,
 ) -> Result<(), RpcError> {
+    crate::tools::cap_read_args("job.read", &mut args);
     let parsed = match JobReadArgs::parse(&args) {
         Ok(parsed) => parsed,
         Err(error) => {

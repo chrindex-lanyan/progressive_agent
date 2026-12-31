@@ -180,28 +180,27 @@ impl Storage {
                 return Err(RpcError::invalid_params("too many plan dependencies"));
             }
             let (blocked_reason, waiting_for, unblock_condition) = if status == "blocked" {
-                match (
-                    item.blocked_reason.as_deref(),
-                    item.waiting_for.as_deref(),
-                    item.unblock_condition.as_deref(),
-                ) {
-                    (Some(reason), Some(waiting), Some(unblock))
-                        if crate::plan::valid_plan_blocked_value(reason)
-                            && crate::plan::valid_plan_blocked_value(waiting)
-                            && crate::plan::valid_plan_blocked_value(unblock) =>
-                    {
-                        (
-                            Some(reason.to_owned()),
-                            Some(waiting.to_owned()),
-                            Some(unblock.to_owned()),
-                        )
-                    }
-                    _ => {
-                        return Err(RpcError::invalid_params(
-                            "blocked plan item requires nonempty blocked_reason, waiting_for and unblock_condition",
-                        ));
-                    }
+                if !item
+                    .blocked_reason
+                    .as_deref()
+                    .is_some_and(crate::plan::valid_plan_blocked_value)
+                    || [
+                        item.waiting_for.as_deref(),
+                        item.unblock_condition.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| !crate::plan::valid_plan_blocked_value(v))
+                {
+                    return Err(RpcError::invalid_params(
+                        "blocked plan item requires blocked_reason and valid optional fields",
+                    ));
                 }
+                (
+                    item.blocked_reason.clone(),
+                    item.waiting_for.clone(),
+                    item.unblock_condition.clone(),
+                )
             } else {
                 (None, None, None)
             };

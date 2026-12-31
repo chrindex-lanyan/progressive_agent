@@ -37,21 +37,16 @@ pub fn valid_plan_blocked_value(value: &str) -> bool {
 }
 
 /// One shared actionability predicate for self-stop and interval reminders.
-/// A blocked item is actionable only while any of its three repair fields is
-/// missing or invalid; a fully explained blocked item is not actionable.
+/// A blocked item with a reason can wait. Legacy unexplained blocks still need attention.
 pub fn plan_fields_actionable(
     status: &str,
     blocked_reason: Option<&str>,
-    waiting_for: Option<&str>,
-    unblock_condition: Option<&str>,
+    _waiting_for: Option<&str>,
+    _unblock_condition: Option<&str>,
 ) -> bool {
     match status {
         "pending" | "in_progress" => true,
-        "blocked" => {
-            !(blocked_reason.is_some_and(valid_plan_blocked_value)
-                && waiting_for.is_some_and(valid_plan_blocked_value)
-                && unblock_condition.is_some_and(valid_plan_blocked_value))
-        }
+        "blocked" => !blocked_reason.is_some_and(valid_plan_blocked_value),
         _ => false,
     }
 }

@@ -608,8 +608,15 @@ fn search_files(
 ) -> (Vec<SearchFile>, bool) {
     let mut files = Vec::new();
     let mut truncated = false;
+    let selected = |name: &str| {
+        glob_filter.is_none_or(|(raw, re)| matches_glob_rule(raw, re, name))
+            && !exclude_filters
+                .iter()
+                .any(|(raw, re)| matches_glob_rule(raw, re, name))
+    };
     if base_canon.is_file() {
-        if !is_sensitive_rel_path(norm_base) {
+        let name = norm_base.rsplit('/').next().unwrap_or(norm_base);
+        if !is_sensitive_rel_path(norm_base) && selected(name) {
             files.push(SearchFile {
                 path: norm_base.to_owned(),
                 canonical: base_canon.to_path_buf(),
@@ -669,15 +676,7 @@ fn search_files(
             if !meta.is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
                 continue;
             }
-            if let Some((raw_glob, re)) = glob_filter
-                && !matches_glob_rule(raw_glob, re, &rel_under_base)
-            {
-                continue;
-            }
-            if exclude_filters
-                .iter()
-                .any(|(raw, re)| matches_glob_rule(raw, re, &rel_under_base))
-            {
+            if !selected(&rel_under_base) {
                 continue;
             }
             let Ok(canon) = full.canonicalize() else {
@@ -854,6 +853,40 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn single_file_uses_its_own_name_for_filters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("docs")).unwrap();
+        fs::write(root.join("docs/协议.md"), "needle").unwrap();
+        fs::write(root.join("docs/other.md"), "needle").unwrap();
+        for (pattern, excluded, expected) in [
+            ("*.md", "*.rs", 1),
+            ("*.rs", "*.txt", 0),
+            ("*.md", "协议.md", 0),
+        ] {
+            let result = search(
+                &root,
+                FsSearchParams {
+                    query: "needle".into(),
+                    path: Some("docs/协议.md".into()),
+                    regex: false,
+                    case_sensitive: true,
+                    glob: Some(pattern.into()),
+                    exclude_globs: vec![excluded.into()],
+                    context_lines: Some(2),
+                    limit: Some(20),
+                    page: Some(FsSearchPage {
+                        output: FsSearchOutput::Matches,
+                        offset: 0,
+                    }),
+                },
+            )
+            .unwrap();
+            assert_eq!(result.matches.len(), expected);
+        }
     }
 
     #[test]

@@ -249,6 +249,24 @@ async fn plan_blocked_alias_detail_and_clear_roundtrip() {
 }
 
 #[tokio::test]
+async fn initial_plan_accepts_reason_only_and_omitted_revision_never_overwrites() {
+    let f = fixture(Vec::new(), RuntimeSettings::default()).await;
+    let (run, step) = admission_owner(&f).await;
+    let first = plan_slot(
+        "task.plan.set",
+        json!({"items":[{"title":"Task","status":"blocked","blocked_reason":"Waiting for input"}]}),
+    );
+    f.runtime.call(f.session, run, &step, &first).await.unwrap();
+    let plan = f.runtime.store.lock().unwrap().plan(f.session).unwrap();
+    assert_eq!(plan.revision, 1);
+    assert!(!crate::plan::plan_node_actionable(&plan.items[0]));
+    let stale = plan_slot("task.plan.set", json!({"items":[]}));
+    f.runtime.call(f.session, run, &step, &stale).await.unwrap();
+    let (_, receipt) = plan_result(&events(&f).await, stale.call_id);
+    assert_eq!(receipt["result"]["code"], "plan_revision_conflict");
+}
+
+#[tokio::test]
 async fn plan_set_rejects_stale_cas_unknown_fields_and_invalid_items_without_writing() {
     let f = fixture(Vec::new(), RuntimeSettings::default()).await;
     let (run, step) = admission_owner(&f).await;
@@ -473,7 +491,7 @@ async fn named_plan_help_returns_the_exact_leader_schema() {
     assert_eq!(tools[1]["function"]["name"], "task_plan_set");
     assert_eq!(
         tools[1]["function"]["parameters"]["required"],
-        json!(["expected_revision", "items", "description"])
+        json!(["items", "description"])
     );
     assert_eq!(
         tools[1]["function"]["parameters"]["properties"]["items"]["maxItems"],

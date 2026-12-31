@@ -632,6 +632,7 @@ impl RuntimeService {
             })
         };
         let step = Step {
+            file_versions: Default::default(),
             help_reminder: None,
             blackboard_enabled,
             instructions,

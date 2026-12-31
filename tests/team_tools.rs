@@ -1087,6 +1087,36 @@ async fn member_large_command_keeps_exit_status_artifacts_and_confirmed_effects(
 }
 
 #[tokio::test]
+async fn member_can_use_its_own_read_version_for_a_later_edit() {
+    let fixture = fixture().await;
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let member = fixture.member(session, "alpha", "tools", "alpha").await;
+    establish_direct_authority(&fixture, session).await;
+    let target = fixture.workspace.join("implicit.txt");
+    std::fs::write(&target, "v1").unwrap();
+    fixture.mock.push(calls_message(vec![call(
+        "read",
+        "file_read",
+        json!({"path":"implicit.txt"}),
+    )]));
+    fixture.mock.push(calls_message(vec![call(
+        "edit",
+        "file_edit",
+        json!({"path":"implicit.txt","edits":[{"old":"v1","new":"v2"}]}),
+    )]));
+    fixture.mock.push(text_message("done"));
+    fixture
+        .call(
+            "team.member.invoke",
+            json!({"session_id":session,"member_id":member,"input":"edit","tools":true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "v2");
+}
+
+#[tokio::test]
 async fn member_workspace_write_and_sandboxed_command_are_confirmed() {
     let fixture = fixture().await;
     fixture.start_team().await;

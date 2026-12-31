@@ -19,7 +19,7 @@ pub const WORKSPACE_PROTOCOL_MAJOR: u16 = 1;
 pub const WORKSPACE_PROTOCOL_MINOR: u16 = 0;
 
 pub const HELPER_PROTOCOL_MAJOR: u16 = 1;
-pub const HELPER_PROTOCOL_MINOR: u16 = 4;
+pub const HELPER_PROTOCOL_MINOR: u16 = 5;
 
 pub const MAX_PROC_BATCH: usize = 16;
 pub const DEFAULT_JOB_TIMEOUT_MS: u64 = 30_000;
@@ -636,8 +636,8 @@ impl HelperHandshakeResult {
         if self.protocol.major != HELPER_PROTOCOL_MAJOR {
             return Err("unsupported_helper_protocol");
         }
-        // Same-version development builds may predate paged fs.search (1.1)
-        // job.start timeouts (1.2), fs.read_text (1.3), or frozen command mounts (1.4).
+        // Development builds can share a version while using different command
+        // protocols. Protocol 1.5 includes one-time host execution in proc.exec.
         if self.helper_version != expected_version || self.protocol.minor < HELPER_PROTOCOL_MINOR {
             return Err("helper_version_mismatch");
         }
@@ -1070,6 +1070,9 @@ pub struct ProcPrepareParams {
     pub cwds: Vec<String>,
     pub read_only: bool,
     pub allow_network: bool,
+    /// Explicit request for a one-time host command. Ordinary mounts stay sandboxed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_once: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1081,6 +1084,7 @@ pub enum ProcScope {
     NestedGit,
     ProjectFiles,
     ProjectFilesAndGit,
+    HostOnce,
 }
 
 /// Device/inode pairs bind the inspected root and working directory. The helper
@@ -1091,6 +1095,9 @@ pub struct ProcMount {
     pub scope: ProcScope,
     pub root: [u64; 2],
     pub cwd: [u64; 2],
+    /// Effective account for a one-time host launch. Included in Core's approval digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_uid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

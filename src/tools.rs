@@ -495,6 +495,10 @@ pub(crate) fn annotate_command_result(
         } else {
             "The command may still be running or have made partial changes. Check processes, logs and target state before retrying. Clean up only confirmed leftovers from this attempt. Ask the user if an irreversible action is uncertain."
         }
+    } else if result["hint"].is_string() {
+        // Keep a specific failure diagnosis. The truncation flags remain
+        // visible, and an uncertain effect always takes priority above.
+        return false;
     } else if scripts
         .iter()
         .any(|row| row["stdout_truncated"] == true || row["stderr_truncated"] == true)
@@ -550,10 +554,22 @@ fn command_permission_hint(code: &str) -> Option<&'static str> {
             "Local Windows commands use a Job Object and host permissions. Omit escalate and justification."
         }
         "remote_host_escalation_unsupported" => {
-            "SSH commands stay inside the remote workspace sandbox. Host execution is unavailable."
+            "SSH workspaces do not support masked host execution."
+        }
+        "host_once_requires_interactive_session" => {
+            "One-time host execution requires an interactive session with human approval."
+        }
+        "host_once_requires_single_command" => {
+            "Request one foreground command via command_execute. No batch or background job."
+        }
+        "host_once_env_unsupported" => {
+            "Omit env for one-time host execution. The workspace host supplies the account environment."
+        }
+        "host_once_spawn_failed" => {
+            "The workspace host could not start the approved command. Check its executor, directory and account permissions."
         }
         "bwrap_required" | "bwrap_spawn_failed" => {
-            "Check Bubblewrap on the SSH host. Remote commands require a working sandbox."
+            "Check Bubblewrap on the SSH host. Sandboxed commands need a working Bubblewrap installation."
         }
         "spawn_permission_denied" => {
             "The operating system denied process startup. Check the service account and executable permissions."
@@ -951,6 +967,7 @@ pub(crate) fn local_edit_offset(text: &str, old: &str) -> Result<usize, &'static
 pub(crate) enum CommandEscalation {
     Network,
     Host,
+    HostOnce,
 }
 
 impl CommandEscalation {
@@ -958,6 +975,7 @@ impl CommandEscalation {
         match self {
             Self::Network => "command_escalated_network",
             Self::Host => "command_escalated_host",
+            Self::HostOnce => "command_escalated_host_once",
         }
     }
 }
@@ -1018,6 +1036,72 @@ pub(crate) struct CommandArgs {
     #[serde(default, deserialize_with = "present")]
     pub(crate) justification: Option<String>,
 }
+
+impl CommandArgs {
+    pub(crate) fn validate_host_once(
+        &self,
+        name: &str,
+        mode: Option<crate::permission::PermissionMode>,
+    ) -> Result<(), ToolError> {
+        use crate::permission::PermissionMode;
+        if self.escalate != Some(CommandEscalation::HostOnce) {
+            return Ok(());
+        }
+        if !matches!(
+            mode,
+            Some(PermissionMode::WorkspaceWrite | PermissionMode::DangerFullAccess)
+        ) {
+            return Err(ToolError::new("read_only_host_escalation_denied", false));
+        }
+        let ("command.execute", [script]) = (name, self.scripts.as_slice()) else {
+            return Err(format_err("host_once_requires_single_command"));
+        };
+        if script.env.as_ref().is_some_and(|env| !env.is_empty()) {
+            return Err(format_err("host_once_env_unsupported"));
+        }
+        Ok(())
+    }
+}
+
+/// A restricted caller must never be offered more than this backend exposes.
+pub(crate) fn restrict_command_escalation(definition: &mut Value, network: bool) {
+    let Some(fields) = definition["function"]["parameters"]["properties"].as_object_mut() else {
+        return;
+    };
+    if network
+        && fields
+            .get("escalate")
+            .and_then(|field| field["enum"].as_array())
+            .is_some_and(|scopes| scopes.iter().any(|scope| scope == "network"))
+    {
+        fields.insert(
+            "escalate".into(),
+            json!({
+                "type":"string", "enum":["network"],
+                "description":"Request sandbox network access with a brief justification."
+            }),
+        );
+    } else {
+        fields.remove("escalate");
+        fields.remove("justification");
+    }
+}
+
+pub(crate) fn host_once_schema(masked_host: bool) -> Value {
+    let (scopes, host) = if masked_host {
+        (
+            json!(["network", "host", "host_once"]),
+            " host: masked host access.",
+        )
+    } else {
+        (json!(["network", "host_once"]), "")
+    };
+    json!({
+        "type":"string", "enum": scopes,
+        "description":format!("network: sandbox networking.{host} host_once: ask a human to run one foreground command outside the sandbox on the workspace host, without env overrides. Give justification.")
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HelpArgs {
@@ -1254,7 +1338,7 @@ pub(crate) const LOCAL_COMMAND_DESCRIPTION: &str = if cfg!(windows) {
 
 pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
     let command_description = format!(
-        "{LOCAL_COMMAND_DESCRIPTION} After the 10-second foreground wait, track job_accepted via job_read."
+        "{LOCAL_COMMAND_DESCRIPTION} If handed off after the 10-second foreground wait, track job_accepted via job_read."
     );
     let job_description = if cfg!(windows) {
         "Windows host job supervised by a Job Object, command_execute policy, no OS sandbox or stdin. Use workspace-relative paths. For browser preview bind 127.0.0.1. Completion wakes Core."
@@ -1290,7 +1374,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
             json!({
                 "type": "string",
                 "enum": ["network", "host"],
-                "description": "network: request sandbox networking. host: one-time host access. Give justification each time."
+                "description": "network: sandbox networking. host: masked host access. Give justification."
             }),
         );
         props.insert(
@@ -1313,6 +1397,9 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
         "description":command_description,
         "parameters":{"type":"object","additionalProperties":false,"required":["description","scripts"],"properties":command_props}}});
     let mut background = command.clone();
+    if cfg!(all(target_os = "linux", not(target_env = "uclibc"))) {
+        command["function"]["parameters"]["properties"]["escalate"] = host_once_schema(true);
+    }
     add_single_command_fields(&mut command);
     definitions.push(command);
     let job_max_timeout = s.timeout_ms.max(MAX_JOB_TIMEOUT_MS);
@@ -1969,18 +2056,17 @@ mod preview_head_tail_tests {
             assert_eq!(text.contains("escalate=\"network\""), !cfg!(windows));
             assert_eq!(text.contains("justification"), !cfg!(windows));
         }
-        assert_eq!(
-            job["function"]["parameters"]["properties"]["escalate"],
-            props["escalate"]
-        );
+        let job_scope = &job["function"]["parameters"]["properties"]["escalate"];
+        if cfg!(all(target_os = "linux", not(target_env = "uclibc"))) {
+            assert_eq!(props["escalate"], super::host_once_schema(true));
+        } else {
+            assert_eq!(job_scope, &props["escalate"]);
+        }
         if cfg!(windows) {
             assert!(props.get("escalate").is_none());
             assert!(props.get("justification").is_none());
         } else {
-            assert_eq!(
-                props["escalate"]["enum"],
-                serde_json::json!(["network", "host"])
-            );
+            assert_eq!(job_scope["enum"], serde_json::json!(["network", "host"]));
             assert!(props.get("justification").is_some());
         }
     }

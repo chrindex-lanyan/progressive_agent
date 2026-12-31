@@ -3,6 +3,7 @@
 #![cfg(target_os = "linux")]
 
 mod fd;
+pub mod host_env;
 pub mod toolchains;
 pub mod workspace;
 

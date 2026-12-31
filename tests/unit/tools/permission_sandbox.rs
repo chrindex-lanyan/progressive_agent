@@ -591,6 +591,7 @@ async fn frozen_read_only_mount_rejects_a_write_while_the_writable_control_succe
         env: BTreeMap::new(),
         risk_reasons: Vec::new(),
         sandbox_scope: Some(Scope::ReadOnlyWorkspace),
+        host_once_uid: None,
         root_rejection: None,
         allow_network: false,
     };

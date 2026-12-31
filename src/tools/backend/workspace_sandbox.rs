@@ -28,7 +28,7 @@ fn rejection_hint(code: &str) -> Option<&'static str> {
             "This mount cannot include Git metadata. The root may have failed a separate check. File tools cannot read .git. No approval is pending.",
         ),
         "workspace_sandbox_protected_path_unavailable" => Some(
-            "PA could not verify a protected host path. This is independent of Git permissions. No command ran for this item. Do not retry by requesting host access.",
+            "PA could not verify a protected host path. No command ran for this item. Masked host commands require the same check.",
         ),
         "workspace_sandbox_protected_workspace_overlap"
         | "workspace_sandbox_sensitive_workspace_path"

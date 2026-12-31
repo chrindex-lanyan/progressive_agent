@@ -1003,6 +1003,36 @@ for (const remember of [false,true]) test('network approval distinguishes one-ti
   }
 });
 
+for(const remote of [false,true]) test('one-time host approval shows exact target and never offers a grant '+remote,async t=>{
+  const decisions=[];
+  const id=remote?'ssh:'+'x'.repeat(85)+'-dev':'local';
+  const f=fixture(t,{inspectApproval:async approval_id=>({
+    session_id:'session-1',approval_id,can_allow:true,can_remember_session:true,
+    display:{
+      tool_source:{kind:'workspace',id,location:remote?'remote':'local'},
+      escalation:{scope:'host_once',justification:'检查宿主开发环境',host_uid:1009,timeout_ms:21500},
+      commands:[{executor:'/usr/bin/bash',argv:['-c','pwd'],cwd:'/repo/src',execution_boundary:'host_no_os_sandbox',network_access:true}],
+    },
+  }),decide:(...args)=>decisions.push(args)});
+  f.state.approvals[0].request={...f.state.approvals[0].request,tool:'command.execute',risk:'manual',risk_reasons:['command_escalated_host_once']};
+  f.state.capabilities.add('approval.inspect');
+  f.state.capabilities.add('approval.session_grant');
+  f.view();
+  for(let n=0;n<4;n++)await Promise.resolve();
+  const row=firstApproval(f);
+  const text=descendants(row).map(n=>n.textContent).join(' ');
+  for(const label of [remote?'SSH 宿主机':'本机','单次沙箱外执行','UID 1009','21.5 秒','检查宿主开发环境','/usr/bin/bash','["-c","pwd"]','/repo/src']){
+    assert.ok(text.includes(label),label);
+  }
+  if(remote)assert.ok(text.includes(id));
+  assert.ok(!descendants(row).some(n=>n.dataset?.decision==='allow_session'));
+  const allow=descendants(row).find(n=>n.dataset?.decision==='allow');
+  assert.equal(allow.textContent,'仅本次在宿主执行');
+  assert.equal(allow.getAttribute('aria-label'),allow.textContent);
+  allow.onclick();
+  assert.deepEqual(decisions,[['approval-1',true,'']]);
+});
+
 test('escalated command approval renders scope badge, masked-host boundary, network warning, and justification', async t => {
   const f = fixture(t, {
     inspectApproval: async id => ({

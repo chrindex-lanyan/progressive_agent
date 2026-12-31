@@ -214,10 +214,12 @@ async fn explicit_network_grant_is_reused_without_changing_the_offline_default()
             .trim(),
         host_network.to_str().unwrap()
     );
-    let mut host = network;
-    host["escalate"] = json!("host");
-    let refused = member_command_args(&f, step.clone(), host).await;
-    assert_eq!(refused["result"]["code"], "member_tool_requires_approval");
+    for scope in ["host", "host_once"] {
+        let mut host = network.clone();
+        host["escalate"] = json!(scope);
+        let refused = member_command_args(&f, step.clone(), host).await;
+        assert_eq!(refused["result"]["code"], "member_tool_requires_approval");
+    }
     let history = events(&f).await;
     assert_eq!(
         history
@@ -227,6 +229,130 @@ async fn explicit_network_grant_is_reused_without_changing_the_offline_default()
         2
     );
     assert!(history.iter().any(|e|e.kind=="audit.note"&&e.payload["reason"]=="session_remembered_approval"));
+}
+
+#[tokio::test]
+async fn host_once_needs_fresh_consent_and_leaves_the_next_command_sandboxed() {
+    for remote in [false, true] {
+        let executor = if remote { "sh" } else { "bash-fixture" };
+        let command = |id: &str, script: &str, scope: &str| {
+            let mut args = json!({"description":"Check approval scope",
+                "timeout_ms":5000,"scripts":[{"executor":executor,"args":["-c",script],"timeout_ms":3500}]});
+            if !scope.is_empty() {
+                args["escalate"] = json!(scope);
+                args["justification"] = json!("Verify the execution account");
+            }
+            calls(&[(id, "command.execute", args)])
+        };
+        let mut f = fixture(
+            vec![
+                command("net", "pwd", "network"),
+                command("once", "printf x >> approvals", "host_once"),
+                command("again", "printf y >> approvals", "host_once"),
+                command("ordinary", "pwd", ""),
+                text("done"),
+            ],
+            RuntimeSettings::default(),
+        )
+        .await;
+        let supervisor = if remote {
+            let (backend, supervisor) =
+                crate::workspace_backend::mock_remote_backend(&f._temp).await;
+            Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
+            Some(supervisor)
+        } else {
+            let host = fixture_bash_host(&f.workspace);
+            if host.context_info()["local_command_os_sandbox_available"] != true {
+                continue;
+            }
+            install_bash_host(&mut f, host).await;
+            None
+        };
+        let session = f.session;
+        submit(&f).await;
+        let net = waiting(&f, None).await;
+        assert_eq!(
+            f.runtime
+                .approve_with_options(session, net, true, String::new(), true, true)
+                .await
+                .unwrap()["remembered"],
+            true
+        );
+        let mut last = net;
+        for allow in [true, false] {
+            let id = waiting(&f, Some(last)).await;
+            let detail = f.runtime.inspect_approval(session, id).await.unwrap();
+            assert_eq!(detail["can_allow"], true, "{detail}");
+            assert_eq!(detail["can_remember_session"], false);
+            let display = &detail["display"];
+            assert_eq!(
+                display["tool_source"]["location"],
+                if remote { "remote" } else { "local" }
+            );
+            assert_eq!(display["escalation"]["scope"], "host_once");
+            assert_eq!(display["escalation"]["timeout_ms"], 3500);
+            let uid = if remote {
+                1001
+            } else {
+                pa_linux_sandbox::host_env::effective_uid()
+            };
+            assert_eq!(display["escalation"]["host_uid"], uid);
+            assert_eq!(
+                display["commands"][0]["execution_boundary"],
+                "host_no_os_sandbox"
+            );
+            assert!(
+                f.runtime
+                    .approve_with_options(session, id, true, String::new(), true, true)
+                    .await
+                    .is_err()
+            );
+            assert!(f.runtime.inspect_approval(session, id).await.unwrap()["can_allow"] == true);
+            f.runtime
+                .approve(session, id, allow, String::new())
+                .await
+                .unwrap();
+            let repeated = f
+                .runtime
+                .approve(session, id, allow, String::new())
+                .await
+                .unwrap();
+            assert_eq!(repeated["effective"], false);
+            last = id;
+        }
+        done(&f).await;
+        let history = events(&f).await;
+        let starts = history.iter().filter(|e| e.kind == "tool.started").count();
+        assert_eq!(starts, 3);
+        let results: Vec<Value> = history
+            .iter()
+            .filter(|e| e.kind == "tool.result")
+            .map(|e| {
+                serde_json::from_str(e.payload["message"]["content"].as_str().unwrap()).unwrap()
+            })
+            .collect();
+        assert_eq!(results.len(), 4);
+        assert_eq!(
+            results[1]["result"]["scripts"][0]["execution_boundary"],
+            "host_no_os_sandbox"
+        );
+        assert_eq!(
+            results[1]["result"]["network"]["execution"],
+            if remote { "ssh" } else { "local" }
+        );
+        assert_eq!(results[2]["result"]["code"], "approval_denied");
+        assert!(
+            results[3]["result"]["scripts"][0]["execution_boundary"]
+                .as_str()
+                .unwrap()
+                .starts_with("bubblewrap_")
+        );
+        if let Some(supervisor) = supervisor {
+            supervisor.shutdown().await;
+        } else {
+            assert_eq!(std::fs::read(f.workspace.join("approvals")).unwrap(), b"x");
+        }
+    }
 }
 
 #[tokio::test]

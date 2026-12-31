@@ -3573,15 +3573,15 @@ fn command_and_job_definitions_explain_linux_bash_boundaries() {
     let normalized_job = job["parameters"].clone();
     assert_eq!(normalized_cmd["required"], json!(["description"]));
     assert_eq!(normalized_job["required"], normalized_cmd["required"]);
-    for field in [
-        "executor",
-        "args",
-        "cwd",
-        "env",
-        "command",
-        "escalate",
-        "justification",
-    ] {
+    assert_eq!(
+        normalized_cmd["properties"]["escalate"]["enum"],
+        json!(["network", "host", "host_once"])
+    );
+    assert_eq!(
+        normalized_job["properties"]["escalate"]["enum"],
+        json!(["network", "host"])
+    );
+    for field in ["executor", "args", "cwd", "env", "command", "justification"] {
         assert_eq!(
             normalized_cmd["properties"][field],
             normalized_job["properties"][field]

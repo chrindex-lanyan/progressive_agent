@@ -44,7 +44,7 @@ use crate::{
 };
 
 const HELPER_VERSION: &str = pa_plugin_protocol::APP_VERSION;
-const MAX_CONCURRENT_EXECS: usize = 16;
+pub(crate) const MAX_CONCURRENT_EXECS: usize = 16;
 /// Default host-inactivity exit window (30 min, VS Code Server-like self-cleanup
 /// when the host disconnects silently or never sends heartbeats).
 const DEFAULT_HOST_IDLE_TIMEOUT_SECS: u64 = 30 * 60;
@@ -85,7 +85,7 @@ impl HelperState {
 
     fn capabilities(&self) -> Vec<String> {
         let mut caps = vec!["fs".to_string(), "search".to_string(), "shell".to_string()];
-        // ADR-094 hard gate: remote command/job/sandbox capabilities require bwrap.
+        // ADR-094: command execution is enabled only on bwrap-capable targets.
         if self.bwrap_available {
             caps.push("exec".to_string());
             caps.push("job".to_string());

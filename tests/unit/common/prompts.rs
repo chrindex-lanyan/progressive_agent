@@ -89,6 +89,34 @@ fn concise_guidance_has_parseable_examples_without_repeating_the_catalog() {
 }
 
 #[test]
+fn host_once_guidance_matches_the_frozen_command_scope() {
+    let tool = |scopes| {
+        json!({"function":{"name":"command_execute","parameters":{
+            "properties":{"escalate":{"enum":scopes}}
+        }}})
+    };
+    let old = tool(json!(["network", "host"]));
+    let current = tool(json!(["network", "host", "host_once"]));
+    for layout in [ToolExampleLayout::Legacy, ToolExampleLayout::Concise] {
+        let compose = |tool| {
+            compose_system_with_options(
+                "fixture",
+                &json!({}),
+                &[tool],
+                layout,
+                CommandExample::Policy,
+                false,
+            )
+        };
+        let frozen = compose(old.clone());
+        assert!(!frozen.contains("host_once"));
+        let prompt = compose(current.clone());
+        assert!(prompt.contains("host_once"));
+        assert!(!prompt.contains("keeps sensitive directory masks active"));
+    }
+}
+
+#[test]
 fn foreground_guidance_is_capability_gated_and_only_names_visible_jobs() {
     let command =
         json!({"function":{"name":"command_execute","description":"10-second foreground wait"}});

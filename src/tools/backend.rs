@@ -178,6 +178,7 @@ struct Script {
     env: BTreeMap<String, String>,
     risk_reasons: Vec<String>,
     sandbox_scope: Option<workspace_sandbox::Scope>,
+    host_once_uid: Option<u32>,
     root_rejection: Option<&'static str>,
     allow_network: bool,
 }
@@ -250,6 +251,22 @@ pub struct PreparedTool {
     _credential_protection: CredentialProtection,
 }
 impl ToolHost {
+    pub(crate) fn approval_host_once(&self, prepared: &PreparedTool) -> Option<(u32, u64)> {
+        let Plan::Command {
+            scripts,
+            timeout_ms,
+            ..
+        } = &prepared.plan
+        else {
+            return None;
+        };
+        if prepared.host_id != self.inner.host_id {
+            return None;
+        }
+        let script = scripts.first()?;
+        Some((script.host_once_uid?, script.timeout_ms.min(*timeout_ms)))
+    }
+
     pub(crate) fn approval_command_execution_boundaries(
         &self,
         prepared: &PreparedTool,
@@ -555,6 +572,7 @@ fn plan_binding(plan: &Plan) -> Value {
                         "workspace_mounted":s.sandbox_scope.map(|scope| scope != Scope::RuntimeOnly),
                         "allow_network":s.allow_network,
                         "execution_boundary":s.execution_boundary()});
+                    if let Some(uid) = s.host_once_uid { binding["host_once_uid"] = json!(uid); }
                     if s.sandbox_scope.is_some_and(Scope::directory_only) { binding["working_directory_only"] = json!(true); }
                     if let Some(code) = s.root_rejection { binding["workspace_root_rejection"] = json!(code); }
                     binding

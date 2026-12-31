@@ -44,7 +44,7 @@ globalThis.WebSocket = class {
 const update = () => stream.onmessage({data:JSON.stringify({method:'session.state', params:{session_id:sessionId}})});
 const configuration = () => ({configured:true,ready:true,permission_mode:durable.mode,revision:durable.revision});
 const pendingRow = {id:pendingId, status:'pending', source:'human', created_at:'2026-01-01T00:00:04Z',
-  request:{tool:'run_scripts', risk:'ask', fallback_reason:'session_permission_policy', deadline_utc:'2099-01-01T00:00:00Z'}};
+  request:{tool:'command.execute', risk:'manual',risk_reasons:['command_escalated_host_once'], fallback_reason:'core_manual_policy', deadline_utc:'2099-01-01T00:00:00Z'}};
 const evaluations = [
   {event_id:'fixture-policy', source:'policy', tool:'edit_file', outcome:'allowed', created_at:'2026-01-01T00:00:01Z'},
   {event_id:'fixture-ai', source:'ai', tool:'run_scripts', outcome:'denied', created_at:'2026-01-01T00:00:02Z'},
@@ -113,7 +113,11 @@ async function rpc(method, params, headers) {
       : {session_id:sessionId,pending:pending?pendingRow:null};
     case 'approval.inspect':
       evaluationCalls.push(params);
-      return {session_id:sessionId,approval_id:pendingId,display:{commands:[{command:'fixture only',execution_boundary:'host_no_os_sandbox'}]},can_allow:true};
+      return {session_id:sessionId,approval_id:pendingId,can_allow:true,can_remember_session:false,display:{
+        tool_source:{kind:'workspace',location:'remote',id:'ssh:dev-box'},
+        escalation:{scope:'host_once',host_uid:1001,timeout_ms:30000,justification:'核对远端执行目录'},
+        commands:[{executor:'sh',argv:['-c','pwd'],cwd:'/srv/repo',execution_boundary:'host_no_os_sandbox',network_access:true}]
+      }};
     case 'approval.decide':
       check(params.approval_id===pendingId && params.approved===false, 'expected explicit human denial only');
       pending=false; active=false; deny={...pendingRow,status:'denied'};
@@ -311,7 +315,10 @@ async function exercisePermission(resume) {
   check($('approvals-count').textContent==='待审批 1' && !$('approvals-count').hidden, 'collapsed overview lost its approval status');
   check(dock.textContent.includes('来源：人工审批'), 'human approval was mislabelled');
   check(evaluationCalls.length===1, 'the automatic detail load was requested more than once');
-  check(dock.textContent.includes('未隔离的宿主机执行'), 'explicit host boundary was not highlighted');
+  for(const text of ['SSH 宿主机','沙箱外执行','ssh:dev-box','UID 1001','30 秒','核对远端执行目录','/srv/repo','pwd']){
+    check(dock.textContent.includes(text),'missing one-time approval detail '+text);
+  }
+  check(allow.textContent==='仅本次在宿主执行' && !dock.querySelector('[data-decision="allow_session"]'), 'host approval must be single use');
   dock.querySelector('[data-decision="deny"]').click();
   await until(() => !select.disabled && dock.hidden, 'human denial did not settle');
   $('inspector-toggle').click();

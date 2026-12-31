@@ -323,7 +323,7 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
                     let scope = esc
                         .get("scope")?
                         .as_str()
-                        .filter(|s| matches!(*s, "network" | "host"))?;
+                        .filter(|s| matches!(*s, "network" | "host" | "host_once"))?;
                     let justification =
                         inspect_text(esc.get("justification")?, false).filter(|s| {
                             !s.trim().is_empty()
@@ -352,8 +352,29 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
                     None
                 }
             };
+            if escalation_scope == Some("host_once") {
+                if wire_name != "command.execute"
+                    || scripts.len() != 1
+                    || plan["risk"] != "manual"
+                    || !matches!(
+                        plan["permission_mode"].as_str(),
+                        Some("workspace-write" | "danger-full-access")
+                    )
+                    || display["tool_source"]["kind"] != "workspace"
+                {
+                    return None;
+                }
+                let uid = u32::try_from(plan["host_once"]["uid"].as_u64()?).ok()?;
+                let timeout_ms = plan["host_once"]["timeout_ms"]
+                    .as_u64()
+                    .filter(|ms| *ms > 0)?;
+                display["escalation"]["host_uid"] = json!(uid);
+                display["escalation"]["timeout_ms"] = json!(timeout_ms);
+            } else if !plan["host_once"].is_null() {
+                return None;
+            }
             match escalation_scope {
-                Some("host") | Some("network") => {
+                Some("host" | "network" | "host_once") => {
                     let flags = network_flags.as_ref()?;
                     if !flags.iter().all(|allowed| *allowed) {
                         return None;
@@ -393,6 +414,7 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
                 })?;
                 match escalation_scope {
                     Some("host") if execution_boundary != "bubblewrap_masked_host" => return None,
+                    Some("host_once") if execution_boundary != "host_no_os_sandbox" => return None,
                     Some("network")
                         if matches!(
                             execution_boundary,
@@ -418,6 +440,9 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
                 let env_overrides = script
                     .get("env")
                     .is_some_and(|env| env.as_object().is_some_and(|env| !env.is_empty()));
+                if escalation_scope == Some("host_once") && env_overrides {
+                    return None;
+                }
                 let mut item = json!({"executor":executor,"argv":argv,"cwd":cwd,"env_overrides":env_overrides,"execution_boundary":execution_boundary});
                 if let Some(flags) = &network_flags {
                     item["network_access"] = json!(flags[idx]);
@@ -725,6 +750,7 @@ fn public_risks(value: &Value) -> Vec<&str> {
                     "command_without_os_sandbox"
                         | "command_escalated_network"
                         | "command_escalated_host"
+                        | "command_escalated_host_once"
                         | "command_deletion"
                         | "workspace_mutation"
                         | "read_only_workspace_write_requires_approval"
@@ -1660,6 +1686,40 @@ mod escalation_inspection_tests {
         plan["workspace_network_grant"] = Value::Null;
         plan["arguments"]["workspace_network_grant"] = json!(true);
         assert!(grant(&plan).is_none());
+    }
+
+    #[test]
+    fn host_once_inspection_requires_the_exact_foreground_scope() {
+        let plan = json!({
+            "name":"command.execute","risk":"manual","permission_mode":"danger-full-access",
+            "tool_source":tool_source_value("workspace","ssh:dev","remote"),
+            "arguments":{"scripts":[{"executor":"sh","args":["-c","pwd"]}],
+                "escalate":"host_once","justification":"Check host path"},
+            "host_once":{"uid":1000,"timeout_ms":9000},
+            "command_execution_boundaries":["host_no_os_sandbox"],
+            "command_network_access":[true],"command_cwds":["/repo"],
+            "command_escalation":{"scope":"host_once","justification":"Check host path"}
+        });
+        assert_eq!(inspection(&plan).unwrap()["escalation"]["host_uid"], 1000);
+        assert!(session_grant_keys_for_plan(&plan).is_none());
+        for (path, changed) in [
+            ("/name", json!("job.start")),
+            ("/host_once/uid", Value::Null),
+            ("/host_once/timeout_ms", json!(0)),
+            ("/permission_mode", json!("read-only")),
+            ("/risk", json!("ask")),
+            (
+                "/command_execution_boundaries/0",
+                json!("bubblewrap_masked_host"),
+            ),
+            ("/command_network_access/0", json!(false)),
+            ("/arguments/escalate", json!("host")),
+            ("/arguments/justification", json!("Other")),
+        ] {
+            let mut invalid = plan.clone();
+            *invalid.pointer_mut(path).unwrap() = changed;
+            assert!(inspection(&invalid).is_none(), "{path}");
+        }
     }
 
     #[test]

@@ -149,6 +149,15 @@ pub(crate) fn compose_system_with_options(
     text
 }
 
+// Keep old protected prefixes byte-for-byte when this scope was not offered.
+fn offers_host_once(params: &serde_json::Value) -> bool {
+    params["properties"]["escalate"]["enum"]
+        .as_array()
+        .is_some_and(|scopes| scopes.iter().any(|scope| scope == "host_once"))
+}
+
+const HOST_ONCE_GUIDANCE: &str = "Check prior effects first. To pause for approval, request the narrowest offered escalation with justification. Use host_once only for remaining work that needs the workspace host account.";
+
 // The request already carries the complete tool catalog. Keep only examples
 // that clarify invocation and guidance that crosses tool boundaries.
 fn append_tool_examples(text: &mut String, tools: &[serde_json::Value]) {
@@ -182,6 +191,10 @@ fn append_tool_examples(text: &mut String, tools: &[serde_json::Value]) {
                     text.push_str(". For shell code, keep it in one argument after -c, or use command instead of args");
                 }
                 text.push_str(".\n");
+                if offers_host_once(params) {
+                    text.push_str(HOST_ONCE_GUIDANCE);
+                    text.push('\n');
+                }
             }
             Some("help") => text.push_str(
                 "Help usage: omit names for the index, or pass exact names for schemas.\n",
@@ -308,7 +321,10 @@ fn append_legacy_guidance(
             let has_host = function["parameters"]["properties"]["escalate"]["enum"]
                 .as_array()
                 .is_some_and(|items| items.iter().any(|v| v == "host"));
-            if has_host {
+            if offers_host_once(&function["parameters"]) {
+                text.push(' ');
+                text.push_str(HOST_ONCE_GUIDANCE);
+            } else if has_host {
                 text.push_str(" Only when a command genuinely needs network access or host paths outside the workspace sandbox, set escalate (\"network\" or \"host\") with a brief justification; every escalated call requires one-time human approval and keeps sensitive directory masks active.");
             } else {
                 text.push_str(" Only when a command genuinely needs network access inside the workspace sandbox, set escalate=\"network\" with a brief justification; every escalated call requires one-time human approval and keeps sensitive directory masks active.");

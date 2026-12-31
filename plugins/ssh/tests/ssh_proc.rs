@@ -349,6 +349,33 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
     fs::create_dir(workspace.join(".git")).unwrap();
     fs::write(workspace.join("src/input"), "visible").unwrap();
     fs::write(workspace.join(".env.example"), "sample").unwrap();
+    // A separately prepared host command runs with the SSH account's home
+    // and verified physical cwd. The following ordinary command stays isolated.
+    let host = rpc(
+        &rt,
+        110,
+        METHOD_PROC_PREPARE,
+        env_params(
+            "proc-box",
+            &workspace,
+            json!({
+                "cwds":["src"], "read_only":false, "allow_network":true, "host_once":true
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(host["result"][0]["scope"], "host_once", "{host}");
+    assert!(host["result"][0]["host_uid"].is_u64());
+    let executed = rpc(&rt, 111, METHOD_PROC_EXEC, env_params("proc-box", &workspace, json!({
+        "mount":host["result"][0], "cwd":"src", "allow_network":true, "program":"/bin/sh",
+        "args":["-c", "test -f input && test -d ../.git && test \"$HOME/ws/src\" = \"$PWD\" && pwd"]
+    }))).await;
+    assert_eq!(executed["result"]["exit_code"], 0, "{executed}");
+    assert_eq!(executed["result"]["sandbox"], "host_no_os_sandbox");
+    assert_eq!(
+        executed["result"]["stdout"],
+        format!("{}\n", workspace.join("src").display())
+    );
     let prepare = async |id: u64, read_only: bool, allow_network: bool, cwds: Value| {
         rpc(
             &rt,
@@ -371,6 +398,7 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
         "args":["-c", "test -f input && test ! -w . && test ! -e ../.git && test ! -e ../.env.example"]
     }))).await;
     assert_eq!(read["result"]["exit_code"], 0, "{read}");
+    assert_eq!(read["result"]["sandbox"], "bwrap");
     let rw = prepare(102, false, false, json!([".", "src"])).await;
     assert_eq!(rw["result"][0]["scope"], "project_files", "{rw}");
     assert_eq!(rw["result"][1]["scope"], "project_files");

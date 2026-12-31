@@ -140,17 +140,7 @@ fn member_tool_definitions_for(
             if !is_remote {
                 command["description"] = json!(crate::tools::LOCAL_COMMAND_DESCRIPTION);
             }
-            if let Some(fields) = command["parameters"]["properties"].as_object_mut() {
-                if can_request_network && fields.contains_key("escalate") {
-                    fields.insert("escalate".into(), json!({
-                        "type":"string", "enum":["network"],
-                        "description":"Request sandbox network access with a brief justification."
-                    }));
-                } else {
-                    fields.remove("escalate");
-                    fields.remove("justification");
-                }
-            }
+            crate::tools::restrict_command_escalation(&mut definition, can_request_network);
         }
         registry.push(definition);
     }
@@ -805,7 +795,7 @@ impl Engine {
     }
 
     fn member_feedback(&self, slot: &CallSlot, result: &mut Value) {
-        self.runtime.tool_feedback(slot, result);
+        self.runtime.tool_feedback(slot, result, None);
         if slot.name != "command.execute" {
             return;
         }

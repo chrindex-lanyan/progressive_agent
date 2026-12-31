@@ -111,7 +111,20 @@ impl Directories {
             scope,
             root: pair(self.root_id),
             cwd: pair(self.cwd_id),
+            host_uid: (scope == ProcScope::HostOnce)
+                .then(pa_linux_sandbox::host_env::effective_uid),
         }
+    }
+
+    pub fn bind_host_once(&self, cmd: &mut Command, mount: ProcMount) -> Result<(), RpcError> {
+        if mount != self.plan(ProcScope::HostOnce) {
+            return Err(failed("conflict"));
+        }
+        // Use the verified directory handle through spawn, never re-resolve its name.
+        let fd = self.cwd.as_raw_fd();
+        self.verify(fd, &self.relative).map_err(failed)?;
+        cmd.current_dir(format!("/proc/self/fd/{fd}"));
+        Ok(())
     }
 
     pub fn bind(
@@ -158,6 +171,13 @@ impl Directories {
 }
 
 pub fn prepare(root: &Path, params: ProcPrepareParams) -> Result<Vec<ProcMount>, RpcError> {
+    if params.host_once {
+        if params.read_only || !params.allow_network || params.cwds.len() != 1 {
+            return Err(RpcError::invalid_params("invalid host_once request"));
+        }
+        let dirs = Directories::open(root, &params.cwds[0])?;
+        return Ok(vec![dirs.plan(ProcScope::HostOnce)]);
+    }
     if !(1..=MAX_PROC_BATCH).contains(&params.cwds.len()) {
         return Err(RpcError::invalid_params("invalid command count"));
     }

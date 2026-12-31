@@ -418,6 +418,97 @@ async fn promoted_job_recovers_missing_command_receipt_and_wakes_once() {
 }
 
 #[tokio::test]
+async fn host_once_approval_does_not_survive_as_a_launch_permit_after_restart() {
+    for started in [false, true] {
+        let mut f = fixture(vec![], RuntimeSettings::default()).await;
+        let session = f.session;
+        let run = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let args = json!({"executor":"sh","command":"printf x >> once", "escalate":"host_once",
+            "justification":"Record one invocation"});
+        let message = calls(&[("once", "command.execute", args.clone())]).1;
+        let slots = call_slots(&message).unwrap();
+        let call = slots[0].call_id;
+        let plan = json!({"name":"command.execute","arguments":args,
+            "command_escalation":{"scope":"host_once","justification":"Record one invocation"}});
+        f.runtime
+            .db(move |s| s.create_run(session, run))
+            .await
+            .unwrap();
+        f.runtime
+            .append(
+                session,
+                "model.response",
+                json!({"purpose":"main","run_id":run,
+            "message":message,"call_slots":slots}),
+            )
+            .await
+            .unwrap();
+        f.runtime
+            .append(
+                session,
+                "tool.intent",
+                json!({"run_id":run,"call_id":call,"plan":plan}),
+            )
+            .await
+            .unwrap();
+        f.runtime
+            .db(move |s| {
+                s.create_approval(id, session, call, json!({"run_id":run,"plan":plan}))?;
+                s.decide_approval(id, true, "approved")
+            })
+            .await
+            .unwrap();
+        if started {
+            f.runtime
+                .append(
+                    session,
+                    "tool.started",
+                    json!({"call_id":call,
+                "run_id":run,"generation":f.runtime.generation}),
+                )
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            reopen_fixture(&mut f).await;
+            let events = events(&f).await;
+            assert_eq!(
+                events.iter().filter(|e| e.kind == "tool.started").count(),
+                usize::from(started)
+            );
+            assert_eq!(events.iter().filter(|e| e.kind == "tool.result").count(), 1);
+            assert_eq!(
+                events
+                    .iter()
+                    .find(|e| e.kind == "tool.result")
+                    .unwrap()
+                    .event_id,
+                slots[0].primary_result_event_id
+            );
+            let receipt = result(&events, call);
+            assert_eq!(receipt["effect"], if started { "unknown" } else { "none" });
+            assert_eq!(
+                receipt["result"]["code"],
+                if started {
+                    "outcome_unknown"
+                } else {
+                    "interrupted"
+                }
+            );
+            assert_eq!(
+                f.runtime
+                    .approve(session, id, true, String::new())
+                    .await
+                    .unwrap()["effective"],
+                false
+            );
+            assert!(!f.workspace.join("once").exists());
+        }
+    }
+}
+
+#[tokio::test]
 async fn legacy_job_with_no_bound_row_still_requires_review_after_restart() {
     let mut f = fixture(vec![], RuntimeSettings::default()).await;
     let message = calls(&[("launch", "job.start", json!({}))]).1;

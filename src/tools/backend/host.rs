@@ -69,6 +69,12 @@ fn command_summary(
             CommandEscalation::Host => summary.push_str(
                 ". One-shot masked-host Bubblewrap escalation (host filesystem and network accessible, while sensitive home directories and protected paths remain masked); requires human approval",
             ),
+            CommandEscalation::HostOnce => {
+                return format!(
+                    "Execute once on the local host as UID {} (host_no_os_sandbox), with the account's filesystem and network permissions. Requires human approval.",
+                    pa_linux_sandbox::host_env::effective_uid(),
+                );
+            }
         }
     }
     if scripts.iter().any(|script| {
@@ -632,6 +638,7 @@ impl ToolHost {
             "command.execute" | "job.start" => {
                 crate::tools::normalize_command_args(&mut arguments);
                 let a: CommandArgs = decode(&arguments)?;
+                a.validate_host_once(name, mode)?;
                 if a.description.as_ref().is_some_and(|title| {
                     title.trim().is_empty()
                         || title.chars().count() > 80
@@ -641,6 +648,7 @@ impl ToolHost {
                 }
                 let escalation = validate_command_escalation(a.escalate, a.justification)?;
                 let escalation_scope = escalation.as_ref().map(|esc| esc.scope);
+                let host_once = escalation_scope == Some(CommandEscalation::HostOnce);
                 let read_only = mode == Some(PermissionMode::ReadOnly);
                 if read_only && escalation_scope == Some(CommandEscalation::Host) {
                     return Err(err("read_only_host_escalation_denied"));
@@ -692,15 +700,20 @@ impl ToolHost {
                         return Err(format_err("invalid_item_timeout"));
                     }
                     let cwd = self.inner.directory(script.cwd.as_deref().unwrap_or("."))?;
-                    let env = freeze_environment(spec, script.env.unwrap_or_default(), |name| {
-                        std::env::var_os(name)
-                            .map(|value| {
-                                value
-                                    .into_string()
-                                    .map_err(|_| format_err("invalid_environment"))
-                            })
-                            .transpose()
-                    })?;
+                    let env = if host_once {
+                        // Host account settings are supplied only at launch, never persisted.
+                        BTreeMap::new()
+                    } else {
+                        freeze_environment(spec, script.env.unwrap_or_default(), |name| {
+                            std::env::var_os(name)
+                                .map(|value| {
+                                    value
+                                        .into_string()
+                                        .map_err(|_| format_err("invalid_environment"))
+                                })
+                                .transpose()
+                        })?
+                    };
                     let program_path = std::fs::canonicalize(&spec.program)
                         .map_err(|_| err("executor_unavailable"))?;
                     let root = &self.inner.root_path;
@@ -710,9 +723,9 @@ impl ToolHost {
                     if !m.is_file() || m.mode() & 0o111 == 0 {
                         return Err(err("executor_unavailable"));
                     }
-                    let (mut risk_reasons, sandbox_scope, allow_network) = if escalation_scope
-                        == Some(CommandEscalation::Host)
-                    {
+                    let (mut risk_reasons, sandbox_scope, allow_network) = if host_once {
+                        (Vec::new(), None, true)
+                    } else if escalation_scope == Some(CommandEscalation::Host) {
                         // Only non-login `bash -c` uses BashMaskedHost startup
                         // receipts: `bash -lc` sources host login profiles before
                         // `$BASH_ENV`, which can alter BASH_ENV or inherit the fd.
@@ -871,6 +884,7 @@ impl ToolHost {
                         root_rejection: sandbox_scope
                             .and_then(|scope| preflight.root_rejection(scope)),
                         sandbox_scope,
+                        host_once_uid: host_once.then(pa_linux_sandbox::host_env::effective_uid),
                         allow_network,
                     });
                 }

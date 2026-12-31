@@ -1,6 +1,7 @@
 //! Runtime turn responsibilities.
 use super::tool_description::Version as TitleVersion;
 use super::*;
+use crate::permission::PermissionMode;
 use crate::providers::rejections::RejectionHistory;
 
 /// The frozen main-request prefix. Reusing the prepared prefix in the snapshot
@@ -426,11 +427,23 @@ impl RuntimeService {
         // Stateless `subagent.run` is retired; multi-agent work runs strictly
         // through session Team mode tools.
         let blackboard_enabled = step.model.capabilities.tools && step.blackboard_enabled;
-        let noninteractive = self
+        let (noninteractive, mode) = self
             .lock()
             .sessions
             .get(&session)
-            .is_some_and(|s| s.noninteractive);
+            .map_or((false, PermissionMode::ReadOnly), |s| {
+                (s.noninteractive, s.permission_mode())
+            });
+        if mode == PermissionMode::ReadOnly || noninteractive {
+            for definition in &mut registry {
+                if matches!(
+                    definition["function"]["name"].as_str(),
+                    Some("command.execute" | "job.start")
+                ) {
+                    crate::tools::restrict_command_escalation(definition, true);
+                }
+            }
+        }
         if !read_only && !noninteractive && step.model.capabilities.tools {
             registry.push(auto_continue_tools::definition());
         }

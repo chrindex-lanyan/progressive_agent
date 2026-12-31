@@ -1,19 +1,17 @@
 #![forbid(unsafe_code)]
-//! `bwrap`-sandboxed remote command execution and background job manager for `pa-helper`.
-//!
-//! Security boundary (ADR-094 #1):
-//! - `bwrap` is a hard gate for all remote command and job execution.
-//! - When `bwrap` is unavailable, every `proc.*` and `job.*` call fails closed
-//!   with `code: "bwrap_required"` and never falls back to un-sandboxed exec.
-//! - Every command runs with `canonical_root` bound ONLY to `/workspace`, cleared
-//!   host environment, isolated namespaces, `--cap-drop ALL`, `--new-session`, and
-//!   `--die-with-parent`.
+//! Remote commands and jobs require Bubblewrap. Only a separately prepared,
+//! explicitly approved HostOnce foreground command runs as the SSH account.
+//! Neither a sandbox error nor a missing bwrap binary changes the execution mode.
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     env, fs,
     io::Read,
-    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
+    os::fd::AsFd,
+    os::unix::{
+        fs::PermissionsExt,
+        process::{CommandExt, ExitStatusExt},
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -24,12 +22,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+use nix::{
+    errno::Errno,
+    poll::{PollFd, PollFlags, poll},
+    sys::{
+        signal::{Signal, killpg},
+        wait::{Id, WaitPidFlag, WaitStatus, waitid},
+    },
+    unistd::Pid,
+};
 use pa_plugin_protocol::{
     CONFLICT, NOT_FOUND, NOT_READY, RpcError,
     workspace::{
         BoundedOutput, DEFAULT_JOB_TIMEOUT_MS, JobCancelParams, JobCancelResult, JobReadParams,
         JobReadResult, JobStartParams, JobStartResult, MAX_JOB_TIMEOUT_MS, ProcCancelParams,
-        ProcCancelResult, ProcExecParams, ProcExecResult, ProcMount, ProcPrepareParams,
+        ProcCancelResult, ProcExecParams, ProcExecResult, ProcMount, ProcPrepareParams, ProcScope,
         RemoteEffect,
     },
 };
@@ -38,7 +45,6 @@ use uuid::Uuid;
 use crate::{fs_ops::coded_error, mounts::Directories};
 
 const DEFAULT_EXEC_TIMEOUT_MS: u64 = 30_000;
-const MIN_EXEC_TIMEOUT_MS: u64 = 100;
 const MAX_EXEC_TIMEOUT_MS: u64 = 300_000;
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 128 * 1024;
 const MIN_OUTPUT_BYTES: usize = 1024;
@@ -51,6 +57,24 @@ const MAX_ARG_BYTES: usize = 16 * 1024;
 const MAX_ENV_VARS: usize = 64;
 const MAX_ENV_VAL_BYTES: usize = 4096;
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
+
+fn exec_timeout_ms(timeout: Option<u64>) -> u64 {
+    timeout
+        .unwrap_or(DEFAULT_EXEC_TIMEOUT_MS)
+        .clamp(1, MAX_EXEC_TIMEOUT_MS)
+}
+
+fn checked_exec_id(raw: &str) -> Result<String, RpcError> {
+    let id = raw.trim();
+    if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+        return Err(RpcError::invalid_params("invalid exec_id"));
+    }
+    Ok(id.to_owned())
+}
+
+fn cancelled_before_launch() -> RpcError {
+    coded_error(NOT_READY, "cancelled", "cancelled before launch")
+}
 
 /// Locates an executable `bwrap` binary on `PATH` (falling back to `/usr/bin/bwrap`
 /// for minimal non-login SSH environments) and probes whether it can create a
@@ -317,10 +341,17 @@ struct JobRecord {
     inner: Arc<Mutex<JobEntry>>,
 }
 
+#[derive(Default)]
+struct Foreground {
+    active: HashMap<String, Arc<AtomicBool>>,
+    early_cancels: VecDeque<String>,
+    stopping: bool,
+}
+
 pub struct ProcManager {
     bwrap_bin: Option<PathBuf>,
     view_ready: AtomicBool,
-    active_execs: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    foreground: Mutex<Foreground>,
     jobs: Mutex<HashMap<String, JobRecord>>,
 }
 
@@ -329,7 +360,7 @@ impl ProcManager {
         Self {
             bwrap_bin,
             view_ready: AtomicBool::new(false),
-            active_execs: Mutex::new(HashMap::new()),
+            foreground: Mutex::default(),
             jobs: Mutex::new(HashMap::new()),
         }
     }
@@ -358,8 +389,9 @@ impl ProcManager {
     }
 
     pub fn shutdown(&self) {
-        if let Ok(execs) = self.active_execs.lock() {
-            for flag in execs.values() {
+        if let Ok(mut execs) = self.foreground.lock() {
+            execs.stopping = true;
+            for flag in execs.active.values() {
                 flag.store(true, Ordering::Release);
             }
         }
@@ -368,8 +400,17 @@ impl ProcManager {
                 rec.cancel.store(true, Ordering::Release);
             }
         }
-        // Brief grace window so reaper threads call child.kill() + child.wait().
+        // On SSH EOF let foreground workers signal their process groups and reap.
+        let deadline = Instant::now() + Duration::from_secs(1);
         thread::sleep(Duration::from_millis(50));
+        while Instant::now() < deadline
+            && self
+                .foreground
+                .lock()
+                .is_ok_and(|execs| !execs.active.is_empty())
+        {
+            thread::sleep(POLL_INTERVAL);
+        }
     }
 
     pub fn exec(
@@ -386,22 +427,10 @@ impl ProcManager {
             &params.env,
         )?;
         let exec_id = match params.exec_id {
-            Some(id) => {
-                let trimmed = id.trim();
-                if trimmed.is_empty()
-                    || trimmed.len() > 128
-                    || trimmed.chars().any(char::is_control)
-                {
-                    return Err(RpcError::invalid_params("invalid exec_id"));
-                }
-                trimmed.to_string()
-            }
+            Some(id) => checked_exec_id(&id)?,
             None => Uuid::new_v4().to_string(),
         };
-        let timeout_ms = params
-            .timeout_ms
-            .unwrap_or(DEFAULT_EXEC_TIMEOUT_MS)
-            .clamp(MIN_EXEC_TIMEOUT_MS, MAX_EXEC_TIMEOUT_MS);
+        let timeout_ms = exec_timeout_ms(params.timeout_ms);
         let max_out = params
             .max_output_bytes
             .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES)
@@ -410,17 +439,26 @@ impl ProcManager {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         {
             let mut guard = self
-                .active_execs
+                .foreground
                 .lock()
                 .map_err(|_| coded_error(NOT_READY, "lock_poisoned", "proc lock poisoned"))?;
-            if guard.contains_key(&exec_id) {
+            if guard.stopping {
+                return Err(cancelled_before_launch());
+            }
+            if let Some(index) = guard.early_cancels.iter().position(|id| id == &exec_id) {
+                guard.early_cancels.remove(index);
+                return Err(cancelled_before_launch());
+            }
+            if guard.active.contains_key(&exec_id) {
                 return Err(coded_error(
                     CONFLICT,
                     "duplicate_exec_id",
                     "an execution with this exec_id is already running",
                 ));
             }
-            guard.insert(exec_id.clone(), Arc::clone(&cancel_flag));
+            guard
+                .active
+                .insert(exec_id.clone(), Arc::clone(&cancel_flag));
         }
 
         struct ExecCleanup<'a> {
@@ -429,8 +467,8 @@ impl ProcManager {
         }
         impl Drop for ExecCleanup<'_> {
             fn drop(&mut self) {
-                if let Ok(mut guard) = self.mgr.active_execs.lock() {
-                    guard.remove(&self.exec_id);
+                if let Ok(mut guard) = self.mgr.foreground.lock() {
+                    guard.active.remove(&self.exec_id);
                 }
             }
         }
@@ -439,70 +477,103 @@ impl ProcManager {
             exec_id: exec_id.clone(),
         };
 
-        let mut cmd = build_bwrap_command(BwrapSpec {
-            bwrap_bin,
-            root_canon,
-            dirs: &dirs,
-            mount: params.mount,
-            program: &params.program,
-            args: &params.args,
-            env: &params.env,
-            read_only: params.read_only,
-            allow_network: params.allow_network,
-        })?;
+        let host_mount = params.mount.filter(|m| m.scope == ProcScope::HostOnce);
+        let mut cmd = if let Some(mount) = host_mount {
+            if params.read_only || !params.allow_network || !params.env.is_empty() {
+                return Err(RpcError::invalid_params("invalid host_once execution"));
+            }
+            let mut cmd = pa_linux_sandbox::host_env::command(&params.program);
+            dirs.bind_host_once(&mut cmd, mount)?;
+            cmd.args(&params.args)
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            cmd
+        } else {
+            build_bwrap_command(BwrapSpec {
+                bwrap_bin,
+                root_canon,
+                dirs: &dirs,
+                mount: params.mount,
+                program: &params.program,
+                args: &params.args,
+                env: &params.env,
+                read_only: params.read_only,
+                allow_network: params.allow_network,
+            })?
+        };
         if cancel_flag.load(Ordering::Acquire) {
-            return Err(coded_error(
-                NOT_READY,
-                "cancelled",
-                "cancelled before launch",
-            ));
+            return Err(cancelled_before_launch());
         }
         let started = Instant::now();
         let mut child = cmd.spawn().map_err(|err| {
             coded_error(
                 NOT_READY,
-                "bwrap_spawn_failed",
-                format!("failed to spawn sandboxed command: {}", err.kind()),
+                if host_mount.is_some() {
+                    "host_once_spawn_failed"
+                } else {
+                    "bwrap_spawn_failed"
+                },
+                format!("failed to spawn command: {}", err.kind()),
             )
         })?;
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
-        let out_handle = thread::spawn(move || read_bounded_stream(stdout_pipe, max_out));
-        let err_handle = thread::spawn(move || read_bounded_stream(stderr_pipe, max_out));
+        let finished = Arc::new(AtomicBool::new(false));
+        let out_done = Arc::clone(&finished);
+        let err_done = Arc::clone(&finished);
+        let out_handle =
+            thread::spawn(move || read_bounded_stream(stdout_pipe, max_out, &out_done));
+        let err_handle =
+            thread::spawn(move || read_bounded_stream(stderr_pipe, max_out, &err_done));
 
         let deadline = started + Duration::from_millis(timeout_ms);
         let mut timed_out = false;
         let mut cancelled = false;
+        // Keep the leader unreaped until the last group signal, so its PID
+        // cannot be recycled. In the sandbox bwrap owns descendant cleanup.
+        let pid = Pid::from_raw(child.id() as i32);
         let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
-                Ok(None) => {
-                    if cancel_flag.load(Ordering::Acquire) {
-                        cancelled = true;
-                        let _ = child.kill();
-                        break child.wait().ok();
-                    }
-                    if Instant::now() >= deadline {
-                        timed_out = true;
-                        let _ = child.kill();
-                        break child.wait().ok();
-                    }
-                    thread::sleep(POLL_INTERVAL);
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    break child.wait().ok();
+            let running = match waitid(
+                Id::Pid(pid),
+                WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
+            ) {
+                Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) => false,
+                Ok(_) | Err(Errno::EINTR) => true,
+                // After try_wait reaps the child we must not signal its PID.
+                Err(_) => match child.try_wait() {
+                    Ok(Some(status)) => break Some(status),
+                    Ok(None) => true,
+                    Err(_) => break None,
+                },
+            };
+            if running {
+                cancelled = cancel_flag.load(Ordering::Acquire);
+                timed_out = !cancelled && Instant::now() >= deadline;
+                if !cancelled && !timed_out {
+                    thread::sleep(
+                        POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                    continue;
                 }
             }
+            if host_mount.is_some() {
+                let _ = killpg(pid, Signal::SIGKILL);
+            } else if cancelled || timed_out {
+                let _ = child.kill();
+            }
+            break child.wait().ok();
         };
 
+        finished.store(true, Ordering::Release);
         let (stdout_bytes, stdout_truncated) = out_handle.join().unwrap_or((Vec::new(), true));
         let (stderr_bytes, stderr_truncated) = err_handle.join().unwrap_or((Vec::new(), true));
         let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         let exit_code = status.and_then(|s| s.code());
         let signal = status.and_then(|s| s.signal());
-        let effect = if status.is_none() {
+        let effect = if status.is_none() || (host_mount.is_some() && (timed_out || cancelled)) {
             RemoteEffect::Unknown
         } else if params.read_only {
             RemoteEffect::None
@@ -521,27 +592,38 @@ impl ProcManager {
             stdout_truncated,
             stderr_truncated,
             duration_ms,
-            sandbox: "bwrap".to_string(),
+            sandbox: if host_mount.is_some() {
+                "host_no_os_sandbox"
+            } else {
+                "bwrap"
+            }
+            .to_string(),
             effect,
         })
     }
 
     pub fn cancel_exec(&self, params: ProcCancelParams) -> Result<ProcCancelResult, RpcError> {
         let _ = self.require_bwrap()?;
-        let guard = self
-            .active_execs
+        let exec_id = checked_exec_id(&params.exec_id)?;
+        let mut guard = self
+            .foreground
             .lock()
             .map_err(|_| coded_error(NOT_READY, "lock_poisoned", "proc lock poisoned"))?;
-        let cancelled = if let Some(flag) = guard.get(&params.exec_id) {
+        let cancelled = if let Some(flag) = guard.active.get(&exec_id) {
             flag.store(true, Ordering::Release);
             true
         } else {
+            // Plugin or helper dispatch can deliver cancel before exec. Retain
+            // one in-flight window, without claiming the process was stopped.
+            if !guard.early_cancels.contains(&exec_id) {
+                if guard.early_cancels.len() == crate::linux::MAX_CONCURRENT_EXECS {
+                    guard.early_cancels.pop_front();
+                }
+                guard.early_cancels.push_back(exec_id.clone());
+            }
             false
         };
-        Ok(ProcCancelResult {
-            exec_id: params.exec_id,
-            cancelled,
-        })
+        Ok(ProcCancelResult { exec_id, cancelled })
     }
 
     pub fn start_job(
@@ -763,13 +845,32 @@ impl ProcManager {
     }
 }
 
-fn read_bounded_stream<R: Read>(pipe: Option<R>, mut remaining: usize) -> (Vec<u8>, bool) {
+fn read_bounded_stream<R: Read + AsFd>(
+    pipe: Option<R>,
+    mut remaining: usize,
+    finished: &AtomicBool,
+) -> (Vec<u8>, bool) {
     let Some(mut reader) = pipe else {
         return (Vec::new(), true);
     };
     let mut output = BoundedOutput::default();
     let mut chunk = [0u8; 4096];
+    let mut drain_until = None;
     loop {
+        // A detached descendant can retain a pipe indefinitely. Drain buffered
+        // bytes after the foreground process ends, then close our read end.
+        if finished.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= *drain_until.get_or_insert_with(|| now + Duration::from_millis(100)) {
+                return (output.finish().0, true);
+            }
+        }
+        let mut fds = [PollFd::new(reader.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, 50u16) {
+            Ok(0) | Err(Errno::EINTR) => continue,
+            Ok(_) => {}
+            Err(_) => return (output.finish().0, true),
+        }
         match reader.read(&mut chunk) {
             Ok(0) => return output.finish(),
             Ok(n) => {
@@ -801,10 +902,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exec_timeout_never_extends_a_short_approved_budget() {
+        assert_eq!(exec_timeout_ms(None), 30_000);
+        assert_eq!(exec_timeout_ms(Some(1)), 1);
+        assert_eq!(exec_timeout_ms(Some(99)), 99);
+        assert_eq!(exec_timeout_ms(Some(300_001)), 300_000);
+    }
+
+    #[test]
     fn bwrap_hard_gate_fails_closed_when_unavailable() {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let mgr = ProcManager::new(None);
+        assert_eq!(
+            mgr.prepare(
+                &root,
+                ProcPrepareParams {
+                    cwds: vec![".".into()],
+                    read_only: false,
+                    allow_network: true,
+                    host_once: true,
+                }
+            )
+            .unwrap_err()
+            .data
+            .unwrap()["code"],
+            "bwrap_required"
+        );
 
         let err = mgr
             .exec(
@@ -844,8 +968,212 @@ mod tests {
     }
 
     #[test]
+    fn host_once_rechecks_directory_account_and_foreground_constraints() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join("src")).unwrap();
+        let mgr = ProcManager::new(Some("/bin/false".into()));
+        let request = ProcPrepareParams {
+            cwds: vec!["src".into()],
+            read_only: false,
+            allow_network: true,
+            host_once: true,
+        };
+        for invalid in [
+            ProcPrepareParams {
+                read_only: true,
+                ..request.clone()
+            },
+            ProcPrepareParams {
+                allow_network: false,
+                ..request.clone()
+            },
+            ProcPrepareParams {
+                cwds: vec![".".into(), "src".into()],
+                ..request.clone()
+            },
+        ] {
+            assert!(mgr.prepare(root, invalid).is_err());
+        }
+        let mount = mgr.prepare(root, request).unwrap()[0];
+        let uid = pa_linux_sandbox::host_env::effective_uid();
+        assert_eq!(mount.scope, ProcScope::HostOnce);
+        assert_eq!(mount.host_uid, Some(uid));
+        let params = ProcExecParams {
+            mount: Some(mount),
+            exec_id: None,
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "touch executed".into()],
+            cwd: Some("src".into()),
+            env: BTreeMap::new(),
+            timeout_ms: None,
+            max_output_bytes: None,
+            read_only: false,
+            allow_network: true,
+        };
+        for invalid in [
+            ProcExecParams {
+                read_only: true,
+                ..params.clone()
+            },
+            ProcExecParams {
+                allow_network: false,
+                ..params.clone()
+            },
+            ProcExecParams {
+                env: BTreeMap::from([("LANG".into(), "C".into())]),
+                ..params.clone()
+            },
+            ProcExecParams {
+                mount: Some(ProcMount {
+                    host_uid: None,
+                    ..mount
+                }),
+                ..params.clone()
+            },
+            ProcExecParams {
+                mount: Some(ProcMount {
+                    host_uid: Some(uid ^ 1),
+                    ..mount
+                }),
+                ..params.clone()
+            },
+        ] {
+            assert!(mgr.exec(root, invalid).is_err());
+        }
+        let job = JobStartParams {
+            mount: params.mount,
+            program: params.program.clone(),
+            args: params.args.clone(),
+            cwd: params.cwd.clone(),
+            env: BTreeMap::new(),
+            timeout_ms: None,
+            read_only: false,
+            allow_network: true,
+        };
+        assert_eq!(
+            mgr.start_job(root, job).unwrap_err().data.unwrap()["code"],
+            "workspace_sandbox_scope_unsupported"
+        );
+        assert!(!root.join("src/executed").exists());
+        fs::rename(root.join("src"), root.join("previous")).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        assert_eq!(
+            mgr.exec(root, params).unwrap_err().data.unwrap()["code"],
+            "conflict"
+        );
+        assert!(!root.join("src/executed").exists());
+    }
+
+    #[test]
+    fn cancellation_can_arrive_before_exec_registration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = ProcManager::new(Some("/bin/false".into()));
+        let cancel = |id: &str| {
+            let reply = mgr
+                .cancel_exec(ProcCancelParams { exec_id: id.into() })
+                .unwrap();
+            assert!(!reply.cancelled);
+        };
+        for i in 0..crate::linux::MAX_CONCURRENT_EXECS {
+            cancel(&i.to_string());
+        }
+        cancel("pending");
+        cancel("pending");
+        let mount = mgr
+            .prepare(
+                tmp.path(),
+                ProcPrepareParams {
+                    cwds: vec![".".into()],
+                    read_only: false,
+                    allow_network: true,
+                    host_once: true,
+                },
+            )
+            .unwrap()[0];
+        let params: ProcExecParams = serde_json::from_value(serde_json::json!({
+            "exec_id":"pending", "mount":mount, "program":"/bin/sh",
+            "args":["-c","echo unexpected > ran"], "allow_network":true
+        }))
+        .unwrap();
+        let error = mgr.exec(tmp.path(), params).unwrap_err();
+        assert_eq!(error.data.unwrap()["code"], "cancelled");
+        assert!(!tmp.path().join("ran").exists());
+        let execs = mgr.foreground.lock().unwrap();
+        assert_eq!(
+            execs.early_cancels.len(),
+            crate::linux::MAX_CONCURRENT_EXECS - 1
+        );
+        assert!(
+            execs
+                .early_cancels
+                .iter()
+                .all(|id| id != "pending" && id != "0")
+        );
+    }
+
+    #[test]
+    fn host_once_cancels_the_foreground_group_on_timeout_cancel_and_disconnect() {
+        for interruption in ["timeout", "cancel", "disconnect"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let mgr = ProcManager::new(Some("/bin/false".into()));
+            let mount = mgr
+                .prepare(
+                    root,
+                    ProcPrepareParams {
+                        cwds: vec![".".into()],
+                        read_only: false,
+                        allow_network: true,
+                        host_once: true,
+                    },
+                )
+                .unwrap()[0];
+            let params = ProcExecParams {
+                mount: Some(mount),
+                exec_id: Some("one".into()),
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "echo started; : > ready; sleep 10 & wait".into(),
+                ],
+                cwd: None,
+                env: BTreeMap::new(),
+                timeout_ms: Some(if interruption == "timeout" { 500 } else { 5000 }),
+                max_output_bytes: None,
+                read_only: false,
+                allow_network: true,
+            };
+            let result = thread::scope(|s| {
+                let running = s.spawn(|| mgr.exec(root, params));
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !root.join("ready").exists() && Instant::now() < deadline {
+                    thread::sleep(POLL_INTERVAL);
+                }
+                match interruption {
+                    "cancel" => assert!(
+                        mgr.cancel_exec(ProcCancelParams {
+                            exec_id: "one".into()
+                        })
+                        .unwrap()
+                        .cancelled
+                    ),
+                    "disconnect" => mgr.shutdown(),
+                    _ => {}
+                }
+                running.join().unwrap().unwrap()
+            });
+            assert_eq!(result.stdout, "started\n");
+            assert_eq!(result.signal, Some(9));
+            assert_eq!(result.timed_out, interruption == "timeout");
+            assert_eq!(result.cancelled, interruption != "timeout");
+            assert!(result.duration_ms < 5000);
+            assert_eq!(result.effect, RemoteEffect::Unknown);
+        }
+    }
+
+    #[test]
     fn prepared_scopes_keep_network_project_files_and_nested_git_separate() {
-        use pa_plugin_protocol::workspace::ProcScope;
         let Some(bwrap_bin) = probe_bwrap() else {
             return;
         };
@@ -859,6 +1187,7 @@ mod tests {
                     cwds: vec![cwd.into()],
                     read_only: false,
                     allow_network,
+                    host_once: false,
                 },
             )
             .map(|plans| plans[0])
@@ -1229,7 +1558,34 @@ echo REMOTE_OK
     }
 
     #[test]
+    fn detached_pipe_writer_cannot_delay_a_finished_command() {
+        use std::io::Write;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"before exit").unwrap();
+        let mut holder = Command::new("/bin/sleep")
+            .arg("2")
+            .process_group(0)
+            .stdout(writer)
+            .spawn()
+            .unwrap();
+        let (output, clipped) = read_bounded_stream(Some(reader), 4096, &AtomicBool::new(true));
+        let still_running = holder.try_wait().unwrap().is_none();
+        let _ = holder.kill();
+        holder.wait().unwrap();
+        assert!(still_running, "capture waited for the detached pipe writer");
+        assert_eq!(output, b"before exit");
+        assert!(clipped);
+    }
+
+    #[test]
     fn read_bounded_stream_preserves_head_and_tail_when_overflowing() {
+        let read = |bytes: &[u8], limit| {
+            use std::io::Write;
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            writer.write_all(bytes).unwrap();
+            drop(writer);
+            read_bounded_stream(Some(reader), limit, &AtomicBool::new(true))
+        };
         let head = b"BUILD_START\n";
         let middle = "中".repeat(1200);
         let tail = b"\nERROR: test failed\n";
@@ -1238,12 +1594,11 @@ echo REMOTE_OK
         payload.extend_from_slice(middle.as_bytes());
         payload.extend_from_slice(tail);
 
-        let (exact, truncated_exact) =
-            read_bounded_stream(Some(std::io::Cursor::new(&payload)), payload.len());
+        let (exact, truncated_exact) = read(&payload, payload.len());
         assert!(!truncated_exact);
         assert_eq!(exact, payload);
 
-        let (clipped, truncated) = read_bounded_stream(Some(std::io::Cursor::new(&payload)), 512);
+        let (clipped, truncated) = read(&payload, 512);
         assert!(truncated);
         assert!(clipped.len() <= 512, "len {} > 512", clipped.len());
         let text = String::from_utf8_lossy(&clipped);
@@ -1255,8 +1610,7 @@ echo REMOTE_OK
         let mut with_bad_byte = b"PRE\xffPOST_HEAD_OK\n".to_vec();
         with_bad_byte.extend_from_slice(&vec![b'x'; 2000]);
         with_bad_byte.extend_from_slice(b"\nTAIL_OK\n");
-        let (clipped2, trunc2) =
-            read_bounded_stream(Some(std::io::Cursor::new(&with_bad_byte)), 512);
+        let (clipped2, trunc2) = read(&with_bad_byte, 512);
         assert!(trunc2);
         let text2 = String::from_utf8_lossy(&clipped2);
         assert!(text2.contains("POST_HEAD_OK"), "head wiped: {text2}");

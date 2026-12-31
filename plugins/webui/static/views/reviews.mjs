@@ -108,7 +108,10 @@ function appendApprovalOperation(document, body, a, state, history) {
   const display=a?.display;
   if (!display) return;
   const fact=(label,value)=>body.append(el(document,'p','approval-facts',label+'：'+value));
-  const toolSourceText=formatToolSource(display.tool_source);
+  const hostOnce=display.escalation?.scope==='host_once';
+  const toolSourceText=hostOnce && display.tool_source?.location==='remote'
+    ?'远程工作区（'+display.tool_source.id+'）'
+    :formatToolSource(display.tool_source);
   if(toolSourceText)fact('工具来源',toolSourceText);
   if (display.tool_source?.kind === 'internal' && typeof display.tool_source.id === 'string' && display.tool_source.id.startsWith('web_extract:')) {
     body.append(el(document,'strong','approval-facts is-warn','完整网址将发送给网页搜索服务商。请核对网址及查询参数，本次提取单独审批。'));
@@ -123,12 +126,20 @@ function appendApprovalOperation(document, body, a, state, history) {
   }
   if(typeof display.description==='string') fact('用途',display.description);
   if(display.escalation && typeof display.escalation==='object') {
-    const scopeLabel=display.escalation.scope==='host'
-      ?'单次宿主机提权（保留敏感目录与受保护路径屏蔽，无工作区路径隔离）'
-      :(display.escalation.scope==='network'
-        ?'使用工作区主机网络，保留文件沙箱和敏感目录屏蔽'
-        :String(display.escalation.scope??''));
-    if(scopeLabel) body.append(el(document,'strong','approval-facts is-warn','提权范围：'+scopeLabel));
+    if(hostOnce){
+      const target=display.tool_source?.location==='remote'?'SSH 宿主机':'本机';
+      const {host_uid,timeout_ms}=display.escalation;
+      body.append(el(document,'strong','approval-facts is-error','仅本次在'+target+'的沙箱外执行'));
+      fact('执行账号','UID '+host_uid+' · 限时 '+(timeout_ms/1000)+' 秒');
+      body.append(el(document,'p','approval-facts','命令及其子进程可使用该账号的文件和网络权限，产生的更改会保留。'));
+    }else{
+      const scopeLabel=display.escalation.scope==='host'
+        ?'单次宿主机提权（保留敏感目录与受保护路径屏蔽，无工作区路径隔离）'
+        :(display.escalation.scope==='network'
+          ?'使用工作区主机网络，保留文件沙箱和敏感目录屏蔽'
+          :String(display.escalation.scope??''));
+      if(scopeLabel) body.append(el(document,'strong','approval-facts is-warn','提权范围：'+scopeLabel));
+    }
     if(display.escalation.scope==='network'&&a.can_remember_session===true&&state.capabilities.has('approval.session_grant')){
       fact('会话授权','本会话中，领队和成员明确申请联网的沙箱命令及后台作业可访问任意网络地址。');
     }
@@ -155,7 +166,7 @@ function appendApprovalOperation(document, body, a, state, history) {
     const maskedHost=boundary==='bubblewrap_masked_host';
     const argvCommand=typeof command.executor==='string'&&Array.isArray(command.argv);
     if(host) {
-      body.append(el(document,'strong','approval-facts is-error','执行边界：未隔离的宿主机执行'));
+      if(!hostOnce)body.append(el(document,'strong','approval-facts is-error','执行边界：未隔离的宿主机执行'));
     } else if(maskedHost||boundary==='bubblewrap_project_files'||boundary==='bubblewrap_project_files_and_git') {
       body.append(el(document,'strong','approval-facts is-warn','执行边界：'+boundaryLabel));
     } else if(argvCommand||boundary!=null) {
@@ -244,6 +255,7 @@ const statusLabels = new Map(Object.entries({pending:'待处理',approved:'已�
 const reasonLabels = new Map(Object.entries({
   command_without_os_sandbox:'命令没有操作系统隔离',
   command_escalated_network:'命令申请联网（保留工作区文件沙箱与敏感目录屏蔽）',
+  command_escalated_host_once:'申请单次沙箱外执行',
   command_escalated_host:'命令申请单次宿主机提权（保留敏感目录与受保护路径屏蔽）',
   os_sandboxed_working_directory_command:'仅挂载所选工作目录，不能访问父仓库',
   workspace_sandbox_git_metadata_requires_approval:'项目包含 Git 元数据',
@@ -383,10 +395,14 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       setNote(active&&result.can_allow!==true?'审批状态可能已变化；详情仅供查看，允许保持禁用。':'');
       if(active&&result.can_allow===true){
         li.dataset.inspected='true';
-        if(result.display.escalation?.scope==='network'){
-          li.dataset.networkGrant='true';
+        const scope=result.display.escalation?.scope;
+        if(scope==='network')li.dataset.networkGrant='true';
+        if(scope==='network'||scope==='host_once'){
           const once=buttonsOf(li).find(button=>button.dataset?.decision==='allow');
-          if(once)once.textContent='仅允许本次';
+          if(once){
+            once.textContent=scope==='network'?'仅允许本次':'仅本次在宿主执行';
+            once.setAttribute('aria-label',once.textContent);
+          }
         }
         const origin = approvalOrigin(result.display);
         if(origin)li.dataset.approvalOrigin=origin;
@@ -395,7 +411,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
         const git=both||boundaries.has('bubblewrap_workspace_repositories')||boundaries.has('bubblewrap_bash_workspace_repositories');
         const files=both||boundaries.has('bubblewrap_project_files');
         if(git||files)li.dataset.workspaceGrant=files?(git?'项目敏感文件和子仓库':'项目敏感文件'):'子仓库';
-        if(result.can_remember_session===true && (origin || result.display.origin_grant==null))li.dataset.canRememberSession='true';
+        if(scope!=='host_once' && result.can_remember_session===true && (origin || result.display.origin_grant==null))li.dataset.canRememberSession='true';
         else delete li.dataset.canRememberSession;
       }
       if(active&&!isEditableFocus(currentFocus()))$('pending-approval-dock').scrollTop=0;
@@ -414,7 +430,10 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       delete li.dataset.workspaceGrant;
       delete li.dataset.networkGrant;
       const once=buttonsOf(li).find(button=>button.dataset?.decision==='allow');
-      if(once)once.textContent='允许';
+      if(once){
+        once.textContent='允许';
+        once.setAttribute('aria-label','允许当前待审批操作');
+      }
       delete li.dataset.canRememberSession;
       delete li.dataset.approvalOrigin;
       setNote('查看完整操作后才能允许；仍可直接拒绝。');
@@ -614,7 +633,9 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
         if(badges){
           badges.replaceChildren();
           if(toolSourceText)badges.append(el(document,'span','approval-chip',toolSourceText));
-          if(riskReasons.includes('command_without_os_sandbox')||riskReasons.includes('plugin_without_os_sandbox')||riskReasons.includes('mcp_without_os_sandbox')){
+          if(riskReasons.includes('command_escalated_host_once')){
+            badges.append(el(document,'span','approval-chip is-warn','单次沙箱外执行'));
+          } else if(riskReasons.includes('command_without_os_sandbox')||riskReasons.includes('plugin_without_os_sandbox')||riskReasons.includes('mcp_without_os_sandbox')){
             badges.append(el(document,'span','approval-chip is-warn','无沙箱'));
           }
           if(riskReasons.includes('command_escalated_host')){

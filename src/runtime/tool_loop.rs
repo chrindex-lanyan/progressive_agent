@@ -294,32 +294,88 @@ pub(super) fn preparation_result(
     result
 }
 
-// A nonzero exit can also come from a real script. Advise only, never re-run it.
-fn shell_usage_hint(name: &str, raw: &str, result: &Value) -> Option<&'static str> {
-    let scripts = match name {
-        "command.execute" => &result["scripts"],
-        "job.read" => &result["job"]["result"]["scripts"],
+// An exit code alone never identifies a sandbox denial. These hints affect
+// the next model decision only, never approval or execution of this call.
+fn shell_usage_hint(
+    name: &str,
+    raw: &str,
+    result: &Value,
+    can_request_host: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    let receipt = match name {
+        "command.execute" => result,
+        "job.read" => &result["job"]["result"],
         _ => return None,
     };
-    let row = scripts.as_array()?.last()?;
-    if matches!(row["exit_code"].as_i64(), Some(128 | 255))
-        && result["network"]["isolated"] == false
-        && row["execution_boundary"]
-            .as_str()
-            .is_some_and(|b| b.starts_with("bubblewrap_") && b != "bubblewrap_masked_host")
-        && row["stderr"]
-            .as_str()
-            .or_else(|| row["stderr"]["preview"].as_str())
-            .is_some_and(|s| {
-                s.lines()
-                    .any(|line| line.trim() == "Host key verification failed.")
-            })
-    {
-        return Some(
-            "The sandbox already has network access. Its private HOME does not inherit SSH known_hosts or keys. Ask the user to verify the destination's host key. Do not disable verification.",
-        );
+    let row = receipt["scripts"].as_array()?.last()?;
+    let exit = row["exit_code"].as_i64()?;
+    if exit == 0 || row["cancelled"] == true || row["timed_out"] == true {
+        return None;
     }
-    if !matches!(row["exit_code"].as_i64(), Some(126 | 127)) {
+    let boundary = row["execution_boundary"].as_str().unwrap_or_default();
+    let sandbox = boundary.starts_with("bubblewrap_");
+    if let Some(isolated) = receipt["network"]["isolated"].as_bool() {
+        let stderr = row["stderr"]
+            .as_str()
+            .or_else(|| row["stderr"]["preview"].as_str());
+        // SSH jobs merge both streams into the output page. Use only the
+        // evidence already returned to the caller, without reading more logs.
+        let chunks = result["output"]["chunks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["stream"] == "stderr" || receipt["network"]["execution"] == "ssh")
+            .filter_map(|c| c["text"].as_str());
+        let mut lines = stderr
+            .into_iter()
+            .chain(chunks)
+            .flat_map(str::lines)
+            .map(str::trim);
+        if sandbox
+            && isolated
+            && lines.clone().any(|s| {
+                s.contains("Could not resolve host")
+                    || s.contains("Temporary failure in name resolution")
+                    || s.contains("Network is unreachable")
+            })
+        {
+            return Some(
+                "The sandbox has no network. Check prior effects first. If offered, request escalate=\"network\" with justification for the remaining network operation.",
+            );
+        }
+        if !isolated && matches!(exit, 128 | 255) {
+            if lines
+                .clone()
+                .any(|s| s.contains("REMOTE HOST IDENTIFICATION HAS CHANGED"))
+            {
+                return Some(
+                    "The SSH host key changed. Ask the user to verify the fingerprint. Do not disable host key checking.",
+                );
+            }
+            if lines.clone().any(|s| {
+                s == "Host key verification failed."
+                    || s.ends_with("Permission denied (publickey).")
+            }) {
+                return Some(if sandbox && can_request_host() {
+                    "Networking is enabled. The sandbox may lack SSH known_hosts or identity. Verify trust first. If the workspace host is configured and command_execute offers it, request escalate=\"host_once\" with justification for the remaining work. Never disable host key checking."
+                } else {
+                    "Networking is enabled. Verify SSH known_hosts and account access on the workspace host. Do not disable host key checking."
+                });
+            }
+        }
+        if sandbox
+            && lines.any(|s| {
+                s.contains("Cannot connect to the Docker daemon at unix://")
+                    || (s.contains("docker.sock") && s.contains("permission denied"))
+            })
+            && can_request_host()
+        {
+            return Some(
+                "The sandbox may lack the Docker socket. Check prior effects. If the workspace account has access and command_execute offers it, request escalate=\"host_once\" with justification for the remaining work.",
+            );
+        }
+    }
+    if !matches!(exit, 126 | 127) {
         return None;
     }
     let parsed;
@@ -351,8 +407,14 @@ fatal: Could not read from remote repository.";
         "network":{"isolated":false},
         "scripts":[{"exit_code":128,"execution_boundary":"bubblewrap_writable_workspace","stderr":stderr}],
     });
-    let hint = |result: &Value| shell_usage_hint("command.execute", "{}", result);
+    let hint = |result: &Value| shell_usage_hint("command.execute", "{}", result, || true);
     assert!(hint(&failure).unwrap().contains("known_hosts"));
+    assert!(hint(&failure).unwrap().contains("host_once"));
+    assert!(
+        !shell_usage_hint("command.execute", "{}", &failure, || false)
+            .unwrap()
+            .contains("host_once")
+    );
     failure["scripts"][0]["stderr"] = json!({"preview":stderr});
     failure["scripts"][0]["exit_code"] = json!(255);
     assert!(hint(&failure).is_some());
@@ -360,10 +422,43 @@ fatal: Could not read from remote repository.";
     assert!(hint(&failure).is_none());
     failure["network"]["isolated"] = json!(false);
     failure["scripts"][0]["stderr"] = json!("Permission denied (publickey).");
-    assert!(hint(&failure).is_none());
+    assert!(hint(&failure).unwrap().contains("host_once"));
+    failure["scripts"][0]["stderr"] =
+        json!("REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed.");
+    assert!(!hint(&failure).unwrap().contains("host_once"));
     failure["scripts"][0]["stderr"] = json!(stderr);
-    failure["scripts"][0]["execution_boundary"] = json!("host");
-    assert!(hint(&failure).is_none());
+    failure["scripts"][0]["execution_boundary"] = json!("host_no_os_sandbox");
+    assert!(!hint(&failure).unwrap().contains("host_once"));
+}
+
+#[test]
+fn sandbox_feedback_uses_job_evidence_and_preserves_uncertain_effects() {
+    let mut job = json!({
+        "job":{"result":{"network":{"execution":"ssh","isolated":false},
+            "scripts":[{"exit_code":128,"execution_boundary":"bubblewrap_writable_workspace"}]}},
+        "output":{"chunks":[{"stream":"stdout","text":"Host key verification failed.\n"}]}
+    });
+    let hint = |job: &Value| shell_usage_hint("job.read", "{}", job, || true);
+    assert!(hint(&job).unwrap().contains("host_once"));
+    job["output"]["chunks"][0]["text"] =
+        json!("Cannot connect to the Docker daemon at unix:///var/run/docker.sock");
+    assert!(hint(&job).unwrap().contains("host_once"));
+    assert!(shell_usage_hint("job.read", "{}", &job, || false).is_none());
+    job["output"]["chunks"][0]["text"] = json!("Could not resolve hostname example.invalid");
+    assert!(hint(&job).is_none());
+    job["job"]["result"]["network"]["isolated"] = json!(true);
+    assert!(hint(&job).unwrap().contains("escalate=\"network\""));
+    job["job"]["result"]["scripts"][0]["timed_out"] = json!(true);
+    assert!(hint(&job).is_none());
+
+    let mut result = json!({"hint":"Specific diagnosis","scripts":[{"stdout_truncated":true}]});
+    let annotate = |result: &mut Value, effect: &str| {
+        crate::tools::annotate_command_result("command.execute", "completed", effect, result)
+    };
+    assert!(!annotate(&mut result, "confirmed"));
+    assert_eq!(result["hint"], "Specific diagnosis");
+    assert!(annotate(&mut result, "unknown"));
+    assert!(result["hint"].as_str().unwrap().contains("partial changes"));
 }
 
 #[test]
@@ -371,16 +466,16 @@ fn shell_path_hint_uses_the_failed_command_or_job_only() {
     let args = json!({"scripts":[{"executor":"bash","args":["git status"]}]});
     let failure = json!({"scripts":[{"ordinal":0,"exit_code":127}]});
     let job = json!({"job":{"request":{"arguments":args},"result":failure}});
-    let hint = shell_usage_hint("command.execute", &args.to_string(), &failure);
+    let hint = shell_usage_hint("command.execute", &args.to_string(), &failure, || false);
     assert!(hint.is_some());
-    assert_eq!(shell_usage_hint("job.read", "{}", &job), hint);
+    assert_eq!(shell_usage_hint("job.read", "{}", &job, || false), hint);
     for args in [
         json!(["-c", "bad"]),
         json!(["-lc", "bad"]),
         json!(["test.sh"]),
     ] {
         let raw = json!({"executor":"bash","args":args}).to_string();
-        assert!(shell_usage_hint("command.execute", &raw, &failure).is_none());
+        assert!(shell_usage_hint("command.execute", &raw, &failure, || false).is_none());
     }
 }
 
@@ -611,6 +706,10 @@ pub(super) fn local_approval_plan(
     }
     if let Some(escalation) = host.approval_command_escalation(prepared) {
         plan["command_escalation"] = json!(escalation);
+    }
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    if let Some((uid, timeout_ms)) = host.approval_host_once(prepared) {
+        plan["host_once"] = json!({"uid":uid, "timeout_ms":timeout_ms});
     }
     if let Some(network_access) = host.approval_command_network_access(prepared) {
         plan["command_network_access"] = json!(network_access);
@@ -921,6 +1020,18 @@ impl RuntimeService {
                     .await;
             }
         };
+        if slot.name == "command.execute"
+            && args["escalate"] == "host_once"
+            && self
+                .lock()
+                .sessions
+                .get(&session)
+                .is_some_and(|s| s.noninteractive)
+        {
+            return self
+                .policy_rejection(session, slot, "host_once_requires_interactive_session")
+                .await;
+        }
         if slot.name == super::title_tools::NAME {
             return super::title_tools::call(self, session, run, step, slot, snapshot, args).await;
         }
@@ -1385,6 +1496,9 @@ impl RuntimeService {
         if let Some(escalation) = &prepared.command_escalation {
             plan["command_escalation"] = json!(escalation);
         }
+        if let Some((uid, timeout_ms)) = prepared.host_once_account() {
+            plan["host_once"] = json!({"uid":uid, "timeout_ms":timeout_ms});
+        }
         if !prepared.command_network_access.is_empty() {
             plan["command_network_access"] = json!(prepared.command_network_access);
         }
@@ -1789,7 +1903,12 @@ impl RuntimeService {
             .checked_add(TOOL_EXECUTION_TIMEOUT)
             .ok_or_else(|| problem("tool deadline cannot be represented"))?;
         let execute = async {
+            // An operator-approved host command remains supervised in the
+            // foreground until exit, cancellation or its approved deadline.
             if slot.name == "command.execute"
+                && !host
+                    .approval_command_escalation(&prepared)
+                    .is_some_and(|e| e.scope == crate::tools::CommandEscalation::HostOnce)
                 && let Some(jobs) = self.jobs()
             {
                 match jobs
@@ -1997,7 +2116,7 @@ impl RuntimeService {
             .await
     }
 
-    pub(super) fn tool_feedback(&self, slot: &CallSlot, result: &mut Value) {
+    pub(super) fn tool_feedback(&self, slot: &CallSlot, result: &mut Value, leader: Option<Uuid>) {
         if !result.is_object() {
             return;
         }
@@ -2033,7 +2152,13 @@ impl RuntimeService {
             }
         }
         if result.get("hint").is_none()
-            && let Some(hint) = shell_usage_hint(&slot.name, &slot.raw_arguments, result)
+            && let Some(hint) = shell_usage_hint(&slot.name, &slot.raw_arguments, result, || {
+                leader.is_some_and(|session| {
+                    self.lock().sessions.get(&session).is_some_and(|s| {
+                        !s.noninteractive && s.permission_mode() != PermissionMode::ReadOnly
+                    })
+                })
+            })
         {
             result["hint"] = json!(hint);
         }
@@ -2077,7 +2202,7 @@ impl RuntimeService {
         let mut normalized =
             json!({"status":outcome.status,"effect":outcome.effect,"artifacts":assets});
         normalized["result"] = outcome.result;
-        self.tool_feedback(slot, &mut normalized["result"]);
+        self.tool_feedback(slot, &mut normalized["result"], Some(session));
         let annotate = |result: &mut Value| {
             crate::tools::annotate_command_result(
                 &slot.name,

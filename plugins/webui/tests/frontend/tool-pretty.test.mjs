@@ -72,6 +72,7 @@ test('command failures show the execution location and actual network boundary o
     resultValue:{status:'completed',result:{business_success:false,network,scripts:[{exit_code:1,execution_boundary}]}},
   }));
   assert.match(label({execution:'ssh',isolated:true}),/SSH 沙箱 · 网络隔离/);
+  assert.match(label({execution:'ssh',isolated:false},'host_no_os_sandbox'),/SSH 宿主 · 使用宿主网络/);
   assert.match(label({execution:'local',isolated:false},'host_no_os_sandbox'),/本机宿主 · 使用宿主网络/);
   assert.match(label({execution:'local',isolated:true},'bubblewrap_writable_workspace'),/本机沙箱 · 网络隔离/);
   assert.match(label({execution:'local',isolated:false}),/本机 · 使用宿主网络/);

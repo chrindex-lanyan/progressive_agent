@@ -104,7 +104,7 @@ fn latest_versioned_bin(versions_dir: &Path, sub_rel: &str) -> Option<PathBuf> {
 
 /// Bounded discovery for version-manager toolchain bin directories under `$HOME`
 /// (`nvm`, `fnm`, `sdkman`) when launched without login shell init.
-fn discover_versioned_home_bins(home: &ResolvedHostHome) -> Vec<PathBuf> {
+fn discover_versioned_home_bins(home: &ResolvedRoot) -> Vec<PathBuf> {
     let mut bins = Vec::new();
     let nvm_versions = home.raw.join(".nvm/versions/node");
     if nvm_versions.is_dir() {
@@ -185,7 +185,7 @@ fn discover_versioned_home_bins(home: &ResolvedHostHome) -> Vec<PathBuf> {
 }
 
 #[derive(Debug)]
-pub struct ResolvedHostHome {
+pub struct ResolvedRoot {
     pub raw: PathBuf,
     pub canon: PathBuf,
 }
@@ -216,16 +216,48 @@ fn is_disallowed_home_path(path: &Path) -> bool {
         .any(|sys| path.starts_with(sys))
 }
 
-pub fn resolve_opt_mount() -> Option<PathBuf> {
-    std::fs::canonicalize("/opt")
+impl ResolvedRoot {
+    pub fn contains(&self, path: &Path) -> bool {
+        path.starts_with(&self.raw) || path.starts_with(&self.canon)
+    }
+}
+
+// An ordinary /usr/local is already mounted. For a link, retain its first
+// destination as well as the real directory, e.g. current -> version-2.
+fn external_local(usr: &Path) -> Option<ResolvedRoot> {
+    let target = usr.join(std::fs::read_link(usr.join("local")).ok()?);
+    let raw = if target
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        target
+            .parent()?
+            .canonicalize()
+            .ok()?
+            .join(target.file_name()?)
+    } else {
+        target
+    };
+    usable_host_home(Some(&raw))
+}
+
+pub fn toolchain_roots(masks: &[PathBuf]) -> Vec<ResolvedRoot> {
+    let opt = std::fs::canonicalize("/opt")
         .ok()
-        // /opt is an allowed toolchain root even though it cannot be HOME.
         .filter(|path| {
             path.is_dir() && (path == Path::new("/opt") || !is_disallowed_home_path(path))
         })
+        .map(|canon| ResolvedRoot {
+            raw: "/opt".into(),
+            canon,
+        });
+    opt.into_iter()
+        .chain(external_local(Path::new(crate::USR)))
+        .filter(|root| !masks.iter().any(|m| root.canon.starts_with(m)))
+        .collect()
 }
 
-pub fn usable_host_home(raw: Option<&Path>) -> Option<ResolvedHostHome> {
+pub fn usable_host_home(raw: Option<&Path>) -> Option<ResolvedRoot> {
     let raw = raw?;
     if is_disallowed_home_path(raw) || !raw.is_dir() {
         return None;
@@ -234,7 +266,7 @@ pub fn usable_host_home(raw: Option<&Path>) -> Option<ResolvedHostHome> {
     if is_disallowed_home_path(&canon) || !canon.is_dir() {
         return None;
     }
-    Some(ResolvedHostHome {
+    Some(ResolvedRoot {
         raw: raw.to_path_buf(),
         canon,
     })
@@ -271,20 +303,16 @@ fn mount_ro_tree(cmd: &mut std::process::Command, raw: &Path, canon: &Path) {
 
 pub(crate) fn apply_ro_blacklist_and_masks(
     cmd: &mut std::process::Command,
-    host_home: Option<&ResolvedHostHome>,
+    host_home: Option<&ResolvedRoot>,
     canonical_masks: &[PathBuf],
-    mount_opt: Option<&Path>,
+    toolchains: &[ResolvedRoot],
     allow_network: bool,
 ) {
     let mut ro_roots: Vec<PathBuf> = Vec::new();
     ro_roots.push(PathBuf::from(crate::USR));
-    if let Some(opt_canon) = mount_opt {
-        mount_ro_tree(cmd, Path::new("/opt"), opt_canon);
-        ro_roots.push(opt_canon.to_path_buf());
-    }
-    if let Some(home) = host_home {
-        mount_ro_tree(cmd, &home.raw, &home.canon);
-        ro_roots.push(home.canon.clone());
+    for root in toolchains.iter().chain(host_home) {
+        mount_ro_tree(cmd, &root.raw, &root.canon);
+        ro_roots.push(root.canon.clone());
     }
     if allow_network {
         for net_dir in ["/etc/ssl", "/etc/ca-certificates", "/etc/pki"] {
@@ -359,10 +387,10 @@ pub(crate) fn apply_ro_blacklist_and_masks(
 }
 
 pub fn build_sandbox_path(
-    host_home: Option<&ResolvedHostHome>,
+    host_home: Option<&ResolvedRoot>,
     host_path: Option<&OsStr>,
     canonical_masks: &[PathBuf],
-    mount_opt: Option<&Path>,
+    toolchains: &[ResolvedRoot],
 ) -> String {
     let sensitive_dir_canons: Vec<PathBuf> = host_home
         .into_iter()
@@ -388,10 +416,10 @@ pub fn build_sandbox_path(
         };
         let mounted = |path: &Path| {
             crate::in_system_runtime(path)
-                || mount_opt.is_some_and(|opt| path.starts_with("/opt") || path.starts_with(opt))
-                || host_home.is_some_and(|home| {
-                    path.starts_with(&home.raw) || path.starts_with(&home.canon)
-                })
+                || toolchains
+                    .iter()
+                    .chain(host_home)
+                    .any(|root| root.contains(path))
         };
         if !mounted(dir) || !mounted(&canon) {
             return;
@@ -439,6 +467,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn linked_local_tree_uses_the_real_toolchain_and_preserves_its_alias() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let usr = root.join("usr");
+        let current = root.join("current");
+        let target = root.join("v2");
+        std::fs::create_dir(&usr).unwrap();
+        std::fs::create_dir_all(target.join("bin")).unwrap();
+        std::os::unix::fs::symlink("../current", usr.join("local")).unwrap();
+        std::os::unix::fs::symlink("v2", &current).unwrap();
+        let linked = external_local(&usr).unwrap();
+        assert_eq!(linked.raw, current);
+        assert_eq!(linked.canon, target);
+        let mut cmd = std::process::Command::new("bwrap");
+        let hidden = target.join("bin");
+        apply_ro_blacklist_and_masks(
+            &mut cmd,
+            None,
+            std::slice::from_ref(&hidden),
+            &[linked],
+            false,
+        );
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(args.windows(3).any(|w| w[0] == "--symlink"
+            && w[1] == target.as_os_str()
+            && w[2] == current.as_os_str()));
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--tmpfs" && w[1] == hidden.as_os_str())
+        );
+    }
+
+    #[test]
     fn discover_versioned_home_bins_resolves_nvm_fnm_and_sdkman() {
         let tmp = tempfile::tempdir().unwrap();
         let raw = tmp.path().to_path_buf();
@@ -451,7 +512,7 @@ mod tests {
         std::fs::create_dir_all(raw.join(".fnm/aliases/default/bin")).unwrap();
         std::fs::create_dir_all(raw.join(".sdkman/candidates/java/current/bin")).unwrap();
 
-        let home = ResolvedHostHome {
+        let home = ResolvedRoot {
             raw: raw.clone(),
             canon,
         };

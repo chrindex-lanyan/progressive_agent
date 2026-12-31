@@ -114,9 +114,8 @@ pub fn workspace_command(
     let masks = canonicalize_masks(extra_masks);
     let host_home =
         usable_host_home(raw_home).filter(|home| !masks.iter().any(|m| home.canon.starts_with(m)));
-    let mount_opt =
-        toolchains::resolve_opt_mount().filter(|opt| !masks.iter().any(|m| opt.starts_with(m)));
-    let path = build_sandbox_path(host_home.as_ref(), host_path, &masks, mount_opt.as_deref());
+    let roots = toolchains::toolchain_roots(&masks);
+    let path = build_sandbox_path(host_home.as_ref(), host_path, &masks, &roots);
 
     let mut cmd = Command::new(bwrap);
     cmd.env_clear().current_dir("/").arg("--unshare-user");
@@ -144,13 +143,7 @@ pub fn workspace_command(
     if allow_network {
         mount_network(&mut cmd);
     }
-    apply_ro_blacklist_and_masks(
-        &mut cmd,
-        host_home.as_ref(),
-        &masks,
-        mount_opt.as_deref(),
-        allow_network,
-    );
+    apply_ro_blacklist_and_masks(&mut cmd, host_home.as_ref(), &masks, &roots, allow_network);
 
     for (key, value) in [
         ("PATH", path.as_str()),
@@ -188,7 +181,7 @@ mod tests {
     fn runtime_view_keeps_identity_private_with_or_without_network() {
         let bwrap = Path::new("/usr/bin/bwrap");
         for network in [false, true] {
-            let mut cmd = workspace_command(bwrap, None, None, &[], network, false).unwrap();
+            let cmd = workspace_command(bwrap, None, None, &[], network, false).unwrap();
             let args: Vec<_> = cmd.get_args().collect();
             assert!(
                 args.windows(3)
@@ -205,10 +198,32 @@ mod tests {
                         .any(|group| group[0] == "--ro-bind-data" && group[2] == p)
                 );
             }
+        }
+    }
 
-            if !bwrap.exists() {
-                continue;
-            }
+    #[test]
+    fn identity_resolves_in_a_live_namespace() {
+        let bwrap = Path::new("/usr/bin/bwrap");
+        // Check the host independently of the launcher under test. A container
+        // can have Bubblewrap installed while denying namespace creation.
+        if !Command::new(bwrap)
+            .args([
+                "--unshare-user",
+                "--unshare-net",
+                "--ro-bind",
+                "/",
+                "/",
+                "--",
+                "/bin/true",
+            ])
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            eprintln!("Bubblewrap namespaces unavailable");
+            return;
+        }
+        for network in [false, true] {
+            let mut cmd = workspace_command(bwrap, None, None, &[], network, false).unwrap();
             // Test the real libc name lookup as well as the numeric identity.
             let output = cmd
                 .args([

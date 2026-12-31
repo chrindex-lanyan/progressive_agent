@@ -130,6 +130,7 @@ impl server::Handler for ProcTestSshServer {
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c")
             .arg(&cmd_str)
+            .current_dir(&self.remote_home)
             .env("HOME", &self.remote_home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -276,13 +277,17 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
     )
     .unwrap();
 
+    // Resolve a login PATH relative to the SSH home before Bubblewrap changes cwd.
+    fs::create_dir(remote_home.join("bin")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/bwrap", remote_home.join("bin/bwrap")).unwrap();
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
     let host_key = deterministic_ed25519(92);
     let pids = Arc::new(Mutex::new(Vec::new()));
     let server = ProcTestSshServer {
         remote_home: remote_home.clone(),
         expected_user: "tester".into(),
         allowed_pubkey: client_key.public_key().clone(),
-        override_path: None,
+        override_path: Some(format!("./bin:{path}")),
         stdins: Arc::new(Mutex::new(HashMap::new())),
         children_pids: Arc::clone(&pids),
     };

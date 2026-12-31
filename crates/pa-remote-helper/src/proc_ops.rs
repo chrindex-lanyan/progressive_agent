@@ -72,6 +72,9 @@ pub fn probe_bwrap() -> Option<PathBuf> {
         if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
             continue;
         }
+        // The launcher starts at /, but relative PATH entries belong to the
+        // helper's working directory. Probe and reuse exactly the same path.
+        let candidate = std::path::absolute(candidate).ok()?;
         match test_bwrap_binary(&candidate) {
             Ok(()) => return Some(candidate),
             Err(reason) => {

@@ -5,8 +5,8 @@ use nix::sys::memfd::{MFdFlags, memfd_create};
 use nix::sys::stat::Mode;
 use nix::unistd::pipe2;
 use pa_linux_sandbox::toolchains::{
-    ResolvedHostHome, SENSITIVE_HOME_DIRS, SENSITIVE_HOME_FILES, build_sandbox_path,
-    resolve_opt_mount, usable_host_home,
+    ResolvedRoot, SENSITIVE_HOME_DIRS, SENSITIVE_HOME_FILES, build_sandbox_path, toolchain_roots,
+    usable_host_home,
 };
 use std::ffi::OsStr;
 use std::io::{Seek, Write};
@@ -61,14 +61,9 @@ fn program_in_ro_runtime(program: &Path, workspace_root: Option<&Path>) -> bool 
     if pa_linux_sandbox::in_system_runtime(program) {
         return true;
     }
-    if let Some(opt_canon) = resolve_opt_mount()
-        && (program.starts_with("/opt") || program.starts_with(&opt_canon))
-    {
-        return true;
-    }
     let host_home = std::env::var_os("HOME").map(PathBuf::from);
     if let Some(home) = usable_host_home(host_home.as_deref())
-        && (program.starts_with(&home.canon) || program.starts_with(&home.raw))
+        && home.contains(program)
     {
         let blocked = SENSITIVE_HOME_DIRS
             .iter()
@@ -80,7 +75,9 @@ fn program_in_ro_runtime(program: &Path, workspace_root: Option<&Path>) -> bool 
             });
         return !blocked;
     }
-    false
+    toolchain_roots(&[])
+        .iter()
+        .any(|root| root.contains(program))
 }
 
 pub(in crate::tools::backend) fn bash_view_candidate(
@@ -251,7 +248,7 @@ fn passwd_home_dir() -> Option<PathBuf> {
 /// Unlike workspace RO sandboxes, `--bind / /` exposes the full filesystem
 /// read-write, so failing to resolve a maskable home MUST fail closed instead
 /// of silently dropping `SENSITIVE_HOME_*` masks.
-fn resolve_masked_host_home(raw: Option<&Path>) -> Result<ResolvedHostHome, ToolError> {
+fn resolve_masked_host_home(raw: Option<&Path>) -> Result<ResolvedRoot, ToolError> {
     let candidate = match raw.filter(|p| !p.as_os_str().is_empty()) {
         Some(path) => path.to_path_buf(),
         None => passwd_home_dir().ok_or_else(|| err("workspace_sandbox_unavailable"))?,
@@ -264,7 +261,7 @@ fn resolve_masked_host_home(raw: Option<&Path>) -> Result<ResolvedHostHome, Tool
     if !canon.is_dir() || masked_host_unmaskable_path(&canon) {
         return Err(err("workspace_sandbox_unavailable"));
     }
-    Ok(ResolvedHostHome {
+    Ok(ResolvedRoot {
         raw: candidate,
         canon,
     })
@@ -326,7 +323,7 @@ fn path_covered_by_masked_dir(path: &Path, masked_dirs: &[PathBuf]) -> bool {
 }
 
 fn plan_masked_host_overlays(
-    masked_home: &ResolvedHostHome,
+    masked_home: &ResolvedRoot,
     protected_masks: &[PathBuf],
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ToolError> {
     let mut dir_masks: Vec<PathBuf> = Vec::new();
@@ -465,7 +462,7 @@ fn plan_masked_host_overlays(
 }
 
 struct MaskedHostPlan {
-    masked_home: ResolvedHostHome,
+    masked_home: ResolvedRoot,
     applied_dirs: Vec<PathBuf>,
     file_masks: Vec<PathBuf>,
     host_path: Option<OsString>,
@@ -477,13 +474,11 @@ fn build_masked_host_command_from_plan(
     verify_bwrap_binary()?;
     let toolchain_home = usable_host_home(Some(&plan.masked_home.raw))
         .filter(|home| !plan.applied_dirs.iter().any(|m| home.canon.starts_with(m)));
-    let mount_opt =
-        resolve_opt_mount().filter(|opt| !plan.applied_dirs.iter().any(|m| opt.starts_with(m)));
     let sandbox_path = build_sandbox_path(
         toolchain_home.as_ref(),
         plan.host_path.as_deref(),
         &plan.applied_dirs,
-        mount_opt.as_deref(),
+        &toolchain_roots(&plan.applied_dirs),
     );
     let mut cmd = std::process::Command::new(BWRAP);
     cmd.env_clear().current_dir("/").arg("--unshare-user");

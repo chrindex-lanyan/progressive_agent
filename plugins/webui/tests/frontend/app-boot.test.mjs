@@ -203,7 +203,7 @@ test('app.mjs loads cleanly and auto-reenters on refresh when cookie session is 
           workspaces: [{
             id: 'f715701d-302a-4356-9f30-f64fe33c1bef',
             name: 'andren',
-            path: '/home/lanyan/gitcode/andren',
+            path: '/home/lanyan/github/andren',
             location: 'local',
             status: 'active',
             archived: false,
@@ -377,7 +377,7 @@ for (const desktop of [true, false]) test('workbench boot loads files and guards
   const row = {
     id: wid,
     name: 'andren',
-    path: '/home/lanyan/gitcode/andren',
+    path: '/home/lanyan/github/andren',
     location: 'local',
     status: 'ready',
     archived: false,

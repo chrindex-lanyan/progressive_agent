@@ -2570,7 +2570,7 @@ mod tests {
             host: "192.168.3.32".into(),
             port: 22,
             username: "lanyan".into(),
-            remote_root: "/home/lanyan/gitcode/andren".into(),
+            remote_root: "/home/lanyan/github/andren".into(),
             auth: SshAuthRef::KeyFile {
                 path: "/home/user/.ssh/id_ed25519".into(),
                 passphrase_env: None,
@@ -2620,7 +2620,7 @@ mod tests {
         assert_eq!(wid, Some(ssh_rec.id));
         assert!(parsed.confirm_install);
         assert_eq!(parsed.target.connection_id, "lanyan@192.168.3.32:22");
-        assert_eq!(parsed.target.remote_root, "/home/lanyan/gitcode/andren");
+        assert_eq!(parsed.target.remote_root, "/home/lanyan/github/andren");
         assert_eq!(parsed.trust_host_key_sha256.as_deref(), Some("SHA256:test"));
 
         // Archived SSH workspace must be rejected with CONFLICT.

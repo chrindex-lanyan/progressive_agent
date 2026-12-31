@@ -662,6 +662,7 @@ def _stage_webui_package(
 
         readme = (
             f"# Progressive Agent {release_version} (Windows x64)\n\n"
+            "[GitHub](https://github.com/chrindex-lanyan/progressive_agent) · [Releases](https://github.com/chrindex-lanyan/progressive_agent/releases)\n\n"
             f"- Target: `{target}`\n"
             f"- Profile: `{'debug' if debug else 'release'}`\n"
             "- OpenAI OAuth supports ChatGPT device sign-in for eligible Codex accounts.\n"

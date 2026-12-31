@@ -281,10 +281,10 @@ test('createWorkbenchClient sends sshConfig and sshBrowse with validated respons
       }
       if (method === 'workbench.ssh.browse') {
         return {
-          current: '/home/lanyan/gitcode',
+          current: '/home/lanyan/github',
           parent: '/home/lanyan',
           home: '/home/lanyan',
-          directories: [{name: 'andren', path: '/home/lanyan/gitcode/andren'}],
+          directories: [{name: 'andren', path: '/home/lanyan/github/andren'}],
           truncated: false,
         };
       }
@@ -304,11 +304,11 @@ test('createWorkbenchClient sends sshConfig and sshBrowse with validated respons
     remote_root: '/',
     auth: {kind: 'key_file', path: '/home/u/.ssh/vm1'},
   };
-  const dir = await client.sshBrowse(target, '/home/lanyan/gitcode', 'SHA256:abc');
+  const dir = await client.sshBrowse(target, '/home/lanyan/github', 'SHA256:abc');
   assert.equal(calls[1].method, 'workbench.ssh.browse');
-  assert.equal(calls[1].params.directory, '/home/lanyan/gitcode');
+  assert.equal(calls[1].params.directory, '/home/lanyan/github');
   assert.equal(calls[1].params.trust_host_key_sha256, 'SHA256:abc');
-  assert.equal(dir.directories[0].path, '/home/lanyan/gitcode/andren');
+  assert.equal(dir.directories[0].path, '/home/lanyan/github/andren');
 });
 
 test('SSH modal loads ~/.ssh/config presets, supports key picker & password_env, probes without prefilled root, and browses remote directories', async () => {
@@ -320,19 +320,19 @@ test('SSH modal loads ~/.ssh/config presets, supports key picker & password_env,
       current: '/home/lanyan',
       parent: '/home',
       home: '/home/lanyan',
-      directories: [{name: 'gitcode', path: '/home/lanyan/gitcode'}],
+      directories: [{name: 'github', path: '/home/lanyan/github'}],
       truncated: false,
     },
-    '/home/lanyan/gitcode': {
-      current: '/home/lanyan/gitcode',
+    '/home/lanyan/github': {
+      current: '/home/lanyan/github',
       parent: '/home/lanyan',
       home: '/home/lanyan',
-      directories: [{name: 'andren', path: '/home/lanyan/gitcode/andren'}],
+      directories: [{name: 'andren', path: '/home/lanyan/github/andren'}],
       truncated: false,
     },
-    '/home/lanyan/gitcode/andren': {
-      current: '/home/lanyan/gitcode/andren',
-      parent: '/home/lanyan/gitcode',
+    '/home/lanyan/github/andren': {
+      current: '/home/lanyan/github/andren',
+      parent: '/home/lanyan/github',
       home: '/home/lanyan',
       directories: [],
       truncated: false,
@@ -386,7 +386,7 @@ test('SSH modal loads ~/.ssh/config presets, supports key picker & password_env,
         location: 'remote',
       };
     },
-    async directorySessions() { return {sessions: [], has_more: false, next_cursor: null, workspace: {id: wsId, name: 'andren (lanyan@192.168.3.32)', path: 'ssh://lanyan@192.168.3.32:22/home/lanyan/gitcode/andren', status: 'ready', location: 'remote'}}; },
+    async directorySessions() { return {sessions: [], has_more: false, next_cursor: null, workspace: {id: wsId, name: 'andren (lanyan@192.168.3.32)', path: 'ssh://lanyan@192.168.3.32:22/home/lanyan/github/andren', status: 'ready', location: 'remote'}}; },
     async sessions() { return {sessions: [], has_more: false, next_cursor: null}; },
   };
 
@@ -440,18 +440,18 @@ test('SSH modal loads ~/.ssh/config presets, supports key picker & password_env,
   assert.equal($('workbench-ssh-root').value, '/home/lanyan');
   assert.equal($('workbench-ssh-dir-current').textContent, '/home/lanyan');
 
-  // Drill into gitcode -> andren
+  // Drill into github -> andren
   $('workbench-ssh-dir-list').children[0].children[0].onclick();
   await new Promise(r => setTimeout(r, 15));
-  assert.equal($('workbench-ssh-root').value, '/home/lanyan/gitcode');
+  assert.equal($('workbench-ssh-root').value, '/home/lanyan/github');
   $('workbench-ssh-dir-list').children[0].children[0].onclick();
   await new Promise(r => setTimeout(r, 15));
-  assert.equal($('workbench-ssh-root').value, '/home/lanyan/gitcode/andren');
+  assert.equal($('workbench-ssh-root').value, '/home/lanyan/github/andren');
 
   // Confirm adds the browsed remote directory
   $('workbench-ssh-confirm').onclick();
   await new Promise(r => setTimeout(r, 25));
-  assert.equal(calls.some(c => c.op === 'addSsh' && c.target.remote_root === '/home/lanyan/gitcode/andren'), true);
+  assert.equal(calls.some(c => c.op === 'addSsh' && c.target.remote_root === '/home/lanyan/github/andren'), true);
   assert.equal($('workbench-directory-dialog').open, false);
 });
 

@@ -157,15 +157,25 @@ def _probe_remote_repo(host: str, configured_repo: str | None) -> tuple[str | No
             "else printf 'MISSING_REPO\\n'; fi"
         )
     else:
-        probe_script = (
-            'for cand in "$HOME/gitcode/progressive_agent" "$HOME/progressive_agent"; do '
-            'if [ -d "$cand/.git" ] || [ -f "$cand/.git" ]; then '
-            'cand=$(cd -- "$cand" && pwd -P); '
-            'printf "REPO=%s\\n" "$cand"; '
-            'git -C "$cand" rev-parse --verify HEAD 2>/dev/null | sed "s/^/OID=/"; '
-            'git -C "$cand" rev-parse --verify main 2>/dev/null | sed "s/^/OID=/"; '
-            "break; fi; done"
-        )
+        # A migrated checkout may still live under its old parent. Check the
+        # origin before reusing any other same-name directory as a build cache.
+        probe_script = r"""
+for cand in "$HOME/github/progressive_agent" "$HOME/progressive_agent" "$HOME"/*/progressive_agent; do
+    [ -d "$cand/.git" ] || [ -f "$cand/.git" ] || continue
+    if [ "$cand" != "$HOME/github/progressive_agent" ] && [ "$cand" != "$HOME/progressive_agent" ]; then
+        origin=$(git -C "$cand" config --local --get remote.origin.url 2>/dev/null) || continue
+        case "${origin%.git}" in
+            git@github.com:chrindex-lanyan/progressive_agent|https://github.com/chrindex-lanyan/progressive_agent) ;;
+            *) continue ;;
+        esac
+    fi
+    cand=$(cd -- "$cand" && pwd -P) || continue
+    printf "REPO=%s\n" "$cand"
+    git -C "$cand" rev-parse --verify HEAD 2>/dev/null | sed "s/^/OID=/"
+    git -C "$cand" rev-parse --verify main 2>/dev/null | sed "s/^/OID=/"
+    break
+done
+"""
     out = _ssh_capture(host, probe_script, "probe remote Linux repository")
     remote_repo: str | None = None
     oids: list[str] = []

@@ -4,6 +4,8 @@
 
 # Progressive Agent
 
+[GitHub 仓库](https://github.com/chrindex-lanyan/progressive_agent) · [下载发布包](https://github.com/chrindex-lanyan/progressive_agent/releases) · [提交问题](https://github.com/chrindex-lanyan/progressive_agent/issues)
+
 Progressive Agent 是运行在自己电脑上的极简个人 AI 编程工作台（Harness）。你在浏览器中管理多个本地代码项目，让大模型在受控沙箱里读代码、改文件、跑命令；对话历史、工具回执与审计日志全部留在本地，仅将当前请求选入的上下文发往你配置的模型服务。
 
 > **适用范围**：支持 **Linux x86_64** 与 **Windows x64 (MSVC)** 个人开发（OpenHarmony 尚未适配）。默认以纯净单模型模式运行，团队协作与大黑板按需开启。完整范围见[功能需求清单](docs/01-功能需求清单/功能需求清单.md)与[目标平台与验证矩阵](docs/02-系统规格需求/目标平台与验证矩阵.md)。
@@ -52,6 +54,13 @@ sha256sum -c SHA256SUMS
 ~~~
 
 ### 方式 B：从源码运行
+
+首次获取源码时，在终端执行以下命令。
+
+~~~sh
+git clone https://github.com/chrindex-lanyan/progressive_agent.git
+cd progressive_agent
+~~~
 
 需要 Rust `1.95.0`、C 编译器（`build-essential`）与 `bubblewrap`（完整开发、测试与打包说明见[开发运维与发布指南](docs/03-详细设计/开发运维与发布指南.md#source)）：
 

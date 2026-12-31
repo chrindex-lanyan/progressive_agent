@@ -4,6 +4,7 @@ version = "0.2.4"
 edition = "2024"
 rust-version = "1.95.0"
 license = "MIT"
+repository = "https://github.com/chrindex-lanyan/progressive_agent"
 default-run = "progressive-agent"
 
 [workspace]

@@ -202,6 +202,8 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             _assert_sidecar_digest(self, webui_zip, webui_sha)
             with zipfile.ZipFile(webui_zip) as zf:
                 names = set(zf.namelist())
+                readme = zf.read("release-v0.2.5-progressive_agent/README.md").decode("utf-8")
+                self.assertIn("https://github.com/chrindex-lanyan/progressive_agent/releases", readme)
                 default_toml = zf.read(
                     "release-v0.2.5-progressive_agent/config/default.toml"
                 ).decode("utf-8")

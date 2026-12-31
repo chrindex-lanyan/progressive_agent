@@ -441,6 +441,7 @@ impl ToolHost {
         cancel: &CancellationToken,
         deadline: std::time::Instant,
     ) -> Result<PreparedTool, ToolError> {
+        crate::tools::cap_read_args(name, &mut arguments);
         if let Some(path) = &self.inner.selected_read_file
             && (name != "file.read"
                 || arguments["path"].as_str().map(Path::new) != Some(path.as_path()))
@@ -552,8 +553,19 @@ impl ToolHost {
                         compile_glob(pattern).map_err(|_| format_err("invalid_exclude_glob"))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let target = self.inner.directory(a.path.as_deref().unwrap_or("."))?;
-                check_search_start_path(&target.resolved)?;
+                let path = a.path.as_deref().unwrap_or(".");
+                let target = match self.inner.directory(path) {
+                    Ok(dir) => {
+                        check_search_start_path(&dir.resolved)?;
+                        SearchTarget::Directory(dir)
+                    }
+                    Err(e) if e.code == "not_directory" => {
+                        let file = self.inner.resolve(self.inner.relative(path)?, false)?;
+                        check_search_start_path(&file.resolved)?;
+                        SearchTarget::File(file)
+                    }
+                    Err(e) => return Err(e),
+                };
                 (
                     Plan::Search {
                         args: a,
@@ -637,9 +649,7 @@ impl ToolHost {
                 (Plan::Write { args: a, target }, Risk::Ask, summary)
             }
             "command.execute" | "job.start" => {
-                if name == "command.execute" {
-                    crate::tools::normalize_command_args(&mut arguments);
-                }
+                crate::tools::normalize_command_args(&mut arguments);
                 let a: CommandArgs = decode(&arguments)?;
                 if a.description.as_ref().is_some_and(|title| {
                     title.trim().is_empty()

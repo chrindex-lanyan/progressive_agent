@@ -112,8 +112,8 @@ fn command(name: &str, args: Value) -> Option<Command> {
         Some("all") => true,
         Some(_) => return None,
     };
-    let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_WAIT_MS);
-    (timeout_ms <= MAX_WAIT_MS).then_some(Command::Wait {
+    let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS);
+    Some(Command::Wait {
         member_ids: args.member_ids,
         wait_all,
         timeout_ms,

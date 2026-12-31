@@ -914,14 +914,30 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, Too
 }
 const SINGLE_COMMAND_FIELDS: [&str; 4] = ["executor", "args", "cwd", "env"];
 
-/// Lower only the single-command shorthand. Existing strict decoders reject
-/// mixed forms and validate every script before policy evaluation and sealing.
+/// Only explicit shell text becomes "-c". Literal argv (including script paths)
+/// is never reinterpreted. Mixed forms remain invalid for the strict decoder.
 pub(crate) fn normalize_command_args(arguments: &mut Value) {
     let Some(args) = arguments.as_object_mut() else {
         return;
     };
     if args.contains_key("scripts") {
         return;
+    }
+    if !args.contains_key("args")
+        && matches!(
+            args.get("executor").and_then(Value::as_str),
+            Some("bash" | "sh" | "zsh")
+        )
+        && args
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        && let Some(command) = args.remove("command")
+    {
+        args.insert("args".into(), json!(["-c", command]));
+    }
+    if args.contains_key("executor") && !args.contains_key("command") {
+        args.entry("args").or_insert_with(|| json!([]));
     }
     let script = SINGLE_COMMAND_FIELDS
         .into_iter()
@@ -936,6 +952,16 @@ pub(crate) fn add_single_command_fields(command: &mut Value) {
     let parameters = &mut command["function"]["parameters"];
     parameters["required"] = json!(["description"]);
     let props = &mut parameters["properties"];
+    let shell = |name: &Value| matches!(name.as_str(), Some("bash" | "sh" | "zsh"));
+    if props["scripts"]["items"]["properties"]["executor"]["enum"]
+        .as_array()
+        .is_none_or(|names| names.iter().any(shell))
+    {
+        props["command"] = json!({"type":"string","minLength":1,"maxLength":MAX_ARG,
+            "description":"bash/sh/zsh text instead of args."});
+        props["scripts"]["items"]["properties"]["args"]["description"] =
+            json!(r#"Shell code: ["-c","entire command"]. Script: ["file.sh"]."#);
+    }
     for field in SINGLE_COMMAND_FIELDS {
         let mut schema = props["scripts"]["items"]["properties"][field].clone();
         if let Some(object) = schema.as_object_mut() {
@@ -959,6 +985,43 @@ pub(crate) struct JobReadArgs {
     pub(crate) inspect_process: bool,
 }
 
+// Result budgets may shrink. Never move a cursor, extend execution time,
+// or reinterpret a zero result limit as a request to read data.
+pub(crate) fn cap_read_args(name: &str, args: &mut Value) -> Value {
+    let mut effective = Value::Null;
+    let mut cap = |value: &mut Value, key: &str, max: usize| {
+        if value[key].as_u64().is_some_and(|n| n > max as u64) {
+            value[key] = json!(max);
+            effective[key] = json!(max);
+        }
+    };
+    match name {
+        "file.search" => {
+            cap(args, "limit", SEARCH_LIMIT);
+            let context = if matches!(args["output"].as_str(), Some("files" | "count")) {
+                0
+            } else {
+                MAX_SEARCH_CONTEXT
+            };
+            cap(args, "context_lines", context);
+        }
+        "context.search" => {
+            cap(args, "limit", 8);
+            cap(args, "snippet_bytes", 2048);
+            cap(args, "neighbor_events", 1);
+        }
+        "context.event.get" => cap(args, "max_bytes", 16384),
+        "file.list" => cap(args, "limit", MAX_LIST_ENTRIES),
+        "file.glob" => cap(args, "limit", MAX_GLOB_ENTRIES),
+        "job.read" => {
+            cap(args, "limit", 32);
+            cap(args, "timeout_ms", 30_000);
+        }
+        _ => {}
+    }
+    effective
+}
+
 impl JobReadArgs {
     pub(crate) fn parse(args: &Value) -> Result<Self, ToolError> {
         let parsed: Self = decode(args)?;
@@ -976,10 +1039,10 @@ pub(crate) fn job_read_definition(remote: bool) -> Value {
     let inspection = if remote {
         "Unavailable over SSH. Leave false."
     } else {
-        "Read-only check of process leaders owned by this Core. Cannot prove group exit."
+        "Check local process leaders only."
     };
     json!({"type":"function","function":{"name":"job.read",
-    "description":"Read a session job with job_id from job.id. Resume logs with after_seq=output.next_seq. Cancelling a read does not stop the job.",
+    "description":"Use job.id as job_id, output.next_seq as after_seq. Wait 0-30000 ms without stopping the job.",
     "parameters":{"type":"object","additionalProperties":false,"required":["job_id"],"properties":{
         "job_id":{"type":"string","format":"uuid"},
         "inspect_process":{"type":"boolean","default":false,"description":inspection},
@@ -1015,11 +1078,11 @@ pub(crate) fn file_definitions(read_max: usize, write_max: usize) -> [Value; 6] 
                 "end_line":{"type":"integer","minimum":1,"maximum":read_max,"description":"Last line, default EOF."},
                 "metadata_only":{"type":"boolean","description":"Return only size, line count, encoding and SHA-256. Do not combine with a range."}}}}}),
         json!({"type":"function","function":{"name":"file.write",
-            "description":"Write a whole UTF-8 file (content limit in bytes). Set create_new=true for a new file or expected_sha256 from the latest read or change for an update. Never combine them.",
+            "description":"Write a whole UTF-8 file (content limit in bytes). Creates by default. To replace, pass expected_sha256 from the latest read or change instead of create_new.",
             "parameters":{"type":"object","additionalProperties":false,"required":["path","content"],"properties":{
                 "path":path,"content":{"type":"string","maxLength":write_max},
                 "expected_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},
-                "create_new":{"type":"boolean","default":false}}}}}),
+                "create_new":{"type":"boolean"}}}}}),
         json!({"type":"function","function":{"name":"file.list",
             "description":"List a workspace directory by name. Omit path for the root.",
             "parameters":{"type":"object","additionalProperties":false,"properties":{
@@ -1034,21 +1097,21 @@ pub(crate) fn file_definitions(read_max: usize, write_max: usize) -> [Value; 6] 
                 "offset":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_OFFSET,"default":0},
                 "limit":{"type":"integer","minimum":1,"maximum":MAX_GLOB_ENTRIES,"default":GLOB_DEFAULT_LIMIT}}}}}),
         json!({"type":"function","function":{"name":"file.search",
-            "description":"Search workspace text with a single-line literal or regex. Returns matching lines, files or counts.",
+            "description":"Search a file or directory with a single-line literal or regex. Omit path for root. Context applies only to matches.",
             "parameters":{"type":"object","additionalProperties":false,"required":["query"],"properties":{
                 "query":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_QUERY_BYTES,"description":"Literal text or regex source; no CR, LF or NUL."},
                 "mode":{"type":"string","enum":["literal","regex"],"default":"literal"},
                 "path":directory_path,
                 "glob":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_PATTERN_BYTES,"description":"File filter relative to path. See file_glob syntax."},
-                "context_lines":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_CONTEXT,"default":SEARCH_DEFAULT_CONTEXT},
+                "context_lines":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_CONTEXT,"default":SEARCH_DEFAULT_CONTEXT,"description":"Lines before and after each match, capped at 3."},
                 "case_mode":{"type":"string","enum":["sensitive","insensitive"],"default":"sensitive"},
                 "exclude_globs":{"type":"array","maxItems":MAX_SEARCH_EXCLUDES,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_PATTERN_BYTES}},
                 "output":{"type":"string","enum":["matches","files","count"],"default":"matches"},
                 "offset":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_OFFSET,"default":0},
                 "limit":{"type":"integer","minimum":1,"maximum":SEARCH_LIMIT,"default":SEARCH_DEFAULT_LIMIT}}}}}),
         json!({"type":"function","function":{"name":"file.edit",
-            "description":"Edit a UTF-8 file using the latest sha256 as expected_sha256. Apply old/new pairs in order. Each old must match exactly once after prior edits.",
-            "parameters":{"type":"object","additionalProperties":false,"required":["path","expected_sha256","edits"],"properties":{
+            "description":"Apply old/new pairs in order. Each old must match once. Omit expected_sha256 to reuse the visible file version after reading.",
+            "parameters":{"type":"object","additionalProperties":false,"required":["path","edits"],"properties":{
                 "path":path,"expected_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},
                 "edits":{"type":"array","minItems":1,"maxItems":MAX_EDITS,"items":{"type":"object","additionalProperties":false,"required":["old","new"],"properties":{
                     "old":{"type":"string","minLength":1,"maxLength":write_max},
@@ -1057,9 +1120,9 @@ pub(crate) fn file_definitions(read_max: usize, write_max: usize) -> [Value; 6] 
 }
 
 pub(crate) const LOCAL_COMMAND_DESCRIPTION: &str = if cfg!(windows) {
-    "Use executor + args for one command, or scripts for a batch. Never mix forms. Windows host, no OS sandbox. A Job Object supervises the process tree. Use a workspace-relative cwd and paths relative to it. Batches stop on failure. A timeout may leave side effects."
+    "One executor with args or shell command, or a scripts batch. Never mix forms. Windows host, no OS sandbox. A Job Object supervises the process tree. Use a workspace-relative cwd and paths relative to it. Batches stop on failure. A timeout may leave side effects."
 } else {
-    "Use executor + args for one command, or scripts for a batch. Never mix forms. Batches stop on failure. System Bash (-c/-lc): read-only uses a filtered project view. Workspace-write provides a writable project mount. Use cwd=. for Git branches and commits. If root checks fail, a clean explicit child cwd may be mounted alone without the root .git. Sensitive files require approval. Unverified Bash fails without host fallback. Root or cwd is mounted at /workspace, with private /tmp and no network. Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths. Unknown shell shapes are not auto-approved by workspace rules. A timeout may leave side effects."
+    "One executor with args or shell command, or a scripts batch. Never mix forms. Batches stop on failure. System Bash (-c/-lc): read-only uses a filtered project view. Workspace-write provides a writable project mount. Use cwd=. for Git branches and commits. If root checks fail, a clean explicit child cwd may be mounted alone without the root .git. Sensitive files require approval. Unverified Bash fails without host fallback. Root or cwd is mounted at /workspace, with private /tmp and no network. Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths. Unknown shell shapes are not auto-approved by workspace rules. A timeout may leave side effects."
 };
 
 pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
@@ -1067,9 +1130,9 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
         "{LOCAL_COMMAND_DESCRIPTION} After the 10-second foreground wait, track job_accepted via job_read."
     );
     let job_description = if cfg!(windows) {
-        "Background job on the Windows host with no OS sandbox (command_execute policy, 30m max, no PTY/stdin). A Windows Job Object supervises the process tree. Use workspace-relative paths. For browser preview bind 127.0.0.1. Track the ID via job_read. Core requests a wake for unread terminal results."
+        "Windows host job supervised by a Job Object, command_execute policy, no OS sandbox or stdin. Use workspace-relative paths. For browser preview bind 127.0.0.1. Completion wakes Core."
     } else {
-        "Background job (command_execute policy, Bash /workspace, no PTY/stdin). Sandbox loopback is private. For browser preview bind 127.0.0.1 and request one-time approval via top-level escalate=\"network\" with justification. Track ID via job_read. Core requests a wake for unread terminal results."
+        "Background job, command_execute policy. Bash /workspace. Sandbox loopback is private. For browser preview bind 127.0.0.1 and request escalate=\"network\" with justification. Completion wakes Core."
     };
     let path = json!({"type":"string","minLength":1,"maxLength":MAX_PATH});
     let mut directory_path = path.clone();
@@ -1087,9 +1150,9 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
             "executor":{"type":"string","enum":executors},
             "args":{"type":"array","maxItems":MAX_ARGS,"items":{"type":"string","maxLength":MAX_ARG},"description":"Literal argv without NUL. Batch max 131072 bytes."},
             "cwd":directory_path,
-            "timeout_ms":{"type":"integer","minimum":1,"maximum":s.timeout_ms.max(MAX_TIMEOUT_MS),"description":"Can only shorten the batch deadline."},
+            "timeout_ms":{"type":"integer","minimum":1,"maximum":s.timeout_ms.max(MAX_TIMEOUT_MS),"description":"Shortens batch deadline."},
             "env":{"type":"object","default":{},"maxProperties":MAX_ENV,
-                "propertyNames":{"type":"string","maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"additionalProperties":{"type":"string","maxLength":MAX_ARG},"description":"Only allowlisted keys can be inherited or set. Max 32768 bytes."}}}},
+                "propertyNames":{"type":"string","maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"additionalProperties":{"type":"string","maxLength":MAX_ARG},"description":"Allowlisted keys only."}}}},
         "timeout_ms":{"type":"integer","minimum":1,"maximum":s.timeout_ms.max(MAX_TIMEOUT_MS),"default":s.timeout_ms,"description":"Whole batch. For long builds or tests set e.g. 180000."}
     });
     if !cfg!(windows)
@@ -1137,6 +1200,14 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
     });
     background["function"]["parameters"]["properties"]["scripts"]["items"]["properties"]["timeout_ms"]
         ["maximum"] = json!(job_max_timeout);
+    add_single_command_fields(&mut background);
+    // The same limits are declared by the single command fields. Keep the
+    // batch form compact, including for providers without schema references.
+    let nested =
+        &mut background["function"]["parameters"]["properties"]["scripts"]["items"]["properties"];
+    nested["executor"] = json!({"type":"string","description":"Same executor names."});
+    nested["env"] = json!({"type":"object","additionalProperties":{"type":"string"}});
+    nested["args"] = json!({"type":"array","items":{"type":"string"}});
     definitions.push(background);
     definitions.push(job_read_definition(false));
     append_help(&mut definitions);
@@ -1537,6 +1608,108 @@ pub(crate) fn preview_head_tail(text: &str, limit: usize) -> (String, bool) {
 #[cfg(test)]
 mod preview_head_tail_tests {
     use super::preview_head_tail;
+
+    #[test]
+    fn shell_command_is_explicit_and_never_rewrites_literal_argv() {
+        use serde_json::json;
+        let mut single = json!({"executor":"bash","command":"echo 'hello world'","timeout_ms":999});
+        super::normalize_command_args(&mut single);
+        assert_eq!(
+            single,
+            json!({"scripts":[{"executor":"bash","args":["-c","echo 'hello world'"]}],"timeout_ms":999})
+        );
+        for original in [
+            json!(["run.sh", "x"]),
+            json!(["-lc", "pwd"]),
+            json!(["pwd"]),
+        ] {
+            let mut args = json!({"executor":"bash","args":original});
+            super::normalize_command_args(&mut args);
+            assert_eq!(args["scripts"][0]["args"], original);
+        }
+        for mut args in [
+            json!({"executor":"bash","args":[],"command":"pwd"}),
+            json!({"executor":"git","command":"status"}),
+            json!({"executor":"bash","command":" "}),
+            json!({"scripts":[],"command":"pwd"}),
+        ] {
+            super::normalize_command_args(&mut args);
+            assert!(super::decode::<super::CommandArgs>(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn read_limits_only_shrink_and_never_move_cursors_or_execution_deadlines() {
+        use serde_json::json;
+        for (name, max) in [
+            ("file.list", 256),
+            ("file.glob", 256),
+            ("file.search", 100),
+            ("job.read", 32),
+        ] {
+            let mut args = json!({"limit":9999,"offset":10001,"timeout_ms":60000});
+            super::cap_read_args(name, &mut args);
+            assert_eq!(args["limit"], max);
+            assert_eq!(args["offset"], 10001);
+            assert_eq!(
+                args["timeout_ms"],
+                if name == "job.read" { 30000 } else { 60000 }
+            );
+        }
+        for name in ["command.execute", "job.start"] {
+            let mut args = json!({"timeout_ms":60000});
+            super::cap_read_args(name, &mut args);
+            assert_eq!(args["timeout_ms"], 60000);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn search_document_is_confined_to_that_file_and_preserves_paging() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("设计文档")).unwrap();
+        let path = "设计文档/协议.md";
+        std::fs::write(root.join(path), "before\nneedle1\nneedle2\n").unwrap();
+        std::fs::write(root.join("设计文档/other.md"), "needle3").unwrap();
+        let host = super::ToolHost::new(root, super::ToolSettings::default()).unwrap();
+        for (output, expected) in [("matches", 2), ("count", 1), ("files", 1)] {
+            let prepared=host.prepare(uuid::Uuid::new_v4(),"file.search",json!({"path":path,"query":"needle","output":output,"context_lines":6,"limit":150})).unwrap();
+            let out = host
+                .execute(
+                    prepared,
+                    tokio_util::sync::CancellationToken::new(),
+                    Box::new(|| Ok(())),
+                )
+                .await;
+            assert_eq!(out.status, "completed", "{}", out.result);
+            let key = if output == "matches" {
+                "matches"
+            } else {
+                "files"
+            };
+            let rows = out.result[key].as_array().unwrap();
+            assert_eq!(rows.len(), expected, "{}", out.result);
+            assert!(
+                rows.iter().all(|row| if output == "files" {
+                    row == path
+                } else {
+                    row["path"] == path
+                }),
+                "{}",
+                out.result
+            );
+        }
+        assert!(
+            host.prepare(
+                uuid::Uuid::new_v4(),
+                "file.search",
+                json!({"path":"absent.md","query":"needle"})
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn head_tail_preserves_top_and_bottom_and_respects_utf8_and_tiny_limits() {

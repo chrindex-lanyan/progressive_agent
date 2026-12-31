@@ -27,7 +27,7 @@ pub(super) fn definitions(runtime: &RuntimeService) -> Vec<Value> {
     let mut tools = vec![json!({"type":"function","function":{"name":"web.search",
         "description":tool_description(runtime.registry().search_service()),
         "parameters":{"type":"object","additionalProperties":false,"required":["queries"],"properties":{
-            "queries":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string","minLength":1,"maxLength":128}},
+            "queries":{"type":"array","description":"One or more queries. A single string is also accepted.","minItems":1,"maxItems":4,"items":{"type":"string","minLength":1,"maxLength":128}},
             "count":{"type":"integer","minimum":1,"maximum":20,"default":5}}}}})];
     if runtime.registry().extract_available() {
         tools.push(json!({"type":"function","function":{"name":"web.extract",

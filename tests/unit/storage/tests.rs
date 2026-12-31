@@ -201,7 +201,7 @@ fn plan_v6_fields_blocked_validation_completed_and_metadata() {
     );
     assert!(blocked.completed_at.is_none());
 
-    // blocked requires all three fields; a rejected full replacement keeps the
+    // blocked requires a reason; a rejected full replacement keeps the
     // previous plan and revision intact.
     let missing = plan_input("blocked missing fields", Some("blocked"));
     assert_eq!(

@@ -43,6 +43,7 @@ async fn question_create_test_pause(session: Uuid) {
 #[serde(deny_unknown_fields)]
 struct QuestionArgs {
     question: String,
+    #[serde(default = "text_kind")]
     kind: String,
     options: Option<Vec<String>>,
     #[serde(default)]
@@ -50,12 +51,16 @@ struct QuestionArgs {
     timeout_seconds: Option<u64>,
 }
 
+fn text_kind() -> String {
+    "text".to_string()
+}
+
 pub(super) fn definitions() -> Vec<Value> {
     vec![json!({"type":"function","function":{"name":TOOL_NAME,
-    "description":"Ask one text, single-choice, or multi-choice question; wait for answer, cancellation, timeout, or needs_input. Not approval; no default.",
-    "parameters":{"type":"object","additionalProperties":false,"required":["question","kind"],"properties":{
+    "description":"Ask one question and wait. Omit kind for text. Choices require options. Never use for approval.",
+    "parameters":{"type":"object","additionalProperties":false,"required":["question"],"properties":{
         "question":{"type":"string","minLength":1,"description":"Nonblank, at most 4096 UTF-8 bytes"},
-        "kind":{"type":"string","enum":["text","single_choice","multi_choice"]},
+        "kind":{"type":"string","default":"text","enum":["text","single_choice","multi_choice"]},
         "options":{"type":"array","minItems":2,"maxItems":8,"uniqueItems":true,"description":"Unique labels, each at most 256 UTF-8 bytes; omit for text","items":{"type":"string","minLength":1}},
         "allow_text":{"type":"boolean","default":false,"description":"Choices only; false for kind=text"},
         "timeout_seconds":{"type":"integer","minimum":1,"maximum":3600}

@@ -448,7 +448,6 @@ fn schemas_and_help_publish_exactly_fourteen_tools_and_validate_ranges() {
     for (name, args) in [
         ("file.glob", json!({"pattern":""})),
         ("file.glob", json!({"pattern":"**","limit":0})),
-        ("file.glob", json!({"pattern":"**","limit":257})),
         ("file.glob", json!({"pattern":"**","offset":10001})),
         ("file.glob", json!({"pattern":"**","kind":"other"})),
         ("file.glob", json!({"pattern":"**","extra":true})),
@@ -456,8 +455,6 @@ fn schemas_and_help_publish_exactly_fourteen_tools_and_validate_ranges() {
         ("file.search", json!({"query":"a\nb"})),
         ("file.search", json!({"query":"a\rb"})),
         ("file.search", json!({"query":"a\0b"})),
-        ("file.search", json!({"query":"x","context_lines":4})),
-        ("file.search", json!({"query":"x","limit":101})),
         ("file.search", json!({"query":"x","glob":"a**b"})),
     ] {
         invalid.push(host.prepare(Uuid::new_v4(), name, args));

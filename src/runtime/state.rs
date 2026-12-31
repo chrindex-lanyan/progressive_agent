@@ -58,6 +58,7 @@ pub(super) enum TurnOutcome {
 
 #[derive(Clone)]
 pub(super) struct Step {
+    pub(super) file_versions: HashMap<String, String>,
     pub(super) id: Uuid,
     pub(super) clock: Value,
     pub(super) model: ActiveModel,

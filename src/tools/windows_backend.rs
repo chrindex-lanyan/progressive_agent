@@ -1078,6 +1078,11 @@ impl Script {
     }
 }
 
+enum SearchTarget {
+    Directory(DirectoryTarget),
+    File(Target),
+}
+
 enum Plan {
     GetSystemTime,
     List {
@@ -1094,7 +1099,7 @@ enum Plan {
         matcher: SearchMatcher,
         glob: Option<GlobPattern>,
         exclude_globs: Vec<GlobPattern>,
-        target: DirectoryTarget,
+        target: SearchTarget,
     },
     Edit {
         args: EditArgs,
@@ -1245,12 +1250,19 @@ fn target_binding(target: &Target) -> Value {
 
 fn plan_binding(plan: &Plan) -> Value {
     match plan {
-        Plan::Read { target, .. } | Plan::Write { target, .. } | Plan::Edit { target, .. } => {
-            target_binding(target)
+        Plan::Search {
+            target: SearchTarget::File(target),
+            ..
         }
-        Plan::List { target, .. } | Plan::Glob { target, .. } | Plan::Search { target, .. } => {
-            directory_binding(target)
-        }
+        | Plan::Read { target, .. }
+        | Plan::Write { target, .. }
+        | Plan::Edit { target, .. } => target_binding(target),
+        Plan::List { target, .. }
+        | Plan::Glob { target, .. }
+        | Plan::Search {
+            target: SearchTarget::Directory(target),
+            ..
+        } => directory_binding(target),
         Plan::Command {
             scripts,
             timeout_ms,
@@ -1281,10 +1293,19 @@ fn instruction_scopes(plan: &Plan) -> Vec<InstructionScope> {
         dir: display_slash(path),
     };
     match plan {
-        Plan::Read { target, .. } => {
+        Plan::Read { target, .. }
+        | Plan::Search {
+            target: SearchTarget::File(target),
+            ..
+        } => {
             scopes.insert(directory(InstructionScopeKind::Read, &target.parent));
         }
-        Plan::List { target, .. } | Plan::Glob { target, .. } | Plan::Search { target, .. } => {
+        Plan::List { target, .. }
+        | Plan::Glob { target, .. }
+        | Plan::Search {
+            target: SearchTarget::Directory(target),
+            ..
+        } => {
             scopes.insert(directory(InstructionScopeKind::Read, &target.resolved));
         }
         Plan::Write { target, .. } | Plan::Edit { target, .. } => {
@@ -2095,7 +2116,7 @@ impl Inner {
         let canonical = canonicalize_normalized(&candidate).map_err(io_error)?;
         let meta = fs::symlink_metadata(&canonical).map_err(io_error)?;
         if is_reparse_point(&meta) || !meta.is_dir() {
-            return Err(err("not_found"));
+            return Err(err("not_directory"));
         }
         let resolved = self.check_confined_path(&canonical)?;
         let resolved = if resolved.as_os_str().is_empty() {
@@ -2549,20 +2570,46 @@ impl Inner {
         matcher: SearchMatcher,
         glob: Option<GlobPattern>,
         exclude_globs: Vec<GlobPattern>,
-        target: DirectoryTarget,
+        target: SearchTarget,
         cancel: &CancellationToken,
         start: StartFn,
         not_after: Option<std::time::Instant>,
     ) -> ToolOutcome {
         let result = (|| {
-            let protection = self.begin_directory_scan(&target, cancel, start, not_after)?;
-            let (walked, mut truncated) = self.walk_entries_with_excludes(
-                &target,
-                &protection,
-                &exclude_globs,
-                cancel,
-                not_after,
-            )?;
+            let (root, walked, mut truncated) = match target {
+                SearchTarget::Directory(dir) => {
+                    let protection = self.begin_directory_scan(&dir, cancel, start, not_after)?;
+                    let (entries, truncated) = self.walk_entries_with_excludes(
+                        &dir,
+                        &protection,
+                        &exclude_globs,
+                        cancel,
+                        not_after,
+                    )?;
+                    (dir.resolved, entries, truncated)
+                }
+                SearchTarget::File(file) => {
+                    check_start(cancel, not_after)?;
+                    self.verify(&file, false)?;
+                    start()?;
+                    check_start(cancel, not_after)?;
+                    self.verify(&file, false)?;
+                    let stamp = file.entry.ok_or_else(|| err("conflict"))?;
+                    let entry = WalkedEntry {
+                        relative: PathBuf::from(
+                            file.resolved
+                                .file_name()
+                                .ok_or_else(|| err("invalid_path"))?,
+                        ),
+                        display: file.resolved.clone(),
+                        absolute: file.absolute,
+                        kind: WalkKind::File,
+                        size: stamp.size,
+                        stamp,
+                    };
+                    (file.resolved, vec![entry], false)
+                }
+            };
             let mut files = Vec::new();
             for entry in walked {
                 if entry.kind != WalkKind::File {
@@ -2648,7 +2695,7 @@ impl Inner {
                 let mut has_more = end_idx < matched.len();
                 loop {
                     let mut value = json!({
-                        "path": display_slash(&target.resolved),
+                        "path": display_slash(&root),
                         "query": args.query,
                         "glob": args.glob,
                         "output": if output == SearchOutput::Files { "files" } else { "count" },
@@ -2721,7 +2768,7 @@ impl Inner {
             loop {
                 let end = offset.saturating_add(page.len());
                 let value = json!({
-                    "path": display_slash(&target.resolved),
+                    "path": display_slash(&root),
                     "query": args.query,
                     "glob": args.glob,
                     "context_lines": context,
@@ -3900,6 +3947,7 @@ impl ToolHost {
         cancel: &CancellationToken,
         deadline: std::time::Instant,
     ) -> Result<PreparedTool, ToolError> {
+        crate::tools::cap_read_args(name, &mut arguments);
         if let Some(path) = &self.inner.selected_read_file
             && (name != "file.read"
                 || arguments["path"]
@@ -4006,8 +4054,19 @@ impl ToolHost {
                         compile_glob(pattern).map_err(|_| format_err("invalid_exclude_glob"))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let target = self.inner.directory(a.path.as_deref().unwrap_or("."))?;
-                check_search_start_path(&target.resolved)?;
+                let path = a.path.as_deref().unwrap_or(".");
+                let target = match self.inner.directory(path) {
+                    Ok(dir) => {
+                        check_search_start_path(&dir.resolved)?;
+                        SearchTarget::Directory(dir)
+                    }
+                    Err(e) if e.code == "not_directory" => {
+                        let file = self.inner.resolve(self.inner.relative(path)?, false)?;
+                        check_search_start_path(&file.resolved)?;
+                        SearchTarget::File(file)
+                    }
+                    Err(e) => return Err(e),
+                };
                 (
                     Plan::Search {
                         args: a,
@@ -4089,9 +4148,7 @@ impl ToolHost {
                 (Plan::Write { args: a, target }, summary)
             }
             "command.execute" | "job.start" => {
-                if name == "command.execute" {
-                    crate::tools::normalize_command_args(&mut arguments);
-                }
+                crate::tools::normalize_command_args(&mut arguments);
                 let a: CommandArgs = decode(&arguments)?;
                 if a.description.as_ref().is_some_and(|title| {
                     title.trim().is_empty()

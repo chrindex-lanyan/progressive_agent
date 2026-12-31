@@ -82,6 +82,10 @@ export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = glo
   let scope, connection, request, signature, unavailable, cache = new Map();
   let lastRecords = [], lastDoneCount = 0, cardsExpanded = false, barExpanded = false;
   function setText(id, text) { const node = $(id); if (node && node.textContent !== text) node.textContent = text; }
+  function setProgress(text,tone='') {
+    const progress=$('task-progress');
+    if(progress){progress.textContent=text;progress.dataset.state=tone;}
+  }
   function syncFoldControls() {
     const collapsedBarLen = selectVisibleTaskRecords(lastRecords, TASK_BAR_INITIAL_LIMIT, false).length;
     const collapsedCardsLen = selectVisibleTaskRecords(lastRecords, TASK_PANEL_INITIAL_LIMIT, false).length;
@@ -127,6 +131,7 @@ export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = glo
     for (const id of ['task-plan-revision','task-plan-interval','task-plan-reminded','task-plan-checked']) setText(id,'');
     $('task-plan-stale').hidden = true; setText('task-plan-counts','');
     setText('task-plan-status',message);
+    setProgress('');
   }
   function sync() {
     const next = key(), changed = scope !== next;
@@ -140,6 +145,7 @@ export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = glo
       // A new socket invalidates its reads, not the authorized plan on screen.
       $('task-plan-stale').hidden = false;
       setText('task-plan-stale','同步中');
+      setProgress('同步中');
       setText('task-plan-status','正在同步个人任务，当前显示上次确认的计划。');
     }
   }
@@ -165,6 +171,10 @@ export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = glo
     syncFoldControls();
     if (lastRecords.length) { bar.hidden = false; if (bar.open) rows.scrollTop = scroll; } else hideBar();
     setText('task-plan-counts',[...labels].map(([s,label]) => label + ' ' + (counts.get(s) ?? 0)).join(' · '));
+    const blocked=counts.get('blocked')??0;
+    if(blocked)setProgress(blocked+' 阻塞','blocked');
+    else if(lastRecords.length)setProgress(lastDoneCount+' / '+lastRecords.length+' 已完成',lastDoneCount===lastRecords.length?'done':'active');
+    else setProgress('');
     $('task-plan-metadata').hidden = false;
     setText('task-plan-revision','修订：' + field(plan,'revision'));
     setText('task-plan-interval','提醒周期：' + field(plan,'reminder_interval_sec',v => v + ' 秒'));
@@ -184,7 +194,7 @@ export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = glo
         if (!current()) return;
         if (!validPlan(plan,id)) throw Error('个人计划响应不符合当前会话');
         const token = JSON.stringify(plan);
-        if (token !== signature) { project(plan); signature = token; }
+        if (token !== signature || !$('task-plan-stale').hidden) { project(plan); signature = token; }
         $('task-plan-stale').hidden = true;
         setText('task-plan-status',plan.items.length ? '共 ' + plan.items.length + ' 项' : '暂无任务');
       } catch (error) {
@@ -201,6 +211,7 @@ export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = glo
         }
         $('task-plan-stale').hidden = signature === null;
         setText('task-plan-stale','待刷新');
+        setProgress('待刷新');
         setText('task-plan-status','个人计划暂时无法刷新。'
           + (signature !== null ? '当前显示上次读取的数据，可能已过期。' : ''));
       } finally {
@@ -267,6 +278,8 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
     else fitPreview();
   }
   function syncControls() {
+    const summary=doc.getElementById('board-summary');
+    if(summary)summary.textContent=editing?'编辑中':enabled?'已启用':'';
     if (toggle) { toggle.checked=pendingEnabled??enabled; toggle.disabled=locked() || !canEdit(); }
     const allowWrite=enabled && canEdit();
     if (editBtn) { editBtn.hidden=!allowWrite || editing; editBtn.disabled=locked(); }

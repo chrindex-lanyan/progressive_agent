@@ -150,18 +150,6 @@
 </nav>
 <button id="inspector-space-next" type="button" class="inspector-nav-scroll is-next" aria-label="向右滚动空间标签" title="向右滚动空间标签" aria-controls="inspector-space-switch" hidden></button>
 </div></header><div id="inspector-session-space" class="inspector-space" role="tabpanel" aria-labelledby="inspector-space-session"><div class="inspector-nav-shell"><button id="inspector-nav-prev" type="button" class="inspector-nav-scroll is-prev" aria-label="向左滚动工具标签" title="向左滚动工具标签" aria-controls="inspector-nav" hidden></button><nav id="inspector-nav" class="inspector-nav" aria-label="会话工具分类"></nav><button id="inspector-nav-next" type="button" class="inspector-nav-scroll is-next" aria-label="向右滚动工具标签" title="向右滚动工具标签" aria-controls="inspector-nav" hidden></button></div><p id="inspector-session-hint" class="hint inspector-session-hint">请先打开会话</p>
-<details id="task-panel" hidden><summary>任务</summary>
-<div id="auto-continue-bar" class="auto-continue-bar" hidden><span id="auto-continue-badge" class="badge"></span><span id="auto-continue-meta" class="auto-continue-meta"></span><div class="auto-continue-actions"><button id="auto-continue-pause-btn" type="button" class="secondary"></button><button id="auto-continue-off-btn" type="button" class="secondary">关闭</button></div></div>
-<div class="section-heading inspector-list-head"><h3>个人任务</h3><p id="task-plan-status" class="hint" role="status"></p></div>
-<ul id="task-plan-items" class="cards" aria-label="个人任务详情"></ul>
-<button id="task-plan-more-btn" type="button" class="list-fold-toggle" aria-controls="task-plan-items" aria-expanded="false" hidden></button>
-<details id="task-plan-metadata" class="settings-advanced" hidden><summary>计划与提醒</summary>
-<p id="task-plan-revision" class="hint"></p><p id="task-plan-interval" class="hint"></p>
-<p id="task-plan-reminded" class="hint"></p><p id="task-plan-checked" class="hint"></p>
-</details></details>
-<details id="blackboard-panel" hidden><summary>大黑板</summary>
-<div class="blackboard-panel-body"><h3>会话大黑板</h3><div class="actions blackboard-head-actions"><label class="check" for="blackboard-enabled"><input id="blackboard-enabled" class="settings-toggle-input" type="checkbox" role="switch"> 启用大黑板</label><button id="blackboard-edit-btn" type="button" class="secondary" hidden>编辑</button><button id="blackboard-save-btn" type="button" hidden>保存</button><button id="blackboard-cancel-btn" type="button" class="secondary" hidden>取消</button></div><p id="blackboard-status" class="hint" role="status"></p>
-<div id="blackboard-preview" class="markdown blackboard-preview" hidden></div><textarea id="blackboard-editor" class="blackboard-editor" rows="14" aria-label="大黑板内容" placeholder="支持 Markdown（≤ 64 KiB）" hidden></textarea></div></details>
 <details id="usage-panel" open><summary>上下文用量</summary><p id="usage-empty" class="empty" role="status">暂无用量记录</p><div id="usage-body" hidden><p id="usage-warning" class="sr-only" role="status" aria-live="polite" hidden></p><p id="usage-inspection" class="hint" role="status" hidden></p>
 <section class="usage-overview" aria-label="上下文占用">
 <div class="usage-context-head"><strong id="usage-context-amount">—</strong><span id="usage-context-source"></span><strong id="usage-context-percent">—</strong></div>
@@ -215,14 +203,25 @@
 <ul id="runs-list" aria-label="运行记录"></ul>
 <p id="runs-count" class="run-summary" hidden></p>
 </div>
-<section id="jobs-section" aria-label="后台作业" hidden>
-<div class="section-heading"><h3><span id="jobs-empty">暂无</span>后台作业 <span id="jobs-count" hidden></span></h3>
+</div>
+</details>
+<details id="approvals-panel" data-tab-collapsible="true"><summary>审批 <span id="approvals-count" class="badge" hidden>0</span></summary><p id="approvals-note" class="hint"></p><ul id="approvals-list" class="cards"></ul></details>
+<div class="overview-tools">
+<details id="task-panel" data-tab-collapsible="true" hidden><summary><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2h12v12H2z M5 8l2 2 4-4"/></svg>个人任务<span class="overview-meta"><span id="task-progress"></span></span></summary>
+<div id="auto-continue-bar" class="auto-continue-bar" hidden><span id="auto-continue-badge" class="badge"></span><span id="auto-continue-meta" class="auto-continue-meta"></span><div class="auto-continue-actions"><button id="auto-continue-pause-btn" type="button" class="secondary"></button><button id="auto-continue-off-btn" type="button" class="secondary">关闭</button></div></div>
+<p id="task-plan-status" class="hint" role="status"></p>
+<ul id="task-plan-items" class="cards" aria-label="个人任务详情"></ul>
+<button id="task-plan-more-btn" type="button" class="list-fold-toggle" aria-controls="task-plan-items" aria-expanded="false" hidden></button>
+<details id="task-plan-metadata" class="settings-advanced" hidden><summary>计划与提醒</summary>
+<p id="task-plan-revision" class="hint"></p><p id="task-plan-interval" class="hint"></p>
+<p id="task-plan-reminded" class="hint"></p><p id="task-plan-checked" class="hint"></p>
+</details></details>
+<details id="jobs-section" data-tab-collapsible="true" hidden><summary><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M1 2h14v12H1z M4 5l3 3-3 3 M9 11h3"/></svg>后台作业<span class="overview-meta"><span id="jobs-empty">暂无</span><span id="jobs-count" hidden></span></span></summary>
+<div class="section-heading"><span class="hint">作业记录</span>
 <button id="jobs-refresh-btn" type="button" class="icon-button" data-cap="job.list" aria-label="刷新后台作业" title="刷新后台作业"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 6A5.75 5.75 0 1 0 13.5 10M13.5 2.5V6H10"/></svg></button></div>
 <p id="jobs-refresh-note" class="hint" hidden></p><p id="jobs-status" class="status" role="status" aria-live="polite"></p>
-<ul id="jobs-list" class="cards"></ul><button id="jobs-toggle-btn" type="button" class="list-fold-toggle" aria-controls="jobs-list" aria-expanded="false" hidden></button></section></div>
-</details>
-<details id="approvals-panel" data-tab-collapsible="true"><summary>审批 <span id="approvals-count" class="badge">0</span></summary><p id="approvals-note" class="hint"></p><ul id="approvals-list" class="cards"></ul></details>
-<details id="session-team-panel" hidden><summary>团队</summary>
+<ul id="jobs-list" class="cards"></ul><button id="jobs-toggle-btn" type="button" class="list-fold-toggle" aria-controls="jobs-list" aria-expanded="false" hidden></button></details>
+<details id="session-team-panel" data-tab-collapsible="true" hidden><summary><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M1 14v-1a4 4 0 0 1 4-4h2a4 4 0 0 1 4 4v1 M9 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0 M11 2a3 3 0 0 1 0 6 M12 10q3 1 3 4"/></svg>团队<span class="overview-meta"><span id="team-summary"></span></span></summary>
 <p id="settings-team-session" class="hint" hidden></p>
 <p id="settings-team-status" class="status" role="status" aria-live="polite"></p>
 <div class="team-toolbar">
@@ -258,6 +257,10 @@
 <p id="settings-team-notice" class="hint" hidden></p></details>
 </div>
 </details>
+<details id="blackboard-panel" data-tab-collapsible="true" hidden><summary><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2h12v10H2z M5 15h6 M8 12v3 M5 5h6 M5 8h4"/></svg>大黑板<span class="overview-meta"><span id="board-summary"></span></span></summary>
+<div class="blackboard-panel-body"><div class="actions blackboard-head-actions"><label class="check" for="blackboard-enabled"><input id="blackboard-enabled" class="settings-toggle-input" type="checkbox" role="switch"> 启用大黑板</label><button id="blackboard-edit-btn" type="button" class="secondary" hidden>编辑</button><button id="blackboard-save-btn" type="button" hidden>保存</button><button id="blackboard-cancel-btn" type="button" class="secondary" hidden>取消</button></div><p id="blackboard-status" class="hint" role="status"></p>
+<div id="blackboard-preview" class="markdown blackboard-preview" hidden></div><textarea id="blackboard-editor" class="blackboard-editor" rows="14" aria-label="大黑板内容" placeholder="支持 Markdown（≤ 64 KiB）" hidden></textarea></div></details>
+</div>
 <details id="model-panel">
   <summary>模型与提示词</summary>
   <div id="model-picker-backing" hidden aria-hidden="true">

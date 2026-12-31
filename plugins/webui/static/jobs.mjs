@@ -283,7 +283,8 @@ export function createJobsView(state,{rpc,onChange,onError}) {
     if(!supported)return;
     const active=jobs.filter(jobActive).length;
     $('jobs-count').hidden=!jobs.length;
-    $('jobs-count').textContent=active>0?active+' 运行中 · 共 '+jobs.length:String(jobs.length);
+    $('jobs-count').textContent=active>0?active+' 运行中 · 共 '+jobs.length:'共 '+jobs.length+' 项';
+    $('jobs-count').dataset.state=active?'active':'idle';
     $('jobs-empty').hidden=jobs.length>0;
     const list=$('jobs-list');
     const collapsedCount=selectVisibleJobs(jobs,openJobs,false).visible.length;

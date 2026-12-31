@@ -578,11 +578,15 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     setHidden('settings-team-members-details',empty);
     setHidden('session-team-metrics',empty);
     if (!data) {
+      setText('team-summary','');
       setText('session-team-metrics', busy === 'load' ? '加载中…' : '');
       return;
     }
     const activeMembers = members().filter(member => member.role === 'member' && member.status === 'active').length;
     const snapshot = completionReadReady() || toolsEnabled() ? activity : null;
+    const running = !activityStale && snapshot?.active_runs?.length;
+    if($('team-summary'))$('team-summary').dataset.state=running?'active':'';
+    setText('team-summary', running ? running+' 运行中' : data.enabled ? '已启用' : '');
     const recent = snapshot?.recent_completions ?? (completionLoaded ? completionRows : null);
     setText('session-team-metrics', '在用成员 ' + activeMembers
       + ' · 运行中 ' + (snapshot ? snapshot.active_runs.length : '—')

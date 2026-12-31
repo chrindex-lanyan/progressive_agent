@@ -184,6 +184,25 @@ test('collapsible grouped panels keep their folded state across tab switches', (
   tabs.select('model-panel');
   assert.equal(tabs.select('usage-panel'), true);
   assert.equal(approvals.open, false, 'a folded state is preserved across tab switches');
+  tabs.select('approvals-panel');
+  assert.equal(approvals.open,true,'direct navigation reveals a folded panel');
+  tabs.select('model-panel');
+  const remembered=tabs.expanded();
+  assert.deepEqual(remembered,['approvals-panel']);
+  tabs.restoreExpanded();
+  tabs.select('usage-panel');
+  assert.equal(approvals.open,false,'a new session starts folded');
+  tabs.restoreExpanded(remembered);
+  assert.equal(approvals.open,true,'the original session retains its disclosures');
+  // Native details dispatches toggle in a later task. Switching tabs can win the race.
+  approvals.open=false;
+  tabs.select('model-panel');
+  approvals.dispatch('toggle');
+  tabs.select('usage-panel');
+  assert.equal(approvals.open,false,'a quick tab switch must not undo a click');
+  approvals.open=true;
+  tabs.sync();
+  assert.equal(approvals.open,true,'a capability refresh must not undo a click');
 });
 
 test('switching tabs moves focus out of secondary grouped panel members', () => {

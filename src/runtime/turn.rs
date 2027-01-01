@@ -3705,7 +3705,7 @@ impl RuntimeService {
                 Err(error) => Err(error),
             }
             .map(|(snapshot, versions)| {
-                step.file_versions = versions;
+                step.versions = versions;
                 snapshot
             });
             if retried || !result.as_ref().is_err_and(skills::selection_changed) {
@@ -3834,7 +3834,7 @@ impl RuntimeService {
             }),
         )
         .await?;
-        step.file_versions = versions;
+        step.versions = versions;
         Ok(Some(recovery))
     }
 
@@ -3993,7 +3993,7 @@ impl RuntimeService {
         auxiliary: Option<Vec<Value>>,
         reminder: Option<Value>,
         compaction: Option<&PendingCompaction>,
-    ) -> Result<((Uuid, Value), HashMap<String, String>), RpcError> {
+    ) -> Result<((Uuid, Value), state::VisibleVersions), RpcError> {
         self.wait_control(session, run, step.id).await?;
         let config = if purpose == "context_summary" {
             crate::compaction::summary_request_config(&step.model.config)
@@ -4379,7 +4379,7 @@ impl RuntimeService {
             self.db(move |s| s.consume_inputs(session, &input_ids, id))
                 .await?;
         }
-        Ok(((id, body), tool_loop::visible_file_versions(&messages)))
+        Ok(((id, body), tool_loop::visible_versions(&messages, session)))
     }
 
     pub(super) async fn model(

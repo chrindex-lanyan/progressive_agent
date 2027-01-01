@@ -249,7 +249,7 @@ async fn plan_blocked_alias_detail_and_clear_roundtrip() {
 }
 
 #[tokio::test]
-async fn initial_plan_accepts_reason_only_and_omitted_revision_never_overwrites() {
+async fn omitted_revision_never_overwrites_an_unseen_plan() {
     let f = fixture(Vec::new(), RuntimeSettings::default()).await;
     let (run, step) = admission_owner(&f).await;
     let first = plan_slot(
@@ -264,6 +264,123 @@ async fn initial_plan_accepts_reason_only_and_omitted_revision_never_overwrites(
     f.runtime.call(f.session, run, &step, &stale).await.unwrap();
     let (_, receipt) = plan_result(&events(&f).await, stale.call_id);
     assert_eq!(receipt["result"]["code"], "plan_revision_conflict");
+    assert_eq!(receipt["result"]["remaining_items"], 1);
+    assert!(
+        receipt["result"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("task_plan_get")
+    );
+}
+
+#[tokio::test]
+async fn completed_plan_conflict_discloses_the_revision_without_overwriting() {
+    let f = fixture(Vec::new(), RuntimeSettings::default()).await;
+    let (run, step) = admission_owner(&f).await;
+    let set = plan_slot(
+        "task.plan.set",
+        json!({"items":[{"title":"Previous","status":"done"}]}),
+    );
+    f.runtime.call(f.session, run, &step, &set).await.unwrap();
+    let next = plan_slot("task.plan.set", json!({"items":[{"title":"Next"}]}));
+    f.runtime.call(f.session, run, &step, &next).await.unwrap();
+    let (_, receipt) = plan_result(&events(&f).await, next.call_id);
+    assert_eq!(receipt["result"]["remaining_items"], 0);
+    assert_eq!(receipt["result"]["current_revision"], 1);
+    assert!(
+        receipt["result"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("expected_revision=1")
+    );
+    assert_eq!(
+        f.runtime
+            .store
+            .lock()
+            .unwrap()
+            .plan(f.session)
+            .unwrap()
+            .items[0]
+            .title,
+        "Previous"
+    );
+}
+
+#[tokio::test]
+async fn plan_replacements_use_only_the_revision_visible_to_that_request() {
+    let update = |title: &str| json!({"items":[{"title":title}]});
+    let f = fixture(
+        vec![
+            calls(&[("new", "task.plan.set", update("First"))]),
+            calls(&[
+                ("next", "task.plan.set", update("Second")),
+                ("stale", "task.plan.set", update("Do not overwrite")),
+            ]),
+            calls(&[("read", "task.plan.get", json!({}))]),
+            calls(&[("merge", "task.plan.set", update("Merged"))]),
+            calls(&[(
+                "explicit",
+                "task.plan.set",
+                json!({"expected_revision":0,"items":[]}),
+            )]),
+            text("Done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    submit(&f).await;
+    done(&f).await;
+    let history = events(&f).await;
+    let receipts = history
+        .iter()
+        .filter(|e| e.kind == "tool.result")
+        .map(|e| {
+            serde_json::from_str::<Value>(e.payload["message"]["content"].as_str().unwrap())
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), 6);
+    assert_eq!(receipts[1]["result"]["revision"], 2);
+    assert_eq!(receipts[2]["result"]["code"], "plan_revision_conflict");
+    assert_eq!(receipts[2]["result"]["current_revision"], 2);
+    assert!(
+        receipts[2]["result"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("task_plan_get")
+    );
+    assert_eq!(receipts[3]["result"]["items"][0]["title"], "Second");
+    assert_eq!(receipts[4]["result"]["revision"], 3);
+    assert_eq!(receipts[5]["result"]["code"], "plan_revision_conflict");
+    let plan = f.runtime.store.lock().unwrap().plan(f.session).unwrap();
+    assert_eq!(plan.revision, 3);
+    assert_eq!(plan.items[0].title, "Merged");
+}
+
+#[test]
+fn only_complete_matched_session_plans_supply_a_revision() {
+    let session = Uuid::new_v4();
+    let call = calls(&[("p", "task.plan.get", json!({}))]).1;
+    let mut msg = json!({"role":"tool","tool_call_id":"p","content":
+        json!({"status":"completed","result":{"session_id":session,"revision":33,
+            "reminder_interval_sec":600,"items":[]}}).to_string()});
+    let visible = |messages: &[Value]| tool_loop::visible_versions(messages, session).plan_revision;
+    assert_eq!(visible(&[call.clone(), msg.clone()]), Some(33));
+    assert!(
+        tool_loop::visible_versions(&[call.clone(), msg.clone()], Uuid::new_v4())
+            .plan_revision
+            .is_none()
+    );
+    assert_eq!(visible(&[msg.clone()]), None);
+    let mut history = vec![call.clone(), msg.clone(), call];
+    msg["content"] = json!(json!({"status":"failed","result":{"current_revision":34}}).to_string());
+    history.push(msg);
+    assert_eq!(visible(&history), None);
+    history[3]["content"] = json!(
+        json!({"status":"completed","result":{"session_id":session,"revision":34,"preview":"..."}})
+            .to_string()
+    );
+    assert_eq!(visible(&history), None);
 }
 
 #[tokio::test]

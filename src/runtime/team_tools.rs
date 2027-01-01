@@ -1286,8 +1286,8 @@ impl Engine {
                 .iter()
                 .rposition(|m| m["role"] == "assistant")
                 .unwrap_or(0);
-            let versions = super::tool_loop::visible_file_versions(&self.messages[..end]);
-            super::tool_loop::supply_file_defaults(&slot.name, &mut arguments, &versions);
+            let versions = super::tool_loop::visible_versions(&self.messages[..end], self.session);
+            super::tool_loop::supply_file_defaults(&slot.name, &mut arguments, &versions.files);
         }
         if encode(&arguments)?.len() > MAX_MEMBER_TOOL_ARGUMENT_BYTES {
             return self

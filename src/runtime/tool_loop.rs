@@ -5,9 +5,9 @@ use crate::permission::PermissionMode;
 use crate::tools::{CommandAuthority, PreparedTool, StartFn};
 use crate::workspace_backend::RemoteToolPlan;
 
-/// Only successful file receipts visible to this model count. Tool ids can
-/// repeat between assistant messages. Never obtain a replacement hash from disk.
-pub(super) fn visible_file_versions(messages: &[Value]) -> HashMap<String, String> {
+/// Match each receipt to its assistant message. Never infer a version from
+/// current storage: it may have changed since the model saw the result.
+pub(super) fn visible_versions(messages: &[Value], session: Uuid) -> state::VisibleVersions {
     #[derive(Deserialize)]
     struct Receipt<'a> {
         status: &'a str,
@@ -18,7 +18,8 @@ pub(super) fn visible_file_versions(messages: &[Value]) -> HashMap<String, Strin
     struct Version<'a> {
         sha256: &'a str,
     }
-    let mut versions = HashMap::new();
+    let mut files = HashMap::new();
+    let mut last_plan = None;
     let mut calls = &[][..];
     for msg in messages {
         match msg["role"].as_str() {
@@ -33,11 +34,13 @@ pub(super) fn visible_file_versions(messages: &[Value]) -> HashMap<String, Strin
                     continue;
                 };
                 let f = &call["function"];
-                if !matches!(
-                    f["name"].as_str().map(core_tool_name),
-                    Some("file.read" | "file.write" | "file.edit")
-                ) {
-                    continue;
+                match f["name"].as_str().map(core_tool_name) {
+                    Some("task.plan.get" | "task.plan.set") => {
+                        last_plan = msg["content"].as_str();
+                        continue;
+                    }
+                    Some("file.read" | "file.write" | "file.edit") => {}
+                    _ => continue,
                 }
                 #[derive(Deserialize)]
                 struct FilePath {
@@ -54,15 +57,29 @@ pub(super) fn visible_file_versions(messages: &[Value]) -> HashMap<String, Strin
                     .and_then(|s| serde_json::from_str::<Receipt>(s).ok())
                     && receipt.status == "completed"
                 {
-                    versions.insert(args.path, receipt.result.sha256.to_owned());
+                    files.insert(args.path, receipt.result.sha256.to_owned());
                 } else {
-                    versions.remove(&args.path);
+                    files.remove(&args.path);
                 }
             }
             _ => calls = &[],
         }
     }
-    versions
+    // Only the latest full plan counts. A failed write, summary or clipped
+    // receipt must not authorize a replacement based on an older plan.
+    #[derive(Deserialize)]
+    struct PlanReceipt {
+        status: String,
+        result: crate::plan::Plan,
+    }
+    let plan_revision = last_plan
+        .and_then(|text| serde_json::from_str::<PlanReceipt>(text).ok())
+        .filter(|r| r.status == "completed" && r.result.session_id == session)
+        .map(|r| r.result.revision);
+    state::VisibleVersions {
+        files,
+        plan_revision,
+    }
 }
 
 pub(super) fn supply_file_defaults(
@@ -287,9 +304,24 @@ pub(super) fn preparation_result(
     } else if error.format_error
         && has_format_hint(error.code)
         && let Some(tools) = tools
-        && let Some(hint) = format_hint(&slot.name, error.code, tools)
     {
-        result["hint"] = json!(hint);
+        // A tool name accidentally used as an argument disambiguates the
+        // suggestion only. Never rewrite or execute a rejected call.
+        let name = if slot.name == "read"
+            && matches!(error.code, "unknown_tool" | "member_tool_unsupported")
+            && tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "file_read")
+            && serde_json::from_str::<Value>(&slot.raw_arguments)
+                .is_ok_and(|args| args.get("file_read").is_some() || args.get("path").is_some())
+        {
+            "file_read"
+        } else {
+            &slot.name
+        };
+        if let Some(hint) = format_hint(name, error.code, tools) {
+            result["hint"] = json!(hint);
+        }
     }
     result
 }
@@ -1180,7 +1212,7 @@ impl RuntimeService {
                 .await;
         }
         let mut args = args;
-        supply_file_defaults(&slot.name, &mut args, &step.file_versions);
+        supply_file_defaults(&slot.name, &mut args, &step.versions.files);
         let is_blackboard = matches!(
             slot.name.as_str(),
             "file.read" | "file.edit" | "file.write" | "file.search"

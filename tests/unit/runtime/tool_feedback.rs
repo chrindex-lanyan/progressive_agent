@@ -46,7 +46,8 @@ fn observed_versions_are_scoped_to_matching_calls_and_preserve_explicit_hashes()
     let hash = "a".repeat(64);
     let read = json!({"role":"assistant","tool_calls":[{"id":"read","function":{"name":"file_read","arguments":"{\"path\":\"one.txt\"}"}}]});
     let receipt = json!({"role":"tool","tool_call_id":"read","content":json!({"status":"completed","result":{"sha256":hash}}).to_string()});
-    let versions = tool_loop::visible_file_versions(&[read.clone(), receipt.clone()]);
+    let versions =
+        tool_loop::visible_versions(&[read.clone(), receipt.clone()], Uuid::new_v4()).files;
     let mut observed = json!({"path":"one.txt"});
     tool_loop::supply_file_defaults("file.edit", &mut observed, &versions);
     assert_eq!(observed["expected_sha256"], hash);
@@ -59,7 +60,11 @@ fn observed_versions_are_scoped_to_matching_calls_and_preserve_explicit_hashes()
         assert_eq!(args, original);
     }
     let unrelated = json!({"role":"assistant","tool_calls":[{"id":"read","function":{"name":"web_read","arguments":"{}"}}]});
-    assert!(tool_loop::visible_file_versions(&[read, unrelated, receipt]).is_empty());
+    assert!(
+        tool_loop::visible_versions(&[read, unrelated, receipt], Uuid::new_v4())
+            .files
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -206,6 +211,36 @@ async fn empty_board_is_writable_once_without_a_hash() {
             "goal"
         );
     }
+}
+
+#[tokio::test]
+async fn read_with_file_arguments_suggests_the_visible_tool_without_dispatch() {
+    let f = fixture(
+        vec![
+            calls(&[("short", "read", json!({"file_read":"tests/xmake.lua"}))]),
+            text("Done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    submit(&f).await;
+    done(&f).await;
+    let history = events(&f).await;
+    assert!(!history.iter().any(|e| e.kind == "tool.started"));
+    let receipt = history.iter().find(|e| e.kind == "tool.result").unwrap();
+    let rejected: Value =
+        serde_json::from_str(receipt.payload["message"]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(rejected["effect"], "none");
+    assert_eq!(rejected["result"]["code"], "unknown_tool");
+    let hint = rejected["result"]["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("file_read") && hint.contains("path"),
+        "{hint}"
+    );
+    assert!(
+        !hint.contains("job_read") && !hint.contains("xmake.lua"),
+        "{hint}"
+    );
 }
 
 #[tokio::test]

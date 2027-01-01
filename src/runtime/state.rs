@@ -56,9 +56,16 @@ pub(super) enum TurnOutcome {
     NonNaturalText,
 }
 
+/// Rebuilt from the actual main request, including after compaction.
+#[derive(Clone, Default)]
+pub(super) struct VisibleVersions {
+    pub(super) files: HashMap<String, String>,
+    pub(super) plan_revision: Option<u64>,
+}
+
 #[derive(Clone)]
 pub(super) struct Step {
-    pub(super) file_versions: HashMap<String, String>,
+    pub(super) versions: VisibleVersions,
     pub(super) id: Uuid,
     pub(super) clock: Value,
     pub(super) model: ActiveModel,

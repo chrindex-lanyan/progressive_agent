@@ -2811,12 +2811,15 @@ async fn check_pv4_reuse(with_notes: bool) {
             serde_json::from_value(snap_t3.payload["provider_config"].clone()).unwrap();
         let store = f.runtime.store.lock().unwrap();
         for committed_body in [true, false] {
+            let mut cached = None;
             let base = crate::projection::live_checkpoint(
                 &|r| store.read_asset(r),
                 &history_t4,
                 &json!({"model_id": "different-route"}),
                 &config,
                 committed_body,
+                &crate::projection::live_model_history(&history_t4),
+                &mut cached,
             )
             .unwrap()
             .unwrap();

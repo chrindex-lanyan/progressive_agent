@@ -1392,6 +1392,7 @@ impl Storage {
             oversized_journal: None,
             published_assets: Default::default(),
             live_index: None,
+            live_checkpoint: None,
             verified_large_append: None,
             checked_frames: Default::default(),
             #[cfg(test)]

@@ -232,6 +232,7 @@ pub struct Storage {
     // the durable receipt, and are only extended by this Store's own appends.
     published_assets: std::collections::VecDeque<(String, journal::TranscriptFileVersion)>,
     journal_cache: Vec<journal::CachedJournal>,
+    pub(crate) live_checkpoint: Option<crate::projection::LiveCheckpoint>,
     live_index: Option<journal::LiveIndex>,
     journal_cache_max_bytes: usize,
     // Route ordinary appends through streaming after the decoded prefix exceeded the cache.

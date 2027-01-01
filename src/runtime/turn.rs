@@ -47,11 +47,14 @@ impl MainHistory {
     }
 }
 
+type ProjectedBody = (Value, Vec<u8>, usize, bool);
+
 /// Owned by one request attempt. Reuse the exact prefix and effective history
 /// when planning finishes locally, never across a summary call or checkpoint.
 pub(super) struct MeasuredMain {
     prefix: MainPrefix,
     history: MainHistory,
+    pub(super) projected: Option<ProjectedBody>,
 }
 
 pub(super) struct PrefixLayout {
@@ -717,17 +720,19 @@ impl RuntimeService {
             let (history, committed_body) =
                 s.main_request_history(session, checkpoint_config.is_some())?;
             let live_history = crate::projection::live_model_history(&history);
-            let checkpoint = match &checkpoint_config {
+            let mut cached = s.live_checkpoint.take();
+            let base = match &checkpoint_config {
                 Some((selection, config)) => crate::projection::live_checkpoint(
                     &|r| s.read_asset(r),
                     &history,
                     selection,
                     config,
                     committed_body && !protected_prefix,
+                    &live_history,
+                    &mut cached,
                 )?,
                 None => None,
             };
-            let base = checkpoint.as_ref();
             let mut ids = Vec::new();
             let mut messages = Vec::new();
             let mut flags = MainViewFlags::default();
@@ -780,6 +785,7 @@ impl RuntimeService {
                 flags.pre_stripped_continuation =
                     crate::providers::continuation::strip_stale_history(&mut messages, &config);
             }
+            s.live_checkpoint = cached;
             drop(live_history);
             Ok(MainHistory {
                 ids,
@@ -795,7 +801,7 @@ impl RuntimeService {
         config: &ProviderConfig,
         messages: &[Value],
         tools: &[Value],
-    ) -> Result<(Value, Vec<u8>, usize, bool), RpcError> {
+    ) -> Result<ProjectedBody, RpcError> {
         Self::build_projected_body(config, messages, tools, 0, false)
     }
 
@@ -805,7 +811,7 @@ impl RuntimeService {
         tools: &[Value],
         checkpoint_history: usize,
         restoring_previews: bool,
-    ) -> Result<(Value, Vec<u8>, usize, bool), RpcError> {
+    ) -> Result<ProjectedBody, RpcError> {
         let require_existing_carriers =
             restoring_previews && crate::compaction::has_prefix_bound_continuation(messages);
         if require_existing_carriers && checkpoint_history != 0 {
@@ -934,6 +940,27 @@ impl RuntimeService {
         checkpoint_history: usize,
         restoring_previews: bool,
     ) -> Result<(usize, usize), RpcError> {
+        self.project_main_body(
+            step,
+            messages,
+            tools,
+            auxiliary,
+            checkpoint_history,
+            restoring_previews,
+        )
+        .await
+        .map(|(_, bytes, estimate, _)| (bytes.len(), estimate))
+    }
+
+    async fn project_main_body(
+        &self,
+        step: &Step,
+        messages: &mut Vec<Value>,
+        tools: &[Value],
+        auxiliary: &[Value],
+        checkpoint_history: usize,
+        restoring_previews: bool,
+    ) -> Result<ProjectedBody, RpcError> {
         // These request-only messages count towards the gate. Restore the history
         // before propagating an encoding error or planning a compression range.
         let history_len = messages.len();
@@ -947,7 +974,6 @@ impl RuntimeService {
                 checkpoint_history,
                 restoring_previews,
             )
-            .map(|(_, bytes, estimate, _)| (bytes.len(), estimate))
         });
         messages.truncate(history_len);
         measured
@@ -1498,11 +1524,12 @@ impl RuntimeService {
             .prepare_main_prefix(session, run, step, &main.events)
             .await?;
         let (ids, mut view, history) = main.with_system(&prefix);
-        let mut retain = |prefix, ids, mut messages: Vec<Value>, events| {
+        let mut retain = |prefix, ids, mut messages: Vec<Value>, events, projected| {
             // MainHistory deliberately excludes the synthetic system message.
             messages.remove(0);
             *measured = Some(MeasuredMain {
                 prefix,
+                projected,
                 history: MainHistory {
                     ids,
                     messages,
@@ -1512,8 +1539,8 @@ impl RuntimeService {
             });
         };
         let checkpoint_id = flags.checkpoint_id;
-        let (body_bytes, estimate) = self
-            .measure_main_body(
+        let projected = self
+            .project_main_body(
                 step,
                 &mut view,
                 &prefix.tools,
@@ -1522,6 +1549,7 @@ impl RuntimeService {
                 false,
             )
             .await?;
+        let (body_bytes, estimate) = (projected.1.len(), projected.2);
         // A new automatic checkpoint already includes its L2 interval. Only the
         // uncovered L1 previews are missing from this step's initial view.
         let previews = self.preview_history(&history, step, checkpoint_id).await?;
@@ -1591,9 +1619,16 @@ impl RuntimeService {
             && !reuse_summary
             && (!settings.l1_enabled || !(inherit_tail || manual_tail || reuse_pv3))
         {
-            retain(prefix, ids, view, history);
+            retain(
+                prefix,
+                ids,
+                view,
+                history,
+                auxiliary.is_empty().then_some(projected),
+            );
             return Ok(None);
         }
+        drop(projected);
         let mut failure = gate.unwrap_or(GateFailure::Budget);
         let mut base_detail = json!({
             "run_id": run,
@@ -1759,7 +1794,7 @@ impl RuntimeService {
                         && pending.plan.gate.window_fallback.is_none()
                         && !Self::compaction_pressure(step, input, summary.anchor).0
                     {
-                        retain(prefix, ids, view, history);
+                        retain(prefix, ids, view, history, None);
                         return Ok(Some(pending));
                     }
                 }
@@ -1805,13 +1840,13 @@ impl RuntimeService {
                     )
                 {
                     pending.manual_l1_reuse = manual_tail && Some(pins) == checkpoint;
-                    retain(prefix, ids, view, history);
+                    retain(prefix, ids, view, history, None);
                     return Ok(Some(pending));
                 }
             }
         }
         if reuse_only {
-            retain(prefix, ids, view, history);
+            retain(prefix, ids, view, history, None);
             return Ok(None);
         }
         // Prefer stable hashes while extending a summary, but always leave
@@ -4090,9 +4125,11 @@ impl RuntimeService {
         };
         // A concurrent append may have changed the effective history. Rebuild
         // on that boundary; the final guarded append still checks Skill changes.
+        let mut projected = None;
         let (main_view, prefix) = if let Some(input) = measured
             && self.db(move |s| s.event_count(session)).await? == input.history.events.len()
         {
+            projected = input.projected;
             (Some(input.history), input.prefix)
         } else if purpose == "main" {
             let main = self.main_view(session, Some((run, step))).await?;
@@ -4237,14 +4274,23 @@ impl RuntimeService {
         if let Some(extra) = &auxiliary {
             messages.extend(extra.clone());
         }
-        let hydrated = self.hydrate_tool_images(&config, &messages).await?;
-        let (body, body_bytes, estimate, body_reset) = Self::build_projected_body(
-            &config,
-            &hydrated,
-            &prefix.tools,
-            checkpoint_history,
-            compaction.is_some_and(|c| c.plan.l2.is_none()),
-        )?;
+        // Only a plain main request can reuse its measured wire body. Approval
+        // messages are rendered here and can have a different timestamp.
+        let (body, body_bytes, estimate, body_reset) = if let Some(body) = projected
+            && auxiliary.is_none()
+            && compaction.is_none()
+        {
+            body
+        } else {
+            let hydrated = self.hydrate_tool_images(&config, &messages).await?;
+            Self::build_projected_body(
+                &config,
+                &hydrated,
+                &prefix.tools,
+                checkpoint_history,
+                compaction.is_some_and(|c| c.plan.l2.is_none()),
+            )?
+        };
         let continuation_reset = body_reset || flags.pre_stripped_continuation;
         if let Some(pending) = compaction {
             if pending.plan.gate.after_body_bytes != body_bytes.len() as u64
@@ -4302,8 +4348,8 @@ impl RuntimeService {
         let system_asset = self.asset(prefix.system.into_bytes()).await?;
         let tools_asset = self.asset(encode(&prefix.tools)?).await?;
         let tool_registry_asset = self.asset(encode(&prefix.registry)?).await?;
-        let request_sha256 = digest(&body_bytes);
         let request_asset = self.asset(body_bytes).await?;
+        let request_sha256 = &request_asset.sha256;
         let projection_version = match compaction {
             Some(pending) if pending.plan.l2.is_some() => 4,
             Some(_) => 3,

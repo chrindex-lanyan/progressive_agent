@@ -1862,6 +1862,7 @@ impl Storage {
     /// Invalidate every cached journal. Used where a maintenance path also drops
     /// the in-memory committed boundary.
     pub(super) fn clear_journal_caches(&mut self) {
+        self.live_checkpoint = None;
         self.live_index = None;
         self.journal_cache.clear();
         self.oversized_journal = None;

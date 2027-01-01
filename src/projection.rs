@@ -4,8 +4,9 @@ use crate::journal::{AssetRef, JournalEvent};
 use crate::providers::chat::{self, ProviderConfig};
 use crate::wire::{CONFLICT, RpcError};
 pub(crate) use checkpoint::{
-    CHECKPOINT_FIELD, CHECKPOINT_HINT_FIELD, CHECKPOINT_KIND, ContextCheckpoint, RETAIN_NOTE_FIELD,
-    checkpoint_config_matches, context_checkpoint, is_main_projection, live_checkpoint,
+    CHECKPOINT_FIELD, CHECKPOINT_HINT_FIELD, CHECKPOINT_KIND, ContextCheckpoint, LiveCheckpoint,
+    RETAIN_NOTE_FIELD, checkpoint_config_matches, context_checkpoint, is_main_projection,
+    live_checkpoint,
 };
 use serde::Serialize;
 use serde_json::{Value, json};

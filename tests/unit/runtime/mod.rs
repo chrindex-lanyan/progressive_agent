@@ -746,7 +746,8 @@ async fn below_pressure_main_request_keeps_measured_history_for_snapshot() {
         .await
         .unwrap();
     assert!(plan.is_none());
-    assert!(measured.is_some());
+    let (body, encoded, _, _) = measured.unwrap().projected.unwrap();
+    assert_eq!(encoded, serde_json::to_vec(&body).unwrap());
 }
 
 #[tokio::test]

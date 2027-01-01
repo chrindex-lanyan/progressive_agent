@@ -86,6 +86,7 @@ struct Entry {
 }
 #[derive(Default)]
 struct Entries {
+    verified: Option<journal::TranscriptFileVersion>,
     rows: VecDeque<Entry>,
     bytes: usize,
 }
@@ -99,6 +100,22 @@ impl Entries {
 #[derive(Default)]
 pub(super) struct HistoryIndex(Mutex<Entries>);
 impl HistoryIndex {
+    pub(super) fn verified(&self, file: &journal::TranscriptFileVersion) -> bool {
+        // Linux filesystems can give consecutive writes the same timestamp.
+        // Waiting out the tick alone cannot validate a previously cached row.
+        !cfg!(target_os = "linux")
+            || self
+                .0
+                .lock()
+                .is_ok_and(|e| e.verified.as_ref() == Some(file))
+    }
+
+    pub(super) fn remember_verified(&self, file: &journal::TranscriptFileVersion) {
+        if let Ok(mut entries) = self.0.lock() {
+            entries.verified = Some(file.clone());
+        }
+    }
+
     pub(super) fn get(&self, key: &Key) -> Option<Arc<VisibleText>> {
         // A cache fault is a miss, never permission to skip canonical reads.
         let mut entries = self.0.lock().ok()?;

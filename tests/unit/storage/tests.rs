@@ -4634,6 +4634,49 @@ fn background_recovery_is_workspace_scoped_and_repairs_missing_audit() {
 }
 
 #[test]
+fn job_list_projects_remote_summary_without_script_previews() {
+    let (_root, data, workspace) = setup();
+    let mut storage = Storage::open(&data, &workspace).unwrap();
+    let session = storage
+        .create_session(Uuid::new_v4(), "remote jobs")
+        .unwrap()
+        .id;
+    let id = Uuid::new_v4();
+    storage
+        .create_background_job(
+            id,
+            session,
+            json!({
+                "name":"job.start","source":"ssh","summary":"build","plan_hash":"hash",
+                "arguments":{"scripts":["not part of summary"]},
+            }),
+        )
+        .unwrap();
+    let active = storage.list_background_jobs(session).unwrap().remove(0);
+    assert_eq!(
+        active.request,
+        json!({"name":"job.start","source":"ssh","summary":"build","plan_hash":"hash"})
+    );
+    assert!(active.result.is_none());
+    let result = json!({"code":"exit","business_success":false,"spawned":true,"reaped":true,
+        "output_complete":true,"artifacts":[{"kind":"log"}],
+        "scripts":[{"exit_code":0},{"exit_code":3,"stderr":"x".repeat(16_384)}]});
+    storage
+        .finish_background_job(id, "failed", "confirmed", None, result.clone(), false)
+        .unwrap();
+    let job = storage.list_background_jobs(session).unwrap().remove(0);
+    assert_eq!(
+        job.result.unwrap(),
+        json!({"code":"exit","business_success":false,"spawned":true,"reaped":true,
+        "output_complete":true,"artifacts":[{"kind":"log"}],"exit_code":3})
+    );
+    assert_eq!(
+        storage.background_job(session, id).unwrap().result,
+        Some(result)
+    );
+}
+
+#[test]
 fn background_retention_prunes_only_terminal_and_list_omits_full_request() {
     let (_root, data, workspace) = setup();
     let mut storage = Storage::open(&data, &workspace).unwrap();

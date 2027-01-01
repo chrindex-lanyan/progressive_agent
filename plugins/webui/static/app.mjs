@@ -242,7 +242,7 @@ let team,teamImportStarted=false;
 const autoContinue=createAutoContinueView(state,{rpc,onUnauthorized:onError,onError:e=>onError(e,'chat-status'),onRefresh:()=>events.schedule()});
 const blackboard=createBlackboardView(state,{rpc,onUnauthorized:onError});
 const plan=createTaskPlanView(state,{rpc,onUnauthorized:onError});
-const jobs=createJobsView(state,{rpc,onChange:render,onError});
+const jobs=createJobsView(state,{rpc,onChange:()=>jobs.render(),onError});
 const events=createEvents({state,rpc,onChange:render,onPreviewChange:workspace.renderPreviewFrame,onError:error=>onError(error,'chat-status',{observation:true}),onHealthy:clearTransientChatError,onConnection:value=>{$('connection-status').textContent=value;
     // Recovery clears a stale transient banner; explicit action errors stay visible.
     if(value.startsWith('已连接'))clearTransientChatError();},onConnectionReady:()=>{team?.reconnectObservation();void settings.workspaceLifecycle.refresh({quiet:true});void refreshConnectionLists();if(filesPaneVisible())workspaceFiles.ensureLoaded();},onTeamActivity:payload=>team?.noteActivity(payload),onWorkspaceChanged:payload=>settings.workspaceLifecycle.note(payload),onHistoryState:payload=>sessionHistory.noteState(payload),onRunActivity:()=>workbench.refreshActivity(state.workspaceId),onTitleChange:()=>void loadSessions(),reconcileHistory:()=>sessionHistory.reconcile(),reconcileWorkspace:()=>settings.workspaceLifecycle.refresh({quiet:true}),onJob:payload=>jobs.note(payload),reconcileJobs:()=>jobs.reconcile(),onBlackboardChanged:blackboard.invalidate,reconcilePlan:plan.reconcile});

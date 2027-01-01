@@ -31,6 +31,61 @@ function fixture(){
 }
 const weight=map=>[...map.values()].reduce((n,row)=>n+JSON.stringify(row).length*3+128,0);
 
+test('empty incremental reads advance cursors without repainting, late rows and changed turn markers still paint',async()=>{
+  const state=createState(),paints=[],errors=[];
+  state.authenticated=true;state.capabilities.add(TRANSCRIPT_WINDOW);selectSession(state,{id:'a'});
+  let page={messages:[],next_seq:'2',has_older:false};
+  const rpc={async call(method){
+    if(method==='session.state')return {session:{id:'a'}};
+    if(method==='session.events')return {events:[],next_seq:'0'};
+    if(method==='session.transcript')return page;
+    assert.fail(method);
+  }};
+  const controller=createEvents({state,rpc,onChange:()=>paints.push(state.transcriptCursor),onError:e=>errors.push(e)});
+  await controller.reconcile();
+  assert.equal(state.timeline.messageReady,true);
+  const marker={seq:'1',event_id:'user',turn_index:1};
+  async function refresh(fields){
+    paints.length=0;
+    page={messages:[],next_seq:'3',...fields};
+    await controller.reconcile();
+    assert.deepEqual(errors,[]);
+    return paints.length;
+  }
+  const baseline=await refresh({});
+  assert.ok(baseline<=1,'only the independent session state may repaint');
+  assert.equal(state.transcriptCursor,'3');
+  assert.equal(await refresh({recent_turns:[marker]}),baseline+1);
+  assert.equal(await refresh({recent_turns:[{...marker}]}),baseline);
+  assert.equal(await refresh({late_messages:[{...marker,type:'user.message'}]}),baseline+1);
+  assert.ok(state.messages.has('user'));
+  assert.equal(await refresh({late_messages_truncated:true}),baseline+1);
+  assert.equal(await refresh({late_messages_truncated:true}),baseline);
+});
+
+test('empty question and approval snapshots repaint only when clearing previous rows',async()=>{
+  const state=createState(),errors=[];let paints=0;
+  state.authenticated=true;selectSession(state,{id:'a'});
+  const rpc={async call(method){
+    if(method==='session.state')return {session:{id:'a'}};
+    if(method==='session.events')return {events:[],next_seq:'0'};
+    if(method==='session.transcript')return {messages:[],next_seq:'0',has_older:false};
+    if(method==='question.list')return {questions:[]};
+    if(method==='approval.window')return {session_id:'a',pending:null};
+    assert.fail(method);
+  }};
+  const controller=createEvents({state,rpc,onChange:()=>{paints++;},onError:e=>errors.push(e)});
+  state.capabilities.add(TRANSCRIPT_WINDOW);
+  await controller.reconcile();
+  paints=0;await controller.reconcile();
+  const baseline=paints;
+  state.capabilities.add('question.list');state.capabilities.add('approval.window');
+  paints=0;await controller.reconcile();assert.equal(paints,baseline);
+  state.questions=[{id:'q'}];state.approvals=[{id:'p'}];
+  paints=0;await controller.reconcile();assert.equal(paints,baseline+2);
+  assert.deepEqual(state.questions,[]);assert.deepEqual(state.approvals,[]);assert.deepEqual(errors,[]);
+});
+
 test('indexed turn navigation reads a single preview or a bounded page without advancing live history',async()=>{
   const state=createState(),errors=[],calls=[];
   state.authenticated=true;

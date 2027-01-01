@@ -4146,19 +4146,7 @@ impl ToolHost {
                 if a.escalate.is_some() || a.justification.is_some() {
                     return Err(format_err("command_escalation_unsupported"));
                 }
-                let max_timeout_ms = if name == "job.start" {
-                    s.timeout_ms.max(MAX_JOB_TIMEOUT_MS)
-                } else {
-                    s.timeout_ms.max(MAX_TIMEOUT_MS)
-                };
-                let timeout_ms = a.timeout_ms.unwrap_or(s.timeout_ms);
-                if a.scripts.is_empty()
-                    || a.scripts.len() > MAX_SCRIPTS
-                    || timeout_ms == 0
-                    || timeout_ms > max_timeout_ms
-                {
-                    return Err(format_err("invalid_batch"));
-                }
+                let timeout_ms = a.batch_timeout_ms(name == "command.execute", s.timeout_ms)?;
                 let mut total = 0usize;
                 let mut scripts = Vec::with_capacity(a.scripts.len());
                 for script in a.scripts {
@@ -4178,9 +4166,6 @@ impl ToolHost {
                         return Err(format_err("argv_too_large"));
                     }
                     let item_timeout = script.timeout_ms.unwrap_or(timeout_ms);
-                    if item_timeout == 0 || item_timeout > max_timeout_ms {
-                        return Err(format_err("invalid_item_timeout"));
-                    }
                     let cwd = self.inner.directory(script.cwd.as_deref().unwrap_or("."))?;
                     let env = freeze_environment(spec, script.env.unwrap_or_default(), |name| {
                         std::env::var_os(name)
@@ -4865,6 +4850,14 @@ mod tests {
             stdout.contains("hello-win"),
             "unexpected stdout: {stdout:?}"
         );
+
+        let nested =
+            json!({"scripts":[{"executor":"cmd","args":["/C","echo ok"],"timeout_ms":240000}]});
+        let prepared = host
+            .prepare(Uuid::new_v4(), "command.execute", nested.clone())
+            .unwrap();
+        assert_eq!(prepared.arguments, nested);
+        assert_eq!(plan_binding(&prepared.plan)["timeout_ms"], 240_000);
 
         // Timeout terminates process tree cleanly via WindowsJob
         let timeout_plan = host

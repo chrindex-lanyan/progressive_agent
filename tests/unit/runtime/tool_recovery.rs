@@ -568,7 +568,9 @@ async fn offline_ssh_job_read_uses_session_cursor_and_acknowledges_terminal_noti
                 "failed",
                 "unknown",
                 Some("timeout"),
-                json!({"business_success":false,"reaped":true}),
+                json!({"business_success":false,"reaped":true,"scripts":[{
+                    "execution_boundary":"bubblewrap_writable_workspace","reaped":true,"timed_out":true
+                }]}),
                 false,
             )?;
             assert!(store.has_pending_job_notice(session)?);
@@ -601,6 +603,12 @@ async fn offline_ssh_job_read_uses_session_cursor_and_acknowledges_terminal_noti
     let receipt: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
     assert_eq!(receipt["status"], "completed", "{receipt}");
     assert_eq!(receipt["result"]["job"]["reason"], "timeout");
+    assert!(
+        receipt["result"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("fresh /tmp")
+    );
     assert_eq!(receipt["result"]["output"]["chunks"][0]["text"], "def");
     assert_eq!(receipt["result"]["timed_out"], false);
     assert!(

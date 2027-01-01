@@ -646,25 +646,13 @@ impl ToolHost {
                 }) {
                     return Err(format_err("invalid_command_description"));
                 }
+                let timeout_ms = a.batch_timeout_ms(name == "command.execute", s.timeout_ms)?;
                 let escalation = validate_command_escalation(a.escalate, a.justification)?;
                 let escalation_scope = escalation.as_ref().map(|esc| esc.scope);
                 let host_once = escalation_scope == Some(CommandEscalation::HostOnce);
                 let read_only = mode == Some(PermissionMode::ReadOnly);
                 if read_only && escalation_scope == Some(CommandEscalation::Host) {
                     return Err(err("read_only_host_escalation_denied"));
-                }
-                let max_timeout_ms = if name == "job.start" {
-                    s.timeout_ms.max(crate::tools::MAX_JOB_TIMEOUT_MS)
-                } else {
-                    s.timeout_ms.max(crate::tools::MAX_TIMEOUT_MS)
-                };
-                let timeout_ms = a.timeout_ms.unwrap_or(s.timeout_ms);
-                if a.scripts.is_empty()
-                    || a.scripts.len() > MAX_SCRIPTS
-                    || timeout_ms == 0
-                    || timeout_ms > max_timeout_ms
-                {
-                    return Err(format_err("invalid_batch"));
                 }
                 let count = a.scripts.len();
                 let mut total = 0usize;
@@ -696,9 +684,6 @@ impl ToolHost {
                         return Err(format_err("argv_too_large"));
                     }
                     let item_timeout = script.timeout_ms.unwrap_or(timeout_ms);
-                    if item_timeout == 0 || item_timeout > max_timeout_ms {
-                        return Err(format_err("invalid_item_timeout"));
-                    }
                     let cwd = self.inner.directory(script.cwd.as_deref().unwrap_or("."))?;
                     let env = if host_once {
                         // Host account settings are supplied only at launch, never persisted.

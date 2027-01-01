@@ -687,7 +687,7 @@ pub(super) fn definitions() -> Vec<Value> {
             "type":"function",
             "function":{
                 "name":"task.plan.get",
-                "description":"Read the leader's personal session plan. This is not the team task board. Returns the complete plan including reminder metadata, and ordered items with detail, order_index, blocked fields and completed_at.",
+                "description":"Read the full personal session plan and its revision. Use before replacing an existing plan you cannot see.",
                 "parameters":{
                     "type":"object",
                     "additionalProperties":false,
@@ -700,13 +700,13 @@ pub(super) fn definitions() -> Vec<Value> {
             "type":"function",
             "function":{
                 "name":"task.plan.set",
-                "description":"Plan multi-step work. Replace all items, preserving id to update. Omit expected_revision only for a new plan, otherwise use task_plan_get. Omitted items are deleted. Blocked items require blocked_reason. Does not edit team tasks.",
+                "description":"Replace the personal plan, not team tasks. Keep existing ids. Omitted items are deleted. If unsure what exists, call task_plan_get first. Blocked items need blocked_reason.",
                 "parameters":{
                     "type":"object",
                     "additionalProperties":false,
                     "required":["items"],
                     "properties":{
-                        "expected_revision":{"type":"integer","minimum":0,"default":0},
+                        "expected_revision":{"type":"integer","minimum":0,"description":"Omit to use the last visible plan revision. Without one, only creation is allowed."},
                         "items":{
                             "type":"array",
                             "maxItems":MAX_PLAN_ITEMS,
@@ -720,7 +720,7 @@ pub(super) fn definitions() -> Vec<Value> {
                                     "detail":{"type":"string","maxLength":MAX_PLAN_DETAIL_BYTES,"default":""},
                                     "status":{"type":"string","enum":["pending","in_progress","done","blocked"],"default":"pending"},
                                     "depends_on":{"type":"array","maxItems":MAX_PLAN_DEPENDENCIES,"uniqueItems":true,"items":{"type":"string","format":"uuid"}},
-                                    "revision":{"type":"integer","minimum":0,"description":"Optional echoed item revision; replacement CAS is on the plan-level expected_revision."},
+                                    "revision":{"type":"integer","minimum":0,"description":"Item revision only. Omit when writing."},
                                     "blocked_reason":{"type":"string","maxLength":MAX_PLAN_BLOCKED_BYTES,"description":"Required nonempty when status is blocked; ignored/cleared otherwise."},
                                     "waiting_for":{"type":"string","maxLength":MAX_PLAN_BLOCKED_BYTES,"description":"Optional dependency when blocked."},
                                     "waiting_on":{"type":"string","maxLength":MAX_PLAN_BLOCKED_BYTES,"deprecated":true,"description":"Deprecated input alias for waiting_for; output is always waiting_for."},
@@ -753,9 +753,17 @@ pub(super) async fn call_plan_tool(
     run: Uuid,
     step: &Step,
     slot: &CallSlot,
-    args: Value,
+    mut args: Value,
 ) -> Result<(), crate::wire::RpcError> {
     runtime.wait_control(session, run, step.id).await?;
+    if slot.name == "task.plan.set"
+        && let Some(revision) = step.versions.plan_revision
+        && let Some(fields) = args.as_object_mut()
+    {
+        fields
+            .entry("expected_revision")
+            .or_insert_with(|| json!(revision));
+    }
     let (risk, summary) = match slot.name.as_str() {
         "task.plan.get" => ("allow", "leader personal plan read"),
         "task.plan.set" => ("allow", "leader personal plan replacement"),
@@ -804,8 +812,26 @@ pub(super) async fn call_plan_tool(
     } else {
         None
     };
-    let (outcome, format_error) =
+    let (mut outcome, format_error) =
         execute(runtime, session, run, step, slot, &plan_hash, args).await;
+    // The pre-write audit snapshot is useful only if it matches the rejected write's revision.
+    if outcome.result["code"] == "plan_revision_conflict"
+        && let Some(plan) = old_plan.as_ref()
+        && outcome.result["current_revision"] == plan.revision
+    {
+        let remaining = plan
+            .items
+            .iter()
+            .filter(|item| item.status != "done")
+            .count();
+        outcome.result["remaining_items"] = json!(remaining);
+        if remaining == 0 {
+            outcome.result["hint"] = json!(format!(
+                "Plan unchanged. No unfinished items. To start a new plan, use expected_revision={}.",
+                plan.revision
+            ));
+        }
+    }
     let layer_failure = outcome.status == "failed";
     let audited_plan = if slot.name == "task.plan.set" && outcome.status == "completed" {
         serde_json::from_value::<crate::plan::Plan>(outcome.result.clone()).ok()
@@ -1131,6 +1157,9 @@ pub(super) fn failure(error: crate::wire::RpcError, write: bool) -> ToolOutcome 
             .and_then(|data| data.get("current_revision"))
     {
         result["current_revision"] = current.clone();
+        result["hint"] = json!(
+            "Plan unchanged. Call task_plan_get, merge your changes, then resubmit all items without expected_revision."
+        );
     }
     ToolOutcome {
         status: "failed".into(),

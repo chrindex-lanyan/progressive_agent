@@ -510,7 +510,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "command.execute",
-                "description": "Use executor with command or args for one command. For a batch use scripts with one object per command. Relative cwd (. for root). Bubblewrap mounts the project or verified child at /workspace. Private /tmp, offline by default.",
+                "description": "Use executor with command or args, or scripts for a batch. Relative cwd (. for root). Bubblewrap mounts the project or child at /workspace with a fresh /tmp per script, offline by default. Keep shared files in a writable workspace.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -518,7 +518,7 @@ pub fn remote_tool_definitions(
                     "properties": {
                         "description": {"type": "string", "minLength": 1, "maxLength": 80},
                         "scripts": {"type": "array", "minItems": 1, "maxItems": MAX_SCRIPTS, "items": script_schema},
-                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS, "description": "Whole batch (default 30s, max 300s). For long builds/tests set top-level timeout_ms (e.g. 180000). Inner timeouts cannot extend it. No automatic handoff."},
+                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS, "description": "Total limit. For long builds set top-level timeout_ms, e.g. 180000. No automatic handoff."},
                         "escalate": crate::tools::host_once_schema(false),
                         "justification": {
                             "type": "string",
@@ -538,7 +538,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "job.start",
-                "description": "One Bubblewrap job. Relative cwd (. for root). Completion wakes Core. For browser preview outside private loopback bind 127.0.0.1 and request escalate=\"network\" with justification.",
+                "description": "One Bubblewrap job with fresh /tmp. Relative cwd (. for root). Completion wakes Core. For browser preview outside private loopback bind 127.0.0.1 and request escalate=\"network\" with justification.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -546,7 +546,7 @@ pub fn remote_tool_definitions(
                     "properties": {
                         "description": {"type": "string", "minLength": 1, "maxLength": 80},
                         "scripts": {"type": "array", "minItems": 1, "maxItems": 1, "items": job_script_schema},
-                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_JOB_TIMEOUT_MS, "default": job_default_timeout_ms, "description": "Job execution limit. A per-script limit can only shorten it."},
+                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_JOB_TIMEOUT_MS, "default": job_default_timeout_ms, "description": "Job execution limit."},
                         "escalate": {
                             "type": "string",
                             "enum": ["network"],
@@ -588,24 +588,16 @@ fn prepare_scripts(
     }) {
         return Err(format_err("invalid_command_description"));
     }
+    let batch_timeout = args.batch_timeout_ms(
+        job_default_timeout_ms.is_none(),
+        job_default_timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
+    )?;
     let escalation = crate::tools::validate_command_escalation(args.escalate, args.justification)?;
     if escalation
         .as_ref()
         .is_some_and(|esc| esc.scope == CommandEscalation::Host)
     {
         return Err(plain_err("remote_host_escalation_unsupported"));
-    }
-    let (default_timeout, max_timeout) = match job_default_timeout_ms {
-        Some(default) => (default, MAX_JOB_TIMEOUT_MS),
-        None => (DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS),
-    };
-    let batch_timeout = args.timeout_ms.unwrap_or(default_timeout);
-    if args.scripts.is_empty()
-        || args.scripts.len() > MAX_SCRIPTS
-        || batch_timeout == 0
-        || batch_timeout > max_timeout
-    {
-        return Err(format_err("invalid_batch"));
     }
     if job_default_timeout_ms.is_some() && args.scripts.len() != 1 {
         return Err(format_err("remote_job_single_script_only"));
@@ -641,9 +633,6 @@ fn prepare_scripts(
             None => None,
         };
         let item_timeout = script.timeout_ms.unwrap_or(batch_timeout);
-        if item_timeout == 0 || item_timeout > max_timeout {
-            return Err(format_err("invalid_item_timeout"));
-        }
         let env = script.env.unwrap_or_default();
         if env.len() > MAX_ENV {
             return Err(format_err("invalid_environment"));
@@ -2625,6 +2614,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn remote_foreground_inherits_timeout_only_for_one_script() {
+        let command = json!({"executor":"sh","args":["-c","pwd"]});
+        let mut long = command.clone();
+        long["timeout_ms"] = json!(240_000);
+        for (args, expected) in [
+            (json!({"scripts":[command]}), DEFAULT_TIMEOUT_MS),
+            (json!({"scripts":[long]}), 240_000),
+            (json!({"scripts":[long],"timeout_ms":9000}), 9000),
+            (json!({"scripts":[long,command]}), DEFAULT_TIMEOUT_MS),
+        ] {
+            let (_, batch, _) = prepare_scripts(decode(&args).unwrap(), None).unwrap();
+            assert_eq!(batch, expected, "{args}");
+        }
+        for invalid in [0, MAX_TIMEOUT_MS + 1] {
+            long["timeout_ms"] = json!(invalid);
+            let args = decode(&json!({"scripts":[long]})).unwrap();
+            assert_eq!(
+                prepare_scripts(args, None).err().unwrap().code,
+                "invalid_item_timeout"
+            );
+        }
+    }
+
+    #[test]
     fn remote_job_approval_freezes_the_earlier_execution_limit() {
         let loc = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
         let hs = handshake(&["exec", "job", "sandbox"]);
@@ -3032,7 +3045,7 @@ for raw in sys.stdin:
             "signal": None,
             "timed_out": False,
             "cancelled": False,
-            "stdout": "ran:" + prog + (" ro" if p.get("read_only") else " rw") + "\n",
+            "stdout": str(p["timeout_ms"]) if prog == "report-deadline" else "ran:" + prog + (" ro" if p.get("read_only") else " rw") + "\n",
             "stderr": "",
             "stdout_truncated": False,
             "stderr_truncated": False,
@@ -3244,6 +3257,12 @@ for raw in sys.stdin:
                 assert_eq!(outcome.effect, "unknown");
             }
         }
+        let mut single = host("sub");
+        single.as_object_mut().unwrap().remove("timeout_ms");
+        single["scripts"][0]["timeout_ms"] = json!(240_000);
+        let nested = prepare(single.clone()).await.unwrap();
+        assert_eq!(nested.arguments, single);
+        assert_eq!(nested.host_once_account(), Some((1001, 240_000)));
         let plan = prepare(host("sub")).await.unwrap();
         assert_eq!(plan.host_once_account(), Some((1001, 4000)));
         assert_eq!(plan.command_cwds, ["/srv/app/sub"]);
@@ -3305,12 +3324,26 @@ for raw in sys.stdin:
                         plan,
                         CancellationToken::new(),
                         Box::new(|| Ok(())),
-                        Instant::now() + Duration::from_secs(30),
+                        Instant::now() + Duration::from_millis(MAX_TIMEOUT_MS),
                     )
                     .unwrap()
                     .await
             }
         };
+
+        // Inspect the budget at proc.exec, without sleeping for the default 30 seconds.
+        let sent = run_tool(
+            "command.execute",
+            json!({"scripts":[{"executor":"report-deadline","args":[],"timeout_ms":240000}]}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        let remaining: u64 = sent.result["scripts"][0]["stdout"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((239_000..=240_000).contains(&remaining), "{remaining}");
 
         // 1. file.read line slice & metadata_only
         let meta = run_tool(
@@ -3595,7 +3628,7 @@ for raw in sys.stdin:
             (PermissionMode::WorkspaceWrite, "unknown"),
             (PermissionMode::ReadOnly, "none"),
         ] {
-            let expired = run_tool(
+            let mut expired = run_tool(
                 "command.execute",
                 json!({"description":"deadline", "timeout_ms":150, "scripts":[{"executor":"timed-out","args":[]}]}),
                 mode,
@@ -3606,6 +3639,18 @@ for raw in sys.stdin:
             assert_eq!(expired.result["scripts"][0]["reaped"], true);
             assert!(expired.result.get("network").is_none());
             assert_eq!(expired.result["scripts"][0]["stdout"], "last output");
+            crate::tools::annotate_command_result(
+                "command.execute",
+                &expired.status,
+                &expired.effect,
+                &mut expired.result,
+            );
+            assert!(
+                expired.result["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fresh /tmp")
+            );
         }
 
         let network = run_tool(

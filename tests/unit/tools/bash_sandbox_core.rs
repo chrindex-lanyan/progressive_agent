@@ -1090,6 +1090,9 @@ async fn bash_03_core_returns_ambiguous_exits_and_timeouts_for_model_inspection(
         }
         assert!(!f.runtime.lock().sessions[&f.session].controls.needs_review);
         assert_eq!(data["hint"].is_string(), expected.is_err());
+        if expected == Err("timeout") {
+            assert!(data["hint"].as_str().unwrap().contains("fresh /tmp"));
+        }
         assert!(
             !history
                 .iter()

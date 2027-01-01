@@ -1312,7 +1312,7 @@ pub(crate) fn job_read_definition(remote: bool) -> Value {
         "Check local process leaders only."
     };
     json!({"type":"function","function":{"name":"job.read",
-    "description":"Use job.id as job_id, output.next_seq as after_seq. Wait 0-30000 ms without stopping the job.",
+    "description":"Use job.id as job_id, output.next_seq as after_seq. Wait 0-30000 ms for output. This does not stop the job.",
     "parameters":{"type":"object","additionalProperties":false,"required":["job_id"],"properties":{
         "job_id":{"type":"string","format":"uuid"},
         "inspect_process":{"type":"boolean","default":false,"description":inspection},
@@ -1397,12 +1397,12 @@ pub(crate) const LOCAL_COMMAND_DESCRIPTION: &str = if cfg!(windows) {
 
 pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
     let command_description = format!(
-        "{LOCAL_COMMAND_DESCRIPTION} If handed off after the 10-second foreground wait, track job_accepted via job_read."
+        "{LOCAL_COMMAND_DESCRIPTION} After the 10-second foreground wait, job_accepted means the same command continues."
     );
     let job_description = if cfg!(windows) {
-        "Windows host job supervised by a Job Object, command_execute policy, no OS sandbox or stdin. Use workspace-relative paths. For browser preview bind 127.0.0.1. Completion wakes Core."
+        "Windows host job supervised by a Job Object, command_execute policy, no OS sandbox or stdin. Use workspace-relative paths. For browser preview bind 127.0.0.1. Unread completion can wake the session."
     } else {
-        "command_execute policy. Bash /workspace. Sandbox loopback is private. Workspace sandboxes get fresh /tmp. For browser preview bind 127.0.0.1 and request escalate=\"network\" with justification. Completion wakes Core."
+        "command_execute policy. Bash /workspace. Sandbox loopback is private. Workspace sandboxes get fresh /tmp. For browser preview bind 127.0.0.1 and request escalate=\"network\" with justification. Unread completion can wake the session."
     };
     let path = json!({"type":"string","minLength":1,"maxLength":MAX_PATH});
     let mut directory_path = path.clone();

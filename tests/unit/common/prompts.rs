@@ -201,6 +201,12 @@ fn builtin_default_uses_the_exact_default_prompt() {
     assert!(
         resolved
             .content
+            .contains("Request approval through the available tools")
+    );
+    assert!(resolved.content.contains("Respect denials"));
+    assert!(
+        resolved
+            .content
             .contains("Tool definitions are authoritative schemas, not permissions.")
     );
     assert!(

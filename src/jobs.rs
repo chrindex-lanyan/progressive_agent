@@ -26,6 +26,8 @@ pub const MAX_JOB_WAIT_MS: u64 = 30_000;
 pub(crate) const FOREGROUND_WAIT: Duration = Duration::from_secs(10);
 const CANCEL_WAIT: Duration = Duration::from_secs(30);
 
+pub(crate) const JOB_ACCEPTED_HINT: &str = "Do not rerun or poll. Continue other work or end this turn. Unread completion wakes this session when allowed. For logs or status, use job_read with job_id=job.id and after_seq=output.next_seq.";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SessionArgs {
@@ -60,7 +62,7 @@ fn params<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, RpcError> {
     serde_json::from_value(value)
         .map_err(|_| RpcError::invalid_params("invalid background job parameters"))
 }
-fn terminal(job: &BackgroundJob) -> bool {
+pub(crate) fn terminal(job: &BackgroundJob) -> bool {
     matches!(
         job.status.as_str(),
         "completed" | "failed" | "cancelled" | "interrupted"
@@ -523,7 +525,7 @@ impl JobService {
                         result:json!({"code":"job_accepted","job":job,
                             "promoted_from_foreground":true,"foreground_wait_ms":wait.as_millis() as u64,
                             "business_success":null,
-                            "reminder":"The same command is still supervised. Use job_read with this job.id to inspect output and final status; do not rerun it. Handoff is not command success."}),
+                            "hint":JOB_ACCEPTED_HINT}),
                         artifacts:Vec::new(),
                     };
                     if let Some(reply) = reply.take()

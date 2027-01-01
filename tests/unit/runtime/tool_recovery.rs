@@ -319,6 +319,12 @@ async fn recorded_job_admission_survives_receipt_loss_without_respawn_or_reread(
         assert_eq!(receipt["result"]["code"], "job_accepted");
         assert_eq!(receipt["result"]["job"]["id"], json!(job));
         assert_eq!(receipt["result"]["job"]["status"], "interrupted");
+        assert!(
+            receipt["result"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("job.effect")
+        );
         assert_eq!(receipt["result"]["job"]["effect"], "unknown");
         assert_eq!(results[1].payload["effect"], "read");
         assert_eq!(results[1].payload["status"], "interrupted");
@@ -390,6 +396,12 @@ async fn promoted_job_recovers_missing_command_receipt_and_wakes_once() {
         assert_eq!(receipt["result"]["promoted_from_foreground"], true);
         assert_eq!(receipt["result"]["job"]["id"], json!(id));
         assert_eq!(receipt["result"]["job"]["status"], "completed");
+        assert!(
+            receipt["result"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("Job ended")
+        );
         assert!(!controls(&f).await.needs_review);
         f.runtime.activate();
         done(&f).await;

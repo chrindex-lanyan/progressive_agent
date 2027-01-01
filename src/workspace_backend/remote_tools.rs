@@ -538,7 +538,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "job.start",
-                "description": "One Bubblewrap job with fresh /tmp. Relative cwd (. for root). Completion wakes Core. For browser preview outside private loopback bind 127.0.0.1 and request escalate=\"network\" with justification.",
+                "description": "One Bubblewrap job with fresh /tmp. Relative cwd (. for root). Unread completion can wake the session. For browser preview outside private loopback bind 127.0.0.1 and request escalate=\"network\" with justification.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,

@@ -702,6 +702,42 @@ fn tool_label_generations_survive_creation_retry_and_reopen_without_rewriting() 
 }
 
 #[test]
+fn workspace_note_snapshot_survives_prepared_creation_recovery_and_retry() {
+    let (_root, data, workspace) = setup();
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let path = store
+        .prepare_workspace_note_dir()
+        .unwrap()
+        .join(crate::workspace_note::FILE_NAME);
+    fs::write(&path, "启动时的备忘").unwrap();
+    let operation = Uuid::new_v4();
+    let digest = creation_digest(store.workspace_id, "test", None).unwrap();
+    let (session, prepared) = store
+        .new_session_operation(operation, "test".into(), None, true, false, digest)
+        .unwrap();
+    store.prepare(&session, &prepared, false, false).unwrap();
+    drop(store);
+
+    fs::write(&path, " \n ").unwrap();
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    assert_eq!(
+        store.create_session(operation, "test").unwrap().id,
+        session.id
+    );
+    let first = &store.events(session.id, 0, 1).unwrap()[0];
+    assert!(!first.payload.to_string().contains("启动时的备忘"));
+    let asset = serde_json::from_value(first.payload["workspace_note_asset"].clone()).unwrap();
+    assert_eq!(store.read_asset(&asset).unwrap(), "启动时的备忘".as_bytes());
+    let blank = store.create_session(Uuid::new_v4(), "blank").unwrap();
+    assert!(
+        store.events(blank.id, 0, 1).unwrap()[0]
+            .payload
+            .get("workspace_note_asset")
+            .is_none()
+    );
+}
+
+#[test]
 fn selection_creation_is_frozen_and_none_keeps_legacy_digest() {
     let (_root, data, workspace) = setup();
     let mut storage = Storage::open(&data, &workspace).unwrap();

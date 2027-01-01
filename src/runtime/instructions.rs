@@ -1,6 +1,6 @@
 use super::*;
 use crate::instructions::{InstructionLoad, UserInstructionSource};
-use crate::tools::{InstructionScope, PreparedTool, ToolOutcome};
+use crate::tools::{InstructionScope, ToolOutcome};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, PathBuf};
 
@@ -73,15 +73,73 @@ fn user_source(runtime: &RuntimeService) -> Option<UserInstructionSource> {
         .map(|path| UserInstructionSource::new(path, "$HOME/.agents/AGENTS.md"))
 }
 
-pub(super) async fn load(
+/// Resolve the project on its execution host, but read user preferences
+/// only on the host running Core. Never interpret the SSH registry stub as
+/// a checkout. Return resolved scopes alongside the text for exact replay.
+async fn load(
     runtime: &RuntimeService,
-    scope_dirs: BTreeSet<PathBuf>,
-) -> Result<InstructionLoad, RpcError> {
-    let workspace = runtime.tools.workspace_root().to_path_buf();
+    dirs: &[PathBuf],
+) -> Result<(InstructionLoad, Vec<PathBuf>), RpcError> {
     let user = user_source(runtime);
-    tokio::task::spawn_blocking(move || crate::instructions::load(&workspace, &scope_dirs, user))
-        .await
-        .map_err(|_| problem("instruction load worker failed"))
+    if runtime.backend.location().is_local() {
+        let root = runtime.tools.workspace_root().to_path_buf();
+        let scopes = dirs.iter().cloned().collect();
+        let instructions =
+            tokio::task::spawn_blocking(move || crate::instructions::load(&root, &scopes, user))
+                .await
+                .map_err(|_| problem("instruction load worker failed"))?;
+        return Ok((instructions, dirs.to_vec()));
+    }
+
+    let paths = dirs
+        .iter()
+        .map(|p| crate::instructions::display_relative(p))
+        .collect();
+    let (files, resolved) = match runtime.backend.remote_instructions(paths).await {
+        Ok(result) => {
+            let resolved = result
+                .scope_dirs
+                .iter()
+                .map(|dir| {
+                    scope_dir(dir)?.ok_or_else(|| problem("invalid remote instruction directory"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            (result.files, resolved)
+        }
+        Err(error) => {
+            let data = error.data.unwrap_or_default();
+            let code =
+                runtime
+                    .backend
+                    .remote_unavailability()
+                    .unwrap_or(match data["code"].as_str() {
+                        Some("too_many_scope_dirs") => "too_many_scope_dirs",
+                        Some("too_many_sources") => "too_many_sources",
+                        Some("aggregate_budget_exceeded") => "aggregate_budget_exceeded",
+                        Some("file_too_large") => "file_too_large",
+                        Some("not_regular_file") => "not_regular_file",
+                        Some("not_utf8") => "not_utf8",
+                        Some("nul_byte") => "nul_byte",
+                        Some("path_escape") => "path_escape",
+                        Some("conflict") => "conflict",
+                        _ => "unreadable",
+                    });
+            let diag = crate::instructions::InstructionDiagnostic {
+                code,
+                source: data["source"].as_str().map(str::to_owned),
+            };
+            return Ok((
+                InstructionLoad::invalid(vec![diag], dirs.len()),
+                dirs.to_vec(),
+            ));
+        }
+    };
+    let count = resolved.len();
+    let instructions =
+        tokio::task::spawn_blocking(move || crate::instructions::assemble(user, files, count))
+            .await
+            .map_err(|_| problem("instruction load worker failed"))?;
+    Ok((instructions, resolved))
 }
 
 pub(super) fn budget_exceeded(instructions: &InstructionLoad) -> bool {
@@ -106,18 +164,36 @@ async fn load_with_pruning(
     protected: &BTreeSet<PathBuf>,
 ) -> Result<(InstructionLoad, Vec<PathBuf>), RpcError> {
     loop {
-        let instructions = load(runtime, scope_dirs.iter().cloned().collect()).await?;
+        let (instructions, resolved) = load(runtime, &scope_dirs).await?;
         if !budget_exceeded(&instructions) {
-            return Ok((instructions, scope_dirs));
+            return Ok((instructions, resolved));
         }
         let Some(index) = scope_dirs
             .iter()
             .position(|directory| !protected.contains(directory))
         else {
-            return Ok((instructions, scope_dirs));
+            return Ok((instructions, resolved));
         };
         scope_dirs.remove(index);
     }
+}
+
+/// A disconnected workspace still supports chat. This fallback must never
+/// participate in write admission, including rechecks after human approval.
+pub(super) async fn load_for_prompt(
+    runtime: &RuntimeService,
+    scope_dirs: Vec<PathBuf>,
+) -> Result<(InstructionLoad, Vec<PathBuf>), RpcError> {
+    let result = load_with_pruning(runtime, scope_dirs, &BTreeSet::new()).await?;
+    if !result.0.snapshot().valid && runtime.backend.remote_unavailability().is_some() {
+        let user = user_source(runtime);
+        let instructions =
+            tokio::task::spawn_blocking(move || crate::instructions::assemble(user, Vec::new(), 0))
+                .await
+                .map_err(|_| problem("instruction load worker failed"))?;
+        return Ok((instructions, Vec::new()));
+    }
+    Ok(result)
 }
 
 pub(super) async fn load_for_step(
@@ -125,8 +201,7 @@ pub(super) async fn load_for_step(
     session: Uuid,
     scope_dirs: Vec<PathBuf>,
 ) -> Result<(InstructionLoad, Vec<PathBuf>), RpcError> {
-    let (instructions, scope_dirs) =
-        load_with_pruning(runtime, scope_dirs, &BTreeSet::new()).await?;
+    let (instructions, scope_dirs) = load_for_prompt(runtime, scope_dirs).await?;
     if !instructions.snapshot().valid {
         runtime
             .append(
@@ -149,9 +224,8 @@ pub(super) async fn load_for_step(
 /// Only normalized, non-hostile observations enter durable history. Read-only
 /// tools may legitimately operate on Linux names that the prompt format cannot
 /// represent; those observations are omitted rather than wedging the next Step.
-pub(super) fn durable_scopes(prepared: &PreparedTool) -> Vec<InstructionScope> {
-    prepared
-        .instruction_scopes
+pub(super) fn durable_scopes(scopes: &[InstructionScope]) -> Vec<InstructionScope> {
+    scopes
         .iter()
         .filter(|scope| scope_dir(&scope.dir).is_ok())
         .cloned()
@@ -161,15 +235,16 @@ pub(super) fn durable_scopes(prepared: &PreparedTool) -> Vec<InstructionScope> {
 pub(super) async fn write_rejection(
     runtime: &RuntimeService,
     step: &Step,
-    prepared: &PreparedTool,
+    name: &str,
+    scopes: &[InstructionScope],
 ) -> Result<Option<ToolOutcome>, RpcError> {
     if !matches!(
-        prepared.name.as_str(),
+        name,
         "file.write" | "file.edit" | "command.execute" | "job.start" | "document.write"
     ) {
         return Ok(None);
     }
-    write_rejection_for_scopes(runtime, step, &prepared.instruction_scopes).await
+    write_rejection_for_scopes(runtime, step, scopes).await
 }
 
 pub(super) async fn write_rejection_for_scopes(
@@ -213,13 +288,17 @@ pub(super) async fn write_rejection_for_shown(
         }
     }
     let (candidate, persist_scopes) = if invalid_target {
-        // The loader returns a static invalid_scope_path diagnostic. Do not
-        // persist the unrepresentable target into the next request's history.
-        let scopes = target_scopes
-            .iter()
-            .map(|scope| PathBuf::from(&scope.dir))
-            .collect();
-        (load(runtime, scopes).await?, false)
+        // Unrepresentable paths must never be sent to the helper or persisted.
+        (
+            InstructionLoad::invalid(
+                vec![crate::instructions::InstructionDiagnostic {
+                    code: "invalid_scope_path",
+                    source: None,
+                }],
+                target_scopes.len(),
+            ),
+            false,
+        )
     } else {
         // observe() keeps only eight entries; restore every current target before
         // loading so an over-budget command can never silently drop its own rules.
@@ -233,30 +312,28 @@ pub(super) async fn write_rejection_for_shown(
             true,
         )
     };
-    let current = shown;
-    let required = candidate.snapshot().shown != *current;
-    if candidate.snapshot().valid && !required {
+    if let Some(issue) = candidate.snapshot().diagnostics.first()
+        && issue.code.starts_with("remote_")
+    {
+        return Ok(Some(synthetic(issue.code, "none")));
+    }
+    let snapshot = candidate.snapshot();
+    if snapshot.valid && snapshot.shown == *shown {
         return Ok(None);
     }
-    let valid = candidate.snapshot().valid;
+    let valid = snapshot.valid;
     let code = if valid {
         "project_instructions_required"
     } else {
         "project_instructions_unavailable"
     };
-    let recorded_scopes = if persist_scopes {
-        target_scopes
-            .iter()
-            .filter(|s| scope_dir(&s.dir).is_ok())
-            .cloned()
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    let mut evidence = candidate.snapshot_json();
-    evidence["scope_dirs"] = serde_json::to_value(&recorded_scopes)
-        .map_err(|_| problem("cannot encode instruction scopes"))?;
-    evidence["rendered"] = json!(candidate.prompt_suffix());
+    // Settlement records the target scopes for the next step. Only the main
+    // request snapshot owns the rendered rules, even for a batch of denials.
+    let recorded_scopes = if persist_scopes { target_scopes } else { &[] };
+    let mut evidence = json!({"scope_dirs": recorded_scopes});
+    if !valid {
+        evidence["diagnostics"] = json!(snapshot.diagnostics);
+    }
     Ok(Some(ToolOutcome {
         status: "denied".into(),
         effect: "none".into(),
@@ -265,10 +342,9 @@ pub(super) async fn write_rejection_for_shown(
             "format_error": false,
             "retryable": valid,
             "retry_after": if valid { "next_request" } else { "after_instruction_fix" },
-            "scope_dirs": recorded_scopes,
             "project_instructions": evidence,
             "message": if valid {
-                "Rules for this target are not in the current request; make the next request and follow them."
+                "Review the updated project instructions in the next request before retrying."
             } else {
                 "Instruction rules for this target are invalid or cannot be represented; fix them before retrying."
             },

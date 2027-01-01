@@ -1286,6 +1286,14 @@ async fn member_write_under_unseen_agents_scope_is_denied() {
     let result: Value = serde_json::from_str(tools[0]["result"].as_str().unwrap()).unwrap();
     assert_eq!(result["result"]["code"], "project_instructions_required");
     assert_eq!(result["result"]["retryable"], false);
+    assert_eq!(result["result"]["retry_after"], "leader_takeover");
+    assert!(
+        result["result"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("leader to perform")
+    );
+    assert!(!result.to_string().contains("Use the subdirectory rules."));
     assert_eq!(result["result"]["not_executed"], true);
 }
 

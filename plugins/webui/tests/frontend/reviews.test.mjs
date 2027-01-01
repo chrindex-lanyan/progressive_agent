@@ -116,6 +116,13 @@ function firstApproval(f) {
   return list.childNodes[0];
 }
 
+test('workspace memo approvals identify the PA-managed file', t => {
+  const f=fixture(t);
+  f.state.approvals[0].request.plan.tool_source={kind:'internal',id:'workspace_note',location:'local'};
+  f.view();
+  assert.match(firstApproval(f).textContent,/工作区备忘/);
+});
+
 test('member approvals share the dock, with the applicant, queue count and exact decision id', t => {
   const f=fixture(t);
   f.state.data.pending_approval_count=2;

@@ -16,6 +16,109 @@ fn receipt(request: &Value, id: &str) -> Value {
 }
 
 #[tokio::test]
+async fn workspace_note_uses_host_file_tools_for_local_and_ssh_workspaces() {
+    let path = crate::workspace_note::VIRTUAL_PATH;
+    for remote in [false, true] {
+        let mut f = fixture(
+            vec![
+                calls(&[
+                    ("empty", "file.read", json!({"path":path})),
+                    ("create", "file.write", json!({"path":path,"content":"A"})),
+                ]),
+                calls(&[("edit", "file.edit", json!({"path":path,"edits":[{"old":"A","new":"B"}]}))]),
+                calls(&[
+                    ("read", "file.read", json!({"path":path,"limit":8192})),
+                    ("lines", "file.read", json!({"path":path,"start_line":1,"end_line":8192})),
+                    ("search", "file.search", json!({"path":path,"query":"B"})),
+                    ("files", "file.search", json!({"path":path,"query":"B","output":"files"})),
+                    ("count", "file.search", json!({"path":path,"query":"B","output":"count"})),
+                ]),
+                calls(&[
+                    ("stale", "file.write", json!({"path":path,"content":"C","expected_sha256":crate::blackboard::sha256_hex(b"A")})),
+                    ("mixed", "file.read", json!({"path":path,"limit":8192,"start_line":1})),
+                    ("zero", "file.read", json!({"path":path,"limit":0})),
+                ]),
+                text("Done"),
+            ],
+            RuntimeSettings::default(),
+        )
+        .await;
+        let supervisor = if remote {
+            let (backend, supervisor) =
+                crate::workspace_backend::mock_remote_backend(&f._temp).await;
+            Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
+            Some(supervisor)
+        } else {
+            None
+        };
+        std::fs::write(f.workspace.join(path), "project file").unwrap();
+        submit(&f).await;
+        done(&f).await;
+        let requests = f.mock.requests.lock().unwrap().clone();
+        assert_eq!(receipt(&requests[1], "empty")["result"]["preview"], "");
+        assert_eq!(receipt(&requests[1], "create")["status"], "completed");
+        assert_eq!(receipt(&requests[2], "edit")["status"], "completed");
+        assert_eq!(receipt(&requests[3], "read")["result"]["preview"], "B");
+        assert_eq!(receipt(&requests[3], "read")["result"]["end"], 1);
+        assert_eq!(receipt(&requests[3], "lines")["result"]["preview"], "B");
+        assert_eq!(receipt(&requests[3], "lines")["result"]["end_line"], 1);
+        assert_eq!(
+            receipt(&requests[3], "search")["result"]["matches"][0]["path"],
+            path
+        );
+        assert_eq!(receipt(&requests[3], "files")["result"]["files"][0], path);
+        assert_eq!(
+            receipt(&requests[3], "count")["result"]["files"][0]["path"],
+            path
+        );
+        assert_eq!(receipt(&requests[4], "stale")["result"]["code"], "conflict");
+        for id in ["mixed", "zero"] {
+            assert_eq!(receipt(&requests[4], id)["result"]["code"], "invalid_range");
+        }
+        assert_eq!(
+            f.runtime.db(|s| s.read_workspace_note()).await.unwrap(),
+            "B"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.workspace.join(path)).unwrap(),
+            "project file"
+        );
+        if let Some(supervisor) = supervisor {
+            supervisor.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn workspace_note_write_in_read_only_mode_needs_approval() {
+    let path = crate::workspace_note::VIRTUAL_PATH;
+    let f = fixture(
+        vec![
+            calls(&[("write", "file.write", json!({"path":path,"content":"no"}))]),
+            text("Done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    set_fixture_read_only(&f).await;
+    submit(&f).await;
+    let pending = waiting(&f, None).await;
+    let history = events(&f).await;
+    let intent = history.iter().find(|e| e.kind == "tool.intent").unwrap();
+    assert_eq!(intent.payload["plan"]["arguments"]["path"], path);
+    assert_eq!(
+        intent.payload["plan"]["tool_source"]["id"],
+        "workspace_note"
+    );
+    f.runtime
+        .approve(f.session, pending, false, "denied".into())
+        .await
+        .unwrap();
+    done(&f).await;
+    assert_eq!(f.runtime.db(|s| s.read_workspace_note()).await.unwrap(), "");
+}
+
+#[tokio::test]
 async fn blackboard_reuses_file_tools_in_read_only_mode_and_notifies() {
     let body = "# Goal\nKeep changes minimal.\nPath: docs/README.md\n";
     let empty_sha = crate::blackboard::EMPTY_SHA256;
@@ -26,7 +129,7 @@ async fn blackboard_reuses_file_tools_in_read_only_mode_and_notifies() {
                 (
                     "read_empty",
                     "file.read",
-                    json!({"path": "@blackboard.md", "description": "Read empty blackboard"}),
+                    json!({"path": "@blackboard.md", "limit": 131072, "description": "Read empty blackboard"}),
                 ),
                 (
                     "write_board",

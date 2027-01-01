@@ -322,11 +322,13 @@ function showWorkspaceManagement(trigger=null){
 // can both yield before we actually change sessions or reload the document.
 function editorDrafts({files=false,confirmed}={}){
   const board=blackboard.dirtyDraft(),epoch=state.epoch;
+  const note=files?settings.workspaceLifecycle.noteEditor.dirtyDraft():null;
   const file=files&&workspaceFiles.hasDirty()?workspaceFiles.state():null;
   const names=[];
   if(board!==null&&(board!==confirmed?.board||epoch!==confirmed?.epoch))names.push('大黑板');
+  if(note!==null&&note!==confirmed?.note)names.push('工作区备忘');
   if(file&&(file.currentFile!==confirmed?.file?.currentFile||file.draftText!==confirmed?.file?.draftText))names.push('工作区文件');
-  return {board,epoch,file,names};
+  return {board,epoch,file,note,names};
 }
 function confirmEditorDiscard(action,options){
   const drafts=editorDrafts(options);
@@ -845,7 +847,12 @@ $('copy-session-id').onclick=async()=>{
 };
 $('handle-approval').onclick=()=>{$('pending-approval-dock').focus();};
 $('workbench-management').ontoggle=event=>{if(!state.workbench&&event.currentTarget.open)void settings.workspaceLifecycle.refresh({list:true});};
-$('workbench-management-close').onclick=()=>$('workbench-management-dialog').close();
+$('workbench-management-close').onclick=()=>{
+  if(settings.workspaceLifecycle.noteEditor.close())$('workbench-management-dialog').close();
+};
+$('workbench-management-dialog').oncancel=event=>{
+  if(!settings.workspaceLifecycle.noteEditor.close())event.preventDefault();
+};
 $('failure-resume').onclick=()=>{if(!$('reset-budget').checked)$('resume-btn').click();};
 $('failure-settings').onclick=()=>settings.open('provider',{from:'failure-settings'});
 $('failure-copy').onclick=async()=>{

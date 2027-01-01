@@ -22,12 +22,87 @@ const label = value => value === 'archived' ? '已归档' : '活动';
 const locationLabel = value => value === 'remote' ? '远端' : value === 'local' ? '本地' : '';
 const stateLabel = workspace => label(workspace.lifecycle) + (workspace.location ? ' · ' + locationLabel(workspace.location) : '');
 
+const NOTE_LIMIT = 4096;
+function createNoteEditor(state, rpc) {
+  const panel = $('workspace-note'), editor = $('workspace-note-editor');
+  const save = $('workspace-note-save'), clear = $('workspace-note-clear'), reload = $('workspace-note-reload');
+  let saved = null, request = 0, busy = null;
+  const supported = () => state.authenticated && state.capabilities.has('workspace.note.get');
+  const writable = () => state.workspaceLifecycle?.lifecycle === 'active' && state.capabilities.has('workspace.note.set');
+  const dirtyDraft = () => saved && editor.value !== saved.content ? editor.value : null;
+  const message = (text, kind) => status('workspace-note-status',text,kind);
+  function render() {
+    if (!panel) return;
+    panel.hidden = !supported();
+    if (panel.hidden) return;
+    const dirty = dirtyDraft() !== null, readOnly = !writable();
+    setText($('workspace-note-state'),busy === 'set' ? '保存中' : dirty ? '未保存' : readOnly ? '只读' : '');
+    if (!panel.open) return;
+    const bytes = new TextEncoder().encode(editor.value).length;
+    setText($('workspace-note-bytes'),saved ? bytes + ' / ' + NOTE_LIMIT + ' 字节' : '');
+    editor.readOnly = readOnly || !saved || !!busy;
+    editor.setAttribute('aria-invalid',String(bytes > NOTE_LIMIT));
+    reload.disabled = !!busy;
+    clear.hidden = save.hidden = readOnly;
+    clear.disabled = editor.readOnly || !editor.value;
+    save.disabled = editor.readOnly || !dirty || bytes > NOTE_LIMIT;
+  }
+  function reset() {
+    request++; busy = null; saved = null;
+    if (panel) { panel.open = false; editor.value = ''; message(''); }
+  }
+  function canDiscard() {
+    return busy !== 'set' && (dirtyDraft() === null || globalThis.confirm('工作区备忘有未保存的修改，确认放弃？'));
+  }
+  async function update(action) {
+    if (!supported() || busy || !panel.open) return;
+    const writing = action === 'set';
+    if (writing ? !writable() || save.disabled : !canDiscard()) return;
+    const pass = ++request, workspace = state.workspaceId;
+    const current = () => pass === request && state.workspaceId === workspace && supported();
+    busy = action; render();
+    message(writing ? '正在保存…' : '正在读取…');
+    try {
+      const params = writing ? {content:editor.value,expected_sha256:saved.sha256} : {};
+      const value = await rpc.call('workspace.note.' + action,params);
+      if (!current()) return;
+      if (typeof value?.content !== 'string' || typeof value.sha256 !== 'string' || !value.sha256) throw Error('备忘数据无效');
+      editor.value = value.content;
+      // Textareas normalize CRLF. The hash still refers to the original bytes.
+      saved = {content:editor.value,sha256:value.sha256};
+      message(writing ? '已保存' : '','is-ok');
+    } catch (error) {
+      if (current()) message(error.data?.reason === 'workspace_note_conflict'
+        ? '备忘已在别处更新。草稿已保留，请复制修改后重新读取。'
+        : humanizeError(error),'is-error');
+    } finally {
+      if (pass === request) { busy = null; render(); }
+    }
+  }
+  if (panel) {
+    panel.ontoggle = () => {
+      if (panel.open && dirtyDraft() === null) return update('get');
+      render();
+    };
+    editor.oninput = () => { message(''); render(); };
+    clear.onclick = () => { editor.value = ''; render(); message(saved.content ? '保存后清空备忘。' : ''); };
+    save.onclick = () => update('set');
+    reload.onclick = () => update('get');
+  }
+  return {render,reset,dirtyDraft,close() {
+    if (!canDiscard()) return false;
+    reset(); return true;
+  }};
+}
+
 export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOpenMerge = () => false, onOpenMerge = () => false, onStatus = (message, kind) => { if ($('workspace-lifecycle-status')) status('workspace-lifecycle-status',message,kind); }} = {}) {
+  const noteEditor = createNoteEditor(state,rpc);
   let generation = 0, connection = state.connectionEpoch, workspaceId = state.workspaceId, reading = null, mutation = null, stale = true, rows = [], filter = 'active', placeholderStatus = true;
   let renderedIdentities = null;
   const readable = () => workspaceStateSupported(state);
   const supported = () => workspaceLifecycleSupported(state);
   function clear({loading = false} = {}) {
+    noteEditor.reset();
     generation++; reading = null; mutation = null; stale = true; rows = []; filter = 'active'; state.workspaceLifecycle = null; state.workspaceLifecycleLoading = loading;
     connection = state.connectionEpoch; workspaceId = state.workspaceId;
     const select = $('workspace-lifecycle-filter'); if (select) select.value = filter;
@@ -56,6 +131,7 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
     render();
   }
   function render() {
+    noteEditor.render();
     const canManage = supported();
     const section = $('workspace-lifecycle'); if (section) section.hidden = !canManage;
     const workspace = state.workspaceLifecycle;
@@ -201,6 +277,10 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
   async function change(lifecycle) {
     sync(); const workspace = state.workspaceLifecycle;
     if (!supported() || stale || reading || mutation || !workspace || !['active','archived'].includes(lifecycle) || workspace.lifecycle === lifecycle) return false;
+    if (lifecycle === 'archived' && noteEditor.dirtyDraft() !== null) {
+      onStatus('请先保存工作区备忘，或重新读取以放弃修改。','is-error');
+      return false;
+    }
     const message = lifecycle === 'archived'
       ? '归档当前工作区？项目文件与会话历史会保留，所有活动会话将停止。请先保存大黑板草稿。'
       : '恢复当前工作区？会话仍保持停止，需要手动恢复运行。';
@@ -233,7 +313,7 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
     if (!['active','archived','all'].includes(select.value)) return;
     filter = select.value; render();
   };
-  return {sync,render,clear,refresh,note,change,openMerge,listArchived:async () => {
+  return {sync,render,clear,refresh,note,change,openMerge,noteEditor,listArchived:async () => {
     if (!await refresh({list:true,quiet:true})) throw Error('未能核对工作区状态');
     return rows.filter(row => row.lifecycle === 'archived').map(row => ({
       id:row.workspace_id,path:row.workspace_dir,name:row.workspace_dir.split(/[\\/]/).filter(Boolean).at(-1) || row.workspace_dir || '未命名工作区',manageable:row.current,

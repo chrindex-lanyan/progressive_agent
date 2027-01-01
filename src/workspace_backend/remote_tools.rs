@@ -33,8 +33,8 @@ use uuid::Uuid;
 use crate::{
     permission::PermissionMode,
     tools::{
-        GlobKind, OutputFn, Risk, SYSTEM_TIME_TOOL, SearchOutput, StartFn, ToolError, ToolOutcome,
-        not_started_rows, scripts_output_complete,
+        GlobKind, InstructionScope, InstructionScopeKind, OutputFn, Risk, SYSTEM_TIME_TOOL,
+        SearchOutput, StartFn, ToolError, ToolOutcome, not_started_rows, scripts_output_complete,
     },
     workspace_backend::{PluginWorkspaceBackend, WorkspaceLocation},
 };
@@ -243,6 +243,7 @@ pub struct RemoteToolPlan {
     pub digest: String,
     pub mutating: bool,
     pub confined_remote_workspace: bool,
+    pub(crate) instruction_scopes: Vec<InstructionScope>,
     pub command_cwds: Vec<String>,
     pub command_execution_boundaries: Vec<String>,
     pub(crate) command_escalation: Option<crate::tools::CommandEscalationPlan>,
@@ -1101,6 +1102,41 @@ pub fn prepare_remote_tool(
         .map(|s| resolve_remote_cwd(s.cwd.as_deref()))
         .collect();
     let command_network_access = vec![network; scripts.len()];
+    // Preserve workspace-relative paths, never the absolute cwd displayed for
+    // approval. Only the helper can tell if a search target is a file or a directory.
+    let scope = |kind, dir: &str| InstructionScope {
+        kind,
+        dir: dir.to_owned(),
+    };
+    fn parent(file: &str) -> &str {
+        file.rsplit_once('/').map_or(".", |(dir, _)| dir)
+    }
+    let instruction_scopes = match &action {
+        RemoteAction::FileRead { path, .. } => {
+            vec![scope(InstructionScopeKind::Read, parent(path))]
+        }
+        RemoteAction::FileEdit { path, .. } | RemoteAction::FileWrite { path, .. } => {
+            vec![scope(InstructionScopeKind::Write, parent(path))]
+        }
+        RemoteAction::FileList { path, .. }
+        | RemoteAction::FileGlob { path, .. }
+        | RemoteAction::FileSearch { path, .. } => {
+            vec![scope(
+                InstructionScopeKind::Read,
+                path.as_deref().unwrap_or("."),
+            )]
+        }
+        RemoteAction::CommandExecute { .. } | RemoteAction::JobStart { .. } => {
+            let mut scopes = scripts
+                .iter()
+                .map(|s| scope(InstructionScopeKind::Cwd, s.cwd.as_deref().unwrap_or(".")))
+                .collect::<Vec<_>>();
+            scopes.sort_unstable();
+            scopes.dedup();
+            scopes
+        }
+        RemoteAction::SystemTime | RemoteAction::JobRead => Vec::new(),
+    };
 
     let mut digest_fields = json!({
         "name": name,
@@ -1126,6 +1162,7 @@ pub fn prepare_remote_tool(
         digest,
         mutating,
         confined_remote_workspace: confined,
+        instruction_scopes,
         command_cwds,
         command_execution_boundaries: Vec::new(),
         command_escalation,
@@ -2453,6 +2490,78 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn instruction_scopes_follow_remote_tool_targets_not_host_paths() {
+        use InstructionScopeKind::{Cwd, Read, Write};
+
+        let hs = handshake(&["fs", "search", "exec", "job", "sandbox"]);
+        let location = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
+        let scopes = |name, arguments| {
+            prepare_remote_tool(
+                &hs,
+                &location,
+                Uuid::new_v4(),
+                name,
+                arguments,
+                PermissionMode::WorkspaceWrite,
+                DEFAULT_JOB_TIMEOUT_MS,
+            )
+            .unwrap()
+            .instruction_scopes
+        };
+        let scope = |kind, dir: &str| InstructionScope {
+            kind,
+            dir: dir.to_owned(),
+        };
+        for (name, args, expected) in [
+            (
+                "file.read",
+                json!({"path":"src/core/lib.rs"}),
+                scope(Read, "src/core"),
+            ),
+            (
+                "file.write",
+                json!({"path":"root.txt","content":"x","create_new":true}),
+                scope(Write, "."),
+            ),
+            (
+                "file.edit",
+                json!({"path":"src/core/lib.rs","expected_sha256":"a".repeat(64),"edits":[{"old":"a","new":"b"}]}),
+                scope(Write, "src/core"),
+            ),
+            ("file.list", json!({"path":"src"}), scope(Read, "src")),
+            (
+                "file.glob",
+                json!({"path":"src","pattern":"*.rs"}),
+                scope(Read, "src"),
+            ),
+            (
+                "file.search",
+                json!({"path":"src/core/lib.rs","query":"x"}),
+                scope(Read, "src/core/lib.rs"),
+            ),
+            (
+                "job.start",
+                json!({"executor":"bash","command":"pwd","cwd":"src"}),
+                scope(Cwd, "src"),
+            ),
+        ] {
+            assert_eq!(scopes(name, args), [expected], "{name}");
+        }
+        assert_eq!(
+            scopes(
+                "command.execute",
+                json!({"scripts":[
+                    {"executor":"bash","command":"pwd","cwd":"src"},
+                    {"executor":"bash","command":"pwd"},
+                    {"executor":"bash","command":"pwd","cwd":"src"}
+                ]})
+            ),
+            [scope(Cwd, "."), scope(Cwd, "src")]
+        );
+        assert!(scopes("job.read", json!({"job_id":Uuid::new_v4()})).is_empty());
+    }
+
+    #[test]
     fn shell_text_seals_the_same_remote_plan_as_explicit_argv() {
         let hs = handshake(&["exec", "job", "sandbox"]);
         let location = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
@@ -2884,6 +2993,14 @@ for raw in sys.stdin:
             "protocol": {"major": 1, "minor": 0},
             "capabilities": ["fs", "search", "exec", "job", "sandbox", "shell"],
         })
+    elif method == "fs.instructions":
+        scopes = p["scope_dirs"]
+        rules = []
+        for path in sorted(files, key=lambda name: (name.count("/"), name)):
+            if path == "AGENTS.md" or (path.endswith("/AGENTS.md") and
+                    any((s + "/").startswith(path[:-9]) for s in scopes)):
+                rules.append([path, files[path].decode()])
+        reply(rid, {"files": rules, "scope_dirs": scopes})
     elif method == "fs.list":
         entries = [
             {"name": k, "path": k, "kind": "file", "bytes": len(v), "symlink": False}

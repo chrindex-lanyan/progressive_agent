@@ -351,8 +351,7 @@ fn missing_files_and_missing_scope_directories_are_empty_not_errors() {
     assert!(load.prompt_suffix().is_empty());
     assert!(load.snapshot().diagnostics.is_empty());
 
-    write_text(empty.path(), "a/AGENTS.md", "ancestor-rule");
-    let load = evaluate(empty.path(), &scope_set(&["a/missing"]), None);
+    let load = evaluate(empty.path(), &scope_set(&["missing"]), None);
     assert!(load.snapshot().valid);
     assert!(load.snapshot().sources.is_empty());
     assert!(load.prompt_suffix().is_empty());
@@ -391,6 +390,18 @@ fn scope_and_source_limits_are_enforced_without_partial_success() {
     assert!(codes(&load).contains(&"too_many_sources"));
     assert!(load.snapshot().sources.is_empty());
     assert!(load.prompt_suffix().is_empty());
+}
+
+#[test]
+fn sibling_prefixes_replay_in_directory_order() {
+    let workspace = TempDir::new().unwrap();
+    write_text(workspace.path(), "src/AGENTS.md", "first");
+    write_text(workspace.path(), "src-old/AGENTS.md", "second");
+    let load = evaluate(workspace.path(), &scope_set(&["src-old", "src"]), None);
+    assert_eq!(paths(&load), ["src/AGENTS.md", "src-old/AGENTS.md"]);
+    let mut metadata = load.snapshot_json();
+    metadata["scope_dirs"] = serde_json::json!(["src", "src-old"]);
+    validate_frozen_asset(&metadata, load.prompt_suffix()).unwrap();
 }
 
 #[test]

@@ -4,6 +4,7 @@
 
 mod fd;
 pub mod host_env;
+pub mod instructions;
 pub mod toolchains;
 pub mod workspace;
 

@@ -20,18 +20,18 @@ use pa_plugin_protocol::{
     CONFLICT, MAX_FRAME_BYTES, NOT_READY, RESPONSE_TOO_LARGE, RpcError, failure, success,
     validate_request,
     workspace::{
-        BoundedOutput, FsGlobParams, FsListParams, FsMkdirParams, FsReadParams, FsRemoveParams,
-        FsRenameParams, FsSearchParams, FsStatParams, FsTextParams, FsWriteParams,
-        HELPER_METHOD_HANDSHAKE, HELPER_METHOD_PING, HELPER_PROTOCOL_MAJOR, HelperHandshakeParams,
-        HelperHandshakeResult, JobCancelParams, JobReadParams, JobStartParams, METHOD_FS_GLOB,
-        METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_READ_TEXT, METHOD_FS_REMOVE,
-        METHOD_FS_RENAME, METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_GIT_DIFF,
-        METHOD_GIT_REVIEW, METHOD_GIT_STATUS, METHOD_GIT_WRITE, METHOD_JOB_CANCEL, METHOD_JOB_READ,
-        METHOD_JOB_START, METHOD_PROC_CANCEL, METHOD_PROC_EXEC, METHOD_PROC_PREPARE,
-        METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT,
-        METHOD_SHELL_RESIZE, ProcCancelParams, ProcExecParams, ShellCloseParams, ShellInputParams,
-        ShellOpenParams, ShellOutputParams, ShellResizeParams, helper_protocol_version,
-        normalize_linux_arch,
+        BoundedOutput, FsGlobParams, FsInstructionsParams, FsListParams, FsMkdirParams,
+        FsReadParams, FsRemoveParams, FsRenameParams, FsSearchParams, FsStatParams, FsTextParams,
+        FsWriteParams, HELPER_METHOD_HANDSHAKE, HELPER_METHOD_PING, HELPER_PROTOCOL_MAJOR,
+        HelperHandshakeParams, HelperHandshakeResult, JobCancelParams, JobReadParams,
+        JobStartParams, METHOD_FS_GLOB, METHOD_FS_INSTRUCTIONS, METHOD_FS_LIST, METHOD_FS_MKDIR,
+        METHOD_FS_READ, METHOD_FS_READ_TEXT, METHOD_FS_REMOVE, METHOD_FS_RENAME, METHOD_FS_SEARCH,
+        METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_REVIEW, METHOD_GIT_STATUS,
+        METHOD_GIT_WRITE, METHOD_JOB_CANCEL, METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL,
+        METHOD_PROC_EXEC, METHOD_PROC_PREPARE, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT,
+        METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, ProcCancelParams,
+        ProcExecParams, ShellCloseParams, ShellInputParams, ShellOpenParams, ShellOutputParams,
+        ShellResizeParams, helper_protocol_version, normalize_linux_arch,
     },
 };
 use serde_json::{Value, json};
@@ -200,6 +200,9 @@ impl HelperState {
             }),
             METHOD_FS_READ_TEXT => dispatch_typed(id, params, |p: FsTextParams| {
                 fs_ops::read_text(&self.canonical_root, p)
+            }),
+            METHOD_FS_INSTRUCTIONS => dispatch_typed(id, params, |p: FsInstructionsParams| {
+                fs_ops::instructions(&self.canonical_root, p)
             }),
             METHOD_FS_READ => dispatch_typed(id, params, |p: FsReadParams| {
                 fs_ops::read(&self.canonical_root, p)
@@ -414,6 +417,7 @@ fn is_blocking_worker_request(line: &str) -> bool {
                     METHOD_PROC_EXEC
                         | METHOD_PROC_PREPARE
                         | METHOD_FS_READ_TEXT
+                        | METHOD_FS_INSTRUCTIONS
                         | METHOD_FS_SEARCH
                         | METHOD_FS_GLOB
                         | METHOD_GIT_STATUS

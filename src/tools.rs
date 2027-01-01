@@ -33,6 +33,62 @@ pub struct ExecutorSpec {
 pub(crate) const MAX_TIMEOUT_MS: u64 = 300_000;
 pub(crate) use pa_plugin_protocol::workspace::MAX_JOB_TIMEOUT_MS;
 
+/// A single PA-managed Markdown file. Only the session blackboard has
+/// automatic write permission in read-only mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoteFile {
+    Blackboard,
+    Workspace,
+}
+
+impl NoteFile {
+    fn supports(name: &str) -> bool {
+        matches!(
+            name,
+            "file.read" | "file.write" | "file.edit" | "file.search"
+        )
+    }
+
+    fn allows(self, name: &str, args: &Value) -> bool {
+        Self::supports(name) && args["path"].as_str() == Some(self.file_name())
+    }
+
+    pub(crate) fn for_tool(name: &str, args: &Value) -> Option<Self> {
+        if !Self::supports(name) {
+            return None;
+        }
+        let path = args["path"].as_str()?;
+        if crate::blackboard::is_virtual_path(path) {
+            Some(Self::Blackboard)
+        } else if crate::workspace_note::is_virtual_path(path) {
+            Some(Self::Workspace)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn path(self) -> &'static str {
+        match self {
+            Self::Blackboard => crate::blackboard::VIRTUAL_PATH,
+            Self::Workspace => crate::workspace_note::VIRTUAL_PATH,
+        }
+    }
+
+    pub(crate) fn file_name(self) -> &'static str {
+        match self {
+            Self::Blackboard => crate::blackboard::FILE_NAME,
+            Self::Workspace => crate::workspace_note::FILE_NAME,
+        }
+    }
+
+    pub(crate) fn max_bytes(self) -> usize {
+        match self {
+            Self::Blackboard => crate::blackboard::MAX_BOARD_TEXT_BYTES,
+            Self::Workspace => crate::workspace_note::MAX_BYTES,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ToolSettings {
@@ -1720,7 +1776,7 @@ mod unsupported {
         pub(crate) fn selected_file_reader(&self, _: &Path) -> Result<Self, ToolError> {
             Err(err("unsupported_platform"))
         }
-        pub(crate) fn blackboard_host(_: &Path) -> Result<Self, ToolError> {
+        pub(crate) fn note_host(_: &Path, _: NoteFile) -> Result<Self, ToolError> {
             Err(err("unsupported_platform"))
         }
         pub fn workspace_root(&self) -> &Path {
@@ -1850,6 +1906,39 @@ pub use unsupported::{PreparedTool, ToolHost};
 #[cfg(all(test, target_os = "linux", not(target_env = "uclibc")))]
 #[path = "../tests/unit/tools/tests.rs"]
 mod tests;
+
+#[cfg(all(
+    test,
+    any(all(target_os = "linux", not(target_env = "uclibc")), windows)
+))]
+#[test]
+fn workspace_note_host_is_limited_to_one_file_and_keeps_workspace_write_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let note = NoteFile::Workspace;
+    let path = note.file_name();
+    std::fs::write(dir.path().join(path), "note").unwrap();
+    let host = ToolHost::note_host(dir.path(), note).unwrap();
+    let prepare = |name, args| host.prepare(Uuid::new_v4(), name, args);
+    let write = |text: &str| {
+        prepare(
+            "file.write",
+            json!({"path":path, "content":text, "expected_sha256":crate::blackboard::sha256_hex(b"note")}),
+        )
+    };
+    assert_eq!(write("updated").unwrap().risk, Risk::Ask);
+    assert_eq!(
+        write(&"x".repeat(note.max_bytes() + 1)).unwrap_err().code,
+        "content_too_large"
+    );
+    assert_eq!(write("bad\0").unwrap_err().code, "invalid_content");
+    for (name, args) in [
+        ("file.read", json!({"path":"other.md"})),
+        ("file.search", json!({"path":".", "query":"secret"})),
+        ("file.list", json!({"path":"."})),
+    ] {
+        assert_eq!(prepare(name, args).unwrap_err().code, "outside_workspace");
+    }
+}
 
 /// Build a bounded inline preview for command output.
 /// When `text` exceeds `limit` and `limit >= 256`, keeps ~40% head and ~60% tail

@@ -90,6 +90,17 @@ async fn snapshot_help_lists_actual_tools_and_resolves_named_team_schema() {
     let unknown = result_for(&history, &assets, "unknown");
     let requests = f.mock.requests.lock().unwrap();
     let frozen = &requests[0]["tools"];
+    assert!(
+        !requests[0]["messages"]
+            .to_string()
+            .contains("workspace_note_at_start")
+    );
+    assert!(
+        definition(frozen, "file_write")["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("@workspace.md: shared notes (4 KiB), update only on explicit user request")
+    );
     let visible = &index["result"]["tools"];
     let index_names = |tools: &Value| -> Vec<Value> {
         tools

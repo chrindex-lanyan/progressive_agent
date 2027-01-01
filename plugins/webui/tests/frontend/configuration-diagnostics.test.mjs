@@ -45,6 +45,44 @@ test('common session panels localize status without exposing raw internal diagno
   assert.equal(node('session-list').children[0].children[0].dataset.sessionId, session.id);
 });
 
+test('instruction sources follow the last main request without exposing bodies or stale paths', t => {
+  const {node,state}=documentFixture(t);
+  const session={id:'session-1',title:'rules'};
+  state.sessions=[session]; state.session=session;
+  state.data={session,metadata:{lifecycle:'active'}};
+  const view=createWorkspaceView(state,()=>{});
+  const panel=node('project-instructions'),summary=node('project-instructions-summary');
+  const list=node('project-instructions-sources'),note=node('project-instructions-note');
+  view.render();
+  assert.equal(panel.hidden,true);
+  state.data.project_instructions={available:true,valid:true,snapshot_event_id:'first',sources:[
+    {scope:'user',path:'$HOME/.agents/AGENTS.md'},
+    {scope:'project',path:'AGENTS.md'},
+    {scope:'directory',path:'src/<test>/AGENTS.md'},
+  ],rendered:'private body'};
+  view.render();
+  assert.equal(panel.hidden,false);
+  assert.equal(summary.textContent,'共 3 份');
+  assert.deepEqual(list.children.map(c=>c.textContent),['用户','$HOME/.agents/AGENTS.md','工作区根','AGENTS.md','子目录','src/<test>/AGENTS.md']);
+  const first=list.children[0];
+  view.render();
+  assert.equal(list.children[0],first);
+  state.data.project_instructions={available:true,valid:true,snapshot_event_id:'second',sources:[]};
+  view.render();
+  assert.equal(list.children.length,0);
+  assert.match(note.textContent,/未加载/);
+  state.data.project_instructions={available:true,valid:false,snapshot_event_id:'error',diagnostics:[{source:'lib/AGENTS.md',code:'not_utf8'}]};
+  view.render();
+  assert.equal(summary.textContent,'加载失败');
+  assert.match(note.textContent,/lib\/AGENTS.md.*UTF-8/);
+  panel.open=true;
+  state.data.project_instructions={available:false,reason:'not_recorded'};
+  view.render();
+  assert.equal(panel.hidden,true);
+  assert.equal(panel.open,false);
+  assert.equal(note.textContent,'');
+});
+
 test('prompt mode render preserves dirty drafts and defaults old metadata to override', t => {
   const {node, state} = documentFixture(t);
   const session = {id: 'aaaaaaaa-1111-2222-3333-444444444444', title: 'prompt'};

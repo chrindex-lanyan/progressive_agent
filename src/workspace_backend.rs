@@ -29,12 +29,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use pa_plugin_protocol::workspace::{
-    BrowserBridge, FsListResult, FsMkdirResult, FsReadEncoding, FsReadParams, FsReadResult,
-    FsWriteResult, HandshakeResult, METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ,
-    METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_REVIEW, METHOD_GIT_STATUS, METHOD_GIT_WRITE,
-    METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT,
-    METHOD_SHELL_RESIZE, METHOD_SSH_BROWSER_BRIDGE, METHOD_SSH_CLOSE, METHOD_SSH_OPEN,
-    METHOD_SSH_STATUS, RemoteWorkspaceState, SshAuthRef, SshOpenParams, SshOpenResult, SshTarget,
+    BrowserBridge, FsInstructionsParams, FsInstructionsResult, FsListResult, FsMkdirResult,
+    FsReadEncoding, FsReadParams, FsReadResult, FsWriteResult, HandshakeResult,
+    METHOD_FS_INSTRUCTIONS, METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_WRITE,
+    METHOD_GIT_DIFF, METHOD_GIT_REVIEW, METHOD_GIT_STATUS, METHOD_GIT_WRITE, METHOD_SHELL_CLOSE,
+    METHOD_SHELL_INPUT, METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE,
+    METHOD_SSH_BROWSER_BRIDGE, METHOD_SSH_CLOSE, METHOD_SSH_OPEN, METHOD_SSH_STATUS,
+    RemoteWorkspaceState, SshAuthRef, SshOpenParams, SshOpenResult, SshTarget,
     WorkspaceCallEnvelope,
 };
 
@@ -469,6 +470,13 @@ pub trait WorkspaceBackend: Send + Sync {
     /// delay a request to an offline workspace.
     fn pending_open(&self) -> Option<BoxFuture<'_, ()>> {
         None
+    }
+    /// Only remote roots require an RPC. Local instructions are read by the host.
+    fn remote_instructions(
+        &self,
+        _dirs: Vec<String>,
+    ) -> BoxFuture<'_, Result<FsInstructionsResult, RpcError>> {
+        Box::pin(async { Err(RpcError::new(crate::wire::NOT_READY, "no remote workspace")) })
     }
     fn remote_diagnostic(&self) -> Option<(RemoteWorkspaceState, Option<String>)> {
         None
@@ -1434,6 +1442,28 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
 
     fn connection_state(&self) -> &'static str {
         self.current_connection_state().as_str()
+    }
+
+    fn remote_instructions(
+        &self,
+        scope_dirs: Vec<String>,
+    ) -> BoxFuture<'_, Result<FsInstructionsResult, RpcError>> {
+        Box::pin(async move {
+            self.ensure_remote_ready()?;
+            let result = self
+                .call_remote_method(
+                    METHOD_FS_INSTRUCTIONS,
+                    json!(FsInstructionsParams { scope_dirs }),
+                    REMOTE_FS_RPC_TIMEOUT,
+                )
+                .await?;
+            serde_json::from_value(result).map_err(|_| {
+                RpcError::new(
+                    crate::wire::NOT_READY,
+                    "invalid remote project instructions",
+                )
+            })
+        })
     }
 
     fn pending_open(&self) -> Option<BoxFuture<'_, ()>> {

@@ -1,6 +1,79 @@
 use super::*;
 
 #[tokio::test]
+async fn workspace_note_is_frozen_once_per_session_across_compaction_and_fork() {
+    let mut f = fixture(
+        vec![
+            text("one"),
+            text("two"),
+            l2_reply("condensed"),
+            text("after compaction"),
+            text("fork"),
+        ],
+        RuntimeSettings {
+            context_budget_tokens: Some(100000),
+            compaction: crate::compaction::CompactionSettings {
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    let path = {
+        let mut store = f.runtime.store.lock().unwrap();
+        let path = store
+            .prepare_workspace_note_dir()
+            .unwrap()
+            .join(crate::workspace_note::FILE_NAME);
+        std::fs::write(&path, "original-note-123").unwrap();
+        f.session = store
+            .create_session(Uuid::new_v4(), "with note")
+            .unwrap()
+            .id;
+        path
+    };
+    f.runtime.activate();
+    f.runtime
+        .submit(f.session, Uuid::new_v4(), "long report ".repeat(5200))
+        .await
+        .unwrap();
+    done(&f).await;
+    std::fs::write(&path, "").unwrap();
+    submit(&f).await;
+    done(&f).await;
+    f.runtime.request_compact(f.session).await.unwrap();
+    done(&f).await;
+    std::fs::write(&path, "next-note-456").unwrap();
+    submit(&f).await;
+    done(&f).await;
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    let source = f.session;
+    f.session = f
+        .runtime
+        .db(move |s| s.fork_session(Uuid::new_v4(), source, None, false, false))
+        .await
+        .unwrap()
+        .id;
+    submit(&f).await;
+    done(&f).await;
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    for i in [0, 1, 3] {
+        let body = requests[i].to_string();
+        assert_eq!(body.matches("original-note-123").count(), 1);
+        assert!(!body.contains("next-note-456"));
+    }
+    assert!(requests[3].to_string().contains("condensed"));
+    let branch = requests[4].to_string();
+    assert!(!branch.contains("original-note-123"));
+    assert_eq!(branch.matches("next-note-456").count(), 1);
+}
+
+#[tokio::test]
 async fn session_fork_continues_after_a_complete_tool_exchange_without_replaying_it() {
     let f = fixture(
         vec![

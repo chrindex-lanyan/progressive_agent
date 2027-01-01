@@ -20,6 +20,8 @@ function toolName(call){
 // Keep absolute and parent-relative history display-only.
 function reviewPath(raw,windows){
   if(typeof raw!=='string'||!raw||/^(?:[\\/]|[A-Za-z]:)/.test(raw))return raw;
+  // A literal ./@workspace.md is a project file. Only the bare name is virtual.
+  if(['@blackboard.md','@workspace.md'].includes(raw.trim()))return null;
   const parts=(windows?raw.replaceAll('\\','/'):raw).split('/');
   if(parts.includes('..'))return raw;
   return parts.filter(part=>part&&part!=='.').join('/');
@@ -133,14 +135,15 @@ export function collectTurnChanges(entries,read){
     const rawPath=args?.path??call.display_path;
     const windows=source.windows_paths===true;
     if(name==='file.read'){
-      if(args?.path)reads.set(reviewPath(args.path,windows),entry.row);
+      const path=reviewPath(args?.path,windows);
+      if(path)reads.set(path,entry.row);
       continue;
     }
     const receipt=result.file_receipt??object(result.message?.content);
     if(receipt?.status!=='completed'||(result.tool_effect??receipt.effect)!=='confirmed')continue;
     if(args?.expected_sha256&&args.expected_sha256===receipt.result?.sha256)continue;
     const path=reviewPath(rawPath??receipt.result?.path,windows);
-    if(typeof path!=='string'||!path||path.trim()==='@blackboard.md')continue;
+    if(typeof path!=='string'||!path)continue;
     if(!files.has(path))files.set(path,[]);
     files.get(path).push({
       name,args,rawPath,id:result.event_id,seq:result.seq,sha:receipt.result?.sha256,

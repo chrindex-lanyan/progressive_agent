@@ -156,6 +156,7 @@ impl DiskUsage {
 fn direct_assets(event: &JournalEvent, add: &mut impl FnMut(&Value) -> Result<()>) -> Result<()> {
     let p = &event.payload;
     let names: &[&str] = match event.kind.as_str() {
+        "session.created" => &["workspace_note_asset"],
         "request.snapshot" | crate::projection::CHECKPOINT_KIND => &[
             "system_asset",
             "tools_asset",

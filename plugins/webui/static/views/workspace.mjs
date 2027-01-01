@@ -2591,6 +2591,42 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const shortcut=$('failure-resume');
     if(shortcut)shortcut.hidden=!canResume||reset;
   }
+  let lastInstructionEvent;
+  function renderProjectInstructions(snapshot){
+    const panel=$('project-instructions'),list=$('project-instructions-sources');
+    const available=snapshot?.available===true&&(snapshot.valid===false||Array.isArray(snapshot.sources));
+    const event=available?snapshot.snapshot_event_id:null;
+    if(event!==undefined&&event===lastInstructionEvent)return;
+    lastInstructionEvent=event;
+    panel.hidden=!available;
+    if(panel.hidden){
+      panel.open=false;
+      list.replaceChildren();
+      setText($('project-instructions-summary'),'');
+      setText($('project-instructions-note'),'');
+      return;
+    }
+    const summary=$('project-instructions-summary'),note=$('project-instructions-note');
+    const failed=snapshot.valid===false;
+    if(failed)summary.dataset.error='true';else delete summary.dataset.error;
+    if(failed){
+      const issue=snapshot.diagnostics?.[0];
+      const reason=labelFor({not_utf8:'需要 UTF-8 编码',nul_byte:'包含空字符',file_too_large:'文件过大',
+        aggregate_budget_exceeded:'指令总量超限',too_many_sources:'文件数量超限',conflict:'文件已变更'},
+        issue?.code,'无法读取指令文件');
+      setText(summary,'加载失败');
+      setText(note,issue?.source?issue.source+' · '+reason:reason);
+      list.replaceChildren();
+      return;
+    }
+    const sources=snapshot.sources.filter(item=>typeof item?.path==='string');
+    setText(summary,sources.length?'共 '+sources.length+' 份':'无');
+    setText(note,sources.length?'最近一次主请求加载的指令':'最近一次主请求未加载指令文件');
+    const labels={user:'用户',project:'工作区根',directory:'子目录'};
+    list.replaceChildren(...sources.flatMap(item=>[
+      el(document,'dt','',labelFor(labels,item.scope,'其他')),el(document,'dd','',item.path),
+    ]));
+  }
   function render({beforeTail}={}){
     capabilityControls(state);
     settleModelOptimistic(state);
@@ -2639,6 +2675,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const mode=d?.metadata?.prompt_mode==='append'?'append':'override',prompt=d?.metadata?.system_prompt;
     const savedPromptMode=prompt==null?'继承':mode==='append'?'追加':'覆盖';
     setText($('session-prompt-summary'),state.promptDirty?'未保存':session&&d?.metadata?savedPromptMode:'');
+    renderProjectInstructions(session&&d?.project_instructions);
     if(!state.promptDirty){
       setValue($('prompt-mode'),mode);
       setValue($('prompt-override'),prompt??'');

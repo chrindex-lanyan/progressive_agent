@@ -789,7 +789,9 @@ impl Engine {
         let mut result =
             super::tool_loop::preparation_result(slot, &error, Some(&self.definitions));
         result["not_executed"] = json!(true);
-        if error.code == "member_tool_requires_approval" {
+        if error.code == "member_note_unavailable" {
+            result["hint"] = json!("Ask the leader to access PA notes.");
+        } else if error.code == "member_tool_requires_approval" {
             result["hint"] = json!(
                 "Needs operator approval. Report the blocked operation to the leader and continue other work."
             );
@@ -872,12 +874,14 @@ impl Engine {
         )
         .await?
         {
-            outcome.result["retryable"] = json!(false);
-            outcome.result["retry_after"] = json!("leader_replan");
             outcome.result["not_executed"] = json!(true);
-            outcome.result["message"] = json!(
-                "Rules for this target are not in the member's fixed prompt; the leader must perform this change or re-dispatch the task."
-            );
+            if outcome.result["code"] == "project_instructions_required" {
+                outcome.result["retryable"] = json!(false);
+                outcome.result["retry_after"] = json!("leader_takeover");
+                outcome.result["message"] = json!(
+                    "The member's fixed prompt lacks the current target rules. Ask the leader to perform this operation directly."
+                );
+            }
             let normalized = json!({
                 "status":"failed",
                 "effect":"none",
@@ -1279,6 +1283,13 @@ impl Engine {
                 .denied(step_index, slot, "invalid_tool_description", true)
                 .await;
         }
+        // Virtual note paths belong to the leader. Never dispatch them as
+        // ordinary files in either a local checkout or an SSH workspace.
+        if crate::tools::NoteFile::for_tool(&slot.name, &arguments).is_some() {
+            return self
+                .denied(step_index, slot, "member_note_unavailable", false)
+                .await;
+        }
         if matches!(slot.name.as_str(), "file.edit" | "file.write") {
             // Results from sibling calls in this batch have not reached the model.
             let end = self
@@ -1364,6 +1375,13 @@ impl Engine {
                 Ok(plan) => plan,
                 Err(error) => return self.reject_preparation(step_index, slot, error).await,
             };
+            if mutating
+                && let Some(denied) = self
+                    .instruction_denial(step_index, slot, &prepared.instruction_scopes)
+                    .await?
+            {
+                return Ok(denied);
+            }
             let risk = match prepared.risk {
                 Risk::Allow => "allow",
                 Risk::Ask => "ask",
@@ -1381,7 +1399,14 @@ impl Engine {
             if let ApprovalRoute::Human(reason) = route {
                 let plan = self.runtime.remote_approval_plan(slot, &prepared, policy);
                 if let Some(denied) = self
-                    .approve_command(step_index, slot, &mut member_authority, plan, reason, &[])
+                    .approve_command(
+                        step_index,
+                        slot,
+                        &mut member_authority,
+                        plan,
+                        reason,
+                        &prepared.instruction_scopes,
+                    )
                     .await?
                 {
                     return Ok(denied);

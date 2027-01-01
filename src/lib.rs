@@ -42,6 +42,7 @@ mod sandbox_launch_fds;
 mod settings_file;
 pub mod skills;
 pub mod storage;
+pub(crate) use storage::workspace_note;
 mod task_validation;
 pub mod team;
 pub mod tools;

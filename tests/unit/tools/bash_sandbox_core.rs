@@ -860,6 +860,34 @@ async fn check_member_host_once_unavailable(f: &Fixture, step: Step) {
 }
 
 #[tokio::test]
+async fn member_cannot_create_pa_notes_in_the_project_tree() {
+    let f = fixture(vec![text("ready")], RuntimeSettings::default()).await;
+    submit(&f).await;
+    done(&f).await;
+    let (_, step) = admission_owner(&f).await;
+    let paths = ["@blackboard.md", "@workspace.md"];
+    let (_, _, results) = member_command_batch(
+        &f,
+        step,
+        &paths.map(|path| {
+            (
+                path,
+                "file.write",
+                json!({"path":path,"content":"wrong target"}),
+            )
+        }),
+    )
+    .await;
+    for (path, result) in paths.into_iter().zip(results) {
+        assert_eq!(
+            result["result"]["code"], "member_note_unavailable",
+            "{result}"
+        );
+        assert!(!f.workspace.join(path).exists());
+    }
+}
+
+#[tokio::test]
 async fn member_runs_commands_in_the_leaders_read_only_sandbox() {
     let mut f = fixture(vec![text("ready")], RuntimeSettings::default()).await;
     if f.runtime.tools.context_info()["local_command_os_sandbox_available"] != true

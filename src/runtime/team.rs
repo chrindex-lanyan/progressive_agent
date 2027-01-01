@@ -587,8 +587,10 @@ impl RuntimeService {
         context: &str,
         tools: bool,
     ) -> Result<(String, crate::instructions::InstructionLoad), RpcError> {
-        let instructions =
-            super::instructions::load(self, std::collections::BTreeSet::new()).await?;
+        if let Some(open) = self.backend.pending_open() {
+            open.await;
+        }
+        let (instructions, _) = super::instructions::load_for_prompt(self, Vec::new()).await?;
         if !instructions.snapshot().valid {
             return Err(problem("project instruction files are unavailable"));
         }

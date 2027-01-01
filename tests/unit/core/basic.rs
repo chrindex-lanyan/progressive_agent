@@ -4,6 +4,72 @@ fn setup() -> (tempfile::TempDir, Arc<Core>) {
     let store = Storage::open(&dir.path().join("data"), dir.path()).unwrap();
     (dir, Core::new(store, 1))
 }
+
+#[tokio::test]
+async fn workspace_note_is_scoped_persistent_and_conditional() {
+    const GET: &str = "workspace.note.get";
+    const SET: &str = "workspace.note.set";
+    let (dir, core) = setup();
+    let (_other, other) = setup();
+    let empty = core.business(GET, json!({})).await.unwrap();
+    assert_eq!(empty["content"], "");
+    assert!(!dir.path().join("data/notes").exists());
+    let update = |content: &str| json!({"content":content,"expected_sha256":empty["sha256"]});
+    for method in [GET, SET] {
+        assert_eq!(
+            core.business_with_subject(method, json!({}), "guest")
+                .await
+                .unwrap_err()
+                .code,
+            wire::NOT_FOUND
+        );
+    }
+    for invalid in [
+        update("a\0b"),
+        update(&"字".repeat(1366)),
+        json!({"content":"missing version"}),
+    ] {
+        assert_eq!(core.business(SET, invalid).await.unwrap_err().code, -32602);
+    }
+    let text = "字".repeat(1365) + "!";
+    let saved = core.business(SET, update(&text)).await.unwrap();
+    assert_eq!(saved["bytes"], 4096);
+    assert_eq!(
+        core.business(SET, update("stale"))
+            .await
+            .unwrap_err()
+            .data
+            .unwrap()["reason"],
+        "workspace_note_conflict"
+    );
+    assert_eq!(other.business(GET, json!({})).await.unwrap(), empty);
+    assert!(!dir.path().join("@workspace.md").exists());
+    drop(core);
+    let core = Core::new(
+        Storage::open(&dir.path().join("data"), dir.path()).unwrap(),
+        1,
+    );
+    assert_eq!(core.business(GET, json!({})).await.unwrap(), saved);
+    assert_eq!(
+        core.business(SET, json!({"content":"","expected_sha256":saved["sha256"]}))
+            .await
+            .unwrap(),
+        empty
+    );
+    let gate = core.storage.lock().unwrap().workspace_gate();
+    let mut archive = gate.begin_change().unwrap();
+    archive.committed(true).unwrap();
+    archive.finish().unwrap();
+    assert_eq!(core.business(GET, json!({})).await.unwrap(), empty);
+    assert_eq!(
+        core.business(SET, update("archived"))
+            .await
+            .unwrap_err()
+            .code,
+        wire::CONFLICT
+    );
+}
+
 #[tokio::test]
 async fn ready_and_client_boundary() {
     let (_dir, core) = setup();

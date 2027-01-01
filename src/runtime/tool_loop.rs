@@ -2,7 +2,7 @@
 use super::approval::{ApprovalOutcome, ApprovalRoute};
 use super::*;
 use crate::permission::PermissionMode;
-use crate::tools::{CommandAuthority, PreparedTool, StartFn};
+use crate::tools::{CommandAuthority, InstructionScope, NoteFile, PreparedTool, StartFn};
 use crate::workspace_backend::RemoteToolPlan;
 
 /// Match each receipt to its assistant message. Never infer a version from
@@ -839,7 +839,7 @@ impl RuntimeService {
         }
         let args = decode_wire_arguments(&slot.name, serde_json::from_str(&business).ok()?).ok()?;
         if let Some(path) = args["path"].as_str()
-            && (crate::blackboard::is_virtual_path(path)
+            && (NoteFile::for_tool(&slot.name, &args).is_some()
                 || path.starts_with('~')
                 || std::path::Path::new(path).is_absolute())
         {
@@ -878,16 +878,7 @@ impl RuntimeService {
         let outcome = match plan {
             ReadPlan::Local(prepared) => {
                 let Some((start, queued)) = self
-                    .admit_local(
-                        session,
-                        run,
-                        step,
-                        slot,
-                        &self.tools,
-                        &prepared,
-                        false,
-                        None,
-                    )
+                    .admit_local(session, run, step, slot, &self.tools, &prepared, None, None)
                     .await?
                 else {
                     return Ok(None);
@@ -1214,23 +1205,19 @@ impl RuntimeService {
         }
         let mut args = args;
         supply_file_defaults(&slot.name, &mut args, &step.versions.files);
-        let is_blackboard = matches!(
-            slot.name.as_str(),
-            "file.read" | "file.edit" | "file.write" | "file.search"
-        ) && args["path"]
-            .as_str()
-            .is_some_and(crate::blackboard::is_virtual_path);
+        let note_file = NoteFile::for_tool(&slot.name, &args);
         let mut external_dir_display: Option<String> = None;
-        let host = if is_blackboard {
-            let enabled_dir = self
-                .db(move |store| {
-                    if !store.blackboard_mode(session)? {
-                        return Ok(None);
+        let host = if let Some(note) = note_file {
+            let dir = self
+                .db(move |store| match note {
+                    NoteFile::Workspace => store.prepare_workspace_note_dir().map(Some),
+                    NoteFile::Blackboard if store.blackboard_mode(session)? => {
+                        store.prepare_blackboard_dir(session).map(Some)
                     }
-                    Ok(Some(store.prepare_blackboard_dir(session)?))
+                    NoteFile::Blackboard => Ok(None),
                 })
                 .await?;
-            let Some(bb_dir) = enabled_dir else {
+            let Some(dir) = dir else {
                 return self
                     .tool_rejection(session, slot, "blackboard_disabled", false)
                     .await;
@@ -1239,21 +1226,32 @@ impl RuntimeService {
                 && args["create_new"] == true
                 && args.get("expected_sha256").is_none();
             let reading = slot.name == "file.read";
-            if reading
-                && let Err(error) = crate::tools::decode::<crate::tools::ReadArgs>(&args)
-                    .and_then(|read| read.validate_range(crate::blackboard::MAX_BOARD_TEXT_BYTES))
-            {
-                return self
-                    .reject_preparation(session, slot, snapshot, error)
-                    .await;
+            if reading {
+                // The shared file_read schema allows windows larger than a note.
+                // Cap upper bounds only. The host still validates the cursor and UTF-8.
+                let max = note.max_bytes();
+                for field in ["limit", "end_line"] {
+                    if args[field].as_u64().is_some_and(|n| n > max as u64) {
+                        args[field] = json!(max);
+                    }
+                }
+                if let Err(error) = crate::tools::decode::<crate::tools::ReadArgs>(&args)
+                    .and_then(|read| read.validate_range(max))
+                {
+                    return self
+                        .reject_preparation(session, slot, snapshot, error)
+                        .await;
+                }
             }
+            let init_board =
+                note == NoteFile::Blackboard && (reading || slot.name == "file.search");
             let prepared =
                 tokio::task::spawn_blocking(move || -> Result<_, crate::tools::ToolError> {
-                    let target = bb_dir.join(crate::blackboard::FILE_NAME);
+                    let target = dir.join(note.file_name());
                     // An empty board is the initial version. Never unlink a file to
                     // simulate creation. The normal write path checks the hash again.
                     let update_empty = creating && target.exists();
-                    if reading && !target.exists() {
+                    if init_board && !target.exists() {
                         let mut opts = std::fs::OpenOptions::new();
                         opts.write(true).create_new(true);
                         #[cfg(unix)]
@@ -1267,15 +1265,12 @@ impl RuntimeService {
                             return Err(ToolError::new("filesystem_error", false));
                         }
                     }
-                    Ok((
-                        crate::tools::ToolHost::blackboard_host(&bb_dir)?,
-                        update_empty,
-                    ))
+                    Ok((ToolHost::note_host(&dir, note)?, update_empty))
                 })
                 .await
-                .map_err(|_| problem("blackboard host preparation failed"))?;
+                .map_err(|_| problem("note host preparation failed"))?;
             match prepared {
-                Ok((bb_host, update_empty)) => {
+                Ok((note_host, update_empty)) => {
                     if let Some(obj) = args.as_object_mut() {
                         if update_empty {
                             obj.remove("create_new");
@@ -1284,14 +1279,9 @@ impl RuntimeService {
                                 json!(crate::blackboard::EMPTY_SHA256),
                             );
                         }
-                        let mapped = if slot.name == "file.search" {
-                            "."
-                        } else {
-                            crate::blackboard::FILE_NAME
-                        };
-                        obj.insert("path".into(), json!(mapped));
+                        obj.insert("path".into(), json!(note.file_name()));
                     }
-                    Arc::new(bb_host)
+                    Arc::new(note_host)
                 }
                 Err(error) => {
                     return self
@@ -1401,7 +1391,7 @@ impl RuntimeService {
             host,
             prepared,
             help_result,
-            is_blackboard,
+            note_file,
             external_dir_display,
         )
         .await
@@ -1557,7 +1547,7 @@ impl RuntimeService {
             policy,
             plan,
             &prepared.digest,
-            None,
+            Some(&prepared.instruction_scopes),
         )
         .await
     }
@@ -1571,31 +1561,24 @@ impl RuntimeService {
         slot: &CallSlot,
         host: &ToolHost,
         prepared: &PreparedTool,
-        is_blackboard: bool,
+        note_file: Option<NoteFile>,
         external_dir_display: Option<&str>,
     ) -> Result<Option<(StartFn, Instant)>, RpcError> {
         let read_only = self.session_team_read_only(session);
-        // Fail closed before intent or approval when the target introduces a
-        // new/changed/removed rule set. This denial has no execution effect.
-        if let Some(outcome) = instructions::write_rejection(self, step, prepared).await? {
-            return self
-                .settle(session, slot, outcome, false, false)
-                .await
-                .map(|()| None);
-        }
         let mode = self.session_permission_mode(session);
         let policy = WorkspacePolicy::local(prepared, mode, !read_only);
         let mut plan = local_approval_plan(slot, host, prepared, policy);
-        if is_blackboard && let Some(obj) = plan["arguments"].as_object_mut() {
-            obj.insert("path".into(), json!(crate::blackboard::VIRTUAL_PATH));
+        if let Some(note) = note_file {
+            plan["arguments"]["path"] = json!(note.path());
+            let source = match note {
+                NoteFile::Blackboard => "blackboard",
+                NoteFile::Workspace => "workspace_note",
+            };
+            plan["tool_source"] = super::approval::tool_source_value("internal", source, "local");
         } else if let Some(external_dir) = external_dir_display
             && let Some(obj) = plan["arguments"].as_object_mut()
         {
             obj.insert("path".into(), json!(external_dir));
-        }
-        if is_blackboard {
-            plan["tool_source"] =
-                super::approval::tool_source_value("internal", "blackboard", "local");
         }
         self.admit_workspace(
             session,
@@ -1605,7 +1588,9 @@ impl RuntimeService {
             policy,
             plan,
             &prepared.digest,
-            Some(prepared),
+            // Notes stay on the PA host even when SSH is offline.
+            (note_file.is_none() || self.backend.location().is_local())
+                .then_some(&prepared.instruction_scopes),
         )
         .await
     }
@@ -1622,11 +1607,22 @@ impl RuntimeService {
         policy: WorkspacePolicy,
         plan: Value,
         hash: &str,
-        local: Option<&PreparedTool>,
+        scopes: Option<&[InstructionScope]>,
     ) -> Result<Option<(StartFn, Instant)>, RpcError> {
+        // A target with unseen rules needs a new model request before intent
+        // or approval, regardless of where the workspace lives.
+        if let Some(scopes) = scopes
+            && let Some(outcome) =
+                instructions::write_rejection(self, step, &slot.name, scopes).await?
+        {
+            return self
+                .settle(session, slot, outcome, false, false)
+                .await
+                .map(|()| None);
+        }
         let call_id = slot.call_id;
         let intent = json!({"run_id":run,"step_id":step.id,"call_id":call_id,"plan_hash":hash,
-            "instruction_scopes":local.map(instructions::durable_scopes).unwrap_or_default(),
+            "instruction_scopes":instructions::durable_scopes(scopes.unwrap_or_default()),
             "plan":plan});
         self.append(session, "tool.intent", intent).await?;
 
@@ -1687,8 +1683,9 @@ impl RuntimeService {
         // Approval authorizes the frozen plan. A rule can change while the
         // operator or approval model is deciding.
         if (human || policy.risk != Risk::Allow)
-            && let Some(prepared) = local
-            && let Some(outcome) = instructions::write_rejection(self, step, prepared).await?
+            && let Some(scopes) = scopes
+            && let Some(outcome) =
+                instructions::write_rejection(self, step, &slot.name, scopes).await?
         {
             return self
                 .settle(session, slot, outcome, false, false)
@@ -1755,7 +1752,7 @@ impl RuntimeService {
         host: Arc<ToolHost>,
         prepared: crate::tools::PreparedTool,
         help_result: Option<super::plan_tools::HelpResult>,
-        is_blackboard: bool,
+        note_file: Option<NoteFile>,
         external_dir_display: Option<String>,
     ) -> Result<(), RpcError> {
         let read_only = self.session_team_read_only(session);
@@ -1767,7 +1764,7 @@ impl RuntimeService {
                 slot,
                 &host,
                 &prepared,
-                is_blackboard,
+                note_file,
                 external_dir_display.as_deref(),
             )
             .await?
@@ -1815,83 +1812,50 @@ impl RuntimeService {
             );
             super::plan_tools::wire_legacy_help(&mut outcome);
         }
-        if is_blackboard {
-            if let Some(obj) = outcome.result.as_object_mut() {
-                if obj.get("path").is_some_and(Value::is_string) {
-                    obj.insert("path".into(), json!(crate::blackboard::VIRTUAL_PATH));
-                }
-                if slot.name == "file.search" && obj.get("root").is_some_and(Value::is_string) {
-                    obj.insert("root".into(), json!(crate::blackboard::VIRTUAL_PATH));
-                }
-                if slot.name == "file.search"
-                    && let Some(matches) = obj.get_mut("matches").and_then(Value::as_array_mut)
-                {
-                    for item in matches {
-                        if let Some(m) = item.as_object_mut()
-                            && m.get("path").is_some_and(Value::is_string)
-                        {
-                            m.insert("path".into(), json!(crate::blackboard::VIRTUAL_PATH));
-                        }
-                    }
-                }
-            }
-            if matches!(slot.name.as_str(), "file.write" | "file.edit")
-                && outcome.status == "completed"
-            {
-                self.emit(
-                    "session.blackboard.changed",
-                    json!({"session_id": session, "enabled": true}),
-                );
-            }
-        } else if let Some(external_dir) = external_dir_display.as_deref()
+        if note_file == Some(NoteFile::Blackboard)
+            && matches!(slot.name.as_str(), "file.write" | "file.edit")
+            && outcome.status == "completed"
+        {
+            self.emit(
+                "session.blackboard.changed",
+                json!({"session_id": session, "enabled": true}),
+            );
+        }
+        // The model must see the same path it can pass to file_read again.
+        // Search may return matches, file names, or per-file count objects.
+        if let Some(display) = note_file
+            .map(NoteFile::path)
+            .or(external_dir_display.as_deref())
             && let Some(obj) = outcome.result.as_object_mut()
         {
-            let base = std::path::Path::new(external_dir);
-            let qualify = |rel: &str| {
-                let rel_path = std::path::Path::new(rel);
-                if rel.is_empty() || rel == "." {
-                    external_dir.to_owned()
-                } else if rel_path.is_absolute() {
-                    rel.to_owned()
-                } else {
-                    base.join(rel_path).to_string_lossy().into_owned()
+            for key in ["path", "root"] {
+                if obj.get(key).is_some_and(Value::is_string) {
+                    obj.insert(key.into(), json!(display));
                 }
+            }
+            let lists: &[&str] = match slot.name.as_str() {
+                "file.glob" => &["entries"],
+                "file.search" => &["matches", "files"],
+                _ => &[],
             };
-            if obj.get("path").is_some_and(Value::is_string) {
-                obj.insert("path".into(), json!(external_dir));
-            }
-            if slot.name == "file.glob"
-                && let Some(entries) = obj.get_mut("entries").and_then(Value::as_array_mut)
-            {
-                for item in entries {
-                    if let Some(m) = item.as_object_mut()
-                        && let Some(rel) = m.get("path").and_then(Value::as_str).map(str::to_owned)
-                    {
-                        m.insert("path".into(), json!(qualify(&rel)));
-                    }
-                }
-            }
-            if slot.name == "file.search" {
-                if let Some(matches) = obj.get_mut("matches").and_then(Value::as_array_mut) {
-                    for item in matches {
-                        if let Some(m) = item.as_object_mut()
-                            && let Some(rel) =
-                                m.get("path").and_then(Value::as_str).map(str::to_owned)
-                        {
-                            m.insert("path".into(), json!(qualify(&rel)));
-                        }
-                    }
-                }
-                if let Some(files) = obj.get_mut("files").and_then(Value::as_array_mut) {
-                    for item in files {
-                        if let Some(rel) = item.as_str().map(str::to_owned) {
-                            *item = json!(qualify(&rel));
-                        } else if let Some(m) = item.as_object_mut()
-                            && let Some(rel) =
-                                m.get("path").and_then(Value::as_str).map(str::to_owned)
-                        {
-                            m.insert("path".into(), json!(qualify(&rel)));
-                        }
+            for &key in lists {
+                let Some(items) = obj.get_mut(key).and_then(Value::as_array_mut) else {
+                    continue;
+                };
+                for item in items {
+                    let field = if item.is_string() {
+                        item
+                    } else if let Some(path) = item.get_mut("path") {
+                        path
+                    } else {
+                        continue;
+                    };
+                    if let Some(rel) = field.as_str() {
+                        *field = if note_file.is_some() || rel.is_empty() || rel == "." {
+                            json!(display)
+                        } else {
+                            json!(std::path::Path::new(display).join(rel).to_string_lossy())
+                        };
                     }
                 }
             }

@@ -27,6 +27,84 @@ function fixture(t,handler,options={}) {
   return {state,node,calls,messages,view,set:value=>current=value,changes:()=>changes};
 }
 
+function notes(t,handler) {
+  const f=fixture(t,handler);
+  const control=name=>f.node('workspace-note-'+name);
+  const panel=f.node('workspace-note'),editor=control('editor');
+  f.state.capabilities.add('workspace.note.get');
+  f.state.capabilities.add('workspace.note.set');
+  return {...f,control,panel,editor,open(){panel.open=true;return panel.ontoggle();},type(text){editor.value=text;editor.oninput();}};
+}
+
+test('workspace note loads on demand and checks UTF-8 size and revision on save and clear',async t=>{
+  const f=notes(t,(method,params)=>{
+    if(method==='workspace.note.get')return {content:'<b>原文</b>',sha256:'original'};
+    if(method==='workspace.note.set')return {content:params.content,sha256:'updated'};
+  });
+  await f.view.refresh();
+  assert.deepEqual(f.calls.map(x=>x.method),['workspace.get']);
+  await f.open();
+  assert.equal(f.editor.value,'<b>原文</b>');
+  assert.equal(f.control('save').disabled,true);
+  const limit='好'.repeat(1365)+'a';
+  f.type(limit+'a');
+  assert.match(f.control('bytes').textContent,/4097/);
+  assert.equal(f.control('save').disabled,true);
+  f.type(limit);
+  assert.equal(f.control('save').disabled,false);
+  await f.control('save').onclick();
+  assert.deepEqual(f.calls.at(-1),{method:'workspace.note.set',params:{content:limit,expected_sha256:'original'}});
+  f.control('clear').onclick();
+  assert.equal(f.view.noteEditor.dirtyDraft(),'');
+  await f.control('save').onclick();
+  assert.deepEqual(f.calls.at(-1).params,{content:'',expected_sha256:'updated'});
+  assert.equal(f.view.noteEditor.dirtyDraft(),null);
+});
+
+test('conflicting note edits survive collapse, reconnect and declined discard',async t=>{
+  const f=notes(t,method=>{
+    if(method==='workspace.note.get')return {content:'最初',sha256:'original'};
+    if(method==='workspace.note.set')throw {data:{reason:'workspace_note_conflict'}};
+  });
+  await f.view.refresh();await f.open();f.type('草稿');
+  await f.control('save').onclick();
+  assert.match(f.control('status').textContent,/别处更新/);
+  f.panel.open=false;f.panel.ontoggle();
+  f.state.connectionEpoch++;f.view.sync();await f.view.refresh();
+  await f.open();
+  globalThis.confirm=()=>false;
+  assert.equal(f.view.noteEditor.close(),false);
+  await f.control('reload').onclick();
+  assert.equal(f.editor.value,'草稿');
+  assert.equal(f.calls.filter(x=>x.method==='workspace.note.get').length,1);
+  assert.equal(f.calls.filter(x=>x.method==='workspace.note.set').length,1);
+  globalThis.confirm=()=>true;
+  assert.equal(await f.view.change('archived'),false);
+  assert.equal(f.view.noteEditor.close(),true);
+  assert.equal(f.editor.value,'');
+});
+
+test('late workspace note reads cannot cross routes and archived notes stay read-only',async t=>{
+  const first=deferred();let initial=true;
+  const f=notes(t,method=>{
+    if(method==='workspace.note.get'){
+      if(initial){initial=false;return first.promise;}
+      return {content:'已归档',sha256:'archived'};
+    }
+  });
+  await f.view.refresh();
+  const pending=f.open();
+  f.state.workspaceId='other';f.set({...item('archived'),location:'remote'});
+  await f.view.refresh();await f.open();
+  first.resolve({content:'旧工作区',sha256:'stale'});await pending;
+  assert.equal(f.editor.value,'已归档');
+  assert.equal(f.editor.readOnly,true);
+  assert.equal(f.control('save').hidden,true);
+  assert.equal(f.control('clear').hidden,true);
+  await f.control('save').onclick();
+  assert.ok(!f.calls.some(x=>x.method==='workspace.note.set'));
+});
+
 test('workspace lifecycle reads and filters identities without interpreting paths as HTML',async t=>{
   const f=fixture(t);assert.equal(workspaceWritable(f.state),false);
   assert.equal(await f.view.refresh({list:true}),true);

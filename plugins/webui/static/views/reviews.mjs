@@ -60,6 +60,7 @@ function formatToolSource(source) {
   }
   if (kind === 'internal') {
     if (id === 'blackboard') return '大黑板';
+    if (id === 'workspace_note') return '工作区备忘';
     if (id === 'web_read') return '联网读取';
     if (id.startsWith('web_extract:')) return '网页提取（' + clipped(id.slice('web_extract:'.length), 60) + '）';
     if (id.startsWith('web_search:')) return '联网搜索（' + clipped(id.slice('web_search:'.length), 60) + '）';

@@ -376,6 +376,125 @@ async fn no_rule_files_leave_base_raw_prompt_byte_identical() {
 }
 
 #[tokio::test]
+async fn ssh_reconnect_allows_chat_but_cannot_confirm_a_write() {
+    use crate::workspace_backend::{
+        PluginWorkspaceBackend, RemoteConnectionState, WorkspaceLocation,
+    };
+    use pa_plugin_protocol::workspace::{HandshakeResult, protocol_version};
+
+    let mut f = fixture(vec![], RuntimeSettings::default()).await;
+    let (_, supervisor) = crate::workspace_backend::mock_remote_backend(&f._temp).await;
+    let backend = Arc::new(PluginWorkspaceBackend::new(
+        WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap(),
+        "ssh".into(),
+        HandshakeResult {
+            protocol: protocol_version(),
+            backend_id: "ssh".into(),
+            plugin_version: "0.1.0".into(),
+            capabilities: vec!["fs".into()],
+        },
+        supervisor.clone(),
+        &ToolSettings::default(),
+    ));
+    Arc::get_mut(&mut f.runtime).unwrap().backend = backend.clone();
+    let (before, _) = super::instructions::load_for_prompt(&f.runtime, vec![])
+        .await
+        .unwrap();
+    assert!(before.snapshot().valid && before.shown.is_empty());
+    backend.set_connection_state(RemoteConnectionState::Connecting);
+    let (chat, _) = super::instructions::load_for_prompt(&f.runtime, vec![])
+        .await
+        .unwrap();
+    assert!(chat.snapshot().valid);
+    let outcome = super::instructions::write_rejection_for_shown(
+        &f.runtime,
+        &[],
+        &before.shown,
+        &[crate::tools::InstructionScope {
+            kind: crate::tools::InstructionScopeKind::Write,
+            dir: "nested".into(),
+        }],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcome.result["code"], "remote_connecting");
+    assert_eq!(outcome.effect, "none");
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn ssh_rules_come_from_the_checkout_and_gate_nested_writes() {
+    let write = json!({"path": TARGET, "content": "approved", "create_new": true});
+    let mut f = fixture(
+        vec![
+            calls(&[("before", "file.write", write.clone())]),
+            calls(&[("after", "file.write", write)]),
+            text("done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    let (backend, supervisor) = crate::workspace_backend::mock_remote_backend(&f._temp).await;
+    let remote = backend.clone();
+    tokio::task::spawn_blocking(move || {
+        for (path, text) in [("AGENTS.md", ROOT_V1), ("nested/AGENTS.md", NESTED_RULE)] {
+            remote
+                .workspace_file_op(
+                    crate::workspace_backend::WorkspaceFileOp::Write,
+                    true,
+                    json!({"path":path,"content":text,"create":true}),
+                )
+                .unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
+    std::fs::write(f.workspace.join("AGENTS.md"), ROOT_V3).unwrap();
+    let user_path = f._temp.path().join("AGENTS.md");
+    std::fs::write(&user_path, USER_RULE).unwrap();
+    f.runtime
+        .set_instruction_user_file_for_test(Some(user_path));
+    let (member, _) = f
+        .runtime
+        .member_system_prompt("tester", "", true)
+        .await
+        .unwrap();
+    assert!(member.contains(USER_RULE) && member.contains(ROOT_V1));
+    assert!(!member.contains(ROOT_V3));
+
+    submit(&f).await;
+    done(&f).await;
+    let history = events(&f).await;
+    let snapshots = main_snapshots(&history);
+    assert_eq!(snapshots.len(), 3);
+    let requests = f.mock.requests.lock().unwrap().clone();
+    let first = system_text(&requests[0]);
+    assert!(first.contains(USER_RULE) && first.contains(ROOT_V1));
+    assert!(!first.contains(ROOT_V3) && !first.contains(NESTED_RULE));
+    assert!(system_text(&requests[1]).contains(NESTED_RULE));
+    for rule in [USER_RULE, ROOT_V1, NESTED_RULE] {
+        assert_eq!(requests[1].to_string().matches(rule.trim()).count(), 1);
+    }
+    let outcomes: Vec<_> = history.iter().filter(|e| e.kind == "tool.result").collect();
+    assert_eq!(outcomes[0].payload["status"], "denied");
+    assert_eq!(outcomes[0].payload["effect"], "none");
+    assert_eq!(
+        history.iter().filter(|e| e.kind == "tool.intent").count(),
+        1
+    );
+    assert_eq!(outcomes[1].payload["status"], "completed");
+    supervisor.shutdown().await;
+    // The frozen view must remain available without a live helper.
+    let state = f.runtime.state(f.session).await.unwrap();
+    assert_eq!(
+        source_paths(&state["project_instructions"]),
+        ["$HOME/.agents/AGENTS.md", "AGENTS.md", "nested/AGENTS.md"]
+    );
+}
+
+#[tokio::test]
 async fn four_request_instruction_vertical_is_rule_gated_and_replay_frozen() {
     let f = fixture(
         vec![
@@ -487,12 +606,12 @@ async fn four_request_instruction_vertical_is_rule_gated_and_replay_frozen() {
         "project_instructions_required"
     );
     assert_eq!(
-        denied_content["result"]["scope_dirs"],
+        denied_content["result"]["project_instructions"]["scope_dirs"],
         json!([{"kind": "write", "dir": "nested/deep"}])
     );
     assert_eq!(
         denied.payload["instruction_scopes"],
-        denied_content["result"]["scope_dirs"]
+        denied_content["result"]["project_instructions"]["scope_dirs"]
     );
     assert_eq!(
         before
@@ -961,6 +1080,10 @@ async fn file_edit_command_execute_and_job_start_are_gated_before_intent() {
         r2_system.contains(NESTED_RULE),
         "the denied scopes must make the nested rule visible in R2"
     );
+    assert_eq!(
+        requests[1].to_string().matches(NESTED_RULE.trim()).count(),
+        1
+    );
 
     let history = events(&f).await;
     let snapshots = main_snapshots(&history);
@@ -996,8 +1119,8 @@ async fn file_edit_command_execute_and_job_start_are_gated_before_intent() {
         assert_eq!(content["effect"], "none");
         assert_eq!(content["result"]["code"], "project_instructions_required");
         assert_eq!(
-            content["result"]["scope_dirs"],
-            json!([{"kind": kind, "dir": "nested"}])
+            content["result"]["project_instructions"],
+            json!({"scope_dirs":[{"kind": kind, "dir": "nested"}]})
         );
     }
     assert_eq!(
@@ -1229,7 +1352,7 @@ async fn ninth_write_target_is_denied_once_then_loadable() {
     assert_eq!(denied_content["result"]["retryable"], true);
     assert_eq!(denied_content["result"]["retry_after"], "next_request");
     assert_eq!(
-        denied_content["result"]["scope_dirs"],
+        denied_content["result"]["project_instructions"]["scope_dirs"],
         json!([{"kind": "write", "dir": "d8"}])
     );
     assert_eq!(
@@ -1428,7 +1551,10 @@ async fn unrepresentable_read_scopes_do_not_wedge_and_writes_fail_closed() {
     );
     assert_eq!(content["result"]["retryable"], false);
     assert_eq!(content["result"]["retry_after"], "after_instruction_fix");
-    assert_eq!(content["result"]["scope_dirs"], json!([]));
+    assert_eq!(
+        content["result"]["project_instructions"]["scope_dirs"],
+        json!([])
+    );
     assert_eq!(
         content["result"]["project_instructions"]["diagnostics"][0]["code"],
         "invalid_scope_path"

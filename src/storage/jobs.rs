@@ -97,6 +97,10 @@ fn result_summary(result: &Value) -> Value {
     summary
 }
 
+fn started_payload(job: &BackgroundJob) -> Value {
+    json!({"job_id":job.id,"session_id":job.session_id,"status":"starting","request":job.request})
+}
+
 fn full_finished_payload(job: &BackgroundJob) -> Value {
     json!({
         "job_id":job.id,"session_id":job.session_id,"status":job.status,
@@ -373,7 +377,7 @@ impl Storage {
                 session_id: session,
                 kind: "job.started".into(),
                 created_at: now,
-                payload: json!({"job_id":id,"session_id":session,"status":"starting","request":request}),
+                payload: started_payload(&job),
             },
         )?;
         Ok((job, false))
@@ -842,31 +846,59 @@ impl Storage {
             let rows = statement.query_map([self.workspace_id.to_string()], job_row)?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let mut event_cache = std::collections::HashMap::<Uuid, Vec<JournalEvent>>::new();
+        // Check the entire workspace before repairing missing audit rows. Only
+        // live SQL rows need evidence; old pruned job bodies can be discarded.
+        let mut by_session = HashMap::<Uuid, HashMap<String, &BackgroundJob>>::new();
+        for job in &jobs {
+            by_session
+                .entry(job.session_id)
+                .or_default()
+                .insert(job.id.to_string(), job);
+        }
+        let mut started = HashSet::new();
+        let mut finished = HashSet::new();
+        for (session, retained) in by_session {
+            self.visit_observed_journal(session, |event| {
+                let Some(job) = event.payload["job_id"]
+                    .as_str()
+                    .and_then(|id| retained.get(id))
+                else {
+                    return Ok(());
+                };
+                match event.kind.as_str() {
+                    "job.started"
+                        if !started.insert(job.id) || event.payload != started_payload(job) =>
+                    {
+                        return Err(storage_error(
+                            "background job started audit conflicts with durable record",
+                        ));
+                    }
+                    "job.finished" => {
+                        if active(&job.status) {
+                            return Err(storage_error(
+                                "active background job already has a terminal audit",
+                            ));
+                        }
+                        // v18 wrote full results before bounded audit projections.
+                        if !finished.insert(job.id)
+                            || (event.payload != finished_payload(job)
+                                && event.payload != full_finished_payload(job))
+                        {
+                            return Err(storage_error(
+                                "background job terminal audit conflicts with durable record",
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+            .map_err(|error| anyhow::anyhow!(error))?;
+        }
+
         for job in jobs {
             let session = job.session_id;
-            if let std::collections::hash_map::Entry::Vacant(entry) = event_cache.entry(session) {
-                let mut events = Vec::new();
-                let mut after = 0_u64;
-                loop {
-                    let page = self
-                        .events(session, after, 1000)
-                        .map_err(|error| anyhow::anyhow!(error))?;
-                    let Some(last) = page.last() else { break };
-                    after = last.seq.parse::<u64>()?;
-                    events.extend(page);
-                }
-                entry.insert(events);
-            }
-            let events = &event_cache[&session];
-            let expected_started = json!({"job_id":job.id,"session_id":session,"status":"starting","request":job.request.clone()});
-            let started: Vec<_> = events
-                .iter()
-                .filter(|event| {
-                    event.kind == "job.started" && event.payload["job_id"] == json!(job.id)
-                })
-                .collect();
-            if started.is_empty() {
+            if !started.contains(&job.id) {
                 append_job_event(
                     self,
                     EventDraft {
@@ -874,19 +906,12 @@ impl Storage {
                         session_id: session,
                         kind: "job.started".into(),
                         created_at: job.created_at.clone(),
-                        payload: expected_started,
+                        payload: started_payload(&job),
                     },
                 )
                 .map_err(|error| anyhow::anyhow!(error))?;
-            } else if started.len() != 1 || started[0].payload != expected_started {
-                anyhow::bail!("background job started audit conflicts with durable record");
             }
             if active(&job.status) {
-                if events.iter().any(|event| {
-                    event.kind == "job.finished" && event.payload["job_id"] == json!(job.id)
-                }) {
-                    anyhow::bail!("active background job already has a terminal audit");
-                }
                 self.finish_background_job_inner(
                     job.id,"interrupted","unknown",Some("core_restarted"),
                     json!({"code":"core_restarted","business_success":false,"spawned":null,"reaped":false,"output_complete":false}),
@@ -894,14 +919,7 @@ impl Storage {
                 ).map_err(|error| anyhow::anyhow!(error))?;
                 continue;
             }
-            let expected_finished = finished_payload(&job);
-            let finished: Vec<_> = events
-                .iter()
-                .filter(|event| {
-                    event.kind == "job.finished" && event.payload["job_id"] == json!(job.id)
-                })
-                .collect();
-            if finished.is_empty() {
+            if !finished.contains(&job.id) {
                 append_job_event(
                     self,
                     EventDraft {
@@ -911,17 +929,10 @@ impl Storage {
                         created_at: job.finished_at.clone().ok_or_else(|| {
                             anyhow::anyhow!("terminal background job lacks finish time")
                         })?,
-                        payload: expected_finished,
+                        payload: finished_payload(&job),
                     },
                 )
                 .map_err(|error| anyhow::anyhow!(error))?;
-            } else if finished.len() != 1
-                || finished[0].payload != expected_finished
-                    && finished[0].payload != full_finished_payload(&job)
-            {
-                // v18 originally stored the complete result for every terminal
-                // event. Accept that valid history as well as the bounded form.
-                anyhow::bail!("background job terminal audit conflicts with durable record");
             }
         }
         Ok(())

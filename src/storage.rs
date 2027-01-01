@@ -694,7 +694,7 @@ impl Storage {
 
     fn finish_operation(&mut self, operation: &Operation) -> Result<SessionInfo> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let boundary = self.finish_operation_journal(operation, &tx, &self.boundaries, false)?;
+        let boundary = self.finish_operation_journal(operation, &tx, &self.boundaries, None)?;
         tx.commit()?;
         self.boundaries.insert(operation.session_id, boundary);
         Ok(serde_json::from_value(
@@ -760,16 +760,18 @@ impl Storage {
         // while ownership of already-checked sessions stays fixed on this connection.
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let mut verified = HashMap::new();
+        let mut audits = self.startup_audit_events()?;
         for session in sessions {
             let operation = self
                 .operation_for_session(session.id)?
                 .context("session has no creation operation")?;
-            let boundary = self.finish_operation_journal(&operation, &tx, &verified, true)?;
+            let boundary =
+                self.finish_operation_journal(&operation, &tx, &verified, Some(&mut audits))?;
             verified.insert(session.id, boundary);
         }
         tx.commit()?;
         self.boundaries = verified;
-        self.reconcile_business_audits()?;
+        self.reconcile_business_audits(audits)?;
         self.recover_background_jobs()?;
         Ok(())
     }

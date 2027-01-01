@@ -2,7 +2,28 @@
 use super::*;
 use crate::permission::PermissionMode;
 
+// Only the journal records named by SQL audits survive the startup scan.
+// Never use the derived event index as evidence, or keep this map after recovery.
+pub(super) type StartupAuditEvents = HashMap<(Uuid, Uuid), Option<JournalEvent>>;
+
 impl Storage {
+    pub(super) fn startup_audit_events(&self) -> Result<StartupAuditEvents> {
+        let mut events = HashMap::new();
+        let mut query = self
+            .db
+            .prepare("SELECT session_id,event_id,kind,result_json FROM business_audits")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let session = uuid_column(row, 0)?;
+            events.insert((session, uuid_column(row, 1)?), None);
+            if row.get_ref(2)?.as_str()? == "verification" {
+                let record: VerificationRecord = serde_json::from_str(row.get_ref(3)?.as_str()?)?;
+                events.insert((session, record.primary_event_id), None);
+            }
+        }
+        Ok(events)
+    }
+
     pub fn list_all_sessions(&self) -> std::result::Result<Vec<SessionInfo>, RpcError> {
         self.check_healthy()?;
         self.list_workspace_sessions().map_err(storage_error)
@@ -469,13 +490,12 @@ impl Storage {
         Ok(())
     }
 
-    pub(super) fn validate_primary(
-        &self,
-        session: Uuid,
+    fn validate_primary(
+        event: Option<JournalEvent>,
         call: Uuid,
         primary: Uuid,
     ) -> std::result::Result<(), RpcError> {
-        let event = self.event_status(session, primary)?.ok_or_else(|| {
+        let event = event.ok_or_else(|| {
             RpcError::new(CONFLICT, "verification requires a committed primary result")
         })?;
         let expected_call = serde_json::to_value(call).map_err(storage_error)?;
@@ -551,7 +571,11 @@ impl Storage {
             self.business_result(result)?;
             return Ok(old);
         }
-        self.validate_primary(session, call_id, primary_event_id)?;
+        Self::validate_primary(
+            self.event_status(session, primary_event_id)?,
+            call_id,
+            primary_event_id,
+        )?;
         let record = VerificationRecord {
             operation_id: operation,
             session_id: session,
@@ -586,7 +610,7 @@ impl Storage {
         &mut self,
         operation: Uuid,
     ) -> std::result::Result<(), RpcError> {
-        let result = self.finish_business_audit_inner(operation);
+        let result = self.finish_business_audit_inner(operation, Self::event_status);
         // SQL preparation has already committed: even a before-write append rejection
         // leaves durable business state requiring recovery, so fail closed.
         if result.is_err() {
@@ -595,9 +619,10 @@ impl Storage {
         result
     }
 
-    pub(super) fn finish_business_audit_inner(
+    fn finish_business_audit_inner(
         &mut self,
         operation: Uuid,
+        lookup: impl Fn(&Self, Uuid, Uuid) -> std::result::Result<Option<JournalEvent>, RpcError>,
     ) -> std::result::Result<(), RpcError> {
         let audit = self
             .find_business_audit(operation)?
@@ -639,7 +664,11 @@ impl Storage {
                 {
                     return Err(storage_error("verification identity mismatch"));
                 }
-                self.validate_primary(record.session_id, record.call_id, record.primary_event_id)?;
+                Self::validate_primary(
+                    lookup(self, record.session_id, record.primary_event_id)?,
+                    record.call_id,
+                    record.primary_event_id,
+                )?;
                 let input = self
                     .list_inputs(record.session_id)?
                     .into_iter()
@@ -671,8 +700,7 @@ impl Storage {
             return Err(storage_error("prepared business audit draft mismatch"));
         }
         if audit.state == "completed" {
-            let event = self
-                .event_status(audit.session_id, audit.event_id)?
+            let event = lookup(self, audit.session_id, audit.event_id)?
                 .ok_or_else(|| storage_error("completed business audit lost its event"))?;
             if event.kind != draft.kind
                 || event.created_at != draft.created_at
@@ -793,7 +821,7 @@ impl Storage {
         Ok(())
     }
 
-    pub(super) fn reconcile_business_audits(&mut self) -> Result<()> {
+    pub(super) fn reconcile_business_audits(&mut self, audits: StartupAuditEvents) -> Result<()> {
         let rows = {
             let mut stmt = self
                 .db
@@ -829,7 +857,12 @@ impl Storage {
         for (operation, owner) in rows {
             // Startup visits all stored workspaces, just as creation reconciliation does.
             self.workspace_id = owner;
-            let result = self.finish_business_audit(operation);
+            let result = self.finish_business_audit_inner(operation, |_, session, event| {
+                Ok(audits
+                    .get(&(session, event))
+                    .and_then(Option::as_ref)
+                    .cloned())
+            });
             self.workspace_id = workspace;
             result?;
         }

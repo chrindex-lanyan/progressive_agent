@@ -50,6 +50,107 @@ fn indexed_rows(store: &Storage, session: Uuid) -> i64 {
 }
 
 #[cfg(any(target_os = "linux", windows))]
+fn read_results(session: Uuid) -> [EventDraft; 2] {
+    std::array::from_fn(|_| {
+        let event_id = Uuid::new_v4();
+        EventDraft {
+            event_id,
+            session_id: session,
+            kind: "tool.result".into(),
+            created_at: now_timestamp(),
+            payload: json!({"call_id":Uuid::new_v4(),"primary_result_event_id":event_id,
+                "status":"completed","effect":"read"}),
+        }
+    })
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn grouped_read_results_extend_the_cache_index_and_chain_in_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store.create_session(Uuid::new_v4(), "reads").unwrap().id;
+    append_audit(&mut store, session, "prefix");
+    let drafts = read_results(session);
+    let results = store.try_append_read_results(&drafts).unwrap().unwrap();
+    assert_eq!(results.len(), drafts.len());
+    for (i, event) in results.iter().enumerate() {
+        assert_eq!(event.seq, (3 + i).to_string());
+        assert_eq!(event.event_id, drafts[i].event_id);
+        assert_eq!(event.payload, drafts[i].payload);
+        assert_eq!(
+            store.indexed_event_owner(event.event_id).unwrap(),
+            Some(session)
+        );
+    }
+    assert_eq!(
+        receipt(&store, session),
+        Some((4, drafts[1].event_id.to_string()))
+    );
+    assert!(budget::accounted(&store) > 0);
+    store.chain_check_for_test(session).unwrap();
+    assert_eq!(append_audit(&mut store, session, "after group").seq, "5");
+    assert_eq!(store.journal_full_scan_count(), 1);
+
+    // A conflict in the second slot must leave even the first slot unwritten.
+    let [fresh, _] = read_results(session);
+    let mixed = [fresh, drafts[1].clone()];
+    assert!(store.try_append_read_results(&mixed).unwrap().is_none());
+    assert_eq!(store.events(session, 0, 100).unwrap().len(), 5);
+    assert_eq!(indexed_rows(&store, session), 5);
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn grouped_read_results_recover_only_complete_lines_after_index_failure() {
+    for torn_tail in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = open_store(&temp);
+        let session = store.create_session(Uuid::new_v4(), "recovery").unwrap().id;
+        let prefix = append_audit(&mut store, session, "prefix");
+        let drafts = read_results(session);
+        let path = store.journal_path(session);
+        store
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_second BEFORE INSERT ON event_index WHEN NEW.seq = '4'
+                 BEGIN SELECT RAISE(ABORT, 'second result'); END;",
+            )
+            .unwrap();
+        let error = store.try_append_read_results(&drafts).unwrap_err();
+        assert_eq!(error.code, STORAGE_ERROR);
+        assert!(store.is_poisoned());
+        assert_eq!(indexed_rows(&store, session), 2);
+        assert_eq!(
+            receipt(&store, session),
+            Some((2, prefix.event_id.to_string()))
+        );
+        drop(store);
+
+        // Recreate a crash with the same old SQL head but a torn last line.
+        let bytes = fs::read(&path).unwrap();
+        let (keep, n) = if torn_tail {
+            let last = bytes.split_inclusive(|&b| b == b'\n').next_back().unwrap();
+            let start = bytes.len() - last.len();
+            fs::write(&path, &bytes[..start + last.len() / 2]).unwrap();
+            (start, 1)
+        } else {
+            (bytes.len(), 2)
+        };
+        for _ in 0..2 {
+            let store = open_store(&temp);
+            assert_eq!(fs::read(&path).unwrap(), &bytes[..keep]);
+            assert_eq!(indexed_rows(&store, session), 2 + n as i64);
+            assert_eq!(
+                receipt(&store, session),
+                Some((2 + n as u64, drafts[n - 1].event_id.to_string()))
+            );
+            store.chain_check_for_test(session).unwrap();
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn journal_cache_hit_avoids_full_scan_after_first_append() {
     let temp = tempfile::tempdir().unwrap();

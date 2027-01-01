@@ -1,6 +1,6 @@
 use super::*;
 
-fn accounted(store: &Storage) -> usize {
+pub(super) fn accounted(store: &Storage) -> usize {
     let bytes: usize = store
         .journal_cache
         .iter()

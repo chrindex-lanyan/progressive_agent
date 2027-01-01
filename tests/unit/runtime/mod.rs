@@ -1141,6 +1141,10 @@ async fn reopen_fixture(f: &mut Fixture) {
 }
 
 async fn reopen_drained_fixture(f: &mut Fixture) {
+    reopen_with_storage_settings(f, Default::default()).await;
+}
+
+async fn reopen_with_storage_settings(f: &mut Fixture, settings: crate::storage::StorageSettings) {
     assert_eq!(f.runtime.leaders.load(Ordering::SeqCst), 0);
     let generation = f.runtime.generation;
     let store = f.runtime.store.clone();
@@ -1154,7 +1158,7 @@ async fn reopen_drained_fixture(f: &mut Fixture) {
         let replacement = Storage::open(&scratch, &workspace).unwrap();
         let mut guard = store.lock().unwrap();
         drop(std::mem::replace(&mut *guard, replacement));
-        *guard = Storage::open(&data, &workspace).unwrap();
+        *guard = Storage::open_with_settings(&data, &workspace, settings).unwrap();
     })
     .await
     .unwrap();
@@ -5816,8 +5820,10 @@ async fn read_batch_preserves_result_order_and_write_barriers() {
     .await;
     std::fs::write(f.workspace.join("source.txt"), "before").unwrap();
     std::fs::write(f.workspace.join("second.txt"), "second").unwrap();
+    let db = tool_recovery::track_group_commits(&f);
     submit(&f).await;
     done(&f).await;
+    assert_eq!(tool_recovery::group_sizes(&db), [4, 2]);
 
     let history = events(&f).await;
     let mut pending = 0;
@@ -5865,6 +5871,89 @@ async fn read_batch_preserves_result_order_and_write_barriers() {
         .collect();
     assert_eq!(tools.len(), 8);
     assert!(tools[6]["content"].as_str().unwrap().contains("after"));
+}
+
+#[tokio::test]
+async fn read_batch_resets_format_streak_once_and_keeps_mixed_results_serial() {
+    let f = fixture(
+        vec![
+            calls(&[
+                ("bad", "missing", json!({})),
+                ("a", "file.read", json!({"path":"source.txt"})),
+                ("b", "file.list", json!({"path":"."})),
+            ]),
+            calls(&[
+                ("absent", "file.read", json!({"path":"absent.txt"})),
+                ("c", "file.read", json!({"path":"source.txt"})),
+            ]),
+            text("done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    std::fs::write(f.workspace.join("source.txt"), "test").unwrap();
+    let db = tool_recovery::track_group_commits(&f);
+    submit(&f).await;
+    done(&f).await;
+    assert_eq!(tool_recovery::group_sizes(&db), [2]);
+    let history = events(&f).await;
+    let results: Vec<_> = history.iter().filter(|e| e.kind == "tool.result").collect();
+    assert_eq!(results.len(), 5);
+    assert_eq!(results[1].payload["format_streak_reset"], true);
+    assert_eq!(results[2].payload["format_streak_reset"], false);
+    assert_eq!(results[3].payload["status"], "failed");
+    assert_eq!(results[4].payload["status"], "completed");
+    assert_eq!(f.runtime.lock().sessions[&f.session].format_failures, 0);
+}
+
+#[tokio::test]
+async fn read_batch_rejected_result_does_not_reexecute_or_strand_other_reads() {
+    let mut f = fixture(
+        vec![
+            calls(&[
+                ("first", "file.read", json!({"path":"source.txt"})),
+                ("second", "file.read", json!({"path":"source.txt"})),
+            ]),
+            text("done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    // No cached append proof: the grouped path must return both payloads for
+    // serial settlement. Reject the first individual append only.
+    f.runtime.shutdown();
+    reopen_with_storage_settings(
+        &mut f,
+        crate::storage::StorageSettings {
+            journal_cache_max_bytes: 0,
+        },
+    )
+    .await;
+    std::fs::write(f.workspace.join("source.txt"), "test").unwrap();
+    *f.runtime.append_rejection_gate.lock().unwrap() = Some(Arc::new(AppendRejectionGate {
+        session: f.session,
+        kind: "tool.result",
+    }));
+    submit(&f).await;
+    done(&f).await;
+    f.runtime.reconcile_calls(f.session).await.unwrap();
+    let history = events(&f).await;
+    assert_eq!(
+        history.iter().filter(|e| e.kind == "tool.started").count(),
+        2
+    );
+    let results: Vec<_> = history.iter().filter(|e| e.kind == "tool.result").collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].payload["status"], "interrupted");
+    assert_eq!(results[1].payload["status"], "completed");
+    assert_eq!(results[1].payload["provider_tool_id"], "second");
+    assert!(
+        results[1].payload["message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("test")
+    );
+    assert!(!history.iter().any(|e| e.kind == "tool.late_evidence"));
 }
 
 #[tokio::test]

@@ -84,6 +84,9 @@ def check(root: Path) -> tuple[int, int, list[str]]:
     paths = [
         root / "readme.md",
         root / "desktop/README.md",
+        root / "desktop/构建与运行机制.md",
+        root / "desktop/runtime/README.md",
+        root / "examples/plugins/python-deepseek/README.md",
         root / "THIRD_PARTY_NOTICES.md",
         root / "plugins/webui/tests/frontend/README.md",
         *sorted((root / "docs").rglob("*.md")),

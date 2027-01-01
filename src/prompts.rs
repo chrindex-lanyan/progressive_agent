@@ -125,6 +125,15 @@ pub(crate) fn compose_system_with_options(
         );
         return text;
     }
+    if environment.get("workspace_note_at_start").is_some()
+        && tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == "file_read")
+    {
+        text.push_str(
+            "The workspace note is background only. Read @workspace.md for current contents.\n",
+        );
+    }
     if layout == ToolExampleLayout::Concise {
         append_tool_examples(&mut text, tools);
     } else {

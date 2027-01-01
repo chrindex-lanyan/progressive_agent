@@ -311,6 +311,16 @@ impl RuntimeService {
             return (self.backend.context_info(), Vec::new());
         }
         let (environment, mut registry) = self.backend.prompt_parts();
+        // Only the main session routes file tools to the shared note.
+        if let Some(definition) = registry
+            .iter_mut()
+            .find(|tool| tool["function"]["name"] == "file.write")
+            && let Value::String(description) = &mut definition["function"]["description"]
+        {
+            description.push_str(
+                " @workspace.md: shared notes (4 KiB), update only on explicit user request.",
+            );
+        }
         registry.extend(super::plan_tools::definitions());
         registry.extend(super::questions::definitions());
         if step.settings.compaction.enabled {
@@ -475,6 +485,19 @@ impl RuntimeService {
         // additive suffix, never a fifth PromptSource or an override.
         if blackboard_enabled && let Some(object) = environment.as_object_mut() {
             object.insert("blackboard".into(), json!(crate::blackboard::VIRTUAL_PATH));
+        }
+        // Use the same creation snapshot before and after compaction. Keeping
+        // the text in the JSON environment preserves the prompt's layout markers.
+        if let Some(value) = history
+            .first()
+            .and_then(|e| e.payload.get("workspace_note_asset"))
+        {
+            let asset = serde_json::from_value(value.clone())
+                .map_err(|_| problem("invalid workspace note reference"))?;
+            let bytes = self.db(move |store| store.read_asset(&asset)).await?;
+            environment["workspace_note_at_start"] = Value::String(
+                String::from_utf8(bytes).map_err(|_| problem("invalid workspace note text"))?,
+            );
         }
         let base = layout.compose(&raw_prompt, &environment, &tools);
         let instruction_offset = base.len();

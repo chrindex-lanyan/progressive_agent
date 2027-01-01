@@ -789,7 +789,9 @@ impl Engine {
         let mut result =
             super::tool_loop::preparation_result(slot, &error, Some(&self.definitions));
         result["not_executed"] = json!(true);
-        if error.code == "member_tool_requires_approval" {
+        if error.code == "member_note_unavailable" {
+            result["hint"] = json!("Ask the leader to access PA notes.");
+        } else if error.code == "member_tool_requires_approval" {
             result["hint"] = json!(
                 "Needs operator approval. Report the blocked operation to the leader and continue other work."
             );
@@ -1279,6 +1281,13 @@ impl Engine {
         {
             return self
                 .denied(step_index, slot, "invalid_tool_description", true)
+                .await;
+        }
+        // Virtual note paths belong to the leader. Never dispatch them as
+        // ordinary files in either a local checkout or an SSH workspace.
+        if crate::tools::NoteFile::for_tool(&slot.name, &arguments).is_some() {
+            return self
+                .denied(step_index, slot, "member_note_unavailable", false)
                 .await;
         }
         if matches!(slot.name.as_str(), "file.edit" | "file.write") {

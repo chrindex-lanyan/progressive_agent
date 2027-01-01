@@ -1127,7 +1127,7 @@ struct Inner {
     selected_read_file: Option<PathBuf>,
     read_only_external_dir: bool,
     excluded_external_roots: Vec<PathBuf>,
-    blackboard_only: bool,
+    note_file: Option<NoteFile>,
     root_path: PathBuf,
     root_alias: PathBuf,
     protection: Arc<RwLock<Protection>>,
@@ -3547,7 +3547,7 @@ impl ToolHost {
             selected_read_file: None,
             read_only_external_dir: false,
             excluded_external_roots: Vec::new(),
-            blackboard_only: false,
+            note_file: None,
             root_path,
             root_alias,
             protection: Arc::default(),
@@ -3777,14 +3777,14 @@ impl ToolHost {
         Ok(reader)
     }
 
-    pub(crate) fn blackboard_host(blackboard_dir: &Path) -> Result<Self, ToolError> {
+    pub(crate) fn note_host(dir: &Path, note: NoteFile) -> Result<Self, ToolError> {
         let settings = ToolSettings {
-            max_file_bytes: crate::blackboard::MAX_BOARD_TEXT_BYTES,
+            max_file_bytes: note.max_bytes(),
             ..ToolSettings::default()
         };
-        let mut host = Self::with_root(blackboard_dir, settings, BTreeMap::new())?;
-        let inner = Arc::get_mut(&mut host.inner).expect("new host is not shared");
-        inner.blackboard_only = true;
+        let mut host = Self::with_root(dir, settings, BTreeMap::new())?;
+        let inner = Arc::get_mut(&mut host.inner).ok_or_else(|| err("coordination_unavailable"))?;
+        inner.note_file = Some(note);
         Ok(host)
     }
 
@@ -3971,17 +3971,10 @@ impl ToolHost {
         {
             return Err(err("outside_workspace"));
         }
-        if self.inner.blackboard_only {
-            let allowed = match name {
-                "file.read" | "file.edit" | "file.write" => {
-                    arguments["path"].as_str() == Some(crate::blackboard::FILE_NAME)
-                }
-                "file.search" => arguments["path"].as_str() == Some("."),
-                _ => false,
-            };
-            if !allowed {
-                return Err(err("outside_workspace"));
-            }
+        if let Some(note) = self.inner.note_file
+            && !note.allows(name, &arguments)
+        {
+            return Err(err("outside_workspace"));
         }
         let s = &self.inner.settings;
         let (plan, summary) = match name {
@@ -4087,7 +4080,7 @@ impl ToolHost {
             }
             "file.edit" => {
                 let a = EditArgs::parse(&arguments, s.max_file_bytes)?;
-                if self.inner.blackboard_only && a.edits.iter().any(|e| e.new.contains('\0')) {
+                if self.inner.note_file.is_some() && a.edits.iter().any(|e| e.new.contains('\0')) {
                     return Err(format_err("invalid_edits"));
                 }
                 let target = self.inner.resolve(self.inner.relative(&a.path)?, false)?;
@@ -4104,7 +4097,7 @@ impl ToolHost {
                 if a.content.len() > s.max_file_bytes {
                     return Err(format_err("content_too_large"));
                 }
-                if self.inner.blackboard_only && a.content.contains('\0') {
+                if self.inner.note_file.is_some() && a.content.contains('\0') {
                     return Err(format_err("invalid_content"));
                 }
                 if a.create_new {
@@ -4252,14 +4245,14 @@ impl ToolHost {
         plan: Plan,
         summary: String,
     ) -> PreparedTool {
-        let (risk, risk_reasons) = if self.inner.blackboard_only {
+        let (risk, risk_reasons) = if self.inner.note_file == Some(NoteFile::Blackboard) {
             (Risk::Allow, vec!["session-local blackboard".into()])
         } else {
             plan_policy(&plan)
         };
         let instruction_scopes = if self.inner.selected_read_file.is_some()
             || self.inner.read_only_external_dir
-            || self.inner.blackboard_only
+            || self.inner.note_file.is_some()
         {
             Vec::new()
         } else {

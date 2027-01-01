@@ -140,6 +140,7 @@ pub(crate) enum TranscriptCursor {
 
 pub(crate) type StateHistory = (Vec<JournalEvent>, Vec<JournalEvent>);
 mod lifecycle;
+pub(crate) mod workspace_note;
 mod workspaces;
 pub(crate) use workspaces::WorkspaceActionArgs;
 mod open;
@@ -501,7 +502,7 @@ impl Storage {
     }
 
     fn new_session_operation(
-        &self,
+        &mut self,
         operation_id: Uuid,
         title: String,
         selection: Option<ModelSelection>,
@@ -534,6 +535,12 @@ impl Storage {
         };
         if let Some(selection) = &selection {
             event.payload["selection"] = serde_json::to_value(selection).map_err(storage_error)?;
+        }
+        // A fork also starts a new session. A creation retry, in contrast,
+        // reuses the original operation without reading the mutable note.
+        let note = self.read_workspace_note()?;
+        if !note.trim().is_empty() {
+            event.payload["workspace_note_asset"] = json!(self.put_asset(note.as_bytes())?);
         }
         if automatic_title {
             event.payload["automatic_title"] = json!(true);
@@ -1473,6 +1480,15 @@ fn validate_operation(operation: &Operation, session: &SessionInfo) -> Result<()
     }
     if let Some(version) = tool_description_version(&event.payload)? {
         expected["tool_description_version"] = json!(version);
+    }
+    if let Some(value) = event.payload.get("workspace_note_asset") {
+        let asset: AssetRef = serde_json::from_value(value.clone())?;
+        ensure!(
+            Storage::validate_asset_reference(&asset).is_ok()
+                && asset.bytes <= crate::workspace_note::MAX_BYTES as u64,
+            "invalid workspace note snapshot"
+        );
+        expected["workspace_note_asset"] = json!(asset);
     }
     if let Some(fork) = event.payload.get("fork") {
         expected["fork"] = fork.clone();

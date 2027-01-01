@@ -28,15 +28,28 @@ test('only successful file edits are attributed to the model, including old rece
   assert.deepEqual(turn.files[0].parts.map(p=>[p.old,p.next]),[['a','b'],['b','c']]);
 });
 
-test('session blackboards never resolve to project files and historical absolute paths stay display-only',()=>{
+test('private notes never resolve to project files and historical absolute paths stay display-only',()=>{
   const [turn]=collectTurnChanges([start,
     tool(1,'file.write',{path:' @blackboard.md ',content:'private'}),
     tool(2,'file.edit',{path:'@blackboard.md',edits:[{old:'a',new:'b'}]}),
     tool(3,'file.write',{path:'C:\\old\\test.rs',content:'previous'}),
     tool(4,'file.write',{path:'/tmp/test.rs',content:'old'}),
+    tool(5,'file_write',{path:' @workspace.md ',content:'private'}),
+    tool(6,'file_edit',{path:'@workspace.md',edits:[{old:'a',new:'b'}]}),
   ]);
   assert.deepEqual(turn.files.map(f=>f.path),['C:\\old\\test.rs','/tmp/test.rs']);
   assert.ok(turn.files.every(f=>!f.canOpen));
+});
+
+test('literal project files with note names keep their own change history',()=>{
+  for(const name of ['@workspace.md','@blackboard.md']){
+    const [turn]=collectTurnChanges([start,
+      tool(1,'file.read',{path:name},{preview:'note',bytes:4,offset:0,sha256:'a'}),
+      tool(2,'file.write',{path:'./'+name,content:'file',expected_sha256:'a'},{sha256:'b'}),
+    ]);
+    assert.equal(turn.files[0].path,name);
+    assert.equal(turn.files[0].parts[0].old,null);
+  }
 });
 
 test('collapse consecutive matched versions only, without swallowing external edits',()=>{

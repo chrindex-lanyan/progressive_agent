@@ -2457,6 +2457,8 @@ impl Core {
                 if operator {
                     capabilities.extend([
                         "team.mode.set",
+                        "workspace.note.get",
+                        "workspace.note.set",
                         "session.blackboard.set",
                         "tool.verification.acknowledge",
                         "session.disk_usage",
@@ -2810,6 +2812,36 @@ impl Core {
             "ingress.settings.reset" => {
                 let args: ResetIngressSettings = object(params)?;
                 self.ingress_settings_reset(args.expected_revision).await
+            }
+            "workspace.note.get" | "workspace.note.set" => {
+                if !operator {
+                    return Err(RpcError::new(
+                        wire::NOT_FOUND,
+                        "workspace notes require an operator ingress",
+                    ));
+                }
+                if method == "workspace.note.get" {
+                    object::<Empty>(params)?;
+                    self.with_store(|store| {
+                        let _lease = store.workspace_gate().observe()?;
+                        store
+                            .read_workspace_note()
+                            .map(|text| crate::workspace_note::view(&text))
+                    })
+                    .await
+                } else {
+                    let update: crate::workspace_note::Update = object(params)?;
+                    let (_lease, dir) = self
+                        .with_store(|store| {
+                            Ok((
+                                store.workspace_gate().execute()?,
+                                store.prepare_workspace_note_dir()?,
+                            ))
+                        })
+                        .await?;
+                    // Keep the file tool executor out of every RPC's stack frame.
+                    Box::pin(update.save(dir)).await
+                }
             }
             "workspace.settings.get" => {
                 object::<Empty>(params)?;

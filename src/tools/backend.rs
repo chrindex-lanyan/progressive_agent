@@ -137,7 +137,7 @@ struct Inner {
     selected_read_file: Option<PathBuf>,
     read_only_external_dir: bool,
     excluded_external_roots: Vec<PathBuf>,
-    blackboard_only: bool,
+    note_file: Option<NoteFile>,
     root: Dir,
     root_path: PathBuf,
     root_alias: PathBuf,

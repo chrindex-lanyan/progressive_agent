@@ -427,6 +427,15 @@ async fn two_real_workers_route_isolated_sessions_files_and_events() {
         b.result(&cb, "workspace.get", json!({})).await["workspace"]["workspace_dir"],
         json!(f.root_b)
     );
+    let empty = a.result(&ca, "workspace.note.get", json!({})).await;
+    let note = a
+        .result(
+            &ca,
+            "workspace.note.set",
+            json!({"content":"note-for-workspace-a","expected_sha256":empty["sha256"]}),
+        )
+        .await;
+    assert_eq!(b.result(&cb, "workspace.note.get", json!({})).await, empty);
     let sid = a
         .result(
             &ca,
@@ -480,6 +489,9 @@ async fn two_real_workers_route_isolated_sessions_files_and_events() {
     );
     let bodies = requests.lock().unwrap().clone();
     assert_eq!(bodies.len(), 2);
+    for body in &bodies {
+        assert_eq!(body.to_string().matches("note-for-workspace-a").count(), 1);
+    }
     assert!(bodies[1].to_string().contains("worker-a-marker"));
     assert!(!bodies[1].to_string().contains("worker-b-marker"));
     assert!(!f.legacy_data.exists());
@@ -490,6 +502,7 @@ async fn two_real_workers_route_isolated_sessions_files_and_events() {
     let mut a = Worker::start(&f, &f.data_a, &f.root_a).await;
     assert_eq!(a.ready["workspace_id"], a_uuid);
     let ca = a.open().await;
+    assert_eq!(a.result(&ca, "workspace.note.get", json!({})).await, note);
     assert_eq!(
         a.result(&ca, "session.list", json!({})).await["sessions"][0]["id"],
         sid

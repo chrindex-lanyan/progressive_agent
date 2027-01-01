@@ -210,7 +210,7 @@ fn live_history_spills_snapshot_lists_but_preserves_raw_pages_and_counts() {
     let raw = store.event_page(session, 2, 1, true).unwrap().0;
     assert_eq!(raw[0].payload["context_event_ids"], json!(ids));
     assert!(store.verified_transcript_end(session, 10).unwrap());
-    store.visit_runtime_facts(session, |_| Ok(())).unwrap();
+    store.visit_step_facts(session, |_| Ok(())).unwrap();
     assert_eq!(journal_scan_count_for_test(), before);
     // External edits invalidate the in-memory prefix even with a restored mtime.
     let mut bytes = fs::read(&path).unwrap();
@@ -228,6 +228,187 @@ fn live_history_spills_snapshot_lists_but_preserves_raw_pages_and_counts() {
         store.main_request_history(session, true).unwrap_err().code,
         STORAGE_ERROR
     );
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn live_history_loads_retired_catalogs_for_donors_recall_and_exact_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store.create_session(Uuid::new_v4(), "catalogs").unwrap().id;
+    store.journal_cache_max_bytes = 40 * 1024;
+    let run = Uuid::new_v4();
+    let append = |store: &mut Storage, kind: &str, payload| {
+        let AppendOutcome::Committed(row) = store.append(EventDraft {
+            session_id: session,
+            event_id: Uuid::new_v4(),
+            created_at: now_timestamp(),
+            kind: kind.to_owned(),
+            payload,
+        }) else {
+            panic!("fixture append failed")
+        };
+        row
+    };
+    let mut snapshots: Vec<JournalEvent> = Vec::new();
+    for i in 0..6 {
+        let mut payload = json!({
+            "purpose":"main",
+            "run_id":if i==0 {run} else {Uuid::new_v4()},
+            "skills":{"catalog":"x".repeat(10 * 1024)},
+            "project_instructions":{"system_offset":25,"sources":["AGENTS.md"]},
+            "tool_name_mapping":{"file_read":"file.read"}
+        });
+        if i == 5 {
+            payload[crate::projection::CHECKPOINT_FIELD] = json!(snapshots[1].event_id);
+        }
+        snapshots.push(append(&mut store, "request.snapshot", payload));
+    }
+    let (history, _) = store.main_request_history(session, true).unwrap();
+    assert!(history[1].payload.get("skills").is_none());
+    assert_eq!(
+        history[1].payload["project_instructions"]["system_offset"],
+        25
+    );
+    assert_eq!(
+        history[1].payload["tool_name_mapping"]["file_read"],
+        "file.read"
+    );
+    assert_eq!(history[2].payload, snapshots[1].payload);
+    assert_eq!(history[6].payload, snapshots[5].payload);
+    let index = store.live_index_for(session).unwrap().unwrap();
+    assert!(index.charge() <= store.journal_cache_max_bytes);
+    assert_eq!(index.rows()[6].payload, snapshots[5].payload);
+    let scans = journal_scan_count_for_test();
+    // A standalone checkpoint can supersede the previous donor, but the UI
+    // still describes the most recent actual main request.
+    append(
+        &mut store,
+        crate::projection::CHECKPOINT_KIND,
+        json!({"purpose":"main", "context_checkpoint_snapshot_id":snapshots[1].event_id}),
+    );
+    let (checkpoint, _) = store.main_request_history(session, true).unwrap();
+    assert_eq!(checkpoint[2].payload, snapshots[1].payload);
+    assert_eq!(checkpoint[6].payload, snapshots[5].payload);
+    append(
+        &mut store,
+        "tool.intent",
+        json!({"run_id":run,"plan":{"name":"context.search"}}),
+    );
+    let (recalled, _) = store.main_request_history(session, true).unwrap();
+    assert_eq!(recalled[1].payload, snapshots[0].payload);
+    assert!(recalled[3].payload.get("skills").is_none());
+    append(
+        &mut store,
+        "request.snapshot",
+        json!({"purpose":"main","root_image_projection":{}}),
+    );
+    let (exact, _) = store.main_request_history(session, true).unwrap();
+    for (event, original) in exact[1..].iter().zip(&snapshots) {
+        assert_eq!(event.payload, original.payload);
+    }
+    assert_eq!(journal_scan_count_for_test(), scans);
+    // Crossing the limit on append still keeps positions for earlier records.
+    append_audit(&mut store, session, &"x".repeat(42 * 1024));
+    assert!(store.live_index_for(session).unwrap().is_none());
+    let tail = append_audit(&mut store, session, "later");
+    let end = tail.seq.parse().unwrap();
+    let scans = journal_scan_count_for_test();
+    assert!(store.verified_transcript_end(session, end).unwrap());
+    assert_eq!(
+        store
+            .live_event(session, snapshots[0].event_id)
+            .unwrap()
+            .unwrap()
+            .payload,
+        snapshots[0].payload
+    );
+    assert_eq!(
+        store.event_page(session, end - 1, 1, true).unwrap().0[0].event_id,
+        tail.event_id
+    );
+    assert_eq!(journal_scan_count_for_test(), scans);
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn live_index_keeps_positions_when_even_trimmed_events_exceed_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store.create_session(Uuid::new_v4(), "offsets").unwrap().id;
+    store.journal_cache_max_bytes = 8 * 1024;
+    let large = append_audit(&mut store, session, &"x".repeat(12 * 1024));
+    let first = store
+        .with_transcript_page(session, TranscriptCursor::After(0), 3, true, |rows, _| {
+            Ok(json!(rows.len()))
+        })
+        .unwrap();
+    assert_eq!(first, 2);
+    assert!(store.live_index_for(session).unwrap().is_none());
+    let index = store.verified_offsets(session).unwrap().unwrap();
+    assert!(index.charge() <= store.journal_cache_max_bytes);
+    let scans = journal_scan_count_for_test();
+    let again = store
+        .with_transcript_page(session, TranscriptCursor::After(0), 3, true, |_, _| {
+            panic!("expected a warm rendered page")
+        })
+        .unwrap();
+    assert_eq!(again, first);
+    assert_eq!(journal_scan_count_for_test(), scans);
+    // A cold writer separately establishes its SQLite append proof.
+    let tail = append_audit(&mut store, session, "suffix");
+    let scans = journal_scan_count_for_test();
+    assert!(store.verified_transcript_end(session, 3).unwrap());
+    assert_eq!(
+        store.indexed_event_at(session, 1).unwrap().unwrap().payload,
+        large.payload
+    );
+    assert_eq!(
+        store.event_page(session, 2, 1, true).unwrap().0[0].event_id,
+        tail.event_id
+    );
+    assert_eq!(journal_scan_count_for_test(), scans);
+    let (all, _) = store.main_request_history(session, true).unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[1].payload, large.payload);
+    assert_eq!(all[2].event_id, tail.event_id);
+    assert_eq!(journal_scan_count_for_test() - scans, 1);
+    let selected = Uuid::new_v4();
+    let outcome = store.append(EventDraft {
+        event_id: selected,
+        session_id: session,
+        created_at: now_timestamp(),
+        kind: "skill.selection".into(),
+        payload: json!({}),
+    });
+    assert!(matches!(outcome, AppendOutcome::Committed(_)));
+    let before = journal_scan_count_for_test();
+    let mut seen = Vec::new();
+    store
+        .visit_step_facts(session, |event| {
+            seen.push(event.event_id);
+            Ok(())
+        })
+        .unwrap();
+    assert!(seen.contains(&selected));
+    assert_eq!(journal_scan_count_for_test(), before);
+    // Never expose a partial ledger if even the retained facts cannot fit.
+    let outcome = store.append(EventDraft {
+        event_id: Uuid::new_v4(),
+        session_id: session,
+        created_at: now_timestamp(),
+        kind: "budget.admitted".into(),
+        payload: json!({"message":"x".repeat(12*1024)}),
+    });
+    assert!(matches!(outcome, AppendOutcome::Committed(_)));
+    let mut count = 0;
+    store
+        .visit_step_facts(session, |_| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(count, 5);
 }
 
 #[cfg(any(target_os = "linux", windows))]

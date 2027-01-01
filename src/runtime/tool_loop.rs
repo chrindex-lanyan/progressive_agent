@@ -1164,7 +1164,7 @@ impl RuntimeService {
             let offered = self
                 .db(move |store| {
                     let event = store
-                        .event_status(session, snapshot)?
+                        .live_event(session, snapshot)?
                         .filter(|event| event.kind == "request.snapshot")
                         .ok_or_else(|| problem("missing team tool snapshot"))?;
                     Ok(super::tool_description::frozen_tools(store, &event)?
@@ -2109,7 +2109,7 @@ impl RuntimeService {
             Some(
                 self.db(move |store| {
                     let event = store
-                        .event_status(session, snapshot)?
+                        .live_event(session, snapshot)?
                         .filter(|event| event.kind == "request.snapshot")
                         .ok_or_else(|| problem("missing tool request snapshot"))?;
                     tool_description::frozen_tools(store, &event)

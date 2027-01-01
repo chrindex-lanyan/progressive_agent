@@ -78,6 +78,7 @@ impl RuntimeService {
             store,
             storage_poisoned,
             transcript_preview_cache: Arc::default(),
+            state_window_cache: Mutex::default(),
             workspace_gate,
             backend,
             tools,
@@ -293,8 +294,16 @@ impl RuntimeService {
         metadata: &SessionMetadata,
         live: &LiveConfiguration,
     ) -> Value {
+        self.configuration_from_registry(metadata, live, &self.registry())
+    }
+
+    pub(super) fn configuration_from_registry(
+        &self,
+        metadata: &SessionMetadata,
+        live: &LiveConfiguration,
+        registry: &ProviderRegistry,
+    ) -> Value {
         let selection = metadata.selection.clone();
-        let registry = self.registry();
         let catalog = registry.catalog();
         let requested = metadata.thinking_level.as_deref();
         let resolved = selection

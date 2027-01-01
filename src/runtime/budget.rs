@@ -205,8 +205,7 @@ impl RuntimeService {
                     ));
                 }
                 let mut ledger = Ledger::default();
-                store
-                    .visit_runtime_facts(session, |event| ledger.observe(event).map_err(problem))?;
+                store.visit_step_facts(session, |event| ledger.observe(event).map_err(problem))?;
                 if !ledger.opened {
                     ledger.legacy = legacy;
                 }

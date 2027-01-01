@@ -121,23 +121,22 @@ impl Storage {
             &dyn Fn(&AssetRef) -> std::result::Result<Vec<u8>, RpcError>,
         ) -> std::result::Result<Value, RpcError>,
     ) -> std::result::Result<Value, RpcError> {
-        if let Some(index) = self.take_live_index(session)? {
-            let page = project(index.rows(), &|reference| self.read_asset(reference))?;
-            self.confirm_observation(
-                &self.journal_path(session),
-                session,
-                &index.version.point.file,
-                &index.version.point.head,
-            )?;
-            self.install_live_index(index);
-            return Ok(page);
-        }
-        let version =
-            if self.journal_cache_max_bytes > 0 && self.cached_journal_index(session).is_none() {
-                self.recovery_version(session)?
-            } else {
-                None
-            };
+        let index = self.take_live_index(session)?;
+        let version = match &index {
+            Some(idx) => (idx.charge() > self.journal_cache_max_bytes).then(|| idx.version.clone()),
+            None if self.journal_cache_max_bytes > 0
+                && self.cached_journal_index(session).is_none() =>
+            {
+                self.live_version(session)?.filter(|v| {
+                    v.point.file.reusable()
+                        || self
+                            .live_index
+                            .as_ref()
+                            .is_some_and(|i| i.session == session && i.version == *v)
+                })
+            }
+            None => None,
+        };
         if let Some(version) = &version
             && let Some(page) = self.transcript_pages.iter().find(|page| {
                 page.session == session
@@ -151,14 +150,14 @@ impl Storage {
             for reference in &page.assets {
                 reader.verify(reference)?;
             }
-            if self.recovery_version(session)?.as_ref() != Some(version) {
+            if self.live_version(session)?.as_ref() != Some(version) {
                 return Err(observation_changed());
             }
             return serde_json::from_slice(&page.bytes).map_err(storage_error);
         }
 
         let assets = std::cell::RefCell::new(Vec::new());
-        let page = self.with_live_observation(session, |store, journal| {
+        let render = |store: &Storage, journal: &[JournalEvent]| {
             project(journal, &|reference| {
                 let bytes = store.read_asset(reference)?;
                 if version.is_some() {
@@ -166,10 +165,23 @@ impl Storage {
                 }
                 Ok(bytes)
             })
-        })?;
+        };
+        let page = if let Some(index) = index {
+            let page = render(self, index.rows())?;
+            self.confirm_observation(
+                &self.journal_path(session),
+                session,
+                &index.version.point.file,
+                &index.version.point.head,
+            )?;
+            self.install_live_index(index);
+            page
+        } else {
+            self.with_live_observation(session, render)?
+        };
         if let Some(version) = version
             && self.cached_journal_index(session).is_none()
-            && self.recovery_version(session)?.as_ref() == Some(&version)
+            && self.live_version(session)?.as_ref() == Some(&version)
         {
             let bytes = serde_json::to_vec(&page).map_err(storage_error)?;
             if bytes.len() <= OBSERVATION_BYTES.min(self.journal_cache_max_bytes / 2) {
@@ -204,8 +216,8 @@ impl Storage {
         {
             return Ok(false);
         }
-        if let Some(index) = self.live_index_for(session)? {
-            return Ok(after >= index.rows().len() as u64);
+        if let Some(index) = self.verified_offsets(session)? {
+            return Ok(after >= index.len() as u64);
         }
         if self.cached_journal_index(session).is_some() {
             return self
@@ -272,7 +284,7 @@ impl Storage {
             .as_ref()
             .filter(|i| {
                 i.session == session_id
-                    && i.rows().len() as u64 == count
+                    && i.len() as u64 == count
                     && i.version.chain == committed.chain
             })
             .map(|index| CheckedEventWindow {

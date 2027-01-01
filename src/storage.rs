@@ -138,7 +138,6 @@ pub(crate) enum TranscriptCursor {
     Earlier(Option<u64>),
 }
 
-pub(crate) type StateHistory = (Vec<JournalEvent>, Vec<JournalEvent>);
 mod lifecycle;
 pub(crate) mod workspace_note;
 mod workspaces;
@@ -230,10 +229,10 @@ pub struct Storage {
     // Entry-count and accounted-byte bounded journals that passed a
     // full physical verification. Entries are keyed by the file generation and
     // the durable receipt, and are only extended by this Store's own appends.
-    published_assets: std::collections::VecDeque<(String, journal::TranscriptFileVersion)>,
     journal_cache: Vec<journal::CachedJournal>,
-    pub(crate) live_checkpoint: Option<crate::projection::LiveCheckpoint>,
+    published_assets: std::collections::VecDeque<(String, journal::TranscriptFileVersion)>,
     live_index: Option<journal::LiveIndex>,
+    pub(crate) live_checkpoint: Option<crate::projection::LiveCheckpoint>,
     journal_cache_max_bytes: usize,
     // Route ordinary appends through streaming after the decoded prefix exceeded the cache.
     oversized_journal: Option<(Uuid, u64)>,
@@ -246,7 +245,6 @@ pub struct Storage {
     transcript_boundaries: std::collections::VecDeque<journal::CheckedTranscriptBoundary>,
     transcript_pages: std::collections::VecDeque<journal::CheckedTranscriptPage>,
     event_window: Option<journal::CheckedEventWindow>,
-    state_history: Option<journal::CachedStateHistory>,
     // Derived visible text only; never persisted or used to admit a read.
     history_index: history_index::HistoryIndex,
 }

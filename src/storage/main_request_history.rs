@@ -1,5 +1,5 @@
 //! Live requests and UI pages share the verified journal prefix. Large lists of
-//! context IDs stay on disk except for the references needed to bind notices.
+//! context IDs and old skill catalogs stay on disk until an exact read.
 //! Recovery, audit and replay continue to read the original journal.
 use super::*;
 
@@ -17,12 +17,29 @@ struct History {
     recall_runs: HashSet<Uuid>,
     exact: bool,
     heap: usize,
+    last_main: Option<usize>,
 }
 
 pub(in crate::storage) struct LiveIndex {
     pub(super) session: Uuid,
     pub(super) version: RecoveryVersion,
     history: History,
+    // Only used when all rows cannot fit. None means no such projection,
+    // including when the step facts themselves exceeded the budget.
+    pub(super) step_events: Option<Vec<JournalEvent>>,
+}
+
+fn step_fact(event: &JournalEvent) -> bool {
+    matches!(
+        event.kind.as_str(),
+        "skill.selection"
+            | crate::team::MODE_EVENT
+            | "budget.opened"
+            | "budget.admitted"
+            | "budget.settled"
+    ) || event.payload.get("instruction_scopes").is_some()
+        || (event.kind == "tool.intent" && event.payload["plan"]["name"] == "skill.read")
+        || (event.kind == "tool.result" && event.payload["status"] == "completed")
 }
 
 impl LiveIndex {
@@ -39,7 +56,8 @@ impl LiveIndex {
                 .head
                 .as_ref()
                 .map_or(0, |(_, id, hash)| id.capacity() + hash.capacity())
-            + h.rows.capacity() * std::mem::size_of::<JournalEvent>()
+            + (h.rows.capacity() + self.step_events.as_ref().map_or(0, Vec::capacity))
+                * std::mem::size_of::<JournalEvent>()
             + h.offsets.capacity() * 8
             + h.deferred.capacity() * std::mem::size_of::<Deferred>()
             + (h.retained.capacity() + h.recall_runs.capacity()) * 32
@@ -47,6 +65,35 @@ impl LiveIndex {
 
     pub(super) fn rows(&self) -> &[JournalEvent] {
         &self.history.rows
+    }
+
+    fn remember_step(&mut self, event: &JournalEvent, limit: usize) {
+        if !step_fact(event) || self.step_events.is_none() {
+            return;
+        }
+        let size = event_heap_bytes(event).unwrap_or(usize::MAX);
+        if size > limit.saturating_sub(self.history.heap) {
+            self.step_events = None;
+            self.history.heap = 0;
+        } else if let Some(facts) = &mut self.step_events {
+            facts.push(event.clone());
+            self.history.heap += size;
+        }
+    }
+
+    fn spill(&mut self, rows: &[JournalEvent], limit: usize) {
+        self.history = History {
+            offsets: std::mem::take(&mut self.history.offsets),
+            ..History::default()
+        };
+        self.step_events = Some(Vec::new());
+        for row in rows {
+            self.remember_step(row, limit);
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.history.offsets.len()
     }
 
     pub(super) fn offset(&self, index: usize) -> u64 {
@@ -63,6 +110,28 @@ impl LiveIndex {
 }
 
 impl History {
+    // The state panel uses only the newest main snapshot. Protected prefixes
+    // also inspect older system offsets and tool mappings, so keep those.
+    fn retire_main(&mut self) {
+        let Some(previous) = self.last_main.replace(self.rows.len()) else {
+            return;
+        };
+        let row = &mut self.rows[previous];
+        let before = event_heap_bytes(row);
+        if let Some(payload) = row.payload.as_object_mut() {
+            payload.remove("skills");
+            if let Some(fields) = payload
+                .get_mut("project_instructions")
+                .and_then(Value::as_object_mut)
+            {
+                fields.retain(|key, _| key == "system_offset");
+            }
+        }
+        if let (Some(before), Some(after)) = (before, event_heap_bytes(row)) {
+            self.heap -= before - after;
+        }
+    }
+
     fn push(&mut self, offset: Option<u64>, mut event: JournalEvent) {
         if !self.exact {
             self.exact = event.payload.get("root_image_projection").is_some()
@@ -88,8 +157,22 @@ impl History {
             {
                 self.retained.insert(event.event_id);
             }
+            let snapshot = !self.exact
+                && offset.is_some()
+                && event.kind == "request.snapshot"
+                && event.payload["purpose"] == "main";
+            if snapshot {
+                self.retire_main();
+            }
             let count = event.payload["context_event_ids"].as_array().map(Vec::len);
-            if !self.exact && trim_observation(&mut event, &self.retained) {
+            // Record the original in order, even if a later snapshot is what
+            // eventually causes us to release the catalog.
+            if !self.exact
+                && (trim_observation(&mut event, &self.retained)
+                    || snapshot
+                        && (event.payload.get("skills").is_some()
+                            || event.payload.get("project_instructions").is_some()))
+            {
                 self.deferred.push(Deferred {
                     index: self.rows.len(),
                     count,
@@ -103,13 +186,18 @@ impl History {
         self.rows.push(event);
     }
 
-    fn restore(&self, file: &mut File, index: usize, record: &mut JournalEvent) -> Result<()> {
-        file.seek(SeekFrom::Start(self.offsets[index]))?;
+    fn read_original(file: &mut File, offset: u64) -> Result<JournalEvent> {
+        file.seek(SeekFrom::Start(offset))?;
         let mut bytes = Vec::new();
         BufReader::new(file.take(MAX_LINE_BYTES as u64)).read_until(b'\n', &mut bytes)?;
         ensure!(bytes.last() == Some(&b'\n'), "main history framing changed");
         let original: JournalEvent = serde_json::from_slice(&bytes)?;
         validate_event(&original, &mut Vec::new())?;
+        Ok(original)
+    }
+
+    fn restore(&self, file: &mut File, index: usize, record: &mut JournalEvent) -> Result<()> {
+        let original = Self::read_original(file, self.offsets[index])?;
         ensure!(
             original.event_id == record.event_id && original.checksum == record.checksum,
             "main history record changed after verification"
@@ -229,7 +317,7 @@ impl Storage {
             return;
         };
         if &idx.version.point.file != prior
-            || first.seq.parse::<usize>().ok() != Some(idx.rows().len() + 1)
+            || first.seq.parse::<usize>().ok() != Some(idx.len() + 1)
         {
             return;
         }
@@ -238,12 +326,22 @@ impl Storage {
         };
         let mut offset = prior.bytes();
         for (event, line) in events.iter().zip(bytes.split_inclusive(|b| *b == b'\n')) {
-            idx.history.push(Some(offset), event.clone());
+            if idx.rows().is_empty() {
+                idx.history.offsets.push(offset);
+                idx.remember_step(event, self.journal_cache_max_bytes);
+            } else {
+                idx.history.push(Some(offset), event.clone());
+            }
             offset += line.len() as u64;
         }
+        let title = if idx.rows().is_empty() {
+            Some(idx.version.title.as_str())
+        } else {
+            self.boundaries[&session].title(idx.rows())
+        };
         if offset == version.point.file.bytes()
-            && idx.rows().len() == self.boundaries[&session].count as usize
-            && self.boundaries[&session].title(idx.rows()) == Some(version.title.as_str())
+            && idx.len() == self.boundaries[&session].count as usize
+            && title == Some(version.title.as_str())
             && idx.version.point.creation_digest == version.point.creation_digest
         {
             idx.version = version;
@@ -251,7 +349,20 @@ impl Storage {
         }
     }
 
-    pub(super) fn install_live_index(&mut self, idx: LiveIndex) {
+    pub(super) fn install_live_index(&mut self, mut idx: LiveIndex) {
+        // Keep the verified byte positions when the decoded rows no longer
+        // fit. An offset-only index must never stand in for an empty session.
+        if !idx.rows().is_empty() && idx.charge() > self.journal_cache_max_bytes {
+            let rows = std::mem::take(&mut idx.history.rows);
+            idx.spill(&rows, self.journal_cache_max_bytes);
+        }
+        if idx.charge() > self.journal_cache_max_bytes {
+            idx.step_events = None;
+            idx.history = History {
+                offsets: idx.history.offsets,
+                ..History::default()
+            };
+        }
         let Some(remaining) = self.journal_cache_max_bytes.checked_sub(idx.charge()) else {
             return;
         };
@@ -267,7 +378,7 @@ impl Storage {
         self.live_index = Some(idx);
     }
 
-    pub(super) fn live_index_for(
+    pub(super) fn verified_offsets(
         &self,
         session: Uuid,
     ) -> std::result::Result<Option<&LiveIndex>, RpcError> {
@@ -275,6 +386,38 @@ impl Storage {
             return Ok(None);
         };
         Ok((self.live_version(session)?.as_ref() == Some(&idx.version)).then_some(idx))
+    }
+
+    pub(super) fn live_index_for(
+        &self,
+        session: Uuid,
+    ) -> std::result::Result<Option<&LiveIndex>, RpcError> {
+        Ok(self
+            .verified_offsets(session)?
+            .filter(|idx| !idx.rows().is_empty()))
+    }
+
+    pub(super) fn indexed_event_at(
+        &self,
+        session: Uuid,
+        index: usize,
+    ) -> std::result::Result<Option<JournalEvent>, RpcError> {
+        let Some(idx) = self.verified_offsets(session)? else {
+            return Ok(None);
+        };
+        let Some(&offset) = idx.history.offsets.get(index) else {
+            return Ok(None);
+        };
+        let path = self.journal_path(session);
+        let mut file = open_journal_for_read(&path).map_err(storage_error)?;
+        let row = History::read_original(&mut file, offset).map_err(storage_error)?;
+        self.confirm_observation(
+            &path,
+            session,
+            &idx.version.point.file,
+            &idx.version.point.head,
+        )?;
+        Ok(Some(row))
     }
 
     // Borrow the compact prefix by ownership so a cold projection can use it
@@ -289,11 +432,14 @@ impl Storage {
         let Some(version) = self.live_version(session)? else {
             return Ok(None);
         };
-        if self
+        if let Some(idx) = self
             .live_index
             .as_ref()
-            .is_some_and(|i| i.session == session && i.version == version)
+            .filter(|i| i.session == session && i.version == version)
         {
+            if idx.rows().is_empty() {
+                return Ok(None);
+            }
             return Ok(self.live_index.take());
         }
         if version.point.file.bytes() <= self.journal_cache_max_bytes as u64
@@ -301,9 +447,9 @@ impl Storage {
         {
             return Ok(None);
         }
-        // Even a projection with no payloads needs one slot per event.
+        // Only the offsets need to fit for warm paging.
         if self.boundaries[&session].count
-            > (self.journal_cache_max_bytes / size_of::<JournalEvent>()) as u64
+            > (self.journal_cache_max_bytes / size_of::<u64>()) as u64
         {
             return Ok(None);
         }
@@ -312,6 +458,7 @@ impl Storage {
             session,
             version,
             history: History::default(),
+            step_events: None,
         };
         self.visit_observed_file(session, |offset, _, event| {
             index.history.push(Some(offset), event);
@@ -348,9 +495,10 @@ impl Storage {
                 &idx.version.point.file,
                 &idx.version.point.head,
             )?;
-            if retain {
-                self.install_live_index(idx);
+            if !retain {
+                idx.spill(&result.0, self.journal_cache_max_bytes);
             }
+            self.install_live_index(idx);
             return Ok(result);
         }
         let mut h = History::default();

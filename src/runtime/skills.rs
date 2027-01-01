@@ -183,7 +183,7 @@ pub(super) fn step_evidence(
 ) -> Result<Vec<JournalEvent>, RpcError> {
     let mut calls = std::collections::HashSet::new();
     let mut evidence = Vec::new();
-    store.visit_runtime_facts(session, |event| {
+    store.visit_step_facts(session, |event| {
         if let Some(dirs) = scopes.as_deref_mut() {
             instructions::observe_scopes(dirs, event)?;
         }
@@ -213,7 +213,7 @@ pub(super) fn verify_live_selection(
     expected: Option<Uuid>,
 ) -> Result<(), RpcError> {
     let mut latest = None;
-    store.visit_runtime_facts(session, |event| {
+    store.visit_step_facts(session, |event| {
         if event.kind == EVENT_KIND {
             latest = Some(event.event_id);
         }

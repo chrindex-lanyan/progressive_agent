@@ -61,16 +61,21 @@ pub(super) async fn visible_for_step(
     if !step.model.capabilities.tools || runtime.session_team_read_only(session) {
         return Ok(false);
     }
-    let history = runtime.history(session).await?;
-    Ok(history
-        .iter()
-        .rev()
-        .find(|event| main_snapshot(event))
-        .is_some_and(|event| {
-            event.payload["run_id"] == json!(run)
-                && event.payload["step_id"] == json!(step.id)
-                && exposed(event)
-        }))
+    let step_id = step.id;
+    runtime
+        .db(move |store| {
+            let history = store.runtime_facts(session)?;
+            Ok(history
+                .iter()
+                .rev()
+                .find(|event| main_snapshot(event))
+                .is_some_and(|event| {
+                    event.payload["run_id"] == json!(run)
+                        && event.payload["step_id"] == json!(step_id)
+                        && exposed(event)
+                }))
+        })
+        .await
 }
 
 pub(super) async fn call(

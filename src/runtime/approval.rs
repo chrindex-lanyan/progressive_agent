@@ -1339,15 +1339,21 @@ impl RuntimeService {
         let id = Uuid::new_v4();
         let call_id = slot.call_id;
         let deadline = Instant::now() + Duration::from_secs(step.settings.approval_timeout_seconds);
-        let history = self.history(session).await?;
-        let approval_state = approval_projection(&history);
-        let response = history.iter().rev().find(|event| {
-            event.kind == "model.response"
-                && event.payload["purpose"] == "main"
-                && event.payload["run_id"] == json!(run)
-                && event.payload["step_id"] == json!(step.id)
-        });
-        let version = approval_title_version(&history, response)?;
+        let step_id = step.id;
+        let (approval_state, version) = self
+            .db(move |store| {
+                let history = store.runtime_facts(session)?;
+                let approval_state = approval_projection(&history);
+                let response = history.iter().rev().find(|event| {
+                    event.kind == "model.response"
+                        && event.payload["purpose"] == "main"
+                        && event.payload["run_id"] == json!(run)
+                        && event.payload["step_id"] == json!(step_id)
+                });
+                let version = approval_title_version(&history, response)?;
+                Ok((approval_state, version))
+            })
+            .await?;
         let purpose = approval_purpose(slot, version);
         let mut request = json!({"run_id":run,"step_id":step.id,"generation":self.generation,"plan":plan,
             "phase":"human","display_description":purpose,

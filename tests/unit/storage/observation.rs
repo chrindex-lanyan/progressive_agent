@@ -545,3 +545,125 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
         serde_json::to_value(original).unwrap()
     );
 }
+
+/// Exercise the decoded-size limit separately from the size of the JSONL file.
+/// Timings are for comparison on the same machine, never pass/fail thresholds.
+#[test]
+#[ignore = "long synthetic history; run explicitly with --nocapture"]
+fn long_history_across_cache_budget() {
+    use std::{io::BufWriter, time::Instant};
+
+    for count in [13_000, 15_000, 17_000, 22_000, 26_000] {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let mut store = Storage::open(&data, root.path()).unwrap();
+        let session = store
+            .create_session(Uuid::new_v4(), "cache boundary")
+            .unwrap()
+            .id;
+        let path = store.journal_path(session);
+        drop(store);
+        let mut file = BufWriter::new(OpenOptions::new().append(true).open(&path).unwrap());
+        let catalog = vec![
+            json!({"name":"fixture","description":"s".repeat(64),
+            "source":"project","enabled":true});
+            34
+        ];
+        let stamp = now_timestamp();
+        let mut ids = Vec::new();
+        let mut snapshot = Uuid::nil();
+        for seq in 2..=count {
+            let id = Uuid::new_v4();
+            let (kind, payload) = match seq % 10 {
+                0 => {
+                    snapshot = id;
+                    let recent = &ids[ids.len().saturating_sub(420)..];
+                    (
+                        "request.snapshot",
+                        json!({"purpose":"main","skills":{"catalog":catalog},
+                        "context_event_ids":recent,"projection_version":2}),
+                    )
+                }
+                1 => {
+                    ids.push(id);
+                    (
+                        "model.response",
+                        json!({"purpose":"main","snapshot_event_id":snapshot,
+                        "message":{"role":"assistant","content":"a".repeat(3100)}}),
+                    )
+                }
+                2 => {
+                    ids.push(id);
+                    (
+                        "tool.result",
+                        json!({"call_id":id,"status":"completed","effect":"none",
+                        "message":{"role":"tool","content":"b".repeat(3800)}}),
+                    )
+                }
+                _ => (
+                    "audit.note",
+                    json!({"text":"x".repeat(2200),"action":"fixture"}),
+                ),
+            };
+            let mut event = JournalEvent {
+                schema_version: SCHEMA_VERSION,
+                session_id: session,
+                event_id: id,
+                seq: seq.to_string(),
+                kind: kind.into(),
+                created_at: stamp.clone(),
+                payload,
+                checksum: None,
+            };
+            event.checksum = Some(event_digest(&event).unwrap());
+            serde_json::to_writer(&mut file, &event).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+        file.flush().unwrap();
+        drop(file);
+        let mut store = Storage::open(&data, root.path()).unwrap();
+        append_index_note(&mut store, session);
+        let (rows, _) = store.main_request_history(session, true).unwrap();
+        assert_eq!(rows.len(), count + 1);
+        assert_eq!(rows[count - 1].payload["skills"]["catalog"], json!(catalog));
+        drop(rows);
+        let before = journal_scan_count_for_test();
+        let start = Instant::now();
+        for _ in 0..3 {
+            assert!(
+                store
+                    .verified_transcript_end(session, (count + 1) as u64)
+                    .unwrap()
+            );
+            let (page, _, _) = store
+                .event_page(session, (count - 1) as u64, 1, true)
+                .unwrap();
+            assert_eq!(page[0].event_id, snapshot);
+            assert_eq!(page[0].payload["skills"]["catalog"], json!(catalog));
+        }
+        let ms = start.elapsed().as_millis();
+        let scans = journal_scan_count_for_test() - before;
+        let indexed = store.live_index_for(session).unwrap().is_some();
+        #[cfg(any(target_os = "linux", windows))]
+        assert_eq!(
+            scans, 0,
+            "repeated point and tail reads scanned the journal"
+        );
+        let before = journal_scan_count_for_test();
+        let start = Instant::now();
+        for i in 0..3 {
+            let tail = append_index_note(&mut store, session);
+            let (rows, _) = store.main_request_history(session, true).unwrap();
+            assert_eq!(rows.len(), count + 2 + i);
+            assert_eq!(rows.last().unwrap().event_id, tail.event_id);
+            drop(rows);
+            let _ = store.team_mode(session).unwrap();
+        }
+        println!(
+            "events={count} bytes={} indexed={indexed} reads_ms={ms} read_scans={scans} steps_ms={} step_scans={}",
+            path.metadata().unwrap().len(),
+            start.elapsed().as_millis(),
+            journal_scan_count_for_test() - before
+        );
+    }
+}

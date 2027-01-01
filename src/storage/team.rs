@@ -6952,7 +6952,7 @@ impl Storage {
 
     pub fn team_mode(&self, session: Uuid) -> std::result::Result<bool, RpcError> {
         let mut latest = None;
-        self.visit_observed_journal(session, |event| {
+        self.visit_step_facts(session, |event| {
             if event.kind == MODE_EVENT {
                 latest = Some(event.clone());
             }

@@ -17,10 +17,6 @@ const INDEXED_EVENT: &str =
     "SELECT EXISTS(SELECT 1 FROM event_index WHERE session_id=?1 AND seq=?2 AND event_id=?3)";
 
 const OBSERVATION_BYTES: usize = 512 * 1024;
-// Mixed coding histories carry usage for every model step. Keep one reduced
-// state projection per worker; the event page budget is independent.
-const STATE_HISTORY_BYTES: usize = 4 * 1024 * 1024;
-
 // Bind an append proof to the file identity, length and change timestamp.
 // Observation caches have a separate, stricter stability requirement.
 #[derive(Clone, PartialEq, Eq)]
@@ -260,13 +256,6 @@ pub(crate) struct RecoveryVersion {
     chain: String,
 }
 
-pub(super) struct CachedStateHistory {
-    session: Uuid,
-    version: RecoveryVersion,
-    // Store the reduced projection as bytes so the capacity limit includes nested JSON.
-    facts: Box<[u8]>,
-}
-
 pub(super) struct CheckedTranscriptBoundary {
     session: Uuid,
     version: JournalPointVersion,
@@ -384,7 +373,7 @@ pub(super) struct CommittedBoundary {
 
 /// The digest `validate_event` already proved for this record. Schema-2 events
 /// carry it as their checksum; only a v1 creation event has none.
-fn committed_digest(event: &JournalEvent) -> Result<String> {
+pub(super) fn committed_digest(event: &JournalEvent) -> Result<String> {
     match event.checksum.as_deref() {
         Some(checksum) => Ok(checksum.to_string()),
         None => event_digest(event),
@@ -877,55 +866,58 @@ impl Storage {
         }))
     }
 
-    pub(crate) fn cached_state_history(
-        &mut self,
+    /// The window caches its final journal summary, never mutable database rows.
+    pub(crate) fn state_window_version(
+        &self,
         session: Uuid,
-    ) -> std::result::Result<Option<StateHistory>, RpcError> {
-        let Some(cached) = self.state_history.as_ref().filter(|c| c.session == session) else {
-            return Ok(None);
-        };
-        if self.recovery_version(session)?.as_ref() != Some(&cached.version) {
-            self.state_history = None;
+    ) -> std::result::Result<Option<(RecoveryVersion, usize)>, RpcError> {
+        let limit = self.journal_cache_max_bytes.min(4 * 1024 * 1024);
+        if limit == 0 {
             return Ok(None);
         }
-        let Ok(facts) = serde_json::from_slice(&cached.facts) else {
-            self.state_history = None;
-            return Ok(None);
-        };
-        if self.recovery_version(session)?.as_ref() != Some(&cached.version) {
-            self.state_history = None;
-            return Err(observation_changed());
-        }
-        Ok(Some(facts))
+        Ok(self
+            .recovery_version(session)?
+            .map(|version| (version, limit)))
     }
 
-    pub(crate) fn remember_state_history(
-        &mut self,
+    /// Message bodies and tool bindings are intact. Snapshot-only metadata
+    /// may be abbreviated, so use live_event for a complete frozen record.
+    pub(super) fn live_rows(
+        &self,
         session: Uuid,
-        version: RecoveryVersion,
-        facts: &StateHistory,
-    ) {
-        let mut bytes = vec![0; self.journal_cache_max_bytes.min(STATE_HISTORY_BYTES)];
-        let mut writer = std::io::Cursor::new(bytes.as_mut_slice());
-        if serde_json::to_writer(&mut writer, facts).is_ok() {
-            let size = writer.position() as usize;
-            bytes.truncate(size);
-            self.state_history = Some(CachedStateHistory {
-                session,
-                version,
-                facts: bytes.into_boxed_slice(),
-            });
+    ) -> std::result::Result<Option<(&TranscriptFileVersion, &[JournalEvent])>, RpcError> {
+        if let Some(index) = self.live_index_for(session)? {
+            return Ok(Some((&index.version.point.file, index.rows())));
+        }
+        Ok(self
+            .live_cached_journal(session)?
+            .map(|cached| (&cached.version, cached.events.as_slice())))
+    }
+
+    pub(crate) fn runtime_facts(
+        &self,
+        session: Uuid,
+    ) -> std::result::Result<std::borrow::Cow<'_, [JournalEvent]>, RpcError> {
+        match self.live_rows(session)? {
+            Some((_, rows)) => Ok(std::borrow::Cow::Borrowed(rows)),
+            None => self.observed_journal(session).map(std::borrow::Cow::Owned),
         }
     }
 
-    /// Consumers of step metadata do not need historical snapshot ID lists.
-    pub(crate) fn visit_runtime_facts(
+    /// Only skill evidence, instruction scopes, budget and team mode.
+    /// A spilled index retains these facts in their original order.
+    pub(crate) fn visit_step_facts(
         &self,
         session: Uuid,
         mut visit: impl FnMut(&JournalEvent) -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<(), RpcError> {
-        if let Some(index) = self.live_index_for(session)? {
-            return index.rows().iter().try_for_each(visit);
+        if let Some(idx) = self.verified_offsets(session)? {
+            if let Some(facts) = &idx.step_events {
+                return facts.iter().try_for_each(visit);
+            }
+            if !idx.rows().is_empty() {
+                return idx.rows().iter().try_for_each(visit);
+            }
         }
         if let Some(cached) = self.live_cached_journal(session)? {
             return cached.events.iter().try_for_each(visit);
@@ -962,44 +954,23 @@ impl Storage {
         session: Uuid,
         window: bool,
         mut visit: impl FnMut(&JournalEvent, Option<usize>),
-    ) -> std::result::Result<Option<RecoveryVersion>, RpcError> {
-        let mut stable = None;
+    ) -> std::result::Result<(), RpcError> {
         if window && self.journal_cache_max_bytes > 0 {
             if let Some(index) = self.live_index_for(session)? {
                 for (i, event) in index.rows().iter().enumerate() {
                     visit(event, index.original_count(i));
                 }
-                return Ok(None);
+                return Ok(());
             }
             if let Some(cached) = self.live_cached_journal(session)? {
                 cached.events.iter().for_each(|event| visit(event, None));
-                return Ok(None);
-            }
-            let path = self.journal_path(session);
-            if let Some(file) = transcript_file_version(&path)
-                .map_err(storage_error)?
-                .filter(TranscriptFileVersion::reusable)
-            {
-                stable = Some((
-                    path,
-                    file,
-                    self.journal_head(session).map_err(storage_error)?,
-                    self.recovery_version(session)?,
-                ));
+                return Ok(());
             }
         }
         self.visit_observed_journal(session, |event| {
             visit(event, None);
             Ok(())
-        })?;
-        if let Some((path, file, head, version)) = stable {
-            self.confirm_observation(&path, session, &file, &head)?;
-            if version.is_some() && version != self.recovery_version(session)? {
-                return Err(observation_changed());
-            }
-            return Ok(version);
-        }
-        Ok(None)
+        })
     }
 
     /// Snapshot one immutable event and the journal version checked for it.
@@ -1833,6 +1804,41 @@ impl Storage {
         Ok(())
     }
 
+    /// Use the derived sequence only to locate an already committed event.
+    /// A stale or absent locator cannot decide ownership or absence.
+    pub(crate) fn live_event(
+        &self,
+        session: Uuid,
+        id: Uuid,
+    ) -> std::result::Result<Option<JournalEvent>, RpcError> {
+        let seq: Option<String> = self
+            .db
+            .query_row(
+                "SELECT seq FROM event_index WHERE event_id=?1 AND session_id=?2",
+                params![id.to_string(), session.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        if let Some(i) = seq
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+        {
+            let event = if let Some(cached) = self.live_cached_journal(session)? {
+                cached.events.get(i).cloned()
+            } else {
+                self.indexed_event_at(session, i)?
+            };
+            if event
+                .as_ref()
+                .is_some_and(|e| e.event_id == id && e.session_id == session)
+            {
+                return Ok(event);
+            }
+        }
+        self.event_status(session, id)
+    }
+
     pub fn event_status(
         &self,
         session_id: Uuid,
@@ -1868,7 +1874,6 @@ impl Storage {
         self.oversized_journal = None;
         self.verified_large_append = None;
         self.event_window = None;
-        self.state_history = None;
     }
 
     fn measure_journal_heap(&mut self, events: &[JournalEvent]) -> Option<usize> {

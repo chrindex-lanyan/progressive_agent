@@ -341,15 +341,11 @@ pub(super) async fn call(
     let step_id = step.id;
     let allowed = runtime
         .db(move |store| {
-            let journal = store.observed_journal(session)?;
-            Ok(journal
-                .into_iter()
-                .find(|event| event.event_id == snapshot)
-                .is_some_and(|event| {
-                    offered(&event)
-                        && event.payload["run_id"] == json!(run)
-                        && event.payload["step_id"] == json!(step_id)
-                }))
+            Ok(store.live_event(session, snapshot)?.is_some_and(|event| {
+                offered(&event)
+                    && event.payload["run_id"] == json!(run)
+                    && event.payload["step_id"] == json!(step_id)
+            }))
         })
         .await?;
     if !allowed {

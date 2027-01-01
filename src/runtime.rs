@@ -276,6 +276,30 @@ type RuntimeStoreTask = Box<dyn FnOnce() + Send>;
 /// not stampede rate-limited enterprise gateways simultaneously.
 pub(super) const MAX_CONCURRENT_MEMBER_REQUESTS: usize = 4;
 
+// Only journal-derived output is reusable. SQL rows, coordinator state and
+// the contents of referenced assets are observed afresh for every request.
+#[derive(Serialize, Deserialize)]
+struct WindowSummary {
+    usage: Value,
+    approvals: Value,
+    snapshots: Vec<JournalEvent>,
+    finished: Option<Value>,
+}
+
+struct CachedWindow {
+    session: Uuid,
+    revision: u64,
+    version: crate::storage::RecoveryVersion,
+    configuration: std::sync::Weak<LiveConfiguration>,
+    registry: std::sync::Weak<ProviderRegistry>,
+    bytes: Box<[u8]>,
+}
+
+enum StateRead {
+    Cached(Arc<CachedWindow>),
+    Fresh(Vec<JournalEvent>, Vec<JournalEvent>),
+}
+
 pub struct RuntimeService {
     // Immutable pre-ledger evidence captured before activation, never reset by resume.
     legacy_budget: Mutex<HashMap<Uuid, crate::budget::LegacyUsage>>,
@@ -325,6 +349,7 @@ pub struct RuntimeService {
     poisoned: AtomicBool,
     storage_poisoned: Arc<AtomicBool>,
     transcript_preview_cache: Arc<Mutex<Option<Arc<DecodedTranscriptPreview>>>>,
+    state_window_cache: Mutex<Option<Arc<CachedWindow>>>,
     workspace_gate: Arc<crate::workspace_gate::WorkspaceGate>,
     leaders: AtomicUsize,
     changed: Notify,
@@ -936,6 +961,7 @@ impl RuntimeService {
             store,
             storage_poisoned,
             transcript_preview_cache: Arc::default(),
+            state_window_cache: Mutex::default(),
             workspace_gate,
             backend: Arc::new(crate::workspace_backend::LocalBackend::new(tools.clone())),
             tools,
@@ -1662,6 +1688,23 @@ impl RuntimeService {
                 live.is_some_and(|s| s.waiting_for_team()),
             )
         };
+        let live = self.live_configuration();
+        let registry = self.registry();
+        let cache_window = window && self.recovered.load(Ordering::SeqCst);
+        let cached = if cache_window {
+            self.state_window_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|entry| {
+                    entry.session == session
+                        && entry.configuration.as_ptr() == Arc::as_ptr(&live)
+                        && entry.registry.as_ptr() == Arc::as_ptr(&registry)
+                })
+                .cloned()
+        } else {
+            None
+        };
         let (
             info,
             controls,
@@ -1670,9 +1713,8 @@ impl RuntimeService {
             metadata,
             pending_question,
             window,
-            history,
-            snapshots,
-            evaluations,
+            version,
+            observed,
             waiting_members,
         ) = self
             .db(move |s| {
@@ -1694,8 +1736,20 @@ impl RuntimeService {
                         None,
                     )
                 };
-                let (history, snapshots) = Self::state_history(s, session, window.is_some())?;
-                let evaluations = approval::approval_evaluations(&history);
+                let version = if cache_window {
+                    s.state_window_version(session)?
+                } else {
+                    None
+                };
+                let observed = if let Some(hit) = cached
+                    && hit.revision == metadata.revision
+                    && version.as_ref().is_some_and(|(v, _)| v == &hit.version)
+                {
+                    StateRead::Cached(hit)
+                } else {
+                    let (history, snapshots) = Self::state_history(s, session, window.is_some())?;
+                    StateRead::Fresh(history, snapshots)
+                };
                 // Recheck the same busy predicate as the scheduler. A member
                 // may have settled while its peers still have work.
                 let waiting_members =
@@ -1717,37 +1771,81 @@ impl RuntimeService {
                     metadata,
                     pending_question,
                     window,
-                    history,
-                    snapshots,
-                    evaluations,
+                    version,
+                    observed,
                     waiting_members,
                 ))
             })
             .await?;
-        // One live generation feeds both the configuration projection and the
-        // usage budget; a concurrent save applies to the next observation.
-        let live = self.live_configuration();
-        let configuration = self.configuration_for_metadata_with(&metadata, &live);
-        let mut approval_state = approval_projection(&history);
-        approval_state["evaluations"] = evaluations.into();
+        let configuration = self.configuration_from_registry(&metadata, &live, &registry);
+        let WindowSummary {
+            mut usage,
+            approvals: approval_state,
+            snapshots,
+            finished,
+        } = match observed {
+            StateRead::Cached(hit) => serde_json::from_slice(&hit.bytes)
+                .map_err(|_| problem("unable to decode cached window summary"))?,
+            StateRead::Fresh(history, snapshots) => {
+                let mut approvals = approval_projection(&history);
+                approvals["evaluations"] = approval::approval_evaluations(&history).into();
+                let mut usage = usage::project_with_checkpoint(
+                    &history,
+                    &configuration,
+                    &live.settings,
+                    |frozen| {
+                        metadata.selection.as_ref().is_some_and(|selection| {
+                            registry
+                                .catalog()
+                                .resolve_with_thinking(
+                                    selection,
+                                    metadata.thinking_level.as_deref(),
+                                )
+                                .is_ok_and(|model| {
+                                    crate::projection::checkpoint_config_matches(
+                                        frozen,
+                                        &json!(model.config),
+                                    )
+                                })
+                        })
+                    },
+                );
+                usage["cumulative"] =
+                    self.budget_projection(session, &history, &live.settings.cumulative)?;
+                let finished = history
+                    .iter()
+                    .rev()
+                    .find(|e| {
+                        e.kind == "run.finished" && e.payload["context_block_reason"].is_string()
+                    })
+                    .map(|event| event.payload.clone());
+                let summary = WindowSummary {
+                    usage,
+                    approvals,
+                    snapshots,
+                    finished,
+                };
+                if let Some((version, limit)) = version
+                    && let Ok(bytes) = serde_json::to_vec(&summary)
+                    && bytes.len() <= limit
+                {
+                    *self
+                        .state_window_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(CachedWindow {
+                        session,
+                        revision: metadata.revision,
+                        version,
+                        configuration: Arc::downgrade(&live),
+                        registry: Arc::downgrade(&registry),
+                        bytes: bytes.into_boxed_slice(),
+                    }));
+                }
+                summary
+            }
+        };
         let project_instructions = instructions::projection(self, &snapshots).await?;
         let skills = skills::projection(self, &snapshots).await?;
-        let mut usage =
-            usage::project_with_checkpoint(&history, &configuration, &live.settings, |frozen| {
-                metadata.selection.as_ref().is_some_and(|selection| {
-                    self.registry()
-                        .catalog()
-                        .resolve_with_thinking(selection, metadata.thinking_level.as_deref())
-                        .is_ok_and(|model| {
-                            crate::projection::checkpoint_config_matches(
-                                frozen,
-                                &json!(model.config),
-                            )
-                        })
-                })
-            });
-        usage["cumulative"] =
-            self.budget_projection(session, &history, &live.settings.cumulative)?;
         let c = self.lock();
         let live = c.sessions.get(&session);
         usage["compaction"]["manual_pending"] =
@@ -1767,15 +1865,14 @@ impl RuntimeService {
             "auto_continue":live.map(|s|s.auto_continue.clone()).unwrap_or_default(),
             "configuration":configuration,"approval_state":approval_state,"project_instructions":project_instructions,"skills":skills,"usage":usage});
         // Reconnects can have a chat window newer than the failed turn.
-        if let Some(finished) = history.iter().rev().find(|e| e.kind == "run.finished")
-            && finished.payload["context_block_reason"].is_string()
+        if let Some(finished) = finished
             && let Some(run) = result["runs"].as_array_mut().and_then(|runs| {
                 runs.iter_mut()
                     .rev()
-                    .find(|r| r["id"] == finished.payload["run_id"])
+                    .find(|r| r["id"] == finished["run_id"])
             })
         {
-            copy_context_block(&finished.payload, run);
+            copy_context_block(&finished, run);
         }
         if let Some(window) = window {
             result["window"] = window;
@@ -1816,9 +1913,6 @@ impl RuntimeService {
                 checksum: None, // projection only; the source was verified
             }
         }
-        if window && let Some(facts) = store.cached_state_history(session)? {
-            return Ok(facts);
-        }
         let mut history = Vec::new();
         let mut last_goal = None;
         let mut last_main = None;
@@ -1828,7 +1922,7 @@ impl RuntimeService {
         let mut last_run = None;
         let mut first_run = None;
         let mut seq = 0_u64;
-        let version = store.visit_state_history(session, window, |event, original_count| {
+        store.visit_state_history(session, window, |event, original_count| {
             seq += 1; // the verified sequence is contiguous and one-based
             let p = &event.payload;
             let payload = match event.kind.as_str() {
@@ -2026,14 +2120,10 @@ impl RuntimeService {
             .chain(last_instruction_error)
             .collect();
         snapshots.sort_unstable_by_key(|(seq, _)| *seq);
-        let facts = (
+        Ok((
             history.into_iter().map(|(_, event)| event).collect(),
             snapshots.into_iter().map(|(_, event)| event).collect(),
-        );
-        if let Some(version) = version {
-            store.remember_state_history(session, version, &facts);
-        }
-        Ok(facts)
+        ))
     }
     pub async fn request_compact(self: &Arc<Self>, session: Uuid) -> Result<Value, RpcError> {
         let queued = self.queue_compact(session).await?;

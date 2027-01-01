@@ -190,7 +190,7 @@ pub(super) async fn call(
     let name = slot.name.clone();
     let offered = runtime
         .db(move |store| {
-            let Some(event) = store.event_status(session, snapshot)? else {
+            let Some(event) = store.live_event(session, snapshot)? else {
                 return Ok(false);
             };
             tool_description::frozen_main_offers(store, &event, run, step_id, &name)

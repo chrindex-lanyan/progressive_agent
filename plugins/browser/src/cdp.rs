@@ -35,7 +35,7 @@ const HEIGHT: u32 = 800;
 struct Job {
     args: Value,
     human: bool,
-    reply: oneshot::Sender<Result<Value>>,
+    reply: oneshot::Sender<(Result<Value>, Origin)>,
 }
 
 pub(super) struct Page {
@@ -84,7 +84,7 @@ impl Page {
                                 => res.unwrap_or(Err(TIMEOUT)),
                         };
                         let stop = matches!(result, Err(CLOSED | TIMEOUT));
-                        let _ = job.reply.send(result);
+                        let _ = job.reply.send((result, tab.origin.clone()));
                         if stop { break }
                     }
                     data = tab.socket.next() => {
@@ -111,13 +111,16 @@ impl Page {
         self.sender.is_closed() || self.task.is_finished()
     }
 
-    pub async fn command(&self, args: Value, human: bool) -> Result<Value> {
+    pub async fn command(&mut self, args: Value, human: bool) -> Result<Value> {
         let (reply, rx) = oneshot::channel();
         self.sender
             .send(Job { args, human, reply })
             .await
             .map_err(|_| CLOSED)?;
-        rx.await.map_err(|_| CLOSED)?
+        let (result, origin) = rx.await.map_err(|_| CLOSED)?;
+        // Session checks subsequent model calls against the committed origin.
+        self.origin = origin;
+        result
     }
 
     pub async fn close(self) {
@@ -139,6 +142,7 @@ struct Tab {
     ready: bool,
     loaded: bool,
     redirected: bool,
+    opening_frame: Option<String>,
     takeover: bool,
     console: VecDeque<Value>,
     network: VecDeque<Value>,
@@ -192,6 +196,7 @@ impl Tab {
             ready: false,
             loaded: false,
             redirected: false,
+            opening_frame: None,
             takeover: false,
             console: VecDeque::new(),
             network: VecDeque::new(),
@@ -324,15 +329,20 @@ impl Tab {
                 self.redirected = true;
             }
             "Fetch.requestPaused" => {
-                let command =
-                    if request_allowed(&self.origin, p, self.proxy.as_ref(), self.webui_port) {
-                        ("Fetch.continueRequest", json!({"requestId":p["requestId"]}))
-                    } else {
-                        (
-                            "Fetch.failRequest",
-                            json!({"requestId":p["requestId"],"errorReason":"BlockedByClient"}),
-                        )
-                    };
+                let command = if request_allowed(
+                    &mut self.origin,
+                    p,
+                    self.proxy.as_ref(),
+                    self.webui_port,
+                    self.opening_frame.as_deref(),
+                ) {
+                    ("Fetch.continueRequest", json!({"requestId":p["requestId"]}))
+                } else {
+                    (
+                        "Fetch.failRequest",
+                        json!({"requestId":p["requestId"],"errorReason":"BlockedByClient"}),
+                    )
+                };
                 self.send(command.0, command.1).await?;
             }
             "Page.frameNavigated" if p["frame"].get("parentId").is_none() => {
@@ -394,10 +404,11 @@ impl Tab {
 // A page can load resources without acquiring control of another document.
 // The SSH resolver is bound to a single forwarded origin, including its port.
 fn request_allowed(
-    origin: &Origin,
+    origin: &mut Origin,
     event: &Value,
     proxy: Option<&BrowserProxy>,
     webui_port: Option<u16>,
+    opening_frame: Option<&str>,
 ) -> bool {
     let Some(url) = event["request"]["url"]
         .as_str()
@@ -425,6 +436,16 @@ fn request_allowed(
     {
         return false;
     }
+    if event["resourceType"] == "Document" {
+        if opening_frame.is_some_and(|id| event["frameId"] == id)
+            && event["redirectedRequestId"].is_string()
+            && canonical_redirect(origin, &url)
+        {
+            *origin = url.origin();
+            return true;
+        }
+        return false;
+    }
     matches!(
         event["resourceType"].as_str(),
         Some(
@@ -441,6 +462,26 @@ fn request_allowed(
                 | "EventSource"
         )
     )
+}
+
+// Only the address bar can follow a server's canonical site redirect.
+// Do not equate arbitrary sibling domains or change a custom service port.
+fn canonical_redirect(origin: &Origin, target: &url::Url) -> bool {
+    let Origin::Tuple(scheme, url::Host::Domain(host), port) = origin else {
+        return false;
+    };
+    let Some(next) = target.domain() else {
+        return false;
+    };
+    let same_service = (scheme == target.scheme() && Some(*port) == target.port_or_known_default())
+        || (scheme == "http"
+            && *port == 80
+            && target.scheme() == "https"
+            && target.port().is_none());
+    same_service
+        && (host == next
+            || next.strip_prefix("www.") == Some(host.as_str())
+            || host.strip_prefix("www.") == Some(next))
 }
 
 fn push(log: &mut VecDeque<Value>, entry: Value) {
@@ -483,10 +524,11 @@ mod tests {
         let origin = url::Url::parse("https://app.test").unwrap().origin();
         let allowed = |resource: &str, url: &str| {
             request_allowed(
-                &origin,
+                &mut origin.clone(),
                 &json!({"resourceType":resource,"request":{"url":url}}),
                 Some(&BrowserProxy::default()),
                 Some(8787),
+                None,
             )
         };
         for resource in [
@@ -517,8 +559,86 @@ mod tests {
             ("https://cdn.test/", false),
         ] {
             let event = json!({"resourceType":"Script","request":{"url":url}});
-            assert_eq!(request_allowed(&remote, &event, None, None), expected);
+            assert_eq!(
+                request_allowed(&mut remote.clone(), &event, None, None, None),
+                expected
+            );
         }
+    }
+
+    #[test]
+    fn canonical_redirects_are_limited_to_manual_top_level_navigation() {
+        let http = url::Url::parse("http://example.test").unwrap().origin();
+        let https = url::Url::parse("https://www.example.test")
+            .unwrap()
+            .origin();
+        let proxy = BrowserProxy::default();
+        let redirect = |target: &str| json!({"resourceType":"Document","frameId":"root","redirectedRequestId":"old","request":{"url":target}});
+        let mut origin = http.clone();
+        let event = redirect("https://www.example.test/welcome");
+        assert!(!request_allowed(
+            &mut origin,
+            &event,
+            Some(&proxy),
+            None,
+            None
+        ));
+        assert!(!request_allowed(
+            &mut origin,
+            &event,
+            Some(&proxy),
+            None,
+            Some("child")
+        ));
+        assert!(!request_allowed(
+            &mut origin,
+            &event,
+            None,
+            None,
+            Some("root")
+        ));
+        assert!(!request_allowed(
+            &mut origin,
+            &event,
+            Some(&proxy),
+            Some(443),
+            Some("root")
+        ));
+        assert_eq!(origin, http);
+        assert!(request_allowed(
+            &mut origin,
+            &event,
+            Some(&proxy),
+            None,
+            Some("root")
+        ));
+        assert_eq!(origin, https);
+        for url in [
+            "http://www.example.test",
+            "https://www.example.test:9443",
+            "https://other.example.test",
+            "https://www.example.test.invalid",
+        ] {
+            assert!(!request_allowed(
+                &mut origin,
+                &redirect(url),
+                Some(&proxy),
+                None,
+                Some("root")
+            ));
+        }
+        assert_eq!(origin, https);
+        let proxy = BrowserProxy {
+            unsupported_schemes: vec!["https".into()],
+            ..Default::default()
+        };
+        assert!(!request_allowed(
+            &mut http.clone(),
+            &event,
+            Some(&proxy),
+            None,
+            Some("root")
+        ));
     }
 
     #[test]
@@ -531,7 +651,7 @@ mod tests {
         };
         let allowed = |url: &str| {
             let event = json!({"resourceType":"Script","request":{"url":url}});
-            request_allowed(&origin, &event, Some(&proxy), Some(8787))
+            request_allowed(&mut origin.clone(), &event, Some(&proxy), Some(8787), None)
         };
         assert!(allowed("http://cdn.test/app.js"));
         assert!(!allowed("https://cdn.test/app.js"));

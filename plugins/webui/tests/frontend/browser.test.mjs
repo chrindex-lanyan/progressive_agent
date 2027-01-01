@@ -250,6 +250,20 @@ test('a model-opened origin can be opened directly and updates without replacing
   assert.equal(node('origin').textContent,frame.origin);
 });
 
+test('a redirect back to the current site replaces the requested alias in the address bar', async t => {
+  const frame={active:true, takeover:true, origin:'https://www.example.org', image_base64:'img', width:800, height:600};
+  const {view,node,rpc}=setup(t,frame);
+  const call=rpc.call;
+  rpc.call=async (...args)=>args[1].action==='navigate' ? {ok:true,origin:frame.origin} : call(...args);
+  view.sync(true);
+  await settle();
+  node('url').value='https://example.org';
+  node('url').oninput();
+  await node('open').onclick();
+  assert.equal(node('url').value,'https://www.example.org/');
+  assert.equal(node('origin').hidden,true);
+});
+
 test('a desktop shell using external Chromium also sends the sidebar viewport', async t => {
   const frame = {active:true,takeover:false,desktop:true,origin:'https://example.org',image_base64:'old',width:1280,height:800};
   const {view,node,calls} = setup(t,frame,nativeHost().attach);

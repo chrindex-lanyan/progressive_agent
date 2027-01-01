@@ -14,6 +14,7 @@ export const browserErrors = new Map([
   ['browser_timeout', '浏览器响应超时，请刷新核对当前页面。'],
   ['browser_disconnected', '浏览器连接中断，请刷新。'],
   ['browser_invalid_input', '浏览器无法接收此输入。'],
+  ['browser_redirect_blocked', '页面跳转到了其他站点，请在地址栏直接打开目标网址。'],
   ['browser_navigation_failed', '无法打开页面，请检查网址、网络连接或跨站跳转。'],
   ['browser_proxy_failed', '代理连接失败，请检查代理服务和全局网络代理设置。'],
   ['browser_proxy_unsupported', '浏览器无法使用当前代理，请检查设置中的全局网络代理。'],

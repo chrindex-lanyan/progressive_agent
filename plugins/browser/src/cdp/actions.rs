@@ -30,7 +30,7 @@ impl Tab {
             "navigate" => {
                 self.set_control(human).await?;
                 self.navigate(args["url"].as_str().ok_or(INVALID)?).await?;
-                return Ok(json!({"ok":true,"origin":origin}));
+                return Ok(json!({"ok":true,"origin":self.origin.ascii_serialization()}));
             }
             "takeover" | "release" | "show" => {
                 if op == "show" {
@@ -245,7 +245,16 @@ impl Tab {
         if let Some(forward) = self.socket.forward() {
             forward.begin_navigation();
         }
-        let result = self.call("Page.navigate", json!({"url":url})).await?;
+        if self.takeover && self.socket.forward().is_none() {
+            let tree = self.call("Page.getFrameTree", json!({})).await?;
+            self.opening_frame = tree["frameTree"]["frame"]["id"].as_str().map(str::to_owned);
+        }
+        let result = self.call("Page.navigate", json!({"url":url})).await;
+        self.opening_frame = None;
+        let result = result?;
+        if result["errorText"] == "net::ERR_BLOCKED_BY_CLIENT" && self.redirected {
+            return Err("browser_redirect_blocked");
+        }
         // A redirect may already have reached another handler.
         if !self.redirected && result.get("errorText").is_some() {
             if let Some(forward) = self.socket.forward() {

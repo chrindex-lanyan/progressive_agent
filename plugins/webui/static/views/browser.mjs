@@ -315,9 +315,17 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
           await request(owner, next.action, {origin, ...next.params});
           next = owner.pending.shift();
         }
-      } else if (action !== 'frame') await request(owner, action, params);
+      } else if (action !== 'frame') {
+        const result = await request(owner, action, params);
+        if (live(owner) && action === 'navigate') {
+          owner.addressEdited = false;
+          if (result?.origin) {
+            owner.origin = result.origin;
+            syncOrigin();
+          }
+        }
+      }
       if (live(owner) && ['navigate','takeover','release','show','close'].includes(action)) {
-        if (action === 'navigate') owner.addressEdited = false;
         owner.active = action !== 'close';
         owner.takeover = owner.active && action !== 'release';
         if (owner.takeover) pointer.hidden = true;

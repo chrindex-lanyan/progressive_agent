@@ -230,6 +230,7 @@ pub struct Storage {
     // Entry-count and accounted-byte bounded journals that passed a
     // full physical verification. Entries are keyed by the file generation and
     // the durable receipt, and are only extended by this Store's own appends.
+    published_assets: std::collections::VecDeque<(String, journal::TranscriptFileVersion)>,
     journal_cache: Vec<journal::CachedJournal>,
     live_index: Option<journal::LiveIndex>,
     journal_cache_max_bytes: usize,

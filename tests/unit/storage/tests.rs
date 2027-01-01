@@ -5142,3 +5142,23 @@ fn automatic_title_is_once_only_and_recovers_from_verified_journal() {
         "Untitled"
     );
 }
+
+#[test]
+fn repeated_asset_publication_rechecks_changed_content() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Storage::open(&root.path().join("data"), root.path()).unwrap();
+    let original = b"frozen tool registry";
+    let reference = store.put_asset(original).unwrap();
+    let path = store.asset_directory().join(&reference.sha256);
+    assert_eq!(store.put_asset(original).unwrap().sha256, reference.sha256);
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, vec![0; original.len()]).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert!(store.put_asset(original).is_err());
+    assert!(store.is_poisoned());
+}

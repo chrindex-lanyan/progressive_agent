@@ -24,7 +24,7 @@ const STATE_HISTORY_BYTES: usize = 4 * 1024 * 1024;
 // Bind an append proof to the file identity, length and change timestamp.
 // Observation caches have a separate, stricter stability requirement.
 #[derive(Clone, PartialEq, Eq)]
-struct TranscriptFileVersion {
+pub(super) struct TranscriptFileVersion {
     #[cfg(target_os = "linux")]
     identity: (u64, u64, u64, i64, i64, i64, i64, u32, u32, u32, u64),
     #[cfg(windows)]
@@ -39,7 +39,7 @@ impl TranscriptFileVersion {
         0
     }
     #[cfg(target_os = "linux")]
-    fn reusable(&self) -> bool {
+    pub(super) fn reusable(&self) -> bool {
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
         let (_, _, _, seconds, nanos, ..) = self.identity;
         let Some(changed_at) = u64::try_from(seconds)
@@ -57,13 +57,13 @@ impl TranscriptFileVersion {
     }
 
     #[cfg(windows)]
-    fn reusable(&self) -> bool {
+    pub(super) fn reusable(&self) -> bool {
         // windows_version requires both a stable file ID and ChangeTime.
         true
     }
 
     #[cfg(not(any(target_os = "linux", windows)))]
-    fn reusable(&self) -> bool {
+    pub(super) fn reusable(&self) -> bool {
         false
     }
 }
@@ -162,7 +162,7 @@ fn transcript_file_version(path: &Path) -> Result<Option<TranscriptFileVersion>>
     }
 }
 
-fn transcript_metadata_version(
+pub(super) fn transcript_metadata_version(
     path: &Path,
     m: &fs::Metadata,
 ) -> Result<Option<TranscriptFileVersion>> {

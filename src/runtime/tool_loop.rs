@@ -1226,13 +1226,22 @@ impl RuntimeService {
                 && args["create_new"] == true
                 && args.get("expected_sha256").is_none();
             let reading = slot.name == "file.read";
-            if reading
-                && let Err(error) = crate::tools::decode::<crate::tools::ReadArgs>(&args)
-                    .and_then(|read| read.validate_range(note.max_bytes()))
-            {
-                return self
-                    .reject_preparation(session, slot, snapshot, error)
-                    .await;
+            if reading {
+                // The shared file_read schema allows windows larger than a note.
+                // Cap upper bounds only. The host still validates the cursor and UTF-8.
+                let max = note.max_bytes();
+                for field in ["limit", "end_line"] {
+                    if args[field].as_u64().is_some_and(|n| n > max as u64) {
+                        args[field] = json!(max);
+                    }
+                }
+                if let Err(error) = crate::tools::decode::<crate::tools::ReadArgs>(&args)
+                    .and_then(|read| read.validate_range(max))
+                {
+                    return self
+                        .reject_preparation(session, slot, snapshot, error)
+                        .await;
+                }
             }
             let init_board =
                 note == NoteFile::Blackboard && (reading || slot.name == "file.search");

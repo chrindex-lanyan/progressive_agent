@@ -27,12 +27,17 @@ async fn workspace_note_uses_host_file_tools_for_local_and_ssh_workspaces() {
                 ]),
                 calls(&[("edit", "file.edit", json!({"path":path,"edits":[{"old":"A","new":"B"}]}))]),
                 calls(&[
-                    ("read", "file.read", json!({"path":path})),
+                    ("read", "file.read", json!({"path":path,"limit":8192})),
+                    ("lines", "file.read", json!({"path":path,"start_line":1,"end_line":8192})),
                     ("search", "file.search", json!({"path":path,"query":"B"})),
                     ("files", "file.search", json!({"path":path,"query":"B","output":"files"})),
                     ("count", "file.search", json!({"path":path,"query":"B","output":"count"})),
                 ]),
-                calls(&[("stale", "file.write", json!({"path":path,"content":"C","expected_sha256":crate::blackboard::sha256_hex(b"A")}))]),
+                calls(&[
+                    ("stale", "file.write", json!({"path":path,"content":"C","expected_sha256":crate::blackboard::sha256_hex(b"A")})),
+                    ("mixed", "file.read", json!({"path":path,"limit":8192,"start_line":1})),
+                    ("zero", "file.read", json!({"path":path,"limit":0})),
+                ]),
                 text("Done"),
             ],
             RuntimeSettings::default(),
@@ -54,6 +59,9 @@ async fn workspace_note_uses_host_file_tools_for_local_and_ssh_workspaces() {
         assert_eq!(receipt(&requests[1], "create")["status"], "completed");
         assert_eq!(receipt(&requests[2], "edit")["status"], "completed");
         assert_eq!(receipt(&requests[3], "read")["result"]["preview"], "B");
+        assert_eq!(receipt(&requests[3], "read")["result"]["end"], 1);
+        assert_eq!(receipt(&requests[3], "lines")["result"]["preview"], "B");
+        assert_eq!(receipt(&requests[3], "lines")["result"]["end_line"], 1);
         assert_eq!(
             receipt(&requests[3], "search")["result"]["matches"][0]["path"],
             path
@@ -64,6 +72,9 @@ async fn workspace_note_uses_host_file_tools_for_local_and_ssh_workspaces() {
             path
         );
         assert_eq!(receipt(&requests[4], "stale")["result"]["code"], "conflict");
+        for id in ["mixed", "zero"] {
+            assert_eq!(receipt(&requests[4], id)["result"]["code"], "invalid_range");
+        }
         assert_eq!(
             f.runtime.db(|s| s.read_workspace_note()).await.unwrap(),
             "B"
@@ -118,7 +129,7 @@ async fn blackboard_reuses_file_tools_in_read_only_mode_and_notifies() {
                 (
                     "read_empty",
                     "file.read",
-                    json!({"path": "@blackboard.md", "description": "Read empty blackboard"}),
+                    json!({"path": "@blackboard.md", "limit": 131072, "description": "Read empty blackboard"}),
                 ),
                 (
                     "write_board",

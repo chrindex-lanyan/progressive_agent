@@ -351,8 +351,7 @@ fn missing_files_and_missing_scope_directories_are_empty_not_errors() {
     assert!(load.prompt_suffix().is_empty());
     assert!(load.snapshot().diagnostics.is_empty());
 
-    write_text(empty.path(), "a/AGENTS.md", "ancestor-rule");
-    let load = evaluate(empty.path(), &scope_set(&["a/missing"]), None);
+    let load = evaluate(empty.path(), &scope_set(&["missing"]), None);
     assert!(load.snapshot().valid);
     assert!(load.snapshot().sources.is_empty());
     assert!(load.prompt_suffix().is_empty());

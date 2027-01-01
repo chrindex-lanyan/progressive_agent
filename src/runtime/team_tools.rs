@@ -877,9 +877,9 @@ impl Engine {
             outcome.result["not_executed"] = json!(true);
             if outcome.result["code"] == "project_instructions_required" {
                 outcome.result["retryable"] = json!(false);
-                outcome.result["retry_after"] = json!("leader_replan");
+                outcome.result["retry_after"] = json!("leader_takeover");
                 outcome.result["message"] = json!(
-                    "Rules for this target are not in the member's fixed prompt; the leader must perform this change or re-dispatch the task."
+                    "The member's fixed prompt lacks the current target rules. Ask the leader to perform this operation directly."
                 );
             }
             let normalized = json!({

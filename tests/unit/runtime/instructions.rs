@@ -474,6 +474,9 @@ async fn ssh_rules_come_from_the_checkout_and_gate_nested_writes() {
     assert!(first.contains(USER_RULE) && first.contains(ROOT_V1));
     assert!(!first.contains(ROOT_V3) && !first.contains(NESTED_RULE));
     assert!(system_text(&requests[1]).contains(NESTED_RULE));
+    for rule in [USER_RULE, ROOT_V1, NESTED_RULE] {
+        assert_eq!(requests[1].to_string().matches(rule.trim()).count(), 1);
+    }
     let outcomes: Vec<_> = history.iter().filter(|e| e.kind == "tool.result").collect();
     assert_eq!(outcomes[0].payload["status"], "denied");
     assert_eq!(outcomes[0].payload["effect"], "none");
@@ -603,12 +606,12 @@ async fn four_request_instruction_vertical_is_rule_gated_and_replay_frozen() {
         "project_instructions_required"
     );
     assert_eq!(
-        denied_content["result"]["scope_dirs"],
+        denied_content["result"]["project_instructions"]["scope_dirs"],
         json!([{"kind": "write", "dir": "nested/deep"}])
     );
     assert_eq!(
         denied.payload["instruction_scopes"],
-        denied_content["result"]["scope_dirs"]
+        denied_content["result"]["project_instructions"]["scope_dirs"]
     );
     assert_eq!(
         before
@@ -1077,6 +1080,10 @@ async fn file_edit_command_execute_and_job_start_are_gated_before_intent() {
         r2_system.contains(NESTED_RULE),
         "the denied scopes must make the nested rule visible in R2"
     );
+    assert_eq!(
+        requests[1].to_string().matches(NESTED_RULE.trim()).count(),
+        1
+    );
 
     let history = events(&f).await;
     let snapshots = main_snapshots(&history);
@@ -1112,8 +1119,8 @@ async fn file_edit_command_execute_and_job_start_are_gated_before_intent() {
         assert_eq!(content["effect"], "none");
         assert_eq!(content["result"]["code"], "project_instructions_required");
         assert_eq!(
-            content["result"]["scope_dirs"],
-            json!([{"kind": kind, "dir": "nested"}])
+            content["result"]["project_instructions"],
+            json!({"scope_dirs":[{"kind": kind, "dir": "nested"}]})
         );
     }
     assert_eq!(
@@ -1345,7 +1352,7 @@ async fn ninth_write_target_is_denied_once_then_loadable() {
     assert_eq!(denied_content["result"]["retryable"], true);
     assert_eq!(denied_content["result"]["retry_after"], "next_request");
     assert_eq!(
-        denied_content["result"]["scope_dirs"],
+        denied_content["result"]["project_instructions"]["scope_dirs"],
         json!([{"kind": "write", "dir": "d8"}])
     );
     assert_eq!(
@@ -1544,7 +1551,10 @@ async fn unrepresentable_read_scopes_do_not_wedge_and_writes_fail_closed() {
     );
     assert_eq!(content["result"]["retryable"], false);
     assert_eq!(content["result"]["retry_after"], "after_instruction_fix");
-    assert_eq!(content["result"]["scope_dirs"], json!([]));
+    assert_eq!(
+        content["result"]["project_instructions"]["scope_dirs"],
+        json!([])
+    );
     assert_eq!(
         content["result"]["project_instructions"]["diagnostics"][0]["code"],
         "invalid_scope_path"

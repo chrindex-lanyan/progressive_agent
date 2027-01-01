@@ -1231,11 +1231,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("project");
         fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/old"), b"ordinary file").unwrap();
         fs::create_dir_all(root.join(".git")).unwrap();
         std::os::unix::fs::symlink(".git", root.join("hidden")).unwrap();
         std::os::unix::fs::symlink("..", root.join("outside")).unwrap();
         let resolve = |path: &str| instruction_directory(&root, path).unwrap();
         assert_eq!(resolve("src/new/deep"), Some("src".into()));
+        assert_eq!(resolve("src/old/deep"), Some("src".into()));
         assert_eq!(resolve("deleted"), None);
         assert_eq!(resolve(&"x".repeat(MAX_REL_PATH_BYTES + 1)), None);
         assert_eq!(resolve(".git"), None);

@@ -3,7 +3,7 @@
 //! workspace and return the bytes used for prompt rendering and hashing.
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, Metadata, MetadataExt, OpenOptions, OpenOptionsExt};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt as StdMetadataExt;
@@ -205,6 +205,7 @@ impl Workspace {
                         Some(relative.to_string_lossy().into_owned()),
                     ));
                 }
+                Ok(metadata) if metadata.is_file() => return Ok(None),
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(_) => {
@@ -353,19 +354,12 @@ pub fn read_project(
     )? {
         loaded.push((PROJECT_INSTRUCTION_PATH.to_owned(), content));
     }
+    // A checkout can remove an observed directory or replace it with a file.
+    // Consider each ancestor independently so its rules still apply.
     let mut candidates = BTreeSet::new();
-    let mut opened_scopes = BTreeMap::new();
     for scope in scopes {
-        let scope = scope.as_ref();
-        let Some(directory) = workspace.open_dir(scope)? else {
-            // A missing scope directory contributes no loadable files.
-            continue;
-        };
-        // Keep the exact capability used for the existence check. The read
-        // below must not reopen a replacement at the same pathname.
-        opened_scopes.insert(scope.to_path_buf(), directory);
         let mut prefix = PathBuf::new();
-        for component in scope.components() {
+        for component in scope.as_ref().components() {
             let Component::Normal(part) = component else {
                 return Err(diagnostic("invalid_scope_path", None));
             };
@@ -383,11 +377,7 @@ pub fn read_project(
     });
 
     for directory in ordered {
-        let opened = match opened_scopes.remove(&directory) {
-            Some(directory) => Some(directory),
-            None => workspace.open_dir(&directory)?,
-        };
-        let Some(handle) = opened else {
+        let Some(handle) = workspace.open_dir(&directory)? else {
             continue;
         };
         let path = directory.join(PROJECT_INSTRUCTION_PATH);

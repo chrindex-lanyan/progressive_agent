@@ -317,30 +317,23 @@ pub(super) async fn write_rejection_for_shown(
     {
         return Ok(Some(synthetic(issue.code, "none")));
     }
-    let current = shown;
-    let required = candidate.snapshot().shown != *current;
-    if candidate.snapshot().valid && !required {
+    let snapshot = candidate.snapshot();
+    if snapshot.valid && snapshot.shown == *shown {
         return Ok(None);
     }
-    let valid = candidate.snapshot().valid;
+    let valid = snapshot.valid;
     let code = if valid {
         "project_instructions_required"
     } else {
         "project_instructions_unavailable"
     };
-    let recorded_scopes = if persist_scopes {
-        target_scopes
-            .iter()
-            .filter(|s| scope_dir(&s.dir).is_ok())
-            .cloned()
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    let mut evidence = candidate.snapshot_json();
-    evidence["scope_dirs"] = serde_json::to_value(&recorded_scopes)
-        .map_err(|_| problem("cannot encode instruction scopes"))?;
-    evidence["rendered"] = json!(candidate.prompt_suffix());
+    // Settlement records the target scopes for the next step. Only the main
+    // request snapshot owns the rendered rules, even for a batch of denials.
+    let recorded_scopes = if persist_scopes { target_scopes } else { &[] };
+    let mut evidence = json!({"scope_dirs": recorded_scopes});
+    if !valid {
+        evidence["diagnostics"] = json!(snapshot.diagnostics);
+    }
     Ok(Some(ToolOutcome {
         status: "denied".into(),
         effect: "none".into(),
@@ -349,10 +342,9 @@ pub(super) async fn write_rejection_for_shown(
             "format_error": false,
             "retryable": valid,
             "retry_after": if valid { "next_request" } else { "after_instruction_fix" },
-            "scope_dirs": recorded_scopes,
             "project_instructions": evidence,
             "message": if valid {
-                "Rules for this target are not in the current request; make the next request and follow them."
+                "Review the updated project instructions in the next request before retrying."
             } else {
                 "Instruction rules for this target are invalid or cannot be represented; fix them before retrying."
             },

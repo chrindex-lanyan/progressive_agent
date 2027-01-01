@@ -625,6 +625,7 @@ mod platform {
                     Ok(metadata) if is_reparse_point(&metadata) => {
                         return Err(diagnostic("path_escape", Some(display_relative(relative))));
                     }
+                    Ok(metadata) if metadata.is_file() => return Ok(None),
                     Ok(metadata) if !metadata.is_dir() => {
                         return Err(diagnostic("unreadable", Some(display_relative(relative))));
                     }
@@ -742,13 +743,9 @@ mod platform {
         )? {
             loaded.push((PROJECT_INSTRUCTION_PATH.to_owned(), content));
         }
+        // A stale leaf in a previous checkout does not invalidate its ancestors.
         let mut candidates = BTreeSet::new();
-        let mut opened_scopes = BTreeMap::new();
         for scope in scopes {
-            let Some(directory) = workspace.open_dir(scope)? else {
-                continue;
-            };
-            opened_scopes.insert(scope.clone(), directory);
             let mut prefix = PathBuf::new();
             for component in scope.components() {
                 let Component::Normal(part) = component else {
@@ -768,11 +765,7 @@ mod platform {
         });
 
         for directory in ordered {
-            let opened = match opened_scopes.remove(&directory) {
-                Some(directory) => Some(directory),
-                None => workspace.open_dir(&directory)?,
-            };
-            let Some(dir_path) = opened else {
+            let Some(dir_path) = workspace.open_dir(&directory)? else {
                 continue;
             };
             let path = source_path_for_dir(&directory);
@@ -859,6 +852,28 @@ pub fn load(
 #[cfg(all(test, target_os = "linux", not(target_env = "uclibc")))]
 #[path = "../tests/unit/instructions.rs"]
 mod tests;
+
+#[cfg(all(
+    test,
+    any(windows, all(target_os = "linux", not(target_env = "uclibc")))
+))]
+#[test]
+fn stale_scope_keeps_existing_ancestors_after_checkout() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/AGENTS.md"), "parent rules").unwrap();
+    std::fs::write(root.join("src/old"), "ordinary file").unwrap();
+    for scope in ["src/missing", "src/old", "src/old/deeper"] {
+        let result = load(root, &BTreeSet::from([PathBuf::from(scope)]), None);
+        assert!(result.snapshot().valid, "{scope}: {:?}", result.snapshot());
+        assert_eq!(result.snapshot().sources.len(), 1);
+        assert_eq!(result.snapshot().sources[0].path, "src/AGENTS.md");
+        let mut metadata = result.snapshot_json();
+        metadata["scope_dirs"] = serde_json::json!([scope]);
+        validate_frozen_asset(&metadata, result.prompt_suffix()).unwrap();
+    }
+}
 
 #[cfg(all(test, windows))]
 mod windows_hardlink_tests {

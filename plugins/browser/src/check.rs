@@ -14,8 +14,11 @@ pub(super) async fn dependency(dir: &Path) -> Value {
         return status;
     }
     status["verified"] = json!(false);
-    let Ok(Ok((mut instance, mut socket))) =
-        timeout(Duration::from_secs(8), launch::launch(dir, true, None)).await
+    let Ok(Ok((mut instance, mut socket))) = timeout(
+        Duration::from_secs(8),
+        launch::launch(dir, true, None, &Default::default()),
+    )
+    .await
     else {
         return status;
     };

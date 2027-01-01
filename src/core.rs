@@ -1221,6 +1221,8 @@ impl Core {
         if let Some(route) = runtime.browser_route(&params).await? {
             params["ssh_bridge"] = json!(route);
             params["action"] = json!("navigate_ssh");
+        } else if params["action"] == "navigate" {
+            params["browser_proxy"] = runtime.browser_proxy(&params)?;
         }
         supervisor
             .call_tool_daemon_rpc(

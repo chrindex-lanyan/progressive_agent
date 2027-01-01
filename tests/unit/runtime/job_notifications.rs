@@ -347,6 +347,7 @@ async fn foreground_runtime_promotes_at_ten_seconds_and_wakes_without_replay() {
     let message = message_from(&f.runtime.store.lock().unwrap(), result).unwrap();
     let result: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
     assert_eq!(result["result"]["code"], "job_accepted", "{result:?}");
+    assert_eq!(result["result"]["hint"], crate::jobs::JOB_ACCEPTED_HINT);
     assert_eq!(result["result"]["foreground_wait_ms"], 10000);
     assert!(start.elapsed() >= Duration::from_secs(10));
     let id: Uuid = serde_json::from_value(result["result"]["job"]["id"].clone()).unwrap();

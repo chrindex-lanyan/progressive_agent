@@ -382,13 +382,23 @@ test('team subagent roster prioritizes running members, folds excess members, an
   assert.equal(list.children.length, 4);
 });
 
+test('session tab keeps title and export visible around five collapsed rows', () => {
+  const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
+  const title = html.indexOf('<details id="management-panel">');
+  const group = html.indexOf('<section id="model-panel" class="inspector-rows">');
+  const end = html.indexOf('</section>', group);
+  assert.ok(title >= 0 && title < group && end < html.indexOf('<details id="export-panel">'));
+  const rows = [...html.slice(group, end).matchAll(/<details id="([^"]+)"(?: hidden)?><summary><svg class="ui-icon"/g)];
+  assert.deepEqual(rows.map(m => m[1]), ['model-diagnostics', 'session-prompt-details', 'session-identity', 'session-disk-usage', 'session-lifecycle-actions']);
+});
+
 test('static index.html and styles.css wire all collapsible list toggles without hardcoded hex', () => {
   const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
   const styles = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
   assert.doesNotMatch(html,/id="runs-toggle-btn"/);
-  const group=html.split('<div class="overview-tools">')[1];
+  const group=html.split('<div class="overview-tools inspector-rows">')[1];
   const rows=[...group.matchAll(/<details id="([^"]+)" data-tab-collapsible="true"[^>]*><summary[^>]*><svg class="ui-icon"/g)];
-  assert.deepEqual(rows.map(m=>m[1]),['activity-details','approvals-panel','task-panel','jobs-section','session-team-panel','blackboard-panel']);
+  assert.deepEqual(rows.map(m=>m[1]),['usage-compaction-history','usage-details','activity-details','approvals-panel','task-panel','jobs-section','session-team-panel','blackboard-panel']);
   assert.doesNotMatch(styles,/#activity-details[^{}]*> summary\s*\{\s*display:none/);
   assert.match(html,/<div id="runs-history" hidden>[^]*?id="runs-list"[^]*?<\/details>[^]*?<details id="jobs-section"/);
   for (const id of ["jobs-section","task-panel","session-team-panel","blackboard-panel"]) {

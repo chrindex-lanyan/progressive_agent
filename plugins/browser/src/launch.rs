@@ -40,6 +40,7 @@ pub(super) async fn launch(
     dir: &Path,
     headless: bool,
     forward: Option<crate::forward::Forward>,
+    proxy: &pa_plugin_protocol::workspace::BrowserProxy,
 ) -> Result<(Instance, Socket)> {
     let browser = executable().ok_or("browser_unavailable")?;
     let profile = tempfile::Builder::new()
@@ -77,6 +78,12 @@ pub(super) async fn launch(
         ]);
     if let Some(route) = &forward {
         command.arg("--no-proxy-server").arg(route.resolver_rule());
+    } else if proxy.server.is_empty() {
+        command.arg("--no-proxy-server");
+    } else {
+        command
+            .arg(format!("--proxy-server={}", proxy.server))
+            .arg(format!("--proxy-bypass-list={}", proxy.bypass));
     }
     if headed {
         command.arg("--start-minimized");

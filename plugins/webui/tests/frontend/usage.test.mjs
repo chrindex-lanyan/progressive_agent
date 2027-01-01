@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createState,selectSession} from '../../static/state.mjs';
+import {createState,selectSession,TRANSCRIPT_WINDOW} from '../../static/state.mjs';
 import {createUsageView,usageWarning,tokenText,estimatedInputText,budgetSourceText,contextWindowSourceText,compactionView,sessionPulseView, compactTokens} from '../../static/views/usage.mjs';
 import {readFileSync} from 'node:fs';
 import {Node,doc} from './fake-dom.mjs';
@@ -115,6 +115,8 @@ test('missing usage data shows an empty state without extra values', t => {
     const f = fixture(t, options);
     assert.equal(f.node('usage-empty').hidden, false);
     assert.equal(f.node('usage-body').hidden, true);
+    assert.equal(f.node('usage-details').hidden, true);
+    assert.equal(f.node('usage-compaction-history').hidden, true);
     assert.equal(f.node('usage-warning').hidden, true);
   }
 });
@@ -184,13 +186,12 @@ test('usage overview abbreviates tokens and keeps exact figures in details', t =
 
 test('default usage view keeps history and diagnostics collapsed below the four key metrics', () => {
   const html = readFileSync(new URL('../../static/index.html', import.meta.url),'utf8');
-  const overview = html.slice(html.indexOf('class="usage-overview"'),html.indexOf('<details id="usage-details"'));
+  const overview = html.slice(html.indexOf('class="usage-overview"'),html.indexOf('<div class="overview-tools inspector-rows">'));
   assert.match(html, /<details id="usage-panel" open><summary>上下文用量<\/summary>/);
   assert.match(html, /id="usage-warning" class="sr-only" role="status"/);
   assert.equal(overview.match(/class="usage-key"/g)?.length, 4);
-  assert.match(overview, /<details id="usage-compaction-history"[^>]*hidden>/);
-  assert.doesNotMatch(overview, /摘要引用|L2 计划|估算费用/);
-  assert.match(html, /<details id="usage-details"><summary>用量明细/);
+  assert.doesNotMatch(overview, /压缩记录|用量明细|摘要引用|L2 计划|估算费用/);
+  assert.match(html, /<details id="usage-details" data-tab-collapsible="true" hidden><summary>.*用量明细/);
 });
 
 test('missing usage after compaction never brings the old input back into current metrics', t => {
@@ -508,6 +509,32 @@ test('session pulse keeps explicit zero and unavailable values distinct', t => {
   }
 });
 
+test('pulse follows the global user turn index, independent of runs, loaded pages and state arrival order', t => {
+  const {state, view, node} = fixture(t, {usage: clone(fullUsage)});
+  state.capabilities.add(TRANSCRIPT_WINDOW);
+  state.data.window = {rounds: 57, steps: 1403};
+  const rounds = () => {
+    view.render();
+    return node('pulse-rounds').textContent;
+  };
+  assert.equal(rounds(), '—'); // Session state arrived before the transcript.
+  state.timeline.messageReady = true;
+  state.timeline.recentTurns = Array.from({length: 10}, (_, i) => ({turn_index: 42 + i}));
+  assert.equal(rounds(), '51');
+  assert.equal(node('pulse-steps').textContent, '1,403');
+  state.data.window.rounds++;
+  assert.equal(rounds(), '51'); // Resume or team notification without a new user message.
+  state.timeline.recentTurns.push({turn_index: 52}, {turn_index: 53});
+  assert.equal(rounds(), '53'); // Two user messages in one run, no usage update.
+  state.timeline.turnNeighbors.set(12, {turn_index: 12});
+  assert.equal(rounds(), '53');
+  selectSession(state, {id: 'b'});
+  assert.equal(rounds(), '—');
+  state.timeline.messageReady = true;
+  state.data = {window: {rounds: 1, steps: 1}};
+  assert.equal(rounds(), '0');
+});
+
 test('session pulse hides without a session and degrades partial old-Core data', t => {
   const missing = fixture(t, {usage: null});
   assert.equal(missing.node('session-pulse').hidden, false);
@@ -718,7 +745,8 @@ test('compaction history stays collapsed by default, paginates 5 at a time, and 
   const details = f.node('usage-compaction-history');
   assert.equal(details.hidden, false);
   assert.equal(details.open, false);
-  assert.match(f.node('usage-compaction-history-summary').textContent, /7 条/);
+  assert.equal(f.node('usage-compaction-history-summary').textContent, '共 7 条');
+  assert.equal(f.node('usage-details').hidden, false);
   assert.equal(f.node('usage-compaction-history-list').children.length, 5);
   const more = f.node('usage-compaction-history-more');
   assert.equal(more.hidden, false);

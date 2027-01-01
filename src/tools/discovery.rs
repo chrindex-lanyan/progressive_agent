@@ -72,10 +72,6 @@ pub(crate) fn discover_candidates(
                 if !metadata.is_file() || !is_executable(&metadata, windows) {
                     continue;
                 }
-                if windows && metadata.len() == 0 {
-                    // Skip 0-byte WindowsApps Store execution alias stubs.
-                    continue;
-                }
                 found.push(DiscoveredExecutor {
                     name: (*name).to_owned(),
                     program: resolved,
@@ -89,7 +85,8 @@ pub(crate) fn discover_candidates(
 
 fn is_executable(metadata: &std::fs::Metadata, windows: bool) -> bool {
     if windows {
-        return true;
+        // Skip 0-byte WindowsApps Store execution alias stubs.
+        return metadata.len() != 0;
     }
     #[cfg(unix)]
     {
@@ -100,6 +97,34 @@ fn is_executable(metadata: &std::fs::Metadata, windows: bool) -> bool {
     {
         let _ = (metadata, windows);
         false
+    }
+}
+
+/// Check the registered interpreter in the startup snapshot, without invoking
+/// it or registering a launcher as an additional executor.
+#[cfg(any(windows, test))]
+pub(super) fn windows_python_status(
+    executors: &[serde_json::Value],
+    path: Option<&OsStr>,
+) -> &'static str {
+    let python = ["python3", "python"]
+        .iter()
+        .find_map(|name| executors.iter().find(|item| item["name"] == *name));
+    if let Some(item) = python {
+        let present = item["program"]
+            .as_str()
+            .and_then(|program| std::fs::metadata(program).ok())
+            .is_some_and(|meta| meta.is_file() && is_executable(&meta, true));
+        return match (item["source"] == "explicit", present) {
+            (true, true) => "configured",
+            (false, true) => "detected",
+            (_, false) => "path_missing",
+        };
+    }
+    if discover_candidates(path, &["py"], true).is_empty() {
+        "missing"
+    } else {
+        "launcher_only"
     }
 }
 

@@ -162,8 +162,11 @@
 </dl>
 </section>
 <p id="usage-compact-state" class="hint" role="status" hidden></p>
-<details id="usage-compaction-history" class="compaction-history" hidden><summary id="usage-compaction-history-summary">压缩记录</summary><ul id="usage-compaction-history-list" class="compaction-history-list"></ul><button id="usage-compaction-history-more" type="button" class="secondary compaction-history-more" hidden>显示更多</button></details>
-<details id="usage-details"><summary>用量明细</summary>
+</div></details>
+<div class="overview-tools inspector-rows">
+<details id="usage-compaction-history" data-tab-collapsible="true" hidden><summary><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2v4h4M2 6a6.25 6.25 0 1 1 .4 5M8 4.5V8l2.5 1.5"/></svg>压缩记录<span id="usage-compaction-history-summary" class="overview-meta"></span></summary>
+<ul id="usage-compaction-history-list" class="compaction-history-list"></ul><button id="usage-compaction-history-more" type="button" class="secondary compaction-history-more" hidden>显示更多</button></details>
+<details id="usage-details" data-tab-collapsible="true" hidden><summary><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2v12h12M5 10V7m3.5 3V3m3.5 7V5"/></svg>用量明细<span class="overview-meta"></span></summary>
 <section id="usage-compaction" hidden aria-label="上下文压缩"><h3>上下文压缩<button id="usage-compaction-help-trigger" type="button" class="field-help-trigger" data-field-help aria-label="说明：上下文压缩口径" aria-controls="usage-compaction-help" aria-expanded="false">说明</button><span id="usage-compaction-help" class="field-help-panel" role="note" hidden>压缩前后显示估算的输入词元数。L1 转换总数包含已纳入摘要的工具预览。压缩记录中的新增和沿用只统计仍保留的预览。未覆盖消息指本次摘要范围之外的历史。近期保护窗口是预留的消息条数，实际保留的消息可能更多。</span></h3><dl class="usage-grid"><div class="usage-metric"><dt>压缩模式</dt><dd id="usage-compaction-mode">—</dd></div>
 <div class="usage-metric"><dt>近期保护窗口</dt><dd id="usage-compaction-keep">—</dd></div>
 <div class="usage-metric"><dt>已覆盖消息</dt><dd id="usage-compaction-covered">—</dd></div>
@@ -193,8 +196,6 @@
 <p id="usage-cumulative-counts" class="hint usage-cumulative-detail" hidden></p><p id="usage-cumulative-tokens" class="hint usage-cumulative-detail" hidden></p><p id="usage-cumulative-cost" class="hint usage-cumulative-detail" hidden></p></section>
 <div class="usage-meta-footer"><p id="usage-requests" class="hint" hidden></p><p id="usage-missing" class="hint" hidden></p><p id="usage-source" class="hint"></p></div>
 </details>
-</div></details>
-<div class="overview-tools">
 <details id="activity-details" data-tab-collapsible="true"><summary id="queue-heading"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M1 8h3l2-6 4 12 2-6h3"/></svg>运行活动<span class="overview-meta"><span id="activity-state" data-state="unavailable"><span id="activity-status-label" class="activity-status-label">—</span></span></span></summary>
 <div id="activity-content"><div id="control-chips" class="control-strip" hidden></div>
 <section id="input-queue" hidden><h4>输入队列 <span id="queue-count" class="run-summary"></span></h4><ul id="queue-list"></ul></section>
@@ -261,8 +262,9 @@
 <div class="blackboard-panel-body"><div class="actions blackboard-head-actions"><label class="check" for="blackboard-enabled"><input id="blackboard-enabled" class="settings-toggle-input" type="checkbox" role="switch"> 启用大黑板</label><button id="blackboard-edit-btn" type="button" class="secondary" hidden>编辑</button><button id="blackboard-save-btn" type="button" hidden>保存</button><button id="blackboard-cancel-btn" type="button" class="secondary" hidden>取消</button></div><p id="blackboard-status" class="hint" role="status"></p>
 <div id="blackboard-preview" class="markdown blackboard-preview" hidden></div><textarea id="blackboard-editor" class="blackboard-editor" rows="14" aria-label="大黑板内容" placeholder="支持 Markdown（≤ 64 KiB）" hidden></textarea></div></details>
 </div>
-<details id="model-panel">
-  <summary>模型与提示词</summary>
+<details id="management-panel"><summary>会话标题<span id="manage-lifecycle" class="badge">—</span></summary>
+<p id="management-status" class="status" role="status"></p></details>
+<section id="model-panel" class="inspector-rows">
   <div id="model-picker-backing" hidden aria-hidden="true">
     <label for="model-provider">服务商</label>
     <select id="model-provider"></select>
@@ -278,16 +280,14 @@
     <div class="actions"><button id="thinking-read-btn" type="button" disabled>刷新档位</button><button id="thinking-save-btn" type="button" disabled>保存档位</button></div>
     <p id="thinking-status" class="status" role="status"></p>
   </div>
-  <details id="model-diagnostics" class="settings-help">
-    <summary>连接与上下文详情</summary>
+  <details id="model-diagnostics"><summary><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 14 5v6l-6 3.5L2 11V5z M2 5l6 3.5L14 5 M8 8.5v6"/></svg>模型连接与上下文<span id="session-model-summary" class="overview-meta"></span></summary>
     <div class="actions"><button id="model-refresh-catalog-btn" data-cap="provider.catalog">刷新目录</button><button id="model-probe-btn" data-cap="provider.test">测试连接</button></div>
     <pre id="model-probe-result" hidden></pre>
     <p id="model-probe-status" class="status" role="status"></p>
     <p id="model-workspace-line" class="hint">工作区：<span id="model-workspace">—</span></p>
     <p id="model-context-note" class="hint" hidden></p>
   </details>
-  <details id="session-prompt-details" class="settings-help">
-    <summary>会话提示词</summary>
+  <details id="session-prompt-details"><summary><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2h12v9H7l-4 3v-3H2z M5 5h6M5 8h4"/></svg>会话提示词<span id="session-prompt-summary" class="overview-meta"></span></summary>
     <div class="settings-field-heading"><label for="prompt-mode">会话提示模式</label><button id="prompt-mode-help-trigger" type="button" class="field-help-trigger" data-field-help aria-label="说明：会话提示模式" aria-controls="prompt-mode-help" aria-expanded="false">说明</button></div><span id="prompt-mode-help" class="field-help-panel" role="note" hidden>覆盖：空文本也替换提示。追加：在继承提示后添加正文。清除可恢复继承。</span>
     <select id="prompt-mode"><option value="override">覆盖继承提示词</option><option value="append">追加到继承提示词</option></select>
     <label for="prompt-override">会话提示内容</label>
@@ -297,15 +297,16 @@
 
     <p id="prompt-status" class="status" role="status"></p>
   </details>
-</details>
-<details id="management-panel"><summary>会话管理 <span id="manage-lifecycle" class="badge">—</span></summary><details id="session-identity" class="settings-advanced"><summary>会话标识</summary><div class="session-id-row"><span class="session-id-label">会话 ID</span><code id="manage-session-id" class="session-id-value" tabindex="0" aria-label="会话 ID">—</code><button type="button" id="copy-session-id" class="icon-button session-id-copy" aria-label="复制会话 ID" title="复制会话 ID" disabled><svg class="ui-icon session-id-copy-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.75A1.25 1.25 0 0 0 9.25 2.5H3.75A1.25 1.25 0 0 0 2.5 3.75v5.5A1.25 1.25 0 0 0 3.75 10.5H5.5"/></svg></button></div><p class="hint" id="copy-session-id-status" role="status" aria-live="polite"></p></details>
-<details id="session-disk-usage" class="settings-advanced" hidden>
-<summary>会话存储占用</summary>
+<details id="session-identity"><summary><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2 4 14m8-12-2 12M2 6h12M2 10h12"/></svg>会话标识<span class="overview-meta"></span></summary>
+<div class="session-id-row"><span class="session-id-label">会话 ID</span><code id="manage-session-id" class="session-id-value" tabindex="0" aria-label="会话 ID">—</code><button type="button" id="copy-session-id" class="icon-button session-id-copy" aria-label="复制会话 ID" title="复制会话 ID" disabled><svg class="ui-icon session-id-copy-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.75A1.25 1.25 0 0 0 9.25 2.5H3.75A1.25 1.25 0 0 0 2.5 3.75v5.5A1.25 1.25 0 0 0 3.75 10.5H5.5"/></svg></button></div><p class="hint" id="copy-session-id-status" role="status" aria-live="polite"></p></details>
+<details id="session-disk-usage" hidden><summary><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4a6 2.5 0 1 0 12 0 6 2.5 0 1 0-12 0v8a6 2.5 0 0 0 12 0V4M2 8a6 2.5 0 0 0 12 0"/></svg>存储占用<span class="overview-meta"></span></summary>
 <p id="session-disk-status" class="status" role="status" aria-live="polite"></p>
 <p class="hint">日志和附件的估算大小，不含共享库。</p>
 <button id="session-disk-refresh" type="button" class="icon-button session-management-action" aria-label="刷新统计" title="刷新统计"><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.7-3.9"/><path d="M13.2 3v3.2H10"/></svg></button>
 </details>
-<details id="session-lifecycle-actions" class="settings-advanced"><summary>归档与回收站</summary><div class="actions"><button id="archive-btn" class="icon-button session-management-action" data-cap="session.archive" data-tooltip="归档会话" aria-label="归档会话" title="归档会话"><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="3" width="10" height="3" rx="1"/><path d="M4 6v6.5h8V6M6.5 9.2h3"/></svg></button><button id="restore-btn" class="icon-button session-management-action" data-cap="session.restore" data-tooltip="恢复会话" aria-label="恢复会话" title="恢复会话"><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6V4.5h8V6"/><path d="M5 6v6.5h6V6"/><path d="M8 4v4.5M6.2 6.7 8 8.5l1.8-1.8"/></svg></button><button id="delete-btn" class="icon-button session-management-action danger" data-cap="session.delete" data-tooltip="移入回收站" aria-label="移入回收站" title="移入回收站"><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 4.5h9M6 4.5V3h4v1.5"/><path d="M5 6v5.5M8 6v5.5M11 6v5.5"/><path d="M4.5 4.5 5 13h6l.5-8.5"/></svg></button></div><div id="delete-confirm" class="notice" hidden><p>将当前会话移入回收站？之后可以恢复。</p><button id="delete-confirm-btn" class="danger">确认移入回收站</button><button id="delete-cancel-btn">取消</button></div></details><p id="management-status" class="status" role="status"></p></details>
+<details id="session-lifecycle-actions"><summary><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 2h13v3h-13z M3 5v9h10V5M6 8h4"/></svg>归档与回收站<span class="overview-meta"></span></summary>
+<div class="actions"><button id="archive-btn" class="icon-button session-management-action" data-cap="session.archive" data-tooltip="归档会话" aria-label="归档会话" title="归档会话"><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="3" width="10" height="3" rx="1"/><path d="M4 6v6.5h8V6M6.5 9.2h3"/></svg></button><button id="restore-btn" class="icon-button session-management-action" data-cap="session.restore" data-tooltip="恢复会话" aria-label="恢复会话" title="恢复会话"><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6V4.5h8V6"/><path d="M5 6v6.5h6V6"/><path d="M8 4v4.5M6.2 6.7 8 8.5l1.8-1.8"/></svg></button><button id="delete-btn" class="icon-button session-management-action danger" data-cap="session.delete" data-tooltip="移入回收站" aria-label="移入回收站" title="移入回收站"><svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 4.5h9M6 4.5V3h4v1.5"/><path d="M5 6v5.5M8 6v5.5M11 6v5.5"/><path d="M4.5 4.5 5 13h6l.5-8.5"/></svg></button></div><div id="delete-confirm" class="notice" hidden><p>将当前会话移入回收站？之后可以恢复。</p><button id="delete-confirm-btn" class="danger">确认移入回收站</button><button id="delete-cancel-btn">取消</button></div></details>
+</section>
 <section id="history-panel" class="panel" aria-label="历史搜索">
 <div class="history-filters">
 <label class="sr-only" for="history-scope">搜索范围</label><select id="history-scope"><option value="session">当前会话</option><option id="history-workspace-option" value="workspace">当前工作区</option></select>
@@ -447,20 +448,22 @@
   </div>
 </section>
 <section id="inspector-browser-space" class="inspector-space" role="tabpanel" aria-labelledby="inspector-space-browser" hidden>
-  <div id="browser-developer" class="inspector-nav inspector-toolbar" role="group" aria-label="浏览器地址栏">
-    <button id="browser-refresh" type="button" class="icon-button" aria-label="刷新画面" title="刷新画面"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 6A5.75 5.75 0 1 0 13.5 10M13.5 2.5V6H10"/></svg></button>
-    <input id="browser-url" type="url" placeholder="http://localhost:3000" aria-label="工作区开发地址" title="localhost 指向当前工作区所在机器" spellcheck="false" autocomplete="off" dir="ltr">
-    <button id="browser-open" type="button" class="icon-button" aria-label="打开并接管" title="打开并接管"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12m-5-5 5 5-5 5"/></svg></button>
-    <p id="browser-error" class="status" role="status"></p>
+  <div class="browser-bars">
+    <div id="browser-developer" class="inspector-nav inspector-toolbar" role="group" aria-label="浏览器地址栏">
+      <button id="browser-refresh" type="button" class="icon-button" aria-label="刷新画面" title="刷新画面"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 6A5.75 5.75 0 1 0 13.5 10M13.5 2.5V6H10"/></svg></button>
+      <input id="browser-url" type="url" placeholder="输入网址或工作区预览地址" aria-label="浏览器地址" title="请输入 HTTP 或 HTTPS 地址。localhost 指向当前工作区，其他地址从 PA 主机访问" spellcheck="false" autocomplete="off" dir="ltr">
+      <button id="browser-open" type="button" class="icon-button" aria-label="打开并接管" title="打开并接管"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12m-5-5 5 5-5 5"/></svg></button>
+    </div>
+    <div class="inspector-nav inspector-toolbar" id="browser-actions" role="group" aria-label="浏览器操作" hidden>
+      <div class="browser-location"><strong id="browser-state"></strong><span id="browser-origin" dir="ltr"></span></div>
+      <button id="browser-zoom" type="button" aria-label="按原始尺寸查看" title="原始尺寸" aria-pressed="false" hidden>1:1</button>
+      <button id="browser-control" type="button">接管交互</button>
+      <button id="browser-show" type="button" class="icon-button" aria-label="在桌面接管" title="在桌面接管"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2" width="13" height="9" rx="1.5"/><path d="M8 11v3m-3 0h6"/></svg></button>
+      <button id="browser-close" type="button" class="icon-button" aria-label="关闭浏览器" title="关闭浏览器"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 3 10 10M13 3 3 13"/></svg></button>
+    </div>
   </div>
-  <div class="inspector-nav inspector-toolbar" id="browser-actions" role="group" aria-label="浏览器操作" hidden>
-    <div class="browser-location"><strong id="browser-state"></strong><span id="browser-origin" dir="ltr"></span></div>
-    <button id="browser-zoom" type="button" aria-label="按原始尺寸查看" title="原始尺寸" aria-pressed="false" hidden>1:1</button>
-    <button id="browser-control" type="button">接管交互</button>
-    <button id="browser-show" type="button" class="icon-button" aria-label="在桌面接管" title="在桌面接管"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2" width="13" height="9" rx="1.5"/><path d="M8 11v3m-3 0h6"/></svg></button>
-    <button id="browser-close" type="button" class="icon-button" aria-label="关闭浏览器" title="关闭浏览器"><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 3 10 10M13 3 3 13"/></svg></button>
-  </div>
-  <div class="browser-preview">
+  <p id="browser-error" class="status" role="status"></p>
+  <div id="browser-preview" class="browser-preview">
     <div class="browser-placeholder">
       <svg class="ui-icon" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><ellipse cx="16" cy="16" rx="6" ry="13"/><path d="M3 16h26M5.6 8.5q10.4 4 20.8 0M5.6 23.5q10.4-4 20.8 0"/></svg>
       <span id="browser-wait">未打开</span>
@@ -577,7 +580,7 @@
       <p class="hint">用逗号分隔。域名及其子域名直连，由系统选择网卡。</p>
     </div>
     <p id="global-settings-web-read-proxy-validation" class="status is-error" role="alert" hidden></p>
-    <p class="hint">适用于网页读取、服务商登录与模型请求、远程 HTTP MCP。服务商单独设置的代理优先，本机和内网 IP 默认直连。</p>
+    <p class="hint">适用于浏览器、网页读取、服务商登录与模型请求、远程 HTTP MCP。本机和内网 IP 默认直连，服务商单独设置的代理优先。浏览器重新打开网址后生效。</p>
   </section>
   <p id="global-settings-dirty" class="hint" hidden></p>
   <p id="global-settings-status" class="status" role="status" aria-live="polite"></p>

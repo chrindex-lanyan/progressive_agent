@@ -23,14 +23,20 @@ pub(super) enum Connection {
 }
 
 impl Connection {
-    pub async fn open(dir: &Path, headless: bool, forward: Option<Forward>) -> Result<Self> {
+    pub async fn open(
+        dir: &Path,
+        headless: bool,
+        forward: Option<Forward>,
+        proxy: &BrowserProxy,
+    ) -> Result<Self> {
         #[cfg(windows)]
         if headless && let Some(token) = super::DESKTOP.get() {
             let name = format!(r"\\.\pipe\pa-browser-{}", &token[..16]);
             let client = connect(&name).await?;
             let (read, mut writer) = tokio::io::split(client);
             let mut reader = BufReader::new(read).lines();
-            let request = json!({"token":token,"ports":forward.as_ref().map(Forward::ports)});
+            let request =
+                json!({"token":token,"ports":forward.as_ref().map(Forward::ports),"proxy":proxy});
             writer
                 .write_all(format!("{request}\n").as_bytes())
                 .await
@@ -51,7 +57,7 @@ impl Connection {
                 forward,
             });
         }
-        let (instance, socket) = launch::launch(dir, headless, forward).await?;
+        let (instance, socket) = launch::launch(dir, headless, forward, proxy).await?;
         Ok(Self::External {
             socket: Box::new(socket),
             instance,

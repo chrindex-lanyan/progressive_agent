@@ -680,6 +680,57 @@ test('detected executors are read-only, capability-gated and never mutate explic
   assert.equal(old.calls.filter(call => call.method === 'tool.executors.discover').length, 0);
 });
 
+test('Windows Python discovery gives optional guidance and clears it when refreshed', async t => {
+  let result = {executors: [], python_status: 'missing'};
+  const f = fixture(t, method => {
+    if (method === 'harness.settings.get') return clone(getResult);
+    if (method === 'tool.executors.discover') return result;
+    throw new Error('unexpected ' + method);
+  }, {capabilities: [...HARNESS_CAPABILITIES, 'tool.executors.discover']});
+  await f.view.load();
+  const before = clone(f.view.draft());
+  const note = f.node('settings-detected-executors-status');
+  await f.view.refreshDetectedExecutors();
+  assert.match(note.textContent, /如需使用.*python\.org.*PATH.*重启 PA/);
+  result.python_status = 'launcher_only';
+  await f.view.refreshDetectedExecutors();
+  assert.match(note.textContent, /py 启动器.*配置 python3 执行路径/);
+  result = {executors: [{name: 'python3', program: 'C:/Python/python.exe', source: 'explicit'}],
+    python_status: 'path_missing'};
+  for (const source of ['explicit', 'detected']) {
+    result.executors[0].source = source;
+    await f.view.refreshDetectedExecutors();
+    assert.match(note.textContent, /路径已不可用.*检查执行路径/);
+    assert.doesNotMatch(note.textContent, /安装/);
+  }
+  for (const status of ['configured', 'detected', undefined]) {
+    result.python_status = status;
+    await f.view.refreshDetectedExecutors();
+    assert.doesNotMatch(note.textContent, /安装|启动器|重启/);
+    assert.match(note.textContent, /未运行程序/);
+  }
+  assert.deepEqual(clone(f.view.draft()), before);
+});
+
+test('host Python guidance stays out of SSH workspaces, including while loading', async t => {
+  const f = fixture(t, method => {
+    assert.equal(method, 'tool.executors.discover');
+    return {executors: [], python_status: 'missing'};
+  }, {capabilities: [...HARNESS_CAPABILITIES, 'tool.executors.discover']});
+  f.state.workbench = true;
+  f.state.workspaceId = 'selected';
+  const note = f.node('settings-detected-executors-status');
+  for (const lifecycle of [null, {location: 'remote'}]) {
+    f.state.workspaceLifecycle = lifecycle;
+    await f.view.refreshDetectedExecutors();
+    assert.match(note.textContent, /PA 主机.*SSH 工作区使用远端环境/);
+    assert.doesNotMatch(note.textContent, /安装/);
+  }
+  f.state.workspaceLifecycle = {location: 'local'};
+  await f.view.refreshDetectedExecutors();
+  assert.match(note.textContent, /python\.org/);
+});
+
 test('executor cards default collapsed and a new executor auto-expands', async t => {
   const f = fixture(t);
   await f.view.load();

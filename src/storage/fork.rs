@@ -92,7 +92,7 @@ impl Storage {
             }
             file.flush()?;
             drop(file);
-            self.finish_operation_journal(&op, &tx, &self.boundaries, false)
+            self.finish_operation_journal(&op, &tx, &self.boundaries, None)
         })()
         .map_err(storage_error)?;
         tx.commit().map_err(|error| {

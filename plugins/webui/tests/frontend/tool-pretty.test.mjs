@@ -106,6 +106,29 @@ test('job reads show known failure diagnostics without hiding the log or guessin
   assert.match(render({code:'bwrap_spawn_failed',business_success:false,hint:'Check Bubblewrap.'}),/Check Bubblewrap\..*still visible/);
 });
 
+test('command deadlines distinguish total, shorter steps, old requests and job waits',()=>{
+  const card=(name,args,result)=>allText(renderToolPretty(makeDoc(),{
+    call:{function:{name}},args,hasResult:true,resultValue:{status:'completed',result},
+  }));
+  const args={scripts:[{executor:'bash',timeout_ms:180000}]};
+  const row={ordinal:0,batch_timeout_ms:180000,timeout_ms:180000};
+  const current=card('command_execute',args,{scripts:[row]});
+  assert.match(current,/总限时 180s/);
+  assert.doesNotMatch(current,/步骤限时|请求限时/);
+  const old=card('command_execute',args,{scripts:[{ordinal:0}]});
+  assert.match(old,/步骤请求限时 180s/);
+  assert.doesNotMatch(old,/总限时/);
+  const batch=card('command_execute',{scripts:[{},{}]},{scripts:[row,{...row,ordinal:1,timeout_ms:250}]});
+  assert.match(batch,/步骤限时 250ms/);
+  const wait=card('job_read',{timeout_ms:60000},{timed_out:true,effective:{timeout_ms:30000}});
+  assert.match(wait,/读取等待上限 30s/);
+  assert.doesNotMatch(wait,/已超时|限时/);
+  const ended=card('job_read',{timeout_ms:5000},{job:{status:'completed',result:{scripts:[{...row,timeout_ms:120000}]}}});
+  assert.match(ended,/作业限时 120s/);
+  assert.match(ended,/读取等待上限 5s/);
+  assert.doesNotMatch(ended,/总限时|请求限时/);
+});
+
 test('SSH timeout distinguishes a terminated script from an expired batch', () => {
   const render=(status,scripts)=>allText(renderToolPretty(makeDoc(),{
     call:{function:{name:'command_execute'}},args:{scripts:[{executor:'first'},{executor:'second'}]},hasResult:true,

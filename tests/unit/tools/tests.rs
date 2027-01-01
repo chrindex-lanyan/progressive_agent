@@ -1514,7 +1514,7 @@ async fn running_item_timeout_stops_remaining_batch() {
         .prepare(
             Uuid::new_v4(),
             "command.execute",
-            json!({"scripts":[
+            json!({"timeout_ms":1000,"scripts":[
                 {"executor":"sleep","args":["1"],"timeout_ms":20},
                 {"executor":"touch","args":["must-not-start"]}
             ]}),
@@ -1524,6 +1524,8 @@ async fn running_item_timeout_stops_remaining_batch() {
     assert_eq!(out.result["code"], "timeout");
     assert_eq!(out.effect, "unknown");
     assert!(!d.path().join("must-not-start").exists());
+    assert_eq!(out.result["scripts"][0]["batch_timeout_ms"], 1000);
+    assert_eq!(out.result["scripts"][0]["timeout_ms"], 20);
     assert_eq!(
         out.result["not_started"],
         json!([{

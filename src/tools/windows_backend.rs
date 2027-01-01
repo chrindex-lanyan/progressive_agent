@@ -3196,6 +3196,8 @@ impl Inner {
                 "exit_code": process.exit_code,
                 "business_success": process.business_success && complete,
                 "execution_boundary": script.execution_boundary(),
+                "batch_timeout_ms": timeout_ms,
+                "timeout_ms": script.timeout_ms.min(timeout_ms),
                 "timed_out": process.code == Some("timeout"),
                 "cancelled": process.code == Some("cancelled"),
                 "stdout_truncated": stdout_truncated,
@@ -4807,6 +4809,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn windows_examples_match_registered_foreground_and_job_arguments() {
+        let mut settings = ToolSettings::default();
+        for name in ["bash", "pwsh"] {
+            settings.executors.insert(
+                name.into(),
+                ExecutorSpec {
+                    program: PathBuf::from(format!(r"C:\Tools\{name}.exe")),
+                    env_allowlist: Vec::new(),
+                },
+            );
+        }
+        let defs = definitions_for(&settings);
+        for name in ["command.execute", "job.start"] {
+            let tool = defs.iter().find(|d| d["function"]["name"] == name).unwrap();
+            let params = &tool["function"]["parameters"];
+            let example = crate::prompts::command_example(params).unwrap();
+            let mut args: Value = serde_json::from_str(&example).unwrap();
+            crate::tools::normalize_command_args(&mut args);
+            let decoded: CommandArgs = decode(&args).unwrap();
+            assert_eq!(decoded.scripts[0].executor, "pwsh");
+            assert_eq!(
+                decoded.scripts[0].args,
+                ["-NoProfile", "-Command", "Get-Location"]
+            );
+            assert!(decoded.escalate.is_none());
+        }
+    }
+
     #[tokio::test]
     async fn windows_command_execution_runs_cmd_and_enforces_timeout_via_job_object() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4858,6 +4889,11 @@ mod tests {
             .unwrap();
         assert_eq!(prepared.arguments, nested);
         assert_eq!(plan_binding(&prepared.plan)["timeout_ms"], 240_000);
+        let done = host
+            .execute(prepared, CancellationToken::new(), allow_start())
+            .await;
+        assert_eq!(done.result["scripts"][0]["batch_timeout_ms"], 240_000);
+        assert_eq!(done.result["scripts"][0]["timeout_ms"], 240_000);
 
         // Timeout terminates process tree cleanly via WindowsJob
         let timeout_plan = host

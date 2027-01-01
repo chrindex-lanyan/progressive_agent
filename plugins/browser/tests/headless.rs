@@ -28,6 +28,40 @@ fn menu_visible(frame: &Value) -> bool {
     green < 180 * 20 / 2
 }
 
+fn serve(listener: TcpListener, content_type: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let response = response.clone();
+            tokio::spawn(async move {
+                let mut buf = [0; 8192];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+}
+
+async fn assert_no_http(listener: TcpListener) {
+    // Chrome can speculative-connect before CDP pauses the request. No HTTP
+    // data may have been sent to the blocked origin on those sockets.
+    while let Ok(Ok((mut stream, _))) = timeout(Duration::from_millis(100), listener.accept()).await
+    {
+        let mut buf = [0; 128];
+        match timeout(Duration::from_secs(1), stream.read(&mut buf))
+            .await
+            .unwrap()
+        {
+            Ok(0) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+            received => panic!("blocked origin received a request: {received:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires Chrome, Chromium or Edge installed on the host"]
 async fn isolated_loopback_browser() {
@@ -35,12 +69,22 @@ async fn isolated_loopback_browser() {
     let origin = format!("http://{}", fixture.local_addr().unwrap());
     let forbidden = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let other = format!("http://{}", forbidden.local_addr().unwrap());
+    let assets = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let asset_origin = format!("http://{}", assets.local_addr().unwrap());
+    let protected = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let protected_port = protected.local_addr().unwrap().port();
+    serve(
+        assets,
+        "application/javascript",
+        "document.title = 'loaded external script';",
+    );
     let html = format!(
         r#"<!doctype html><title>Fixture</title>
         <label>Message<input id='field'></label>
         <button onclick="document.getElementById('result').textContent=document.getElementById('field').value">Send</button>
         <p id="result"></p><script>console.log('local fixture');</script>
-        <img src="{other}/cross-origin.png">
+        <script src="{asset_origin}/external.js"></script>
+        <img src="http://127.0.0.1:{protected_port}/protected.png">
         <button style="position:absolute;left:10px;top:80px;width:150px;height:40px"
                 onclick="location.href='{other}/blocked'">Cross origin</button>
         <style>
@@ -54,20 +98,7 @@ async fn isolated_loopback_browser() {
         <div style="position:absolute;top:400px;height:10px;background:coral"></div>
         <div style="position:absolute;left:450px;top:190px;width:240px;height:30px;background:lime"></div>"#
     );
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = fixture.accept().await {
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                html.len(),
-                html
-            );
-            tokio::spawn(async move {
-                let mut buf = [0; 8192];
-                let _ = stream.read(&mut buf).await;
-                let _ = stream.write_all(response.as_bytes()).await;
-            });
-        }
-    });
+    serve(fixture, "text/html; charset=utf-8", &html);
 
     let dir = tempfile::tempdir().unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_pa-browser"));
@@ -135,8 +166,14 @@ async fn isolated_loopback_browser() {
     let checked = ok!(json!({"jsonrpc":"2.0","id":9,"method":"browser.check","params":{}}));
     assert_eq!(checked["verified"], true, "{checked}");
     assert_eq!(ok!(ui("frame"))["active"], false);
-    ok!(tool(json!({"action":"navigate","url":origin})));
+    let mut open = tool(json!({"action":"navigate","url":origin}));
+    open["params"]["webui_port"] = json!(protected_port);
+    ok!(open);
     let snapshot = ok!(tool(json!({"action":"snapshot","url":origin})));
+    assert!(
+        snapshot.to_string().contains("loaded external script"),
+        "{snapshot}"
+    );
     let node = |role: &str| {
         snapshot["nodes"]
             .as_array()
@@ -330,6 +367,64 @@ async fn isolated_loopback_browser() {
     );
     ok!(ui("close"));
     assert_eq!(ok!(ui("frame"))["active"], false);
+    // A reserved domain can only load through our proxy fixture. Reopening
+    // the same site after a proxy change must not reuse the old process.
+    let site = "http://pa-browser.invalid";
+    for label in ["First proxy", "Second proxy"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http=http://{}", listener.local_addr().unwrap());
+        serve(listener, "text/html", &format!("<button>{label}</button>"));
+        let mut page = ui("navigate");
+        page["params"]["url"] = json!(site);
+        page["params"]["browser_proxy"] =
+            json!({"server":server,"bypass":"<local>;*.corp.test","unsupported_schemes":["https"]});
+        ok!(page);
+        ok!(ui("release"));
+        let snapshot = ok!(tool(json!({"action":"snapshot","url":site})));
+        assert!(snapshot.to_string().contains(label), "{snapshot}");
+    }
+    ok!(ui("close"));
+    // Manual navigation is not limited to the three SSH loopback names.
+    let manual_site = TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let manual_origin = format!("http://{}", manual_site.local_addr().unwrap());
+    let mut manual_open = ui("navigate");
+    manual_open["params"]["url"] = json!(manual_origin);
+    manual_open["params"]["viewport"] = json!({"width":500,"height":800});
+    // The main page bypasses the proxy. Its external script still needs it.
+    let assets = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http=http://{}", assets.local_addr().unwrap());
+    manual_open["params"]["browser_proxy"] =
+        json!({"server":server,"bypass":"<local>;*.corp.test","unsupported_schemes":["https"]});
+    serve(
+        assets,
+        "text/javascript",
+        "document.title='proxied script';",
+    );
+    serve(
+        manual_site,
+        "text/html",
+        r#"<script src="http://pa-browser.invalid/script.js"></script>hello"#,
+    );
+    ok!(manual_open);
+    let fit = ok!(ui("frame"));
+    assert_eq!(fit["origin"], manual_origin);
+    assert_eq!(fit["takeover"], true);
+    assert_eq!(fit["width"], 800.0);
+    assert_eq!(fit["height"], 1280.0);
+    let png = STANDARD
+        .decode(fit["image_base64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        image::load_from_memory(&png).unwrap().dimensions(),
+        (800, 1280)
+    );
+    ok!(ui("release"));
+    let snapshot = ok!(tool(json!({"action":"snapshot","url":manual_origin})));
+    assert!(
+        snapshot.to_string().contains("proxied script"),
+        "{snapshot}"
+    );
+    ok!(ui("close"));
     // A direct refusal is known to precede the HTTP request.
     let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let unavailable = format!("http://{}/", closed.local_addr().unwrap());
@@ -338,6 +433,12 @@ async fn isolated_loopback_browser() {
         rpc!(tool(json!({"action":"navigate","url":unavailable})))["error"]["message"],
         "browser_connection_refused"
     );
+
+    let mut via_proxy = tool(json!({"action":"navigate","url":site}));
+    via_proxy["params"]["browser_proxy"] = json!({
+        "server":format!("http={}", unavailable.trim_end_matches('/')), "bypass":"<local>"
+    });
+    assert_eq!(rpc!(via_proxy)["error"]["message"], "browser_proxy_failed");
 
     // Simulate the SSH daemon. The requested port is already occupied on
     // the PA host. Only the bridged endpoint may receive HTTP traffic.
@@ -386,21 +487,8 @@ async fn isolated_loopback_browser() {
     assert_eq!(ok!(ui("frame"))["active"], false);
     drop(stdin);
     assert!(child.wait().await.unwrap().success());
-    // Chrome can speculative-connect before CDP pauses the request. No HTTP
-    // data may have been sent to the blocked origin on those sockets.
-    while let Ok(Ok((mut stream, _))) =
-        timeout(Duration::from_millis(100), forbidden.accept()).await
-    {
-        let mut buf = [0; 128];
-        match timeout(Duration::from_secs(1), stream.read(&mut buf))
-            .await
-            .unwrap()
-        {
-            Ok(0) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
-            received => panic!("blocked origin received a request: {received:?}"),
-        }
-    }
+    assert_no_http(forbidden).await;
+    assert_no_http(protected).await;
     assert!(
         !std::fs::read_dir(dir.path())
             .unwrap()

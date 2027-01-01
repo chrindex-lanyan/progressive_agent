@@ -168,6 +168,9 @@ function networkChip(doc,result){
   }else return null;
   return chip(doc,target+' · '+(network.isolated?'网络隔离':'使用宿主网络'));
 }
+function formatLimit(ms){
+  return ms<1000?ms+'ms':(ms/1000)+'s';
+}
 function renderCommand(doc,parent,key,args,env,interruption){
   const a=parseObject(args),p=env.payload;
   const jobId=p?.job?.id??p?.job?.job_id??p?.job_id??a?.job_id;
@@ -182,8 +185,10 @@ function renderCommand(doc,parent,key,args,env,interruption){
     if(network)topChips.push(network);
     if(typeof jobId==='string'&&jobId)topChips.push(chip(doc,'作业 '+jobId));
     if(typeof p?.status==='string'&&key.startsWith('job_'))topChips.push(chip(doc,p.status));
-    if(Number.isFinite(a?.timeout_ms))topChips.push(chip(doc,'限时 '+Math.round(a.timeout_ms/1000)+'s'));
-    else if(Number.isFinite(a?.timeout_seconds))topChips.push(chip(doc,'限时 '+a.timeout_seconds+'s'));
+    const total=resScripts?.[0]?.batch_timeout_ms;
+    if(Number.isFinite(total))topChips.push(chip(doc,'总限时 '+formatLimit(total)));
+    else if(Number.isFinite(a?.timeout_ms))topChips.push(chip(doc,'请求限时 '+formatLimit(a.timeout_ms)));
+    else if(Number.isFinite(a?.timeout_seconds))topChips.push(chip(doc,'请求限时 '+a.timeout_seconds+'s'));
     if(!interruption&&p?.output_complete===false)topChips.push(chip(doc,'输出不完整','is-warn'));
     if(topChips.length){
       const row=el(doc,'div','tool-pretty-chips');row.append(...topChips);parent.append(row);
@@ -205,6 +210,11 @@ function renderCommand(doc,parent,key,args,env,interruption){
         parent.append(bar);
       }
       const sChips=[];
+      if(Number.isFinite(res?.timeout_ms)){
+        if(res.timeout_ms!==total)sChips.push(chip(doc,'步骤限时 '+formatLimit(res.timeout_ms)));
+      }else if(Array.isArray(a?.scripts)&&Number.isFinite(req?.timeout_ms)){
+        sChips.push(chip(doc,'步骤请求限时 '+formatLimit(req.timeout_ms)));
+      }
       if(typeof req?.cwd==='string'&&req.cwd)sChips.push(chip(doc,'cwd: '+req.cwd));
       if(res?.timed_out===true&&(count>1||!interruption))sChips.push(chip(doc,'已超时','is-warn'));
       if(res?.cancelled===true&&(count>1||!interruption))sChips.push(chip(doc,'已取消','is-warn'));
@@ -242,7 +252,17 @@ function renderCommand(doc,parent,key,args,env,interruption){
   // job.read timed_out only marks the end of this wait, not a process timeout.
   if(key!=='job_read'&&!interruption&&p?.timed_out===true)chips.push(chip(doc,'已超时','is-warn'));
   if(typeof p?.status==='string'&&key.startsWith('job_'))chips.push(chip(doc,p.status));
-  if(Number.isFinite(a?.timeout_seconds))chips.push(chip(doc,'限时 '+a.timeout_seconds+'s'));
+  if(key==='job_read'){
+    const steps=receipt?.scripts;
+    const limit=steps?.[0]?.batch_timeout_ms;
+    if(Number.isFinite(limit)){
+      const step=steps.length===1?steps[0].timeout_ms:null;
+      chips.push(chip(doc,'作业限时 '+formatLimit(Number.isFinite(step)?Math.min(step,limit):limit)));
+    }
+    const wait=p?.effective?.timeout_ms??a?.timeout_ms;
+    if(Number.isFinite(wait)&&wait>0)chips.push(chip(doc,'读取等待上限 '+formatLimit(wait)));
+  }else if(Number.isFinite(a?.timeout_ms))chips.push(chip(doc,'请求限时 '+formatLimit(a.timeout_ms)));
+  else if(Number.isFinite(a?.timeout_seconds))chips.push(chip(doc,'请求限时 '+a.timeout_seconds+'s'));
   if(p?.truncated===true||p?.stdout_truncated===true||p?.stderr_truncated===true||p?.job?.output_truncated===true||p?.output?.output_truncated===true)chips.push(chip(doc,'输出已截断','is-warn'));
   if(chips.length){
     const row=el(doc,'div','tool-pretty-chips');row.append(...chips);parent.append(row);

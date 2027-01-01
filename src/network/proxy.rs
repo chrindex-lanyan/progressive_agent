@@ -1,6 +1,7 @@
 //! Detect on the host only. Workers receive a snapshot, never the host
 //! environment, proxy credentials or a command to run on an SSH target.
 use super::{Url, validate_proxy_url};
+use pa_plugin_protocol::proxy::matches_exception;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +107,68 @@ impl ProxyRoutes {
         }
     }
 
+    /// Translate host rules once per navigation. Chromium routes each resource
+    /// by its own destination, even on a page whose main URL bypasses the proxy.
+    pub(crate) fn browser(
+        &self,
+        url: &Url,
+    ) -> Result<pa_plugin_protocol::workspace::BrowserProxy, &'static str> {
+        use pa_plugin_protocol::workspace::BrowserProxy;
+        if self.bypass.iter().any(|rule| rule == "*") {
+            return Ok(BrowserProxy::default());
+        }
+        if !super::local_target(url) && self.for_url(url).is_err() {
+            return Err("browser_proxy_unsupported");
+        }
+        let mut servers = Vec::new();
+        let mut unsupported_schemes = Vec::new();
+        for (scheme, route) in [("http", &self.http), ("https", &self.https)] {
+            match route {
+                Route::Proxy(address) => servers.push(format!("{scheme}={address}")),
+                Route::Unsupported => unsupported_schemes.push(scheme.to_owned()),
+                Route::Direct => {}
+            }
+        }
+        if servers.is_empty() && unsupported_schemes.is_empty() {
+            return Ok(BrowserProxy::default());
+        }
+
+        // Chromium implicitly bypasses loopback and link-local addresses.
+        let mut bypass = String::from(
+            "<local>;*.localhost;*.local;*.home.arpa;0.0.0.0;[::];10.0.0.0/8;172.16.0.0/12;192.168.0.0/16;fc00::/7",
+        );
+        for rule in &self.bypass {
+            if !rule
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-_*:[]/".contains(&c))
+            {
+                continue;
+            }
+            let host = rule.trim_start_matches('.');
+            if host.is_empty() {
+                continue;
+            }
+            bypass.push(';');
+            bypass.push_str(host);
+            // PA domain exceptions include the apex and all its subdomains.
+            if !host.contains(['*', '/', '['])
+                && host
+                    .split(':')
+                    .next()
+                    .is_some_and(|name| name.parse::<std::net::IpAddr>().is_err())
+                && host.matches(':').count() <= 1
+            {
+                bypass.push_str(";*.");
+                bypass.push_str(host);
+            }
+        }
+        Ok(BrowserProxy {
+            server: servers.join(";"),
+            bypass,
+            unsupported_schemes,
+        })
+    }
+
     pub(crate) fn https(&self) -> Option<String> {
         match &self.https {
             Route::Proxy(address) => Some(address.clone()),
@@ -123,55 +186,6 @@ impl ProxyRoutes {
             _ => "direct",
         }
     }
-}
-
-fn matches_exception(rule: &str, url: &Url) -> bool {
-    if rule == "*" {
-        return true;
-    }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.trim_end_matches('.');
-    if let Ok(net) = rule.parse::<ipnet::IpNet>() {
-        return host
-            .trim_matches(['[', ']'])
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| net.contains(&ip));
-    }
-    let mut pattern = rule;
-    if let Some((name, port)) = rule.rsplit_once(':')
-        && (!name.contains(':') || name.ends_with(']'))
-        && let Ok(port) = port.parse::<u16>()
-    {
-        if url.port_or_known_default() != Some(port) {
-            return false;
-        }
-        pattern = name;
-    }
-    if pattern.contains('*') {
-        // Windows ProxyOverride and KDE allow wildcard hosts.
-        let mut tail = host;
-        let mut parts = pattern.split('*');
-        let Some(rest) = tail.strip_prefix(parts.next().unwrap_or_default()) else {
-            return false;
-        };
-        tail = rest;
-        let last = parts.next_back().unwrap_or_default();
-        for piece in parts {
-            let Some((_, rest)) = tail.split_once(piece) else {
-                return false;
-            };
-            tail = rest;
-        }
-        return tail.ends_with(last);
-    }
-    let domain = pattern.trim_start_matches('.');
-    host == domain
-        || host.trim_matches(['[', ']']) == domain
-        || host
-            .strip_suffix(domain)
-            .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
 fn automatic(
@@ -383,6 +397,46 @@ mod tests {
 
     fn url(raw: &str) -> Url {
         Url::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn browser_uses_per_scheme_routes_and_expands_domain_exceptions() {
+        let site = url("https://example.org");
+        assert!(
+            ProxyRoutes::default()
+                .browser(&site)
+                .unwrap()
+                .server
+                .is_empty()
+        );
+        let rules = automatic(
+            |key| match key {
+                "HTTPS_PROXY" => Some("https://proxy.test:8888".into()),
+                "NO_PROXY" => Some(".corp.test,other.test:8443,100.64.0.0/10".into()),
+                _ => None,
+            },
+            || windows_settings("http=127.0.0.1:7890", "*.skip.test;<local>"),
+        );
+        let browser = rules.browser(&site).unwrap();
+        assert_eq!(
+            browser.server,
+            "http=http://127.0.0.1:7890;https=https://proxy.test:8888"
+        );
+        assert!(browser.bypass.contains(
+            ";*.skip.test;corp.test;*.corp.test;other.test:8443;*.other.test:8443;100.64.0.0/10"
+        ));
+        assert!(browser.bypass.contains("192.168.0.0/16"));
+        let rules = windows_settings("http=127.0.0.1:7890;https=socks5://proxy.test", "");
+        let mixed = rules.browser(&url("http://example.org")).unwrap();
+        assert_eq!(mixed.server, "http=http://127.0.0.1:7890");
+        assert_eq!(mixed.unsupported_schemes, ["https"]);
+        assert!(rules.browser(&site).is_err());
+        let mut rules = ProxyRoutes::unsupported();
+        assert!(rules.browser(&site).is_err());
+        rules.exceptions("corp.test");
+        let local = rules.browser(&url("http://localhost")).unwrap();
+        assert_eq!(local.unsupported_schemes, ["http", "https"]);
+        assert!(local.bypass.contains(";corp.test;*.corp.test"));
     }
 
     #[test]

@@ -36,6 +36,7 @@ test('common session panels localize status without exposing raw internal diagno
   assert.match(node('model-context-note').textContent, /沿用旧版运行预算/);
   assert.doesNotMatch(node('model-context-note').textContent, /legacy_harness_budget/);
   assert.equal(node('model-binding').textContent, 'm-raw');
+  assert.equal(node('session-model-summary').textContent, 'm-raw');
   assert.equal(node('model-binding').title, '服务商：p-raw · 请求模型：未知 · 模型 ID：m-raw');
   assert.equal(node('manage-lifecycle').textContent, '已归档');
   assert.equal(node('chat-meta').textContent, '已归档');
@@ -56,17 +57,20 @@ test('prompt mode render preserves dirty drafts and defaults old metadata to ove
   assert.equal(appendOption.disabled, false);
   assert.equal(node('prompt-mode').value, 'append');
   assert.equal(node('prompt-override').value, 'suffix');
+  assert.equal(node('session-prompt-summary').textContent, '追加');
   assert.match(node('prompt-dirty').textContent, /继承服务端提示并追加/);
   state.promptDirty = true; node('prompt-mode').value = 'override'; node('prompt-override').value = 'dirty';
   state.data.metadata = {lifecycle: 'active', system_prompt: 'server', prompt_mode: 'append'};
   view.render();
   assert.equal(node('prompt-mode').value, 'override');
   assert.equal(node('prompt-override').value, 'dirty');
+  assert.equal(node('session-prompt-summary').textContent, '未保存');
   state.promptDirty = false;
   state.data.metadata = {lifecycle: 'active', system_prompt: 'legacy override'};
   view.render();
   assert.equal(node('prompt-mode').value, 'override');
   assert.equal(node('prompt-override').value, 'legacy override');
+  assert.equal(node('session-prompt-summary').textContent, '覆盖');
   assert.equal(appendOption.disabled, true);
   assert.match(node('prompt-mode').title, /追加不可用/);
 });

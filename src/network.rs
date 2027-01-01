@@ -2,6 +2,7 @@
 //! replacements and already resolved models. Never change process-wide ENV.
 use std::sync::{Arc, Mutex, RwLock};
 
+use pa_plugin_protocol::proxy::local_target;
 use reqwest::{Client, ClientBuilder, Proxy, Url};
 
 // The saved key and validation code predate workbench-wide routing.
@@ -87,33 +88,6 @@ impl NetworkProxy {
                 routes: self.routes.clone(),
                 endpoint: Some(endpoint.clone()),
             }
-        }
-    }
-}
-
-fn local_target(url: &Url) -> bool {
-    use std::net::IpAddr;
-    let address = match url.host() {
-        Some(url::Host::Domain(host)) => {
-            let host = host.trim_end_matches('.');
-            return !host.contains('.')
-                || host.ends_with(".localhost")
-                || host.ends_with(".local")
-                || host.ends_with(".home.arpa");
-        }
-        Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip),
-        Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip).to_canonical(),
-        None => return true,
-    };
-    match address {
-        IpAddr::V4(ip) => {
-            ip.is_loopback() || ip.is_unspecified() || ip.is_private() || ip.is_link_local()
-        }
-        IpAddr::V6(ip) => {
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
         }
     }
 }

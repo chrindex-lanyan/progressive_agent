@@ -27,7 +27,7 @@ const DENIED: &str = "browser_origin_denied";
 const CLOSED: &str = "browser_disconnected";
 
 /// Exact HTTP origin, including the effective port. A trusted host port is
-/// excluded even via an alternate hostname. Developer previews are local.
+/// excluded even via an alternate hostname. Only the SSH bridge requires loopback.
 fn address(raw: &str, local_only: bool, webui_port: Option<u16>) -> Result<Url> {
     let url = Url::parse(raw).map_err(|_| DENIED)?;
     if !matches!(url.scheme(), "http" | "https")
@@ -112,7 +112,7 @@ impl Session {
         let target = if !human || op == "navigate" {
             Some(address(
                 args["url"].as_str().ok_or(INVALID)?,
-                human || bridge.is_some(),
+                forwarded,
                 if forwarded { None } else { webui_port },
             )?)
         } else {
@@ -140,14 +140,29 @@ impl Session {
         }
         if op == "navigate" {
             let url = target.as_ref().ok_or(INVALID)?;
-            if self
-                .page
-                .as_ref()
-                .is_none_or(|page| page.origin != url.origin() || page.bridge != bridge)
-            {
+            let proxy = if forwarded || p["browser_proxy"].is_null() {
+                Default::default()
+            } else {
+                serde_json::from_value::<pa_plugin_protocol::workspace::BrowserProxy>(
+                    p["browser_proxy"].clone(),
+                )
+                .map_err(|_| INVALID)?
+            };
+            if self.page.as_ref().is_none_or(|page| {
+                page.origin != url.origin() || page.bridge != bridge || page.proxy != proxy
+            }) {
                 self.close().await;
-                self.page =
-                    Some(cdp::Page::open(&self.dir, self.headless, url.origin(), bridge).await?);
+                self.page = Some(
+                    cdp::Page::open(
+                        &self.dir,
+                        self.headless,
+                        url.origin(),
+                        bridge,
+                        webui_port,
+                        proxy,
+                    )
+                    .await?,
+                );
             }
         }
         let Some(page) = &mut self.page else {
@@ -402,7 +417,8 @@ mod tests {
             json!({"method":"browser.control","params":{"session_id":session,"action":"frame"}});
         assert_eq!(daemon.invoke(&request).await.unwrap()["active"], false);
         request["params"]["action"] = json!("navigate");
-        request["params"]["url"] = json!("https://example.org");
+        request["params"]["url"] = json!("https://example.org:18080");
+        request["params"]["webui_port"] = json!(18080);
         assert_eq!(daemon.invoke(&request).await, Err(DENIED));
         assert!(daemon.page.is_none());
     }

@@ -1,4 +1,4 @@
-//! Recover journal receipts without retaining a session's event bodies.
+//! Recover journal receipts, retaining only records referenced by business audits.
 use super::*;
 
 /// Only a damaged/missing derived index needs a list of replacement IDs.
@@ -73,8 +73,9 @@ impl Storage {
         operation: &Operation,
         tx: &Transaction<'_>,
         previous: &HashMap<Uuid, CommittedBoundary>,
-        startup: bool,
+        mut audits: Option<&mut lifecycle::StartupAuditEvents>,
     ) -> Result<CommittedBoundary> {
+        let startup = audits.is_some();
         let session = self
             .find_session(operation.session_id)?
             .context("operation has no session")?;
@@ -128,6 +129,12 @@ impl Storage {
                 }
                 if acknowledged == Some(boundary.count) {
                     protected_title = Some(title.clone());
+                }
+                if let Some(entry) = audits
+                    .as_deref_mut()
+                    .and_then(|events| events.get_mut(&(session.id, event.event_id)))
+                {
+                    *entry = Some(event);
                 }
                 Ok(())
             };

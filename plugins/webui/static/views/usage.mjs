@@ -1,6 +1,7 @@
 // Read-only context/usage projection. It never calls RPC, mutates controls,
 // compacts, stops or resumes anything; unavailable numbers stay "不可得".
 import {$,status,STATUS_AUTO_CLEAR_MS} from './dom.mjs';
+import {TRANSCRIPT_WINDOW} from '../state.mjs';
 import {formatLocalTime, formatDuration} from '../time.mjs';
 
 export function tokenText(value) {
@@ -326,12 +327,12 @@ function contextUse(usage) {
   return {percent: percent.toFixed(1) + '%', ratio: Math.min(100, percent), source, estimated,
     amount: compactTokens(prompt) + ' / ' + compactTokens(capacity) + ' tok'};
 }
-export function sessionPulseView(data) {
+export function sessionPulseView(data, userTurns) {
   const usage = objectValue(data?.usage) ?? {}, counters = runCounters(data);
   const tps = latestMainTps(usage), cache = cacheRate(usage), context = contextUse(usage);
   const totalCount = integer(usage.totals?.total_tokens);
   return {
-    rounds: grouped(counters.rounds), steps: grouped(counters.steps),
+    rounds: grouped(userTurns === undefined ? counters.rounds : userTurns), steps: grouped(counters.steps),
     tps: tps.text,
     totalTokens: compactTokens(totalCount),
     cacheRate: cache.text,
@@ -449,7 +450,14 @@ export function createUsageView(state) {
     }
     const session = state.session;
     const usage = state.data?.usage ?? null;
+    // A run can consume zero or multiple user messages. The transcript tail
+    // shares its global ordinals with the headings, even on a partial page.
+    // Only legacy Core without windowed history falls back to counting runs.
+    const userTurns = state.capabilities.has(TRANSCRIPT_WINDOW)
+      ? (state.timeline.messageReady ? state.timeline.recentTurns.at(-1)?.turn_index ?? 0 : null)
+      : undefined;
     const sig = JSON.stringify([
+      userTurns,
       session?.id ?? null,
       state.epoch ?? null,
       historyLimit,
@@ -459,7 +467,7 @@ export function createUsageView(state) {
     ]);
     if (sig === lastRenderSig) return;
     lastRenderSig = sig;
-    const pulse = sessionPulseView(state.data);
+    const pulse = sessionPulseView(state.data, userTurns);
     const warning = usageWarning(usage);
     const inputLimit = integer(usage?.budget?.input_limit_tokens);
     set('pulse-context-label', '上下文');
@@ -486,23 +494,18 @@ export function createUsageView(state) {
       }
     }
     if (!$('usage-panel')) return;
+    const hasUsage = !!session && !!objectValue(usage);
+    setHidden('usage-empty', hasUsage);
+    setHidden('usage-body', !hasUsage);
+    setHidden('usage-details', !hasUsage);
     setHidden('usage-inspection', true);
     set('usage-inspection', '');
-    if (!session) {
-      set('usage-empty', '请选择会话');
-      setHidden('usage-empty', false); setHidden('usage-body', true);
+    if (!hasUsage) {
+      set('usage-empty', session ? '暂无用量记录' : '请选择会话');
       setHidden('usage-warning', true);
       hideCompaction();
       return;
     }
-    if (!usage || typeof usage !== 'object' || Array.isArray(usage)) {
-      set('usage-empty', '暂无用量记录');
-      setHidden('usage-empty', false); setHidden('usage-body', true);
-      setHidden('usage-warning', true);
-      hideCompaction();
-      return;
-    }
-    setHidden('usage-empty', true); setHidden('usage-body', false);
     const totals = usage.totals && typeof usage.totals === 'object' && !Array.isArray(usage.totals) ? usage.totals : {};
     const budget = usage.budget && typeof usage.budget === 'object' && !Array.isArray(usage.budget) ? usage.budget : {};
     const lastUsage = usage.last && typeof usage.last === 'object' && usage.last.usage && typeof usage.last.usage === 'object' ? usage.last.usage : {};
@@ -631,7 +634,7 @@ export function createUsageView(state) {
       if (histRows.length) {
         const shown = Math.min(historyLimit, histRows.length);
         const total = Math.max(compaction.historyTotal ?? histRows.length, histRows.length);
-        set('usage-compaction-history-summary', `压缩记录（${total} 条${total > histRows.length ? `，保留最近 ${histRows.length} 条` : ''}）`);
+        set('usage-compaction-history-summary', `共 ${total} 条${total > histRows.length ? ` · 保留最近 ${histRows.length} 条` : ''}`);
         const sig = JSON.stringify([historyEpoch, shown, total, histRows.slice(0, shown)]);
         if (sig !== historySig) {
           historySig = sig;

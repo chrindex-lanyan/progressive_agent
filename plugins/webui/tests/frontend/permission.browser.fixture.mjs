@@ -212,7 +212,7 @@ async function exerciseTaskLayout(input,draft) {
   const key=(node,key)=>node.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}));
   primary[2].focus();key(primary[2],'ArrowRight');check(document.activeElement===primary[0] && !$('blackboard-panel').open,'keyboard navigation lost selected tab');
   const rowsInGroup=[...document.querySelectorAll('.overview-tools > details')];
-  check(rowsInGroup.length===6 && rowsInGroup.every(row=>!row.open),'overview sections must start collapsed');
+  check(rowsInGroup.length===8 && rowsInGroup.every(row=>!row.open),'overview sections must start collapsed');
   $('queue-heading').click();
   check($('activity-details').open && $('queue-list').getClientRects().length>0,'one click should show queue');
   $('queue-heading').click();
@@ -245,6 +245,8 @@ async function exerciseSidebarNames() {
   const row=()=>$('workbench-list').querySelector('button[data-session-id="'+sessionId+'"]');
   await until(()=>row()?.getClientRects().length,'workbench session did not become visible');
   const button=row(),label=button.querySelector('.workbench-name-text');
+  check(Number(getComputedStyle(project).fontWeight)>=600 && getComputedStyle(label).fontWeight==='400',
+    'workspace names should be bold and session titles regular');
   const hover=node=>node.dispatchEvent(new PointerEvent('pointerenter',{pointerType:'mouse'}));
   const popup=()=>document.querySelector('.workbench-name-tooltip:not([hidden])');
   hover(project);check(!popup(),'short workspace name should not open a popup');

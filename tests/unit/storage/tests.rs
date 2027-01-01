@@ -600,7 +600,9 @@ fn lifecycle_is_independent_restorable_and_old_actions_do_not_reapply() {
             .is_err()
     );
     drop(storage);
+    let scans = crate::storage::journal_scan_count_for_test();
     let storage = Storage::open(&data, &workspace).unwrap();
+    assert_eq!(crate::storage::journal_scan_count_for_test() - scans, 1);
     assert_eq!(storage.session_metadata(session.id).unwrap().revision, 3);
     same(&storage.controls(session.id).unwrap(), &controls.controls);
     assert_eq!(
@@ -1335,8 +1337,13 @@ fn verification_preserves_primary_controls_and_single_operator_inbox() {
     storage
         .set_control(sid, ControlFlag::UserStopped, true)
         .unwrap();
+    // Both audit and primary must come from the checked stream even if the
+    // disposable index needs rebuilding on this same startup.
+    storage.db.execute("DELETE FROM event_index", []).unwrap();
     drop(storage);
+    let scans = crate::storage::journal_scan_count_for_test();
     let mut storage = Storage::open(&data, &workspace).unwrap();
+    assert_eq!(crate::storage::journal_scan_count_for_test() - scans, 1);
     assert_eq!(
         storage
             .record_verification(
@@ -1808,7 +1815,7 @@ fn prepared_verification_after_append_recovers_once_without_requeue() {
 
 #[test]
 fn frozen_business_metadata_and_completed_audit_tampering_fail_closed() {
-    for tamper in 0..3 {
+    for tamper in 0..4 {
         let (_root, data, workspace) = setup();
         let mut storage = Storage::open(&data, &workspace).unwrap();
         let sid = storage.create_session(Uuid::new_v4(), "tamper").unwrap().id;
@@ -1833,6 +1840,17 @@ fn frozen_business_metadata_and_completed_audit_tampering_fail_closed() {
                         [action.operation_id.to_string()],
                     )
                     .unwrap();
+            }
+            2 => {
+                // Consistent SQL evidence still has to match the physical journal.
+                let mut altered = action.clone();
+                altered.created_at = "2000-01-01T00:00:00Z".into();
+                storage.db.execute(
+                    "UPDATE business_audits SET result_json=?1,draft_json=?2 WHERE operation_id=?3",
+                    params![serde_json::to_string(&altered).unwrap(),
+                        serde_json::to_string(&action_draft(&altered)).unwrap(),
+                        action.operation_id.to_string()],
+                ).unwrap();
             }
             _ => {
                 storage
@@ -4462,6 +4480,43 @@ fn background_jobs_v18_output_cursor_limits_cancel_and_recovery() {
 }
 
 #[test]
+fn background_recovery_checks_terminal_evidence_before_repairing_missing_start() {
+    let (_root, data, workspace) = setup();
+    let mut storage = Storage::open(&data, &workspace).unwrap();
+    let session = storage
+        .create_session(Uuid::new_v4(), "conflicting job")
+        .unwrap()
+        .id;
+    let id = Uuid::new_v4();
+    storage.db.execute(
+        "INSERT INTO background_jobs(id,session_id,status,effect,request_json,created_at,updated_at)
+         VALUES (?1,?2,'running','none','{}',?3,?3)",
+        params![id.to_string(),session.to_string(),now_timestamp()],
+    ).unwrap();
+    committed(
+        &mut storage,
+        draft(
+            session,
+            "job.finished",
+            json!({"job_id":id,"status":"completed"}),
+        ),
+    );
+    let path = storage.journal_path(session);
+    let before = fs::read(&path).unwrap();
+    drop(storage);
+    for _ in 0..2 {
+        let err = Storage::open(&data, &workspace)
+            .err()
+            .expect("contradictory terminal event");
+        assert!(format!("{err:#}").contains("already has a terminal audit"));
+        assert!(
+            fs::read(&path).unwrap() == before,
+            "failed recovery wrote a synthetic start"
+        );
+    }
+}
+
+#[test]
 fn background_recovery_is_workspace_scoped_and_repairs_missing_audit() {
     let (_root, data, workspace_a) = setup();
     let workspace_b = _root.path().join("workspace-b");
@@ -4532,7 +4587,10 @@ fn background_recovery_is_workspace_scoped_and_repairs_missing_audit() {
         );
     }
     drop(storage);
+    let scans = crate::storage::journal_scan_count_for_test();
     let reopened = Storage::open(&data, &workspace_a).unwrap();
+    // One startup pass plus one streaming job check for both jobs.
+    assert_eq!(crate::storage::journal_scan_count_for_test() - scans, 2);
     assert_eq!(
         reopened.events(session, 0, 1000).unwrap().len(),
         events.len()
@@ -4860,19 +4918,47 @@ fn background_legacy_full_finished_audit_remains_compatible() {
     let legacy = json!({"job_id":id,"session_id":session,"status":"completed","effect":"confirmed",
         "reason":null,"result":result,"output_bytes":0,"output_truncated":false,
         "created_at":now,"updated_at":now,"finished_at":now});
-    let finished = committed(&mut storage, draft(session, "job.finished", legacy));
+    // Simulate a durable tail beyond one page with a stale SQL index. Write
+    // in one pass instead of revalidating the growing fixture on every append.
+    let path = storage.journal_path(session);
+    drop(storage);
+    let mut tail = std::io::BufWriter::new(OpenOptions::new().append(true).open(&path).unwrap());
+    let mut push = |seq: u64, kind: &str, payload: Value| {
+        let mut event = JournalEvent {
+            schema_version: SCHEMA_VERSION,
+            event_id: Uuid::new_v4(),
+            session_id: session,
+            seq: seq.to_string(),
+            kind: kind.into(),
+            created_at: now.clone(),
+            payload,
+            checksum: None,
+        };
+        event.checksum = Some(event_digest(&event).unwrap());
+        serde_json::to_writer(&mut tail, &event).unwrap();
+        tail.write_all(b"\n").unwrap();
+        event
+    };
+    for seq in 3..=1000 {
+        push(seq, "audit.note", json!({}));
+    }
+    let finished = push(1001, "job.finished", legacy);
+    tail.flush().unwrap();
+    drop(tail);
     let bytes = serde_json::to_vec(&finished).unwrap().len();
     assert!(bytes > 1_048_576 / 2 && bytes < 1_048_576);
-    assert!(finished.payload["result"].get("scripts").is_some());
-    drop(storage);
-
+    assert!(finished.payload["result"]["scripts"].is_array());
+    let before = fs::read(&path).unwrap();
+    let scans = journal_scan_count_for_test();
     let reopened = Storage::open(&data, &workspace).unwrap();
+    assert_eq!(journal_scan_count_for_test() - scans, 2);
+    assert!(fs::read(&path).unwrap() == before);
     assert_eq!(
         reopened.background_job(session, id).unwrap().status,
         "completed"
     );
-    let events = reopened.events(session, 0, 1000).unwrap();
-    assert_eq!(events.len(), 3);
+    let events = reopened.events(session, 1000, 1000).unwrap();
+    assert_eq!(events.len(), 1);
     assert_eq!(
         events
             .iter()

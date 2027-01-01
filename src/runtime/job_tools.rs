@@ -73,11 +73,17 @@ pub(super) fn clipped_receipt(message: &Value) -> Option<Value> {
 }
 
 fn accepted(job: crate::storage::BackgroundJob) -> ToolOutcome {
+    // Recovery may find a terminal job whose original acceptance receipt was lost.
+    let hint = if crate::jobs::terminal(&job) {
+        "Job ended. Check job.status and job.effect before continuing. Use job_read for logs. Do not rerun."
+    } else {
+        crate::jobs::JOB_ACCEPTED_HINT
+    };
     ToolOutcome {
         status: "completed".into(),
         effect: "confirmed".into(),
         result: json!({"code":"job_accepted","job":job,
-            "hint":"Job accepted, not necessarily finished. Continue other work or end this turn. Unread completion wakes this session when allowed. Avoid polling; use job_read with job.id and output.next_seq as after_seq for logs."}),
+            "hint":hint}),
         artifacts: Vec::new(),
     }
 }

@@ -1551,7 +1551,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       if (request !== detectSequence || !state.authenticated) return;
       const items = Array.isArray(result?.executors) ? result.executors : [];
       detectedLoaded = true;
-      renderDetectedExecutors(items, items.length ? '已读取 ' + items.length + ' 个执行器；只读展示，显式设置优先。' : '未检测到执行器。');
+      renderDetectedExecutors(items, executorDiscoveryNote(state, result?.python_status, items.length));
     } catch (error) {
       if (request === detectSequence && state.authenticated) {
         if (note) note.textContent = '检测执行器失败：' + String(error?.message ?? error).slice(0, 240) + '；不会自动重试。';
@@ -1904,4 +1904,21 @@ export function executorDiscoverySupported(state) {
 }
 export function executorSourceLabel(source) {
   return source === 'detected' ? '运行时检测' : '显式配置';
+}
+
+function executorDiscoveryNote(state, pythonStatus, count) {
+  const location = state.workspaceLifecycle?.location;
+  if (location === 'remote' || (state.workbench && state.workspaceId && !location)) {
+    return '此处仅检测 PA 主机上的执行器。SSH 工作区使用远端环境。';
+  }
+  switch (pythonStatus) {
+    case 'missing':
+      return 'PA 主机未检测到 Python 执行器。如需使用，可从 python.org 安装 Python 3，将解释器目录加入 PATH 后重启 PA。';
+    case 'launcher_only':
+      return '仅找到 py 启动器。请确认已安装 Python 3，将解释器目录加入 PATH 或配置 python3 执行路径后重启 PA。';
+    case 'path_missing':
+      return '列表中的 Python 路径已不可用。请检查执行路径或 PATH，修正后重启 PA。';
+    default:
+      return count ? '仅检查执行路径，未运行程序。显式配置优先。' : '未检测到执行器。';
+  }
 }

@@ -194,10 +194,56 @@ fn command_examples_follow_visible_executors_and_the_frozen_schema() {
 }
 
 #[test]
+fn windows_command_examples_are_scoped_to_new_local_schemas() {
+    let mut params = json!({"properties":{
+        "executor":{"enum":["bash","powershell","pwsh","python3"]},
+        "command":{},"scripts":{"items":{"properties":{"command":{}}}}
+    }});
+    let prompt = |p: &serde_json::Value| {
+        compose_system_with_examples(
+            "fixture",
+            &json!({}),
+            &[json!({"function":{"name":"command_execute","parameters":p}})],
+            ToolExampleLayout::Concise,
+        )
+    };
+    let frozen = prompt(&params);
+    assert!(frozen.contains(r#"For shell code use command, for literal argv use args: command_execute {"command":"pwd","executor":"bash"}"#));
+    assert!(!frozen.contains("python3"));
+
+    params["properties"]["executor"]["description"] =
+        json!(crate::tools::WINDOWS_EXECUTOR_DESCRIPTION);
+    let current = prompt(&params);
+    assert!(current.contains(r#""executor":"pwsh""#));
+    assert!(current.contains(r#"["-NoProfile","-Command","Get-Location"]"#));
+    assert!(current.contains(r#"python3 with args=["-X","utf8","-c","#));
+    assert!(current.contains("command only for bash/sh/zsh"));
+    params["properties"]["executor"]["enum"] = json!(["powershell", "bash"]);
+    assert!(prompt(&params).contains(r#""executor":"powershell""#));
+    assert!(!prompt(&params).contains("python3"));
+    params["properties"]["executor"]["enum"] = json!(["python3"]);
+    assert!(
+        command_example(&params)
+            .unwrap()
+            .contains(r#"["-X","utf8","-c","#)
+    );
+    params["properties"]["executor"] = json!({"type":"string"});
+    let ssh = prompt(&params);
+    assert!(ssh.contains(r#""executor":"sh""#));
+    assert!(!ssh.contains("pwsh") && !ssh.contains("python3"));
+}
+
+#[test]
 fn builtin_default_uses_the_exact_default_prompt() {
     let resolved = resolve(&PromptSettings::default(), None).unwrap();
     assert_eq!(resolved.source, PromptSource::Builtin);
     assert_eq!(resolved.content, DEFAULT_SYSTEM_PROMPT);
+    assert!(
+        resolved
+            .content
+            .contains("Request approval through the available tools")
+    );
+    assert!(resolved.content.contains("Respect denials"));
     assert!(
         resolved
             .content

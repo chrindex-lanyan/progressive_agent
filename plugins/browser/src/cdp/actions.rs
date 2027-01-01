@@ -7,11 +7,30 @@ impl Tab {
     pub(super) async fn action(&mut self, args: Value, human: bool) -> Result<Value> {
         let op = args["action"].as_str().ok_or(INVALID)?;
         let origin = self.origin.ascii_serialization();
+        // Passive frame polling must never reflow a page under model control.
+        if human
+            && matches!(op, "navigate" | "takeover")
+            && self.socket.native_id().is_none()
+            && let Some(size) = sidebar_viewport(&args)
+            && self.viewport_size != size
+        {
+            if self.last_preview.take().is_some() {
+                self.call("Page.stopScreencast", json!({})).await?;
+            }
+            self.call(
+                "Emulation.setDeviceMetricsOverride",
+                json!({"width":size[0],"height":size[1],"deviceScaleFactor":1,"mobile":false}),
+            )
+            .await?;
+            self.viewport_size = size;
+            self.frame = None;
+            self.popup_refresh = None;
+        }
         match op {
             "navigate" => {
                 self.set_control(human).await?;
                 self.navigate(args["url"].as_str().ok_or(INVALID)?).await?;
-                return Ok(json!({"ok":true,"origin":origin}));
+                return Ok(json!({"ok":true,"origin":self.origin.ascii_serialization()}));
             }
             "takeover" | "release" | "show" => {
                 if op == "show" {
@@ -175,7 +194,8 @@ impl Tab {
     // CDP input uses CSS pixels, independent of the PNG or JPEG resolution.
     async fn viewport(&mut self) -> Result<(f64, f64)> {
         if self.socket.native_id().is_none() {
-            return Ok((WIDTH.into(), HEIGHT.into()));
+            let [width, height] = self.viewport_size;
+            return Ok((width.into(), height.into()));
         }
         let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
         let viewport = &metrics["cssVisualViewport"];
@@ -225,13 +245,27 @@ impl Tab {
         if let Some(forward) = self.socket.forward() {
             forward.begin_navigation();
         }
-        let result = self.call("Page.navigate", json!({"url":url})).await?;
+        if self.takeover && self.socket.forward().is_none() {
+            let tree = self.call("Page.getFrameTree", json!({})).await?;
+            self.opening_frame = tree["frameTree"]["frame"]["id"].as_str().map(str::to_owned);
+        }
+        let result = self.call("Page.navigate", json!({"url":url})).await;
+        self.opening_frame = None;
+        let result = result?;
+        if result["errorText"] == "net::ERR_BLOCKED_BY_CLIENT" && self.redirected {
+            return Err("browser_redirect_blocked");
+        }
         // A redirect may already have reached another handler.
         if !self.redirected && result.get("errorText").is_some() {
             if let Some(forward) = self.socket.forward() {
                 if let Some(reason) = forward.failure_before_send() {
                     return Err(reason);
                 }
+            } else if matches!(
+                result["errorText"].as_str(),
+                Some("net::ERR_PROXY_CONNECTION_FAILED" | "net::ERR_TUNNEL_CONNECTION_FAILED")
+            ) {
+                return Err("browser_proxy_failed");
             } else if result["errorText"] == "net::ERR_CONNECTION_REFUSED" {
                 return Err("browser_connection_refused");
             }
@@ -320,7 +354,7 @@ impl Tab {
         if self.last_preview.replace(Instant::now()).is_none() {
             self.call(
                 "Page.startScreencast",
-                json!({"format":"jpeg","quality":PREVIEW_QUALITY,"maxWidth":WIDTH,"maxHeight":HEIGHT}),
+                json!({"format":"jpeg","quality":PREVIEW_QUALITY,"maxWidth":self.viewport_size[0],"maxHeight":self.viewport_size[1]}),
             )
             .await?;
         }
@@ -419,6 +453,19 @@ impl Tab {
     }
 }
 
+// Match the available aspect ratio while keeping a desktop layout and
+// bounding the number of pixels encoded for each preview.
+fn sidebar_viewport(args: &Value) -> Option<[u32; 2]> {
+    let width = args["viewport"]["width"].as_u64()?;
+    let height = args["viewport"]["height"].as_u64()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let css_width = width.clamp(800, 1440);
+    let css_height = (height as f64 * css_width as f64 / width as f64).floor();
+    Some([css_width as u32, css_height.clamp(480.0, 1440.0) as u32])
+}
+
 fn point(args: &Value, (width, height): (f64, f64)) -> Result<(f64, f64)> {
     let x = args["x"]
         .as_f64()
@@ -463,6 +510,17 @@ fn snapshot(tree: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_preview_preserves_aspect_ratio_within_desktop_bounds() {
+        let viewport = |w, h| sidebar_viewport(&json!({"viewport":{"width":w,"height":h}}));
+        assert_eq!(sidebar_viewport(&json!({})), None);
+        assert_eq!(viewport(0, 800), None);
+        assert_eq!(viewport(500, 800), Some([800, 1280]));
+        assert_eq!(viewport(1024, 768), Some([1024, 768]));
+        assert_eq!(viewport(320, 1000), Some([800, 1440]));
+        assert_eq!(viewport(2000, 400), Some([1440, 480]));
+    }
 
     #[test]
     fn snapshot_omits_form_values_and_ignored_nodes() {

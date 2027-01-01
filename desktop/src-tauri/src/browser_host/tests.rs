@@ -36,8 +36,15 @@ async fn run(parent: isize) {
         while let Ok((mut socket, _)) = server.accept().await {
             tokio::spawn(async move {
                 let mut buf = [0; 4096];
-                if socket.read(&mut buf).await.is_ok() {
-                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\n\r\n<button>Fixture</button>").await;
+                if let Ok(n) = socket.read(&mut buf).await {
+                    let response: &[u8] = if buf[..n]
+                        .starts_with(b"GET http://pa-browser.invalid/ ")
+                    {
+                        b"HTTP/1.1 301 Moved Permanently\r\nLocation: http://www.pa-browser.invalid/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\n\r\n<button>Fixture</button>"
+                    };
+                    let _ = socket.write_all(response).await;
                 }
             });
         }
@@ -120,6 +127,31 @@ fn exercise(token: &str, url: &str, port: u16, dispatch: super::Dispatch) {
         assert!(msg.get("result").is_some(), "{msg}");
         msg["result"].take()
     };
+    // The fixture serves as the configured HTTP proxy for a reserved name.
+    let mut proxied = tool("navigate");
+    proxied["params"]["browser_proxy"] =
+        json!({"server":format!("http={url}"),"bypass":"<local>;*.corp.test"});
+    proxied["params"]["arguments"]["url"] = json!("http://pa-browser.invalid");
+    assert_eq!(
+        rpc(proxied.clone())["error"]["message"],
+        "browser_redirect_blocked"
+    );
+    let mut manual = ui("navigate");
+    manual["params"]["url"] = json!("http://pa-browser.invalid");
+    manual["params"]["browser_proxy"] = proxied["params"]["browser_proxy"].take();
+    let landed = "http://www.pa-browser.invalid";
+    assert_eq!(ok(rpc(manual))["origin"], landed);
+    assert_eq!(ok(rpc(ui("frame")))["origin"], landed);
+    ok(rpc(ui("release")));
+    let mut snapshot = tool("snapshot");
+    snapshot["params"]["arguments"]["url"] = json!("http://pa-browser.invalid");
+    assert_eq!(
+        rpc(snapshot.clone())["error"]["message"],
+        "browser_origin_denied"
+    );
+    snapshot["params"]["arguments"]["url"] = json!(landed);
+    let result = ok(rpc(snapshot));
+    assert!(result.to_string().contains("Fixture"), "{result}");
     ok(rpc(tool("navigate")));
     let frame = ok(rpc(ui("frame")));
     assert!(frame["native_view"].is_string(), "{frame}");
@@ -135,8 +167,12 @@ fn exercise(token: &str, url: &str, port: u16, dispatch: super::Dispatch) {
     let preview = ok(rpc(fallback));
     assert!(preview["image_base64"].is_string());
     assert!((1.0..800.0).contains(&preview["width"].as_f64().unwrap()));
-    ok(rpc(ui("takeover")));
-    assert_eq!(ok(rpc(ui("frame")))["takeover"], true);
+    let mut takeover = ui("takeover");
+    takeover["params"]["viewport"] = json!({"width":500,"height":800});
+    ok(rpc(takeover));
+    let taken = ok(rpc(ui("frame")));
+    assert_eq!(taken["takeover"], true);
+    assert_eq!(taken["native_view"], frame["native_view"]);
     assert_eq!(
         rpc(tool("snapshot"))["error"]["message"],
         "browser_human_control"

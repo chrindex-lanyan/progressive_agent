@@ -188,6 +188,7 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
                 "invalid_batch" => "Check scripts count and timeout_ms against the schema.",
                 "unknown_executor" => return Some("Unregistered local executor. Use an executor listed in the schema or ask the user to register it in Tools settings. No approval is pending.".into()),
                 "invalid_executor" => return Some("Use a program name or path on the SSH host without whitespace. Pass arguments separately.".into()),
+                _ if crate::prompts::windows_executor(params) => return Some(crate::prompts::windows_command_usage(params, wire)),
                 _ if crate::prompts::supports_shell_text(params) => "Use executor + command for shell code or executor + args for argv. scripts takes objects.",
                 _ if params["properties"]["command"].is_object() => "Use executor with args or shell command, or scripts. Do not mix forms.",
                 _ if params["properties"]["executor"].is_object() => {

@@ -2113,7 +2113,10 @@ impl RuntimeService {
     /// discovered entries are both reported with their source; nothing is
     /// persisted or mutated here.
     pub fn discover_executors(&self) -> Value {
-        json!({"executors": self.backend.executor_info()})
+        crate::tools::executor_discovery_response(
+            &self.backend.executor_info(),
+            self.backend.location().is_local(),
+        )
     }
 
     pub fn is_active(&self) -> bool {

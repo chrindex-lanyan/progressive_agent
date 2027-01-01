@@ -258,7 +258,7 @@ struct HostHarnessState {
     base: crate::harness_settings::EditableSettings,
     live_tools: crate::tools::ToolSettings,
     read_only: crate::harness_settings::HarnessReadOnly,
-    discovered_executors: Value,
+    discovered_executors: Vec<Value>,
     mutable: std::sync::RwLock<HostHarnessMutable>,
     write_lock: tokio::sync::Mutex<()>,
 }
@@ -271,18 +271,18 @@ struct HostIngressState {
     warning: Option<String>,
 }
 
-fn discover_host_executors(live_tools: &crate::tools::ToolSettings) -> Value {
+fn discover_host_executors(live_tools: &crate::tools::ToolSettings) -> Vec<Value> {
     #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
     {
         let mut merged = live_tools.clone();
         let detected = crate::tools::discovery::discover_env();
         let sources = crate::tools::discovery::merge_discovered(&mut merged, detected);
-        json!({"executors": crate::tools::discovery::executor_view(&merged, &sources)})
+        crate::tools::discovery::executor_view(&merged, &sources)
     }
     #[cfg(not(any(all(target_os = "linux", not(target_env = "uclibc")), windows)))]
     {
         let _ = live_tools;
-        json!({"executors": []})
+        Vec::new()
     }
 }
 
@@ -1148,7 +1148,10 @@ impl Host {
             }
             "tool.executors.discover" => {
                 parse::<Empty>(params)?;
-                Ok(self.harness.discovered_executors.clone())
+                Ok(crate::tools::executor_discovery_response(
+                    &self.harness.discovered_executors,
+                    true,
+                ))
             }
             "mcp.settings.get" => {
                 parse::<Empty>(params)?;

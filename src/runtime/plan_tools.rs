@@ -84,26 +84,35 @@ pub(super) fn help_selects_plan(args: &Value) -> bool {
 // provider-facing definitions that protected continuations pin byte-for-byte.
 fn add_file_help_tips(tools: &mut [Value]) {
     for tool in tools {
-        let edit_tip;
+        let extra_tip;
+        let params = &tool["function"]["parameters"];
         let tip = match tool["function"]["name"].as_str().map(super::core_tool_name) {
             Some("file.read") => {
                 " Use workspace-relative paths. For byte paging, resume at offset=next_offset without line parameters. When end is present, cap limit at end minus next_offset."
             }
-            Some("command.execute" | "job.start")
-                if tool["function"]["parameters"]["properties"]["command"].is_object() =>
-            {
-                if crate::prompts::supports_shell_text(&tool["function"]["parameters"]) {
+            Some(name @ ("command.execute" | "job.start")) => {
+                if crate::prompts::windows_executor(params) {
+                    let mut usage =
+                        crate::prompts::windows_command_usage(params, super::wire_tool_name(name));
+                    if params["properties"]["executor"]["enum"]
+                        .as_array()
+                        .is_some_and(|names| names.iter().any(|v| v == "pwsh" || v == "powershell"))
+                    {
+                        usage.push_str(" For garbled PowerShell output, start the -Command script with [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false);");
+                    }
+                    extra_tip = format!(" {usage}");
+                    &extra_tip
+                } else if crate::prompts::supports_shell_text(params) {
                     r#" Shell: command="pwd"."#
-                } else {
+                } else if params["properties"]["command"].is_object() {
                     r#" For bash/sh use command="pwd" or args=["-c","pwd"]."#
+                } else {
+                    continue;
                 }
             }
             Some("file.edit") => {
-                edit_tip = format!(
-                    " {}",
-                    super::tool_loop::edit_guidance(&tool["function"]["parameters"])
-                );
-                &edit_tip
+                extra_tip = format!(" {}", super::tool_loop::edit_guidance(params));
+                &extra_tip
             }
             Some("file.write") => {
                 " For updates, copy sha256 from the latest read or successful change to expected_sha256."
@@ -157,6 +166,26 @@ fn file_help_tips_only_enrich_visible_descriptions() {
                 .unwrap()
                 .contains("expected_sha256")
         );
+    }
+}
+
+#[test]
+fn windows_help_and_rejection_show_the_same_command_as_the_prompt() {
+    for name in ["command_execute", "job_start"] {
+        let params = json!({"properties":{
+            "executor":{"enum":["pwsh","python3"],"description":crate::tools::WINDOWS_EXECUTOR_DESCRIPTION},
+            "args":{"type":"array"}
+        }});
+        let mut tools =
+            [json!({"function":{"name":name,"description":"Run.","parameters":params}})];
+        let hint = super::tool_loop::format_hint(name, "invalid_arguments", &tools).unwrap();
+        let usage = crate::prompts::windows_command_usage(&params, name);
+        add_file_help_tips(&mut tools);
+        let help = tools[0]["function"]["description"].as_str().unwrap();
+        assert!(help.contains(&usage) && help.contains("[Console]::OutputEncoding"));
+        assert!(hint.ends_with(&usage) && hint.contains(&format!("Example: {name} ")));
+        assert!(hint.contains("-NoProfile") && hint.contains("utf8"));
+        assert!(!hint.contains("bash"));
     }
 }
 

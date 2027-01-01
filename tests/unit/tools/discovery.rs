@@ -86,6 +86,63 @@ fn windows_candidates_use_exe_suffix_without_shell() {
     );
 }
 
+#[test]
+fn windows_python_detection_checks_files_without_registering_a_launcher() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = path_of(&[dir.path()]);
+    let launcher = dir.path().join("py.exe");
+    let python = dir.path().join("python.exe");
+    std::fs::write(&launcher, b"").unwrap();
+    std::fs::write(dir.path().join("python3.exe"), b"").unwrap();
+    assert_eq!(windows_python_status(&[], Some(&path)), "missing");
+    std::fs::write(&launcher, b"launcher").unwrap();
+    assert!(discover_candidates(Some(&path), &CANDIDATES, true).is_empty());
+    assert_eq!(windows_python_status(&[], Some(&path)), "launcher_only");
+
+    std::fs::write(&python, b"candidate").unwrap();
+    let mut settings = ToolSettings::default();
+    let detected = discover_candidates(Some(&path), &CANDIDATES, true);
+    let sources = merge_discovered(&mut settings, detected);
+    let view = executor_view(&settings, &sources);
+    assert_eq!(view.len(), 1);
+    assert_eq!(view[0]["name"], "python3");
+    assert_eq!(windows_python_status(&view, Some(&path)), "detected");
+    std::fs::remove_file(python).unwrap();
+    assert_eq!(windows_python_status(&view, Some(&path)), "path_missing");
+}
+
+#[test]
+fn windows_python_detection_respects_explicit_path_and_rpc_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = path_of(&[dir.path()]);
+    let configured = dir.path().join("custom.exe");
+    std::fs::write(dir.path().join("python.exe"), b"candidate").unwrap();
+    let mut settings = ToolSettings::default();
+    settings.executors.insert(
+        "python3".into(),
+        ExecutorSpec {
+            program: configured.clone(),
+            env_allowlist: vec![],
+        },
+    );
+    let detected = discover_candidates(Some(&path), &CANDIDATES, true);
+    let sources = merge_discovered(&mut settings, detected);
+    let view = executor_view(&settings, &sources);
+    assert_eq!(windows_python_status(&view, Some(&path)), "path_missing");
+    std::fs::write(&configured, b"").unwrap();
+    assert_eq!(windows_python_status(&view, Some(&path)), "path_missing");
+    std::fs::write(&configured, b"candidate").unwrap();
+    assert_eq!(windows_python_status(&view, Some(&path)), "configured");
+    let local = crate::tools::executor_discovery_response(&view, true);
+    assert_eq!(local["executors"].as_array(), Some(&view));
+    #[cfg(windows)]
+    assert_eq!(local["python_status"], "configured");
+    #[cfg(not(windows))]
+    assert!(local.get("python_status").is_none());
+    let remote = crate::tools::executor_discovery_response(&[], false);
+    assert_eq!(remote, serde_json::json!({"executors":[]}));
+}
+
 #[cfg(unix)]
 #[test]
 fn paths_with_spaces_and_symlinks_resolve_to_absolute_programs() {

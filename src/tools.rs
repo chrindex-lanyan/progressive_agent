@@ -1389,8 +1389,10 @@ pub(crate) fn file_definitions(read_max: usize, write_max: usize) -> [Value; 6] 
     ]
 }
 
+pub(crate) const WINDOWS_EXECUTOR_DESCRIPTION: &str = "Windows host executable.";
+
 pub(crate) const LOCAL_COMMAND_DESCRIPTION: &str = if cfg!(windows) {
-    "One executor with args or shell command, or a scripts batch. Never mix forms. Windows host, no OS sandbox. A Job Object supervises the process tree. Use a workspace-relative cwd and paths relative to it. Batches stop on failure. A timeout may leave side effects."
+    "Run a single program or a scripts batch. Never mix forms. Windows host, no OS sandbox. A Job Object supervises the process tree. Use a workspace-relative cwd and paths relative to it. Batches stop on failure. A timeout may leave side effects."
 } else {
     "Use executor with command or args, or scripts for a batch. Never mix forms. Workspace sandboxes get a fresh /tmp per script. Keep shared files in a writable workspace. Bash (-c/-lc): read-only uses a filtered project view. Workspace-write provides a writable project mount. Use cwd=. for Git branches and commits. If root checks fail, a clean explicit child cwd may be mounted alone without the root .git. Sensitive files require approval. Unverified Bash fails without host fallback. Root or cwd is mounted at /workspace, offline by default. Batches stop on failure. Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths. Unknown shell shapes are not auto-approved by workspace rules. A timeout may leave side effects."
 };
@@ -1445,6 +1447,10 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
                 "description": "Required with escalate; brief reason."
             }),
         );
+    }
+    if cfg!(windows) {
+        command_props["scripts"]["items"]["properties"]["executor"]["description"] =
+            json!(WINDOWS_EXECUTOR_DESCRIPTION);
     }
     let mut definitions = vec![
         json!({"type":"function","function":{"name":SYSTEM_TIME_TOOL,
@@ -1535,6 +1541,17 @@ mod windows_backend;
 pub(crate) use process_observation::ProcessTracker;
 #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
 pub(crate) mod discovery;
+
+pub(crate) fn executor_discovery_response(executors: &[Value], _local: bool) -> Value {
+    #[cfg(windows)]
+    if _local {
+        let status =
+            discovery::windows_python_status(executors, std::env::var_os("PATH").as_deref());
+        return json!({"executors": executors, "python_status": status});
+    }
+    json!({"executors": executors})
+}
+
 #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
 pub(crate) const EXECUTOR_DISCOVERY_SUPPORTED: bool = true;
 #[cfg(not(any(all(target_os = "linux", not(target_env = "uclibc")), windows)))]

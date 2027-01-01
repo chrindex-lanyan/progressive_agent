@@ -3196,6 +3196,8 @@ impl Inner {
                 "exit_code": process.exit_code,
                 "business_success": process.business_success && complete,
                 "execution_boundary": script.execution_boundary(),
+                "batch_timeout_ms": timeout_ms,
+                "timeout_ms": script.timeout_ms.min(timeout_ms),
                 "timed_out": process.code == Some("timeout"),
                 "cancelled": process.code == Some("cancelled"),
                 "stdout_truncated": stdout_truncated,
@@ -4858,6 +4860,11 @@ mod tests {
             .unwrap();
         assert_eq!(prepared.arguments, nested);
         assert_eq!(plan_binding(&prepared.plan)["timeout_ms"], 240_000);
+        let done = host
+            .execute(prepared, CancellationToken::new(), allow_start())
+            .await;
+        assert_eq!(done.result["scripts"][0]["batch_timeout_ms"], 240_000);
+        assert_eq!(done.result["scripts"][0]["timeout_ms"], 240_000);
 
         // Timeout terminates process tree cleanly via WindowsJob
         let timeout_plan = host

@@ -474,6 +474,7 @@ impl Inner {
             );
             let mut row = json!({"ordinal":ordinal,"exit_code":p.exit_code,"business_success":p.business_success && complete,
                     "execution_boundary":script.execution_boundary(),
+                    "batch_timeout_ms":timeout_ms,"timeout_ms":script.timeout_ms.min(timeout_ms),
                     "signal":p.signal,"timed_out":code==Some("timeout"),"cancelled":code==Some("cancelled"),
                     "stdout_truncated":stdout_truncated || (complete && !p.stdout_eof),
                     "stderr_truncated":stderr_truncated || (complete && !p.stderr_eof),

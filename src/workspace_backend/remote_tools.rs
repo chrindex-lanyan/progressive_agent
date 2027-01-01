@@ -1318,6 +1318,7 @@ fn record_boundary(row: &mut Value, boundary: Option<&str>, failed: bool) {
 
 fn job_terminal(
     page: &JobReadResult,
+    timeout_ms: u64,
     truncated: bool,
     allow_network: bool,
     boundary: Option<&str>,
@@ -1336,7 +1337,8 @@ fn job_terminal(
     let success = code.is_none() && page.exit_code == Some(0);
     let mut result = json!({
         "business_success":success,"output_complete":!truncated && code.is_none(),
-        "scripts":[{"ordinal":0, "exit_code":page.exit_code,"signal":page.signal,
+        "scripts":[{"ordinal":0, "batch_timeout_ms":timeout_ms, "timeout_ms":timeout_ms,
+            "exit_code":page.exit_code,"signal":page.signal,
             "business_success":success, "timed_out":code==Some("timeout"),"cancelled":code==Some("cancelled"),
             "reaped":true,"stdout_truncated":truncated,"code":code}],
         "not_started":[]
@@ -1383,7 +1385,8 @@ pub(super) async fn execute_remote_job(
             result: json!({"code":"cancelled","business_success":false,"output_complete":true,"scripts":[]}),
         };
     }
-    let timeout = Duration::from_millis(script.timeout_ms);
+    let timeout_ms = script.timeout_ms;
+    let timeout = Duration::from_millis(timeout_ms);
     let params = script.job_request(read_only, allow_network);
     // If stop races the start RPC, finish receiving the ID so the new
     // process can still be cancelled. Never replay an ambiguous start.
@@ -1494,6 +1497,7 @@ pub(super) async fn execute_remote_job(
         if page.state != "running" {
             return job_terminal(
                 &page,
+                timeout_ms,
                 truncated,
                 allow_network,
                 plan.command_execution_boundaries
@@ -2140,6 +2144,8 @@ pub async fn execute_remote_tool(
                         let eff = map_remote_effect(parsed.effect);
                         let mut row = json!({
                             "ordinal": ordinal,
+                            "batch_timeout_ms": batch_timeout_ms,
+                            "timeout_ms": script.timeout_ms.min(batch_timeout_ms),
                             "executor": script.program,
                             "exit_code": parsed.exit_code,
                             "signal": parsed.signal,
@@ -3344,6 +3350,8 @@ for raw in sys.stdin:
             .parse()
             .unwrap();
         assert!((239_000..=240_000).contains(&remaining), "{remaining}");
+        assert_eq!(sent.result["scripts"][0]["batch_timeout_ms"], 240_000);
+        assert_eq!(sent.result["scripts"][0]["timeout_ms"], 240_000);
 
         // 1. file.read line slice & metadata_only
         let meta = run_tool(
@@ -3636,6 +3644,7 @@ for raw in sys.stdin:
             assert_eq!(expired.status, "failed");
             assert_eq!(expired.effect, effect);
             assert_eq!(expired.result["scripts"][0]["timed_out"], true);
+            assert_eq!(expired.result["scripts"][0]["batch_timeout_ms"], 150);
             assert_eq!(expired.result["scripts"][0]["reaped"], true);
             assert!(expired.result.get("network").is_none());
             assert_eq!(expired.result["scripts"][0]["stdout"], "last output");

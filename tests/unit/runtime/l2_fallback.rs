@@ -1255,7 +1255,7 @@ async fn cached_l2_candidate_manual_compact_recovers_on_concurrent_skill_switch(
     let mut manual_started = false;
     let initial_plan = f
         .runtime
-        .prepare_main_request(f.session, run, &step, &[], &mut manual_started)
+        .prepare_main_request(f.session, run, &step, &[], &mut manual_started, &mut None)
         .await
         .expect("initial manual L2 preparation must succeed");
     assert!(manual_started);

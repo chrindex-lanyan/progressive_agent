@@ -291,10 +291,7 @@ async fn web_read_preserves_old_protected_tool_sets_and_rejects_guessed_calls() 
                 .any(tool_description::has_current_schema)
         );
         assert!(
-            !f.runtime
-                .required_descriptions(f.session, snapshot.event_id)
-                .await
-                .unwrap()
+            !tool_description::required_descriptions(tool_description::Version::Legacy, &legacy)
                 .contains("help")
         );
         let slot = read_slot();

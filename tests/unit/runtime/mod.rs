@@ -735,6 +735,68 @@ async fn offline_ssh_member_reports_a_workspace_failure_before_sending() {
 }
 
 #[tokio::test]
+async fn below_pressure_main_request_keeps_measured_history_for_snapshot() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let (run, step) = admission_owner(&f).await;
+    let mut measured = None;
+    let mut manual = false;
+    let plan = f
+        .runtime
+        .prepare_main_request(f.session, run, &step, &[], &mut manual, &mut measured)
+        .await
+        .unwrap();
+    assert!(plan.is_none());
+    assert!(measured.is_some());
+}
+
+#[tokio::test]
+async fn switching_to_a_protected_route_keeps_history_and_original_snapshot_ids() {
+    let f = fixture(
+        vec![text("first"), text("second")],
+        RuntimeSettings::default(),
+    )
+    .await;
+    for _ in 0..2 {
+        submit(&f).await;
+        done(&f).await;
+    }
+    let original = events(&f).await;
+    let first = original
+        .iter()
+        .find(|e| e.kind == "request.snapshot")
+        .unwrap();
+    assert!(
+        !first.payload["context_event_ids"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let (run, mut step) = admission_owner(&f).await;
+    let view = f
+        .runtime
+        .main_view(f.session, Some((run, &step)))
+        .await
+        .unwrap();
+    step.model.config.profile = Profile::OpenAiResponses;
+    step.model.config.reasoning_effort = Some("high".into());
+    let protected = f
+        .runtime
+        .main_view(f.session, Some((run, &step)))
+        .await
+        .unwrap();
+    assert_eq!(protected.messages, view.messages);
+    let after = events(&f).await;
+    assert_eq!(
+        after
+            .iter()
+            .find(|e| e.event_id == first.event_id)
+            .unwrap()
+            .payload,
+        first.payload
+    );
+}
+
+#[tokio::test]
 async fn main_prefix_keeps_ssh_environment_and_tools_consistent_across_disconnect() {
     let mut f = fixture(vec![], RuntimeSettings::default()).await;
     let (backend, opening) = crate::workspace_backend::tests::pending_ssh_fixture(&f._temp);
@@ -9540,7 +9602,7 @@ async fn disabled_compaction_with_queued_compact_and_skill_switch_recovers_witho
     let mut manual_started = false;
     let Err(err) = f
         .runtime
-        .prepare_main_request(f.session, run, &step, &[], &mut manual_started)
+        .prepare_main_request(f.session, run, &step, &[], &mut manual_started, &mut None)
         .await
     else {
         panic!("skill precheck must reject even when compaction is disabled");

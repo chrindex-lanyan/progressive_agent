@@ -102,11 +102,144 @@ fn grouped_read_results_extend_the_cache_index_and_chain_in_order() {
 
 #[cfg(any(target_os = "linux", windows))]
 #[test]
+fn oversized_append_reuses_verified_prefix_for_read_groups_and_skill_guards() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store.create_session(Uuid::new_v4(), "streamed").unwrap().id;
+    store.journal_cache_max_bytes = 1;
+    let selection = Uuid::new_v4();
+    let draft = |event_id, kind: &str| EventDraft {
+        event_id,
+        session_id: session,
+        kind: kind.into(),
+        created_at: now_timestamp(),
+        payload: json!({}),
+    };
+    assert!(matches!(
+        store.append(draft(selection, "skill.selection")),
+        AppendOutcome::Committed(_)
+    ));
+    let scans = store.journal_full_scan_count();
+    // Ordinary run bookkeeping changes this connection's SQLite write count.
+    store
+        .db
+        .execute(
+            "UPDATE sessions SET title=title WHERE id=?1",
+            [session.to_string()],
+        )
+        .unwrap();
+    let reads = read_results(session);
+    let results = store.try_append_read_results(&reads).unwrap().unwrap();
+    assert_eq!(results[0].seq, "3");
+    assert_eq!(results[1].seq, "4");
+    let snapshot = draft(Uuid::new_v4(), "request.snapshot");
+    let outcome = store.append_checking_latest(snapshot, "skill.selection", |latest| {
+        assert_eq!(latest, Some(selection));
+        Ok(())
+    });
+    assert!(matches!(outcome, AppendOutcome::Committed(_)));
+    assert_eq!(store.journal_full_scan_count(), scans);
+    assert!(store.journal_cache.is_empty());
+    assert_eq!(indexed_rows(&store, session), 5);
+    assert!(store.try_append_read_results(&reads).unwrap().is_none());
+    store.chain_check_for_test(session).unwrap();
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn verified_append_supplies_the_next_main_and_ui_reads_without_a_scan() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store.create_session(Uuid::new_v4(), "warm").unwrap().id;
+    append_audit(&mut store, session, "prefix");
+    for _ in 0..2 {
+        let tail = append_audit(&mut store, session, "new");
+        let before = journal_scan_count_for_test();
+        let (main, _) = store.main_request_history(session, true).unwrap();
+        assert_eq!(main.last().unwrap().event_id, tail.event_id);
+        store
+            .with_live_observation(session, |_, all| {
+                assert_eq!(all.len(), main.len());
+                Ok(())
+            })
+            .unwrap();
+        store.visit_state_history(session, true, |_, _| {}).unwrap();
+        assert_eq!(journal_scan_count_for_test(), before);
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn live_history_spills_snapshot_lists_but_preserves_raw_pages_and_counts() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store.create_session(Uuid::new_v4(), "live").unwrap().id;
+    store.journal_cache_max_bytes = 120 * 1024;
+    let marker = append_audit(&mut store, session, "warm-prefix");
+    let ids = vec![marker.event_id; 450];
+    for _ in 0..5 {
+        let outcome = store.append(EventDraft {
+            event_id: Uuid::new_v4(),
+            session_id: session,
+            kind: "request.snapshot".into(),
+            created_at: now_timestamp(),
+            payload: json!({"purpose":"main","context_event_ids":ids}),
+        });
+        assert!(matches!(outcome, AppendOutcome::Committed(_)));
+    }
+    let path = store.journal_path(session);
+    // Like a long conversation: raw bytes fit, decoded snapshot lists do not.
+    assert!(fs::metadata(&path).unwrap().len() < store.journal_cache_max_bytes as u64);
+    assert!(store.journal_cache.is_empty());
+    let (initial, _) = store.main_request_history(session, true).unwrap();
+    assert_eq!(initial[2].payload["context_event_ids"], json!([]));
+    assert_eq!(initial[6].payload["context_event_ids"], json!(ids));
+    assert!(store.live_index.is_some());
+    append_audit(&mut store, session, "suffix");
+    let before = journal_scan_count_for_test();
+    let reads = read_results(session);
+    store.try_append_read_results(&reads).unwrap().unwrap();
+    let (next, _) = store.main_request_history(session, true).unwrap();
+    assert_eq!(next.len(), 10);
+    assert_eq!(next[9].event_id, reads[1].event_id);
+    let mut counts = Vec::new();
+    store
+        .visit_state_history(session, true, |_, n| counts.extend(n))
+        .unwrap();
+    assert_eq!(counts, vec![450; 5]);
+    let raw = store.event_page(session, 2, 1, true).unwrap().0;
+    assert_eq!(raw[0].payload["context_event_ids"], json!(ids));
+    assert!(store.verified_transcript_end(session, 10).unwrap());
+    store.visit_runtime_facts(session, |_| Ok(())).unwrap();
+    assert_eq!(journal_scan_count_for_test(), before);
+    // External edits invalidate the in-memory prefix even with a restored mtime.
+    let mut bytes = fs::read(&path).unwrap();
+    let at = bytes.windows(11).position(|b| b == b"warm-prefix").unwrap();
+    bytes[at] = b'W';
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, bytes).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert_eq!(
+        store.main_request_history(session, true).unwrap_err().code,
+        STORAGE_ERROR
+    );
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
 fn grouped_read_results_recover_only_complete_lines_after_index_failure() {
-    for torn_tail in [false, true] {
+    for (streamed, torn_tail) in [(false, false), (false, true), (true, false), (true, true)] {
         let temp = tempfile::tempdir().unwrap();
         let mut store = open_store(&temp);
         let session = store.create_session(Uuid::new_v4(), "recovery").unwrap().id;
+        if streamed {
+            store.journal_cache_max_bytes = 1;
+        }
         let prefix = append_audit(&mut store, session, "prefix");
         let drafts = read_results(session);
         let path = store.journal_path(session);

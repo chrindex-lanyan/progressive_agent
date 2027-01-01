@@ -420,7 +420,7 @@ async fn skill_precheck_conflicts_do_not_consume_a_queued_manual_compaction() {
         let mut manual_started = false;
         let Err(error) = f
             .runtime
-            .prepare_main_request(f.session, run, &step, &[], &mut manual_started)
+            .prepare_main_request(f.session, run, &step, &[], &mut manual_started, &mut None)
             .await
         else {
             panic!("request planning should reject a superseded selection");

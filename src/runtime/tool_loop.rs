@@ -79,6 +79,7 @@ pub(super) fn visible_versions(messages: &[Value], session: Uuid) -> state::Visi
     state::VisibleVersions {
         files,
         plan_revision,
+        ..Default::default()
     }
 }
 

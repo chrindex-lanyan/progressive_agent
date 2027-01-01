@@ -231,6 +231,7 @@ pub struct Storage {
     // full physical verification. Entries are keyed by the file generation and
     // the durable receipt, and are only extended by this Store's own appends.
     journal_cache: Vec<journal::CachedJournal>,
+    live_index: Option<journal::LiveIndex>,
     journal_cache_max_bytes: usize,
     // Route ordinary appends through streaming after the decoded prefix exceeded the cache.
     oversized_journal: Option<(Uuid, u64)>,

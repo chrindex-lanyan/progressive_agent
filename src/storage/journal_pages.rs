@@ -77,7 +77,8 @@ impl Window {
         } else {
             [proof.next, proof.start]
                 .into_iter()
-                .find(|pos| pos.after <= wanted)
+                .filter(|pos| pos.after <= wanted)
+                .max_by_key(|pos| pos.after)
                 .unwrap_or_default()
         };
         file.seek(SeekFrom::Start(pos.offset))?;
@@ -120,6 +121,17 @@ impl Storage {
             &dyn Fn(&AssetRef) -> std::result::Result<Vec<u8>, RpcError>,
         ) -> std::result::Result<Value, RpcError>,
     ) -> std::result::Result<Value, RpcError> {
+        if let Some(index) = self.take_live_index(session)? {
+            let page = project(index.rows(), &|reference| self.read_asset(reference))?;
+            self.confirm_observation(
+                &self.journal_path(session),
+                session,
+                &index.version.point.file,
+                &index.version.point.head,
+            )?;
+            self.install_live_index(index);
+            return Ok(page);
+        }
         let version =
             if self.journal_cache_max_bytes > 0 && self.cached_journal_index(session).is_none() {
                 self.recovery_version(session)?
@@ -192,6 +204,9 @@ impl Storage {
         {
             return Ok(false);
         }
+        if let Some(index) = self.live_index_for(session)? {
+            return Ok(after >= index.rows().len() as u64);
+        }
         if self.cached_journal_index(session).is_some() {
             return self
                 .with_live_observation(session, |_, journal| Ok(after >= journal.len() as u64));
@@ -217,7 +232,13 @@ impl Storage {
         let operation = self.observed_creation(&session).map_err(storage_error)?;
         let head = self.journal_head(session_id).map_err(storage_error)?;
         let version = match transcript_file_version(&path).map_err(storage_error)? {
-            Some(file) if self.journal_cache_max_bytes > 0 && file.reusable() => {
+            Some(file)
+                if self.journal_cache_max_bytes > 0
+                    && (file.reusable()
+                        || self.live_index.as_ref().is_some_and(|i| {
+                            i.session == session_id && i.version.point.file == file
+                        })) =>
+            {
                 Some(JournalPointVersion {
                     file,
                     head: head.clone(),
@@ -244,7 +265,32 @@ impl Storage {
             next: Position::default(),
             full: false,
         };
-        let available = self.event_window.take();
+        // Raw event pages return original records, including any ID lists
+        // omitted from the live projection. Seek directly to the first row.
+        let indexed = self
+            .live_index
+            .as_ref()
+            .filter(|i| {
+                i.session == session_id
+                    && i.rows().len() as u64 == count
+                    && i.version.chain == committed.chain
+            })
+            .map(|index| CheckedEventWindow {
+                session: session_id,
+                version: index.version.point.clone(),
+                title: index.version.title.clone(),
+                start: Position {
+                    after: wanted,
+                    offset: if wanted == count {
+                        index.version.point.file.bytes()
+                    } else {
+                        index.offset(wanted as usize)
+                    },
+                },
+                next: Position::default(),
+                tail_limit: None,
+            });
+        let available = indexed.or_else(|| self.event_window.take());
         let hit = available.as_ref().filter(|proof| {
             proof.session == session_id
                 && proof.title == session.title

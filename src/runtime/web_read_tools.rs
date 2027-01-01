@@ -37,38 +37,19 @@ fn exposed(event: &JournalEvent) -> bool {
     event.payload["tool_name_mapping"]["web_read"] == NAME
 }
 
-pub(super) async fn visible_for_prefix(
-    runtime: &RuntimeService,
-    session: Uuid,
+pub(super) fn visible_for_prefix(
+    _session: Uuid,
     step: &Step,
-) -> Result<bool, RpcError> {
+    protected: Option<&JournalEvent>,
+) -> bool {
     if !step.model.capabilities.tools {
-        return Ok(false);
+        return false;
     }
     #[cfg(test)]
-    if legacy_fixture::active(session) {
-        return Ok(false);
+    if legacy_fixture::active(_session) {
+        return false;
     }
-    if !crate::providers::continuation::enabled(&step.model.config) {
-        return Ok(true);
-    }
-    // Adding even one tool changes the protected provider prefix. Retain the
-    // same choice made by the most recent protected main request in this profile.
-    let profile = step.model.config.profile;
-    let history = runtime.history(session).await?;
-    Ok(history
-        .iter()
-        .rev()
-        .find(|event| {
-            main_snapshot(event)
-                && serde_json::from_value::<crate::providers::chat::ProviderConfig>(
-                    event.payload["provider_config"].clone(),
-                )
-                .is_ok_and(|config| {
-                    config.profile == profile && crate::providers::continuation::enabled(&config)
-                })
-        })
-        .is_none_or(exposed))
+    protected.is_none_or(exposed)
 }
 
 pub(super) async fn visible_for_step(

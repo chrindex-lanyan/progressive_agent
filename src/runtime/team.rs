@@ -728,12 +728,12 @@ impl RuntimeService {
         result
     }
 
-    /// Sample spawn, the anchored help entry, and leader communication from
-    /// the same verified mode under one storage lock.
+    /// Freeze visibility from the same verified history as the rest of the prefix.
     pub(super) async fn team_prefix(
         &self,
         session: Uuid,
         read_only: bool,
+        history: &[JournalEvent],
     ) -> Result<(bool, bool), RpcError> {
         let dispatch = self
             .team_coordinator
@@ -744,7 +744,14 @@ impl RuntimeService {
             return Ok((false, false));
         }
 
-        let mode = self.db(move |store| store.team_mode(session)).await?;
+        let latest = history
+            .iter()
+            .rev()
+            .find(|e| e.kind == crate::team::MODE_EVENT)
+            .cloned();
+        let mode = self
+            .db(move |store| store.team_mode_from_history(session, latest.as_slice()))
+            .await?;
         let spawn = mode && !read_only;
         Ok((spawn, dispatch && mode))
     }

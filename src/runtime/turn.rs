@@ -47,6 +47,13 @@ impl MainHistory {
     }
 }
 
+/// Owned by one request attempt. Reuse the exact prefix and effective history
+/// when planning finishes locally, never across a summary call or checkpoint.
+pub(super) struct MeasuredMain {
+    prefix: MainPrefix,
+    history: MainHistory,
+}
+
 pub(super) struct PrefixLayout {
     pub(super) title_version: TitleVersion,
     follow_user_language: bool,
@@ -381,11 +388,29 @@ impl RuntimeService {
         // reminder. Only main requests can reach this prefix.
         let read_only = self.session_team_read_only(session);
         let (mut environment, mut registry) = self.main_registry(step);
-        if !read_only && super::title_tools::visible_for_prefix(self, session, step).await? {
+        // Both optional tools must observe the same protected provider prefix.
+        let protected = if crate::providers::continuation::enabled(&step.model.config) {
+            history.iter().rev().find(|event| {
+                event.kind == "request.snapshot"
+                    && event.payload["purpose"] == "main"
+                    && serde_json::from_value::<ProviderConfig>(
+                        event.payload["provider_config"].clone(),
+                    )
+                    .is_ok_and(|prior| {
+                        prior.profile == step.model.config.profile
+                            && crate::providers::continuation::enabled(&prior)
+                    })
+            })
+        } else {
+            None
+        };
+        if !read_only
+            && super::title_tools::visible_for_prefix(self, session, step, protected).await?
+        {
             registry.push(super::title_tools::definition());
         }
         let (creation, team_communication) = if step.model.capabilities.tools {
-            self.team_prefix(session, read_only).await?
+            self.team_prefix(session, read_only, history).await?
         } else {
             (false, false)
         };
@@ -400,7 +425,7 @@ impl RuntimeService {
                 super::team_messaging::wait_definition(),
             ]);
         }
-        if !read_only && super::web_read_tools::visible_for_prefix(self, session, step).await? {
+        if !read_only && super::web_read_tools::visible_for_prefix(session, step, protected) {
             registry.extend(super::web_read_tools::definitions());
         }
         if read_only {
@@ -420,7 +445,9 @@ impl RuntimeService {
             allowed.retain(|name| registry.iter().any(|t| t["function"]["name"] == *name));
             super::restrict_help_names(&mut registry, &allowed);
         }
-        let layout = if crate::providers::continuation::enabled(&step.model.config) {
+        let layout = if step.model.config.provider_v2.is_none()
+            && crate::providers::continuation::enabled(&step.model.config)
+        {
             let current = step.model.config.clone();
             let history = history.to_vec();
             self.db(move |store| Self::request_prefix_layout(store, &history, &current))
@@ -685,11 +712,10 @@ impl RuntimeService {
         let blackboard_enabled = boundary.is_some_and(|(_, step)| step.blackboard_enabled);
         let boundary = boundary.map(|(run, step)| (run, step.id, step.clock.clone()));
         self.db(move |s| {
-            let (history, committed_body) = if protected_prefix {
-                (all_events(s, session)?, false)
-            } else {
-                s.main_request_history(session, checkpoint_config.is_some())?
-            };
+            // Continuation binds the request digest and response, not every
+            // earlier list of context IDs. Keep full replay for its checkpoint.
+            let (history, committed_body) =
+                s.main_request_history(session, checkpoint_config.is_some())?;
             let live_history = crate::projection::live_model_history(&history);
             let checkpoint = match &checkpoint_config {
                 Some((selection, config)) => crate::projection::live_checkpoint(
@@ -697,7 +723,7 @@ impl RuntimeService {
                     &history,
                     selection,
                     config,
-                    committed_body,
+                    committed_body && !protected_prefix,
                 )?,
                 None => None,
             };
@@ -1317,7 +1343,16 @@ impl RuntimeService {
         let step = self.begin_step(session, run).await?;
         let mut manual = false;
         while let Some(plan) = self
-            .prepare_main_request_plan(session, run, &step, &[], &mut manual, None, false)
+            .prepare_main_request_plan(
+                session,
+                run,
+                &step,
+                &[],
+                &mut manual,
+                None,
+                false,
+                &mut None,
+            )
             .await?
         {
             self.snapshot_with(
@@ -1329,6 +1364,7 @@ impl RuntimeService {
                 None,
                 None,
                 Some(&plan),
+                None,
             )
             .await?;
             if !plan.next_segment {
@@ -1401,6 +1437,7 @@ impl RuntimeService {
         manual_consumed: &mut bool,
         overflow_failed_bytes: Option<u64>,
         second_segment: bool,
+        measured: &mut Option<MeasuredMain>,
     ) -> Result<Option<PendingCompaction>, RpcError> {
         let overflow_recovery = overflow_failed_bytes.is_some();
         let meets_recovery_target =
@@ -1461,6 +1498,19 @@ impl RuntimeService {
             .prepare_main_prefix(session, run, step, &main.events)
             .await?;
         let (ids, mut view, history) = main.with_system(&prefix);
+        let mut retain = |prefix, ids, mut messages: Vec<Value>, events| {
+            // MainHistory deliberately excludes the synthetic system message.
+            messages.remove(0);
+            *measured = Some(MeasuredMain {
+                prefix,
+                history: MainHistory {
+                    ids,
+                    messages,
+                    events,
+                    flags,
+                },
+            });
+        };
         let checkpoint_id = flags.checkpoint_id;
         let (body_bytes, estimate) = self
             .measure_main_body(
@@ -1541,6 +1591,7 @@ impl RuntimeService {
             && !reuse_summary
             && (!settings.l1_enabled || !(inherit_tail || manual_tail || reuse_pv3))
         {
+            retain(prefix, ids, view, history);
             return Ok(None);
         }
         let mut failure = gate.unwrap_or(GateFailure::Budget);
@@ -1708,6 +1759,7 @@ impl RuntimeService {
                         && pending.plan.gate.window_fallback.is_none()
                         && !Self::compaction_pressure(step, input, summary.anchor).0
                     {
+                        retain(prefix, ids, view, history);
                         return Ok(Some(pending));
                     }
                 }
@@ -1753,11 +1805,13 @@ impl RuntimeService {
                     )
                 {
                     pending.manual_l1_reuse = manual_tail && Some(pins) == checkpoint;
+                    retain(prefix, ids, view, history);
                     return Ok(Some(pending));
                 }
             }
         }
         if reuse_only {
+            retain(prefix, ids, view, history);
             return Ok(None);
         }
         // Prefer stable hashes while extending a summary, but always leave
@@ -2396,6 +2450,7 @@ impl RuntimeService {
                 "context_summary",
                 Vec::new(),
                 Some(vec![summary_user]),
+                None,
                 None,
                 None,
             )
@@ -3693,6 +3748,7 @@ impl RuntimeService {
         let mut retried = false;
         loop {
             let mut manual_consumed = false;
+            let mut measured = None;
             let prepared = self
                 .prepare_main_request(
                     session,
@@ -3700,6 +3756,7 @@ impl RuntimeService {
                     step,
                     auxiliary.as_deref().unwrap_or_default(),
                     &mut manual_consumed,
+                    &mut measured,
                 )
                 .await;
             #[cfg(all(test, target_os = "linux"))]
@@ -3722,6 +3779,7 @@ impl RuntimeService {
                         auxiliary.clone(),
                         reminder.clone(),
                         plan.as_ref(),
+                        measured,
                     )
                     .await
                 }
@@ -3803,6 +3861,7 @@ impl RuntimeService {
                 &mut manual_consumed,
                 Some(failed_body_bytes),
                 false,
+                &mut None,
             )
             .await
         {
@@ -3831,6 +3890,7 @@ impl RuntimeService {
                 None,
                 None,
                 Some(&pending),
+                None,
             )
             .await
         {
@@ -3868,6 +3928,7 @@ impl RuntimeService {
         step: &Step,
         auxiliary: &[Value],
         manual_started: &mut bool,
+        measured: &mut Option<MeasuredMain>,
     ) -> Result<Option<PendingCompaction>, RpcError> {
         let result = async {
             let first = self
@@ -3879,6 +3940,7 @@ impl RuntimeService {
                     manual_started,
                     None,
                     false,
+                    measured,
                 )
                 .await?;
             let Some(plan) = first.as_ref().filter(|p| p.checkpoint_only) else {
@@ -3893,6 +3955,7 @@ impl RuntimeService {
                 None,
                 None,
                 Some(plan),
+                measured.take(),
             )
             .await?;
             self.wait_control(session, run, step.id).await?;
@@ -3905,6 +3968,7 @@ impl RuntimeService {
                 manual_started,
                 None,
                 true,
+                measured,
             )
             .await
         }
@@ -3930,7 +3994,7 @@ impl RuntimeService {
         auxiliary: Option<Vec<Value>>,
     ) -> Result<(Uuid, Value), RpcError> {
         self.snapshot_with(
-            session, run, step, purpose, input_ids, auxiliary, None, None,
+            session, run, step, purpose, input_ids, auxiliary, None, None, None,
         )
         .await
         .map(|(snapshot, _)| snapshot)
@@ -4016,6 +4080,7 @@ impl RuntimeService {
         auxiliary: Option<Vec<Value>>,
         reminder: Option<Value>,
         compaction: Option<&PendingCompaction>,
+        measured: Option<MeasuredMain>,
     ) -> Result<((Uuid, Value), state::VisibleVersions), RpcError> {
         self.wait_control(session, run, step.id).await?;
         let config = if purpose == "context_summary" {
@@ -4023,33 +4088,37 @@ impl RuntimeService {
         } else {
             step.model.config.clone()
         };
-        let main_view = if purpose == "main" {
-            Some(self.main_view(session, Some((run, step))).await?)
-        } else {
-            None
-        };
-        // A validated root-image result carries its own immutable result event ID.
-        let prefix = if let Some(main) = &main_view {
-            let history = &main.events;
-            step.skills.verify_selection(history)?;
-            match compaction {
+        // A concurrent append may have changed the effective history. Rebuild
+        // on that boundary; the final guarded append still checks Skill changes.
+        let (main_view, prefix) = if let Some(input) = measured
+            && self.db(move |s| s.event_count(session)).await? == input.history.events.len()
+        {
+            (Some(input.history), input.prefix)
+        } else if purpose == "main" {
+            let main = self.main_view(session, Some((run, step))).await?;
+            step.skills.verify_selection(&main.events)?;
+            let prefix = match compaction {
                 Some(pending) => pending.prefix.clone(),
                 None => {
-                    self.prepare_main_prefix(session, run, step, history)
+                    self.prepare_main_prefix(session, run, step, &main.events)
                         .await?
                 }
-            }
+            };
+            (Some(main), prefix)
         } else if purpose == "context_summary" {
-            MainPrefix {
-                title_version: TitleVersion::RequiredV1, // auxiliary; not persisted
-                raw_prompt: crate::compaction::L2_SUMMARY_SYSTEM.to_owned(),
-                system: crate::compaction::L2_SUMMARY_SYSTEM.to_owned(),
-                instruction_offset: None,
-                policy_offset: None,
-                skills_offset: None,
-                registry: Vec::new(),
-                tools: Vec::new(),
-            }
+            (
+                None,
+                MainPrefix {
+                    title_version: TitleVersion::RequiredV1, // auxiliary; not persisted
+                    raw_prompt: crate::compaction::L2_SUMMARY_SYSTEM.to_owned(),
+                    system: crate::compaction::L2_SUMMARY_SYSTEM.to_owned(),
+                    instruction_offset: None,
+                    policy_offset: None,
+                    skills_offset: None,
+                    registry: Vec::new(),
+                    tools: Vec::new(),
+                },
+            )
         } else {
             return Err(problem("unsupported snapshot purpose"));
         };
@@ -4402,7 +4471,10 @@ impl RuntimeService {
             self.db(move |s| s.consume_inputs(session, &input_ids, id))
                 .await?;
         }
-        Ok(((id, body), tool_loop::visible_versions(&messages, session)))
+        let mut versions = tool_loop::visible_versions(&messages, session);
+        versions.required_descriptions =
+            tool_description::required_descriptions(prefix.title_version, &prefix.tools);
+        Ok(((id, body), versions))
     }
 
     pub(super) async fn model(

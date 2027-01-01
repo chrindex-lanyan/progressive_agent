@@ -1828,7 +1828,7 @@ impl RuntimeService {
         let mut last_run = None;
         let mut first_run = None;
         let mut seq = 0_u64;
-        let version = store.visit_state_history(session, window, |event| {
+        let version = store.visit_state_history(session, window, |event, original_count| {
             seq += 1; // the verified sequence is contiguous and one-based
             let p = &event.payload;
             let payload = match event.kind.as_str() {
@@ -1878,9 +1878,9 @@ impl RuntimeService {
                         fields(&p["provider_config"], &["profile", "model", "max_output_tokens"])
                     };
                     if p["projection_version"] == 4
-                        && let Some(ids) = p["context_event_ids"].as_array()
+                        && let Some(count) = original_count.or_else(|| p["context_event_ids"].as_array().map(Vec::len))
                     {
-                        view["context_event_count"] = json!(ids.len());
+                        view["context_event_count"] = json!(count);
                     }
                     let plan = &p["context_plan_summary"];
                     let l2 = &plan["l2"];

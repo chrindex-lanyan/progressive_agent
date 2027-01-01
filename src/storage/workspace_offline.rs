@@ -317,6 +317,7 @@ pub(super) fn open_for_relocation(data: &Path) -> Result<Storage> {
         journal_cache: Vec::new(),
         journal_cache_max_bytes: 0,
         oversized_journal: None,
+        live_index: None,
         verified_large_append: None,
         checked_frames: Default::default(),
         #[cfg(test)]

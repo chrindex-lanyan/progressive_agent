@@ -29,13 +29,16 @@ def exercise_history_usage(ui: Browser, fixture: base.Fixture, report: dict[str,
       if(!panel || panel.tagName!=='DETAILS') return false;
       const body=panel.querySelector('#usage-body'),empty=panel.querySelector('#usage-empty');
       const warning=panel.querySelector('#usage-warning');
-      const trigger=panel.querySelector('#usage-estimate-help-trigger'),help=panel.querySelector('#usage-estimate-help');
+      const details=document.querySelector('.overview-tools > #usage-details');
+      const history=document.querySelector('.overview-tools > #usage-compaction-history');
+      if(!details||!history)return false;
+      const trigger=details.querySelector('#usage-estimate-help-trigger'),help=details.querySelector('#usage-estimate-help');
       const visible=(body && !body.hidden) || (empty && !empty.hidden);
       return visible && warning?.getAttribute('role')==='status'
         && trigger?.tagName==='BUTTON' && trigger.type==='button' && trigger.hasAttribute('data-field-help')
         && trigger.getAttribute('aria-controls')===help?.id && help?.getAttribute('role')==='note'
-        && [...panel.querySelectorAll('form,button,input,select,textarea')].every(control=>
-          control.matches('button[type="button"][data-field-help],button#usage-compaction-history-more'));
+        && [panel,details,history].every(section=>[...section.querySelectorAll('form,button,input,select,textarea')].every(control=>
+          control.matches('button[type="button"][data-field-help],button#usage-compaction-history-more')));
     })()""")
     count(5, 'usage panel did not call model or probe', 1)
     ui.check('usage compaction projection is present and safely degrades', """(() => {
@@ -56,7 +59,7 @@ def exercise_history_usage(ui: Browser, fixture: base.Fixture, report: dict[str,
         report['usage'] = 'session.state.usage not advertised; skipped'
     else:
         ui.check('usage panel reflects observed session.state usage', """(() => {
-          const body=document.querySelector('#usage-body'),usage=""" + current_usage + """;
+          const body=document.querySelector('#usage-details'),usage=""" + current_usage + """;
           if(body.hidden||!usage)return false;
           const countMatches=(selector,label,value)=>{
             if(!Number.isSafeInteger(value)||value<0)return false;

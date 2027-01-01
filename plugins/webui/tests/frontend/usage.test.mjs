@@ -115,6 +115,8 @@ test('missing usage data shows an empty state without extra values', t => {
     const f = fixture(t, options);
     assert.equal(f.node('usage-empty').hidden, false);
     assert.equal(f.node('usage-body').hidden, true);
+    assert.equal(f.node('usage-details').hidden, true);
+    assert.equal(f.node('usage-compaction-history').hidden, true);
     assert.equal(f.node('usage-warning').hidden, true);
   }
 });
@@ -184,13 +186,12 @@ test('usage overview abbreviates tokens and keeps exact figures in details', t =
 
 test('default usage view keeps history and diagnostics collapsed below the four key metrics', () => {
   const html = readFileSync(new URL('../../static/index.html', import.meta.url),'utf8');
-  const overview = html.slice(html.indexOf('class="usage-overview"'),html.indexOf('<details id="usage-details"'));
+  const overview = html.slice(html.indexOf('class="usage-overview"'),html.indexOf('<div class="overview-tools inspector-rows">'));
   assert.match(html, /<details id="usage-panel" open><summary>上下文用量<\/summary>/);
   assert.match(html, /id="usage-warning" class="sr-only" role="status"/);
   assert.equal(overview.match(/class="usage-key"/g)?.length, 4);
-  assert.match(overview, /<details id="usage-compaction-history"[^>]*hidden>/);
-  assert.doesNotMatch(overview, /摘要引用|L2 计划|估算费用/);
-  assert.match(html, /<details id="usage-details"><summary>用量明细/);
+  assert.doesNotMatch(overview, /压缩记录|用量明细|摘要引用|L2 计划|估算费用/);
+  assert.match(html, /<details id="usage-details" data-tab-collapsible="true" hidden><summary>.*用量明细/);
 });
 
 test('missing usage after compaction never brings the old input back into current metrics', t => {
@@ -744,7 +745,8 @@ test('compaction history stays collapsed by default, paginates 5 at a time, and 
   const details = f.node('usage-compaction-history');
   assert.equal(details.hidden, false);
   assert.equal(details.open, false);
-  assert.match(f.node('usage-compaction-history-summary').textContent, /7 条/);
+  assert.equal(f.node('usage-compaction-history-summary').textContent, '共 7 条');
+  assert.equal(f.node('usage-details').hidden, false);
   assert.equal(f.node('usage-compaction-history-list').children.length, 5);
   const more = f.node('usage-compaction-history-more');
   assert.equal(more.hidden, false);

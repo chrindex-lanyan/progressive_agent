@@ -717,7 +717,7 @@ $('inspector-toggle').onclick=()=>{
   syncTeam();
 };
 const inspectorTabs=createPanelTabs($('inspector-nav'), [
-  {id:'usage-panel',ids:['usage-panel','activity-details','approvals-panel','task-panel','jobs-section','session-team-panel','blackboard-panel'],label:'概览'},
+  {id:'usage-panel',ids:['usage-panel','usage-compaction-history','usage-details','activity-details','approvals-panel','task-panel','jobs-section','session-team-panel','blackboard-panel'],label:'概览'},
   {id:'history-panel',label:'搜索'},
   {id:'management-panel',ids:['management-panel','export-panel','model-panel'],label:'会话'},
 ], {fallback:$('inspector-toggle'),scrollPrev:$('inspector-nav-prev'),scrollNext:$('inspector-nav-next')});
@@ -1001,7 +1001,7 @@ const settingsOrientation = matchMedia('(max-width:700px)');
 const syncSettingsOrientation = () => document.querySelector('.settings-tabs')?.setAttribute('aria-orientation', settingsOrientation.matches ? 'horizontal' : 'vertical');
 settingsOrientation.addEventListener?.('change',syncSettingsOrientation);syncSettingsOrientation();
 for(const button of settingsTabButtons)button.addEventListener('keydown',event=>{if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(event.key))return;event.preventDefault();const tabs=settingsTabButtons.filter(tab=>!tab.hidden&&!tab.disabled);const index=tabs.indexOf(event.currentTarget);const next=tabs[event.key==='Home'?0:event.key==='End'?tabs.length-1:(index+(['ArrowRight','ArrowDown'].includes(event.key)?1:tabs.length-1))%tabs.length];next?.focus();next?.click();});
-const markPromptDirty=()=>{state.promptDirty=true;$('prompt-dirty').textContent='有未保存修改';};
+const markPromptDirty=()=>{state.promptDirty=true;$('prompt-dirty').textContent='有未保存修改';$('session-prompt-summary').textContent='未保存';};
 $('prompt-override').oninput=markPromptDirty;$('prompt-mode').onchange=markPromptDirty;
 $('prompt-save-btn').onclick=()=>actions.prompt(false);$('prompt-clear-btn').onclick=()=>actions.prompt(true);
 $('jobs-refresh-btn').onclick=()=>void jobs.refresh();$('export-btn').onclick=exports.start;

@@ -735,7 +735,7 @@ export function activityStatus(data, life = 'active', pendingApproval = data?.pe
   // A recycle-bin session stays "deleted" even if its last run was stopped;
   // otherwise the most prominent badge hides the restore path (WDA-013).
   if (life === 'deleted') return {state: 'deleted', label: '已删除', warning: true,
-    title: title + ' · 会话在回收站，仅可查看历史；可在「会话工具 → 会话管理」中恢复。'};
+    title: title + ' · 会话在回收站，仅可查看历史；可在「会话工具 → 会话 → 归档与回收站」中恢复。'};
   if (life !== 'active') return {state: life === 'archived' ? life : 'unavailable', label: lifecycleText(life), warning: false, title};
   if (data.usage?.compaction?.manual_running) return {state:'compacting',label:'正在压缩上下文',warning:false,title};
   if (controls.user_stopped&&data.active_run_id) return {state: 'stopping', label: '正在停止', warning: true, title};
@@ -873,7 +873,7 @@ export function createTitleControls(state,{rpc,refresh,render,onError,document})
     return button;
   };
   const form=el(document,'form','title-editor'), row=el(document,'div','actions');
-  const label=el(document,'label','','会话标题'),input=el(document,'input');
+  const label=el(document,'label','sr-only','会话标题'),input=el(document,'input');
   input.id='manage-session-title';input.autocomplete='off';input.maxLength=1024;
   label.htmlFor=input.id;
   const save=action('edit','保存标题');
@@ -2610,6 +2610,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const bindingScope=binding&&d?.active_run_id?'后续步骤模型：':'';
     const bindingDisplay=modelBindingDisplay(binding,bindingProvider,bindingModel);
     setText($('model-binding'),bindingScope+bindingDisplay.text);
+    setText($('session-model-summary'),session&&d?bindingDisplay.text:'');
     $('model-binding').title=bindingDisplay.title
       +(binding&&bindingScope?'；不代表当前步骤已冻结的模型。':'');
     const readiness=$('model-readiness-chip');
@@ -2635,8 +2636,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const appendOption=$('prompt-mode').querySelector?.('option[value="append"]'),appendSupported=!!d?.metadata&&Object.hasOwn(d.metadata,'prompt_mode');
     if(appendOption)appendOption.disabled=!appendSupported;
     $('prompt-mode').title=appendSupported?'选择覆盖，或继承并追加；合并后的提示由 Core 固定':'当前 Core 的追加不可用；仍可覆盖或清除会话提示';
+    const mode=d?.metadata?.prompt_mode==='append'?'append':'override',prompt=d?.metadata?.system_prompt;
+    const savedPromptMode=prompt==null?'继承':mode==='append'?'追加':'覆盖';
+    setText($('session-prompt-summary'),state.promptDirty?'未保存':session&&d?.metadata?savedPromptMode:'');
     if(!state.promptDirty){
-      const mode=d?.metadata?.prompt_mode==='append'?'append':'override',prompt=d?.metadata?.system_prompt;
       setValue($('prompt-mode'),mode);
       setValue($('prompt-override'),prompt??'');
       setText($('prompt-dirty'),prompt==null?'继承服务端系统提示':mode==='append'?'已保存，继承服务端提示并追加':'已覆盖会话提示'+(prompt===''?'（空白）':''));

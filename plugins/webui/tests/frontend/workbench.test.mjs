@@ -714,6 +714,8 @@ test('clicking a workspace heading collapses and expands its sessions independen
   const toggleA = control(a, 'workspaceToggle'), panelA = control(a, 'workspaceSessions');
   const toggleB = control(b, 'workspaceToggle'), panelB = control(b, 'workspaceSessions');
 
+  assert.equal(toggleA.children.length, 1);
+  assert.match(toggleA.children[0].className, /workbench-project-name/);
   assert.equal(toggleA.getAttribute('aria-expanded'), 'true', 'show the owner of the initial session');
   assert.equal(toggleB.getAttribute('aria-expanded'), 'false');
   assert.equal(toggleA.getAttribute('aria-controls'), panelA.id);

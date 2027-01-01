@@ -494,23 +494,18 @@ export function createUsageView(state) {
       }
     }
     if (!$('usage-panel')) return;
+    const hasUsage = !!session && !!objectValue(usage);
+    setHidden('usage-empty', hasUsage);
+    setHidden('usage-body', !hasUsage);
+    setHidden('usage-details', !hasUsage);
     setHidden('usage-inspection', true);
     set('usage-inspection', '');
-    if (!session) {
-      set('usage-empty', '请选择会话');
-      setHidden('usage-empty', false); setHidden('usage-body', true);
+    if (!hasUsage) {
+      set('usage-empty', session ? '暂无用量记录' : '请选择会话');
       setHidden('usage-warning', true);
       hideCompaction();
       return;
     }
-    if (!usage || typeof usage !== 'object' || Array.isArray(usage)) {
-      set('usage-empty', '暂无用量记录');
-      setHidden('usage-empty', false); setHidden('usage-body', true);
-      setHidden('usage-warning', true);
-      hideCompaction();
-      return;
-    }
-    setHidden('usage-empty', true); setHidden('usage-body', false);
     const totals = usage.totals && typeof usage.totals === 'object' && !Array.isArray(usage.totals) ? usage.totals : {};
     const budget = usage.budget && typeof usage.budget === 'object' && !Array.isArray(usage.budget) ? usage.budget : {};
     const lastUsage = usage.last && typeof usage.last === 'object' && usage.last.usage && typeof usage.last.usage === 'object' ? usage.last.usage : {};
@@ -639,7 +634,7 @@ export function createUsageView(state) {
       if (histRows.length) {
         const shown = Math.min(historyLimit, histRows.length);
         const total = Math.max(compaction.historyTotal ?? histRows.length, histRows.length);
-        set('usage-compaction-history-summary', `压缩记录（${total} 条${total > histRows.length ? `，保留最近 ${histRows.length} 条` : ''}）`);
+        set('usage-compaction-history-summary', `共 ${total} 条${total > histRows.length ? ` · 保留最近 ${histRows.length} 条` : ''}`);
         const sig = JSON.stringify([historyEpoch, shown, total, histRows.slice(0, shown)]);
         if (sig !== historySig) {
           historySig = sig;

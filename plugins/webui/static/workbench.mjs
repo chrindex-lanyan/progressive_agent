@@ -1585,12 +1585,10 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const head=doc.createElement('div');head.className='workbench-project-row';
     const toggle=button('');toggle.className='workbench-project-heading workbench-project-toggle';
     toggle.dataset.workspaceToggle='';toggle.setAttribute('aria-expanded','true');
-    const chevron=doc.createElement('span');chevron.className='workbench-project-chevron';chevron.setAttribute('aria-hidden','true');
-    const headingBody=doc.createElement('span');headingBody.className='workbench-project-heading-body';
     const connDot=doc.createElement('span');connDot.className='workbench-conn-dot';connDot.setAttribute('role','img');connDot.hidden=true;
     const name=nameLabel('workbench-project-name',toggle,false,{connDot}),status=doc.createElement('span');
     status.className='workbench-project-status';
-    headingBody.append(name.node);toggle.append(chevron,headingBody);
+    toggle.append(name.node);
     const add=iconButton('add'),manage=iconButton('more');add.dataset.workspaceNewSession='';manage.dataset.workspaceManage='';
     const locate=iconButton('locate','定位当前会话');
     locate.hidden=true;

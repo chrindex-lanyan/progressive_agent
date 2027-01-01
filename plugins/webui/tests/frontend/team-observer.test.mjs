@@ -516,7 +516,7 @@ test('index.html mounts subagent session page inside chat-section without compos
   assert.ok(backingStart>=0,'redundant Team sections must live inside #team-internal-backing');
   const backingHead=html.slice(backingStart,html.indexOf('>',backingStart)+1);
   assert.match(backingHead,/\bhidden\b/);
-  const backing=html.slice(backingStart,html.indexOf('<details id="model-panel"',backingStart));
+  const backing=html.slice(backingStart,html.indexOf('<details id="management-panel"',backingStart));
   assert.match(backing,/id="settings-team-activity-details"/);
   assert.match(backing,/id="settings-team-messages-details"/);
   assert.match(backing,/<summary>能力状态<\/summary>/);

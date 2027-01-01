@@ -2385,67 +2385,41 @@ impl RuntimeService {
             }
             _ => store.with_transcript_page(session, cursor, limit, operator, |journal, read| {
             let size = journal.len() as u64;
-            let mut window = std::collections::VecDeque::new();
-            for event in journal {
-                let seq: u64 = event.seq.parse().expect("verified sequence");
-                match cursor {
-                    TranscriptCursor::After(after) if seq > after && window.len() < limit => {
-                        window.push_back(event);
-                    }
-                    TranscriptCursor::Earlier(before) if before.is_none_or(|before| seq < before) => {
-                        if window.len() == limit { window.pop_front(); }
-                        window.push_back(event);
-                    }
-                    _ => {}
-                }
-            }
-            let events: Vec<_> = window.into();
-            // Resolve presentation policy from the owning request, not today's
-            // session default. Use this already verified journal once per page.
-            let mut snapshots: HashMap<Uuid, &Value> = HashMap::new();
-            let mut request_timestamps: HashMap<Uuid, i64> = HashMap::new();
-            let mut tool_starts: HashMap<Uuid, i64> = HashMap::new();
-            for event in journal {
-                match event.kind.as_str() {
-                    "request.snapshot" if event.payload["purpose"] == "main" => {
-                        snapshots.insert(event.event_id, &event.payload);
-                        if let Some(ts) = usage::timestamp_ms(&event.created_at) {
-                            request_timestamps.insert(event.event_id, ts);
-                        }
-                    }
-                    "tool.started" => {
-                        if let Some(id) = event.payload["call_id"]
-                            .as_str()
-                            .and_then(|id| Uuid::parse_str(id).ok())
-                            && let Some(ts) = usage::timestamp_ms(&event.created_at)
-                        {
-                            tool_starts.entry(id).or_insert(ts);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let bound = crate::projection::observation_bound_history(
-                journal.iter(), &events,
-                |id| journal.iter().find(|event| event.event_id == id),
-            );
-            let artifact_origins = crate::storage::transcript_artifact_origins(journal, &events);
-            // Global user-turn ordinals are stable across transcript pages. Count
-            // only effective direct user messages so injections and legacy
-            // operator/team inputs do not consume a round number.
-            let mut turn_indexes: HashMap<Uuid, u64> = HashMap::new();
-            // The ruler can move past a page in either direction. Keep positions
-            // from this pass, without reading message assets outside the page.
+            // Verified journals have contiguous, one-based sequence numbers.
+            let (mut scanned, backwards) = match cursor {
+                TranscriptCursor::After(after) => (after.min(size), false),
+                TranscriptCursor::Earlier(before) => (before.unwrap_or(size + 1).clamp(1, size + 1), true),
+            };
+            let window = if backwards {
+                let end = (scanned - 1) as usize;
+                &journal[end.saturating_sub(limit)..end]
+            } else {
+                let tail = &journal[scanned as usize..];
+                &tail[..limit.min(tail.len())]
+            };
+            let events: Vec<_> = window.iter().collect();
+            // Index only possible binding targets. A response can name thousands
+            // of context events; walking the journal for each ID was quadratic.
+            let mut references = HashMap::new();
+            let mut tools = crate::storage::TranscriptTools::new(window);
+            let mut turn_indexes = HashMap::new();
             let mut turns = Vec::new();
             for (index, event) in journal.iter().enumerate() {
-                if event.kind == "user.message"
-                    && is_effective_history(event, &bound)
-                    && event.payload.get("origin").and_then(Value::as_str).is_none_or(|origin| origin == "user")
-                {
-                    turns.push((index as u64 + 1, event));
-                    turn_indexes.insert(event.event_id, turns.len() as u64);
+                match event.kind.as_str() {
+                    "request.snapshot" | "reminder.injected" | "progress.reminder" | crate::context::CLOCK_NOTICE_EVENT => {
+                        references.insert(event.event_id, event);
+                    }
+                    // Only direct user messages consume a round number.
+                    "user.message" if event.payload.get("origin").and_then(Value::as_str).is_none_or(|origin| origin == "user") => {
+                        turns.push((index as u64 + 1, event));
+                        turn_indexes.insert(event.event_id, turns.len() as u64);
+                    }
+                    "tool.intent" | "tool.started" | "tool.result" => tools.visit(event),
+                    _ => {}
                 }
             }
+            let lookup = |id| references.get(&id).copied();
+            let bound = crate::projection::observation_bound_history(journal.iter(), &events, lookup);
             let with_turns = |mut page: Value, first: u64, last: u64| {
                 const LIMIT: usize = 10;
                 let marker = |(_, event): &(u64, &JournalEvent)| {
@@ -2470,10 +2444,6 @@ impl RuntimeService {
                 }
                 page
             };
-            let (mut scanned, backwards) = match cursor {
-                TranscriptCursor::After(after) => (after.min(size), false),
-                TranscriptCursor::Earlier(before) => (before.unwrap_or(size + 1).min(size + 1).max(1), true),
-            };
             let render = |event: &JournalEvent| -> Result<Value, RpcError> {
                     let (mut original_message, original_user) = crate::projection::message_and_original_from_reader(
                         read, event,
@@ -2483,10 +2453,13 @@ impl RuntimeService {
                     {
                         message.remove("reasoning_content");
                     }
-                    let labels = if event.kind == "model.response" && let Some(snapshot) = event.payload["snapshot_event_id"]
-                        .as_str().and_then(|id| Uuid::parse_str(id).ok()).and_then(|id| snapshots.get(&id))
-                    {
-                        tool_description::Version::from_marker(snapshot)?
+                    let snapshot = if event.kind == "model.response" {
+                        event.payload["snapshot_event_id"].as_str()
+                            .and_then(|id| Uuid::parse_str(id).ok()).and_then(lookup)
+                            .filter(|s| s.kind == "request.snapshot" && s.payload["purpose"] == "main")
+                    } else { None };
+                    let labels = if let Some(snapshot) = snapshot {
+                        tool_description::Version::from_marker(&snapshot.payload)?
                     } else { None };
                     let (mut message, truncated, thinking_truncated) = presentation_message_sections(
                         &original_message, operator && event.kind == "model.response", labels,
@@ -2526,11 +2499,8 @@ impl RuntimeService {
                                 item[key] = json!(id);
                             }
                         }
-                        if let Some(ms) = usage::request_duration_ms(
-                            &event.payload,
-                            &request_timestamps,
-                            &event.created_at,
-                        ) {
+                        if let Some(ms) = snapshot.and_then(|s| usage::timestamp_ms(&s.created_at))
+                            .and_then(|start| usage::elapsed_ms(start, &event.created_at)) {
                             item["request_duration_ms"] = json!(ms);
                         }
                     }
@@ -2546,13 +2516,13 @@ impl RuntimeService {
                             item["call_id"] = json!(id);
                             let execution_ms = event.payload["timing"]["execution_ms"].as_u64();
                             if let Some(ms) = execution_ms.or_else(|| {
-                                usage::elapsed_ms(*tool_starts.get(&id)?, &event.created_at)
+                                usage::elapsed_ms(usage::timestamp_ms(tools.started_at(id)?)?, &event.created_at)
                             }) {
                                 item["duration_ms"] = json!(ms);
                             }
                         }
                     }
-                    if let Some(tool) = artifact_origins.get(&event.event_id) {
+                    if let Some(tool) = tools.origin(event.event_id) {
                         item["artifact_display"] = crate::storage::transcript_artifacts(tool, event, &original_message);
                     }
                     if modern_user {
@@ -2607,7 +2577,7 @@ impl RuntimeService {
             let TranscriptCursor::After(after) = cursor else { unreachable!() };
             let (late, mut late_truncated) = crate::projection::observation_late_history(
                 journal.iter(), &events[..scanned_count],
-                |id| journal.iter().find(|event| event.event_id == id), after, scanned,
+                lookup, after, scanned,
             );
             let mut late_messages = Vec::new();
             let mut late_bytes = 0usize;

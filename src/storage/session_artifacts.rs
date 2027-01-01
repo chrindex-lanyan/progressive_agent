@@ -149,118 +149,52 @@ pub(super) fn event_call(event: &JournalEvent) -> Option<Uuid> {
     .then(|| id(&event.payload["call_id"]))
     .flatten()
 }
-#[derive(Default)]
-struct Origins {
-    documents: bool,
-    calls: HashMap<Uuid, CallEvidence>,
-    results: HashMap<Uuid, String>,
+/// The page and its witnesses borrow the same verified, sequence-ordered
+/// journal. Follow only calls with a result on the requested page.
+pub(crate) struct TranscriptTools<'a> {
+    calls: HashMap<Uuid, (CallEvidence, Option<&'a str>)>,
+    origins: HashMap<Uuid, Tool>,
 }
-impl Origins {
-    fn visit(&mut self, event: &JournalEvent) {
+
+impl<'a> TranscriptTools<'a> {
+    pub(crate) fn new(window: &[JournalEvent]) -> Self {
+        Self {
+            calls: window
+                .iter()
+                .filter(|event| event.kind == "tool.result")
+                .filter_map(event_call)
+                .map(|id| (id, (CallEvidence::Unseen, None)))
+                .collect(),
+            origins: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn visit(&mut self, event: &'a JournalEvent) {
+        if self.calls.is_empty() {
+            return;
+        }
         let Some(call) = event_call(event) else {
             return;
         };
-        let evidence = if event.kind == "tool.intent" {
-            self.calls.entry(call).or_default()
-        } else if let Some(value) = self.calls.get_mut(&call) {
-            value
-        } else {
+        let Some((evidence, started)) = self.calls.get_mut(&call) else {
             return;
         };
-        if let Some(tool) = evidence.observe(event, call, self.documents) {
-            self.results.insert(event.event_id, tool.name().to_owned());
-        }
-    }
-}
-
-/// Operator transcript projection only. The window and its witnesses come
-/// from the same verified journal; no separate storage read is needed.
-pub(crate) fn transcript_artifact_origins(
-    journal: &[JournalEvent],
-    window: &[&JournalEvent],
-) -> HashMap<Uuid, String> {
-    // The first intent is the only one which can allocate an origin.
-    // Before the first subsequent result, the earliest duplicate intent
-    // or a second start invalidates it. Later records cannot reallocate it.
-    type Record<'a> = (u64, &'a JournalEvent);
-    #[derive(Default)]
-    struct Witnesses<'a> {
-        intent: Option<Record<'a>>,
-        duplicate: Option<Record<'a>>,
-        start: Option<Record<'a>>,
-        second_start: Option<Record<'a>>,
-        result: Option<Record<'a>>,
-    }
-    fn keep_first<'a>(slot: &mut Option<Record<'a>>, record: Record<'a>) -> Option<Record<'a>> {
-        if slot.is_none_or(|old| record.0 < old.0) {
-            slot.replace(record)
-        } else {
-            Some(record)
-        }
-    }
-    let mut calls = HashMap::<Uuid, Witnesses<'_>>::new();
-    let mut targets = HashSet::new();
-    for event in window.iter().filter(|event| event.kind == "tool.result") {
-        if let Some(call) = id(&event.payload["call_id"]) {
-            calls.entry(call).or_default();
-            targets.insert(event.event_id);
-        }
-    }
-    if calls.is_empty() {
-        return HashMap::new();
-    }
-    let record = |event: &JournalEvent| event.seq.parse::<u64>().expect("verified sequence");
-    for event in journal.iter().filter(|event| event.kind == "tool.intent") {
-        if let Some(witness) = id(&event.payload["call_id"]).and_then(|call| calls.get_mut(&call))
-            && let Some(later) = keep_first(&mut witness.intent, (record(event), event))
-        {
-            keep_first(&mut witness.duplicate, later);
-        }
-    }
-    for event in journal
-        .iter()
-        .filter(|e| matches!(e.kind.as_str(), "tool.started" | "tool.result"))
-    {
-        let Some(witness) = id(&event.payload["call_id"]).and_then(|call| calls.get_mut(&call))
-        else {
-            continue;
-        };
-        let seq = record(event);
-        if witness.intent.is_none_or(|intent| seq < intent.0) {
-            continue;
-        }
+        // Legacy receipts lack execution_ms and may have no corresponding intent.
         if event.kind == "tool.started" {
-            if let Some(later) = keep_first(&mut witness.start, (seq, event)) {
-                keep_first(&mut witness.second_start, later);
-            }
-        } else {
-            keep_first(&mut witness.result, (seq, event));
+            started.get_or_insert(&event.created_at);
+        }
+        if let Some(tool) = evidence.observe(event, call, true) {
+            self.origins.insert(event.event_id, tool);
         }
     }
-    let mut projection = Origins {
-        documents: true,
-        ..Origins::default()
-    };
-    for witness in calls.into_values() {
-        if witness
-            .result
-            .is_none_or(|(_, result)| !targets.contains(&result.event_id))
-        {
-            continue;
-        }
-        let mut ordered = [
-            witness.intent,
-            witness.duplicate,
-            witness.start,
-            witness.second_start,
-            witness.result,
-        ];
-        ordered.sort_unstable_by_key(|record| record.map_or(u64::MAX, |record| record.0));
-        for (_, event) in ordered.into_iter().flatten() {
-            projection.visit(event);
-        }
+
+    pub(crate) fn started_at(&self, call: Uuid) -> Option<&str> {
+        self.calls.get(&call)?.1
     }
-    projection.results
+
+    pub(crate) fn origin(&self, result: Uuid) -> Option<&str> {
+        self.origins.get(&result).map(Tool::name)
+    }
 }
 
 pub(super) fn artifact_envelope(
@@ -446,10 +380,12 @@ mod mcp_artifact_origin_tests {
             checksum: None,
         };
         let mut journal = vec![intent, started, result];
-        let window = vec![&journal[2]];
-        let origins = transcript_artifact_origins(&journal, &window);
+        let mut origins = TranscriptTools::new(&journal[2..]);
+        for event in &journal {
+            origins.visit(event);
+        }
         let tool_name = origins
-            .get(&result_event_id)
+            .origin(result_event_id)
             .expect("MCP tool result must receive artifact origin");
         assert_eq!(tool_name, "mcp__playwright__browser_take_screenshot");
         let display = transcript_artifacts(tool_name, &journal[2], &message);
@@ -464,13 +400,28 @@ mod mcp_artifact_origin_tests {
             )
         );
         journal[0].payload["plan"]["name"] = json!("plugin_browser__screenshot");
-        let plugin_origins = transcript_artifact_origins(&journal, &[&journal[2]]);
+        let mut plugin_origins = TranscriptTools::new(&journal[2..]);
+        for event in &journal {
+            plugin_origins.visit(event);
+        }
         assert_eq!(
-            plugin_origins[&result_event_id],
-            "plugin_browser__screenshot"
+            plugin_origins.origin(result_event_id),
+            Some("plugin_browser__screenshot")
         );
-        let display =
-            transcript_artifacts(&plugin_origins[&result_event_id], &journal[2], &message);
+        let display = transcript_artifacts(
+            plugin_origins.origin(result_event_id).unwrap(),
+            &journal[2],
+            &message,
+        );
         assert_eq!(display["items"][0]["media_type"], "image/png");
+        // The page includes only the result. Conflicting witnesses before
+        // that window must still invalidate the origin.
+        for duplicate in [&journal[0], &journal[1]] {
+            let mut invalid = TranscriptTools::new(&journal[2..]);
+            for event in [&journal[0], duplicate, &journal[1], &journal[2]] {
+                invalid.visit(event);
+            }
+            assert_eq!(invalid.origin(result_event_id), None);
+        }
     }
 }

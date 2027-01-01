@@ -152,7 +152,7 @@ pub(crate) use session_search::ListSessionPage;
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) use session_search::read_workbench_session_page;
 mod session_artifacts;
-pub(crate) use session_artifacts::{transcript_artifact_origins, transcript_artifacts};
+pub(crate) use session_artifacts::{TranscriptTools, transcript_artifacts};
 mod history_index;
 mod session_history;
 pub(crate) use session_history::{ReadSessionEvent, SearchSession, SearchWorkspace};

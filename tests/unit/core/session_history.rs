@@ -1517,4 +1517,18 @@ async fn transcript_reports_durable_request_and_tool_durations() {
     assert_eq!(row(res_ok)["duration_ms"], 250);
     assert!(row(res_denied).get("duration_ms").is_none());
     assert!(row(res_skew).get("duration_ms").is_none());
+
+    // A one-event increment must still find its older snapshot or start.
+    for id in [reply, res_ok] {
+        let expected = row(id);
+        let seq = expected["seq"].as_str().unwrap().parse::<u64>().unwrap();
+        let incremental = core
+            .business(
+                "session.transcript",
+                json!({"session_id": session, "after_seq": (seq - 1).to_string(), "limit": 1}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(incremental["messages"], json!([expected]));
+    }
 }

@@ -1,6 +1,7 @@
 // Read-only context/usage projection. It never calls RPC, mutates controls,
 // compacts, stops or resumes anything; unavailable numbers stay "不可得".
 import {$,status,STATUS_AUTO_CLEAR_MS} from './dom.mjs';
+import {TRANSCRIPT_WINDOW} from '../state.mjs';
 import {formatLocalTime, formatDuration} from '../time.mjs';
 
 export function tokenText(value) {
@@ -326,12 +327,12 @@ function contextUse(usage) {
   return {percent: percent.toFixed(1) + '%', ratio: Math.min(100, percent), source, estimated,
     amount: compactTokens(prompt) + ' / ' + compactTokens(capacity) + ' tok'};
 }
-export function sessionPulseView(data) {
+export function sessionPulseView(data, userTurns) {
   const usage = objectValue(data?.usage) ?? {}, counters = runCounters(data);
   const tps = latestMainTps(usage), cache = cacheRate(usage), context = contextUse(usage);
   const totalCount = integer(usage.totals?.total_tokens);
   return {
-    rounds: grouped(counters.rounds), steps: grouped(counters.steps),
+    rounds: grouped(userTurns === undefined ? counters.rounds : userTurns), steps: grouped(counters.steps),
     tps: tps.text,
     totalTokens: compactTokens(totalCount),
     cacheRate: cache.text,
@@ -449,7 +450,14 @@ export function createUsageView(state) {
     }
     const session = state.session;
     const usage = state.data?.usage ?? null;
+    // A run can consume zero or multiple user messages. The transcript tail
+    // shares its global ordinals with the headings, even on a partial page.
+    // Only legacy Core without windowed history falls back to counting runs.
+    const userTurns = state.capabilities.has(TRANSCRIPT_WINDOW)
+      ? (state.timeline.messageReady ? state.timeline.recentTurns.at(-1)?.turn_index ?? 0 : null)
+      : undefined;
     const sig = JSON.stringify([
+      userTurns,
       session?.id ?? null,
       state.epoch ?? null,
       historyLimit,
@@ -459,7 +467,7 @@ export function createUsageView(state) {
     ]);
     if (sig === lastRenderSig) return;
     lastRenderSig = sig;
-    const pulse = sessionPulseView(state.data);
+    const pulse = sessionPulseView(state.data, userTurns);
     const warning = usageWarning(usage);
     const inputLimit = integer(usage?.budget?.input_limit_tokens);
     set('pulse-context-label', '上下文');

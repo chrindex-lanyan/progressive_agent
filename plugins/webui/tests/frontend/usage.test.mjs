@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createState,selectSession} from '../../static/state.mjs';
+import {createState,selectSession,TRANSCRIPT_WINDOW} from '../../static/state.mjs';
 import {createUsageView,usageWarning,tokenText,estimatedInputText,budgetSourceText,contextWindowSourceText,compactionView,sessionPulseView, compactTokens} from '../../static/views/usage.mjs';
 import {readFileSync} from 'node:fs';
 import {Node,doc} from './fake-dom.mjs';
@@ -506,6 +506,32 @@ test('session pulse keeps explicit zero and unavailable values distinct', t => {
     const expected = budget.context_budget_tokens === 1000 && budget.context_window === 800 ? '12.5%' : '—';
     assert.equal(sessionPulseView({usage: {budget}}).context, expected);
   }
+});
+
+test('pulse follows the global user turn index, independent of runs, loaded pages and state arrival order', t => {
+  const {state, view, node} = fixture(t, {usage: clone(fullUsage)});
+  state.capabilities.add(TRANSCRIPT_WINDOW);
+  state.data.window = {rounds: 57, steps: 1403};
+  const rounds = () => {
+    view.render();
+    return node('pulse-rounds').textContent;
+  };
+  assert.equal(rounds(), '—'); // Session state arrived before the transcript.
+  state.timeline.messageReady = true;
+  state.timeline.recentTurns = Array.from({length: 10}, (_, i) => ({turn_index: 42 + i}));
+  assert.equal(rounds(), '51');
+  assert.equal(node('pulse-steps').textContent, '1,403');
+  state.data.window.rounds++;
+  assert.equal(rounds(), '51'); // Resume or team notification without a new user message.
+  state.timeline.recentTurns.push({turn_index: 52}, {turn_index: 53});
+  assert.equal(rounds(), '53'); // Two user messages in one run, no usage update.
+  state.timeline.turnNeighbors.set(12, {turn_index: 12});
+  assert.equal(rounds(), '53');
+  selectSession(state, {id: 'b'});
+  assert.equal(rounds(), '—');
+  state.timeline.messageReady = true;
+  state.data = {window: {rounds: 1, steps: 1}};
+  assert.equal(rounds(), '0');
 });
 
 test('session pulse hides without a session and degrades partial old-Core data', t => {

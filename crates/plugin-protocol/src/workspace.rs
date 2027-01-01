@@ -41,6 +41,15 @@ pub const METHOD_SSH_CLOSE: &str = "ssh.close";
 pub const METHOD_SSH_STATUS: &str = "ssh.status";
 pub const METHOD_SSH_BROWSER_BRIDGE: &str = "ssh.browser_bridge";
 
+/// Private Chromium routing snapshot. Only the host supplies these values.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserProxy {
+    pub server: String,
+    pub bypass: String,
+    #[serde(default)]
+    pub unsupported_schemes: Vec<String>,
+}
+
 /// Private handoff between the SSH and browser daemons, never a tool argument
 /// or a public RPC result. Each stream starts with the ticket, IP family and
 /// big-endian port. A zero reply means the SSH channel is open.

@@ -120,6 +120,16 @@ fn exercise(token: &str, url: &str, port: u16, dispatch: super::Dispatch) {
         assert!(msg.get("result").is_some(), "{msg}");
         msg["result"].take()
     };
+    // The fixture serves as the configured HTTP proxy for a reserved name.
+    let mut proxied = tool("navigate");
+    proxied["params"]["browser_proxy"] =
+        json!({"server":format!("http={url}"),"bypass":"<local>;*.corp.test"});
+    proxied["params"]["arguments"]["url"] = json!("http://pa-browser.invalid");
+    ok(rpc(proxied));
+    let mut snapshot = tool("snapshot");
+    snapshot["params"]["arguments"]["url"] = json!("http://pa-browser.invalid");
+    let result = ok(rpc(snapshot));
+    assert!(result.to_string().contains("Fixture"), "{result}");
     ok(rpc(tool("navigate")));
     let frame = ok(rpc(ui("frame")));
     assert!(frame["native_view"].is_string(), "{frame}");
@@ -135,8 +145,12 @@ fn exercise(token: &str, url: &str, port: u16, dispatch: super::Dispatch) {
     let preview = ok(rpc(fallback));
     assert!(preview["image_base64"].is_string());
     assert!((1.0..800.0).contains(&preview["width"].as_f64().unwrap()));
-    ok(rpc(ui("takeover")));
-    assert_eq!(ok(rpc(ui("frame")))["takeover"], true);
+    let mut takeover = ui("takeover");
+    takeover["params"]["viewport"] = json!({"width":500,"height":800});
+    ok(rpc(takeover));
+    let taken = ok(rpc(ui("frame")));
+    assert_eq!(taken["takeover"], true);
+    assert_eq!(taken["native_view"], frame["native_view"]);
     assert_eq!(
         rpc(tool("snapshot"))["error"]["message"],
         "browser_human_control"

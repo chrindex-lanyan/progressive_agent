@@ -6,6 +6,8 @@ pub mod inference_error;
 #[cfg(feature = "loopback")]
 pub mod loopback;
 pub mod provider;
+#[cfg(feature = "proxy")]
+pub mod proxy;
 pub mod sse;
 pub mod workspace;
 

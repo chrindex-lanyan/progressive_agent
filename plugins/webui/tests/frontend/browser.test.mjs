@@ -209,23 +209,102 @@ test('plugin changes refresh browser access from the current Core and clear revo
   assert.equal(byId('inspector-space-browser').hidden,false);
 });
 
-test('developer preview opens only explicit local HTTP origins, without navigation on view', async t => {
-  for (const invalid of ['file:///tmp/a','javascript:test','https://localhost.example','http://localhost@external.test',
-    'http://user:pwd@127.0.0.1:8000','http://127.0.0.2:80','https://example.org']) assert.equal(previewUrl(invalid),null);
-  for (const valid of ['http://localhost:8000/','http://127.0.0.1:1234/a','https://[::1]/'])
+test('manual navigation accepts HTTP(S) sites and workspace previews, without navigation on view', async t => {
+  for (const invalid of ['file:///tmp/a','javascript:test','file://example.org','http://localhost@external.test',
+    'http://user:pwd@127.0.0.1:8000','https://@example.org','https:example.org','ftp://example.org']) assert.equal(previewUrl(invalid),null);
+  for (const valid of ['http://localhost:8000/','http://127.0.0.1:1234/a','https://[::1]/','http://intranet:8080/','https://example.org/a?q=x','http://192.168.1.8/'])
     assert.equal(previewUrl(valid),valid);
   const {view,node,calls} = setup(t);
   view.sync(true);
   await settle();
   assert.equal(calls.length,1);
-  node('url').value = 'https://example.org';
+  node('url').value = 'file:///tmp/a';
   await node('open').onclick();
   assert.equal(calls.length,1);
-  assert.match(node('error').textContent,/localhost/);
+  assert.match(node('error').textContent,/HTTP/);
   node('url').value = 'http://localhost:8080';
   await node('open').onclick();
   assert.deepEqual(calls[1].params,{session_id:'session-a',action:'navigate',url:'http://localhost:8080/'});
   assert.equal(node('error').textContent,'');
+});
+
+test('a model-opened origin can be opened directly and updates without replacing drafts', async t => {
+  const frame = {active:true,takeover:false,origin:'https://first.test',image_base64:'frame',width:800,height:600};
+  const {view,node,calls,tick} = setup(t,frame);
+  view.sync(true);
+  await settle();
+  assert.equal(node('url').value,'https://first.test/');
+  await node('open').onclick();
+  assert.equal(calls[1].params.url,'https://first.test/');
+  assert.equal(node('error').textContent,'');
+  await node('control').onclick();
+  frame.origin = 'https://second.test';
+  tick(); await settle();
+  assert.equal(node('url').value,'https://second.test/');
+  node('url').value='https://draft.test/path';
+  node('url').oninput();
+  frame.origin = 'https://third.test';
+  tick(); await settle();
+  assert.equal(node('url').value,'https://draft.test/path');
+  assert.equal(node('origin').hidden,false);
+  assert.equal(node('origin').textContent,frame.origin);
+});
+
+test('a desktop shell using external Chromium also sends the sidebar viewport', async t => {
+  const frame = {active:true,takeover:false,desktop:true,origin:'https://example.org',image_base64:'old',width:1280,height:800};
+  const {view,node,calls} = setup(t,frame,nativeHost().attach);
+  Object.assign(node('preview'),{clientWidth:530,clientHeight:680});
+  node('developer').offsetHeight=34;
+  view.sync(true);
+  await settle();
+  await node('control').onclick();
+  assert.deepEqual(calls[1].params.viewport,{width:530,height:640});
+  assert.equal(node('frame').hidden,false);
+});
+
+test('opening a website fits the streamed page to the sidebar and preserves the actual origin when editing', async t => {
+  const frame = {active:false};
+  const {view,node,calls} = setup(t,frame);
+  Object.assign(node('preview'),{clientWidth:500,clientHeight:840});
+  node('developer').offsetHeight=34;
+  view.sync(true);
+  await settle();
+  node('url').value = 'https://example.org/page';
+  Object.assign(frame,{active:true,takeover:true,origin:'https://example.org',width:800,height:1280,image_base64:'preview'});
+  await node('open').onclick();
+  assert.deepEqual(calls[1].params,{session_id:'session-a',action:'navigate',url:'https://example.org/page',viewport:{width:500,height:800}});
+  assert.equal(node('origin').hidden,true);
+  assert.equal(node('url').value,'https://example.org/page');
+  node('url').value='https://other.test/';
+  node('url').oninput();
+  assert.equal(node('origin').hidden,false);
+  assert.equal(node('origin').textContent,frame.origin);
+  await node('frame').onclick({clientX:192,clientY:110});
+  const click=calls.find(call=>call.params.action==='click').params;
+  assert.deepEqual([click.x,click.y],[400,640]);
+  assert.ok(calls.filter(call=>call.params.action==='frame').every(call=>!call.params.viewport));
+});
+
+test('takeover disables old coordinates until the resized frame arrives', async t => {
+  const frame = {active:true,takeover:false,origin:'https://example.org',image_base64:'old',width:1280,height:800};
+  let next = frame;
+  const {view,node,calls} = setup(t,()=>next);
+  Object.assign(node('preview'),{clientWidth:350,clientHeight:640});
+  node('developer').offsetHeight=34;
+  view.sync(true);
+  await settle();
+  assert.equal(node('frame').hidden,false);
+  let deliver;
+  next = new Promise(resolve=>{deliver=resolve;});
+  const takeover = node('control').onclick();
+  await settle();
+  assert.deepEqual(calls[1].params.viewport,{width:350,height:600});
+  assert.equal(node('frame').hidden,true);
+  await node('frame').onclick({clientX:192,clientY:110});
+  assert.ok(!calls.some(call=>call.params.action==='click'));
+  deliver({...frame,takeover:true,image_base64:'new',width:800,height:1371});
+  await takeover;
+  assert.equal(node('frame').hidden,false);
 });
 
 test('preview errors expire independently of polling and clear on pane change', async t => {
@@ -233,14 +312,14 @@ test('preview errors expire independently of polling and clear on pane change', 
   view.sync(true);
   await settle();
   assert.equal(node('wait').textContent,'未打开');
-  node('url').value = 'https://example.org';
+  node('url').value = 'file:///tmp/a';
   node('open').onclick();
   const old = [...timers].find(timer=>timer.delay===4000);
   assert.ok(old);
   node('open').onclick();
   assert.equal(timers.has(old),false);
   old();
-  assert.match(node('error').textContent,/localhost/);
+  assert.match(node('error').textContent,/HTTP/);
   const current = [...timers].find(timer=>timer.delay===4000);
   timers.delete(current);
   current();
@@ -277,6 +356,7 @@ test('model views are read-only until takeover, then map coordinates and input t
   assert.equal(calls.length,1);
   await node('control').onclick();
   assert.equal(calls[1].params.action,'takeover');
+  assert.equal(node('error').textContent,'');
   assert.equal(node('inputs').hidden,false);
   await canvas.onclick({clientX:192,clientY:110});
   const scope = {origin:'https://example.org',session_id:'session-a'};
@@ -324,7 +404,7 @@ test('blocked navigation hides the frame and inputs without trapping a human tak
   assert.equal(node('inputs').hidden,true);
   assert.equal(node('enter').disabled,true);
   assert.equal(node('actions').hidden,false);
-  assert.match(node('wait').textContent,/授权站点/);
+  assert.match(node('wait').textContent,/跨站跳转.*地址栏/);
   assert.equal(node('control').textContent,'交还模型');
   assert.equal(node('control').disabled,false);
   assert.equal(node('close').disabled,false);

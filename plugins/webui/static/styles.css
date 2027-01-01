@@ -4324,7 +4324,7 @@ div.settings-toggle-row{cursor:default}
 }
 /* Wave 6 (#16): Right-pane independent Space switcher & workspace file explorer/editor */
 #inspector:has(> #inspector-browser-space:not([hidden])){display:flex;flex-direction:column}
-#inspector-browser-space{display:flex;flex:1 1 auto;flex-direction:column;gap:8px;min-width:0;min-height:0}
+#inspector-browser-space{display:flex;flex:1 1 auto;flex-direction:column;gap:6px;min-width:0;min-height:0}
 #inspector-browser-space[hidden]{display:none}
 /* The inspector shares one surface for navigation and toolbars. Actions
    keep their intrinsic size and never behave like selectable tabs. */
@@ -4351,25 +4351,27 @@ div.settings-toggle-row{cursor:default}
   font-size:12px;line-height:1.35;border-radius:7px;border-color:var(--line-soft);background:var(--card-bg);
 }
 #inspector .inspector-toolbar > input:focus{border-color:var(--blue)}
-#browser-developer{position:relative}
+.browser-bars{display:flex;flex:none;flex-wrap:wrap;align-items:stretch;gap:6px;min-width:0}
+#inspector #browser-developer{flex:1 1 220px}
+#inspector #browser-actions{flex:0 1 auto;max-width:100%;flex-wrap:wrap;justify-content:flex-end}
+@container inspector-tools (max-width:479px){
+  #inspector #browser-actions{flex-basis:100%}
+}
 #inspector :is(#browser-open,#browser-control,#browser-type){color:var(--blue)}
-#browser-error:not(:empty){position:absolute;top:100%;inset-inline:0;z-index:1;margin:6px 0 0;padding:8px 12px;border-radius:8px;box-shadow:var(--shadow-sm);background:var(--danger-bg);border:1px solid var(--danger-line);color:var(--danger)}
-#inspector #browser-actions{flex-wrap:wrap;justify-content:flex-end}
+#browser-error:empty{display:none}
+#browser-error:not(:empty){margin:0;padding:6px 10px;border-radius:8px;background:var(--danger-bg);border:1px solid var(--danger-line)}
 .browser-location,.term-state{display:flex;align-items:center;gap:6px;min-width:0;flex:1 1 auto;padding-inline-start:7px}
 .browser-location{flex:1 1 0;flex-wrap:wrap;row-gap:2px}
 #browser-state{display:inline-flex;align-items:center;gap:6px;font-weight:500;white-space:nowrap}
 #browser-state::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--ok-dot)}
 #browser-state[data-state="takeover"]::before{background:var(--blue)}
 #browser-state[data-state="warning"]::before{background:var(--warn-dot)}
-#browser-origin{min-width:0;overflow-wrap:anywhere;color:var(--muted)}
+#browser-origin{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
 #browser-origin:empty{display:none}
-@container inspector-tools (max-width:380px){
-  .browser-location{flex-basis:100%;padding-block:3px}
-}
 @container inspector-tools (max-width:260px){
   .term-bar button span{display:none}
 }
-.browser-preview{min-width:0;min-height:0;overflow:auto;border:1px solid var(--line-soft);border-radius:8px;background:var(--card-bg)}
+.browser-preview{flex:1 1 0;min-width:0;min-height:0;overflow:auto;border:1px solid var(--line-soft);border-radius:8px;background:var(--card-bg)}
 .browser-preview:has(> #browser-native[hidden] + #browser-surface[hidden]){display:grid;place-items:center;flex:1;min-height:8rem}
 .browser-placeholder{display:grid;justify-items:center;gap:8px;padding:12px;color:var(--muted);font-size:12px}
 .browser-placeholder .ui-icon,.term-empty > .ui-icon{width:34px;height:34px;stroke-width:1.25;opacity:.6}

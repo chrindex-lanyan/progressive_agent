@@ -4,9 +4,10 @@ import {browserErrors} from '../browser-errors.mjs';
 
 export function previewUrl(value) {
   try {
-    const url = new URL(value);
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
-    if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return null;
+    const raw = value.trim();
+    if (!/^https?:\/\/[^/?#@\\\s]+(?:[/?#]|$)/i.test(raw)) return null;
+    const url = new URL(raw);
+    if (url.username || url.password) return null;
     return url.href;
   } catch { return null; }
 }
@@ -108,6 +109,19 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
     message(browserErrors.get(error?.data?.code) ?? browserErrors.get(error?.message)
       ?? '浏览器操作未完成，请检查插件状态并刷新页面。');
   }
+  function syncOrigin() {
+    const origin = pane?.origin;
+    // Frames expose just the origin. Keep a manually entered path or draft.
+    const matches = origin && previewUrl(address.value)?.startsWith(origin + '/');
+    if (origin && !pane.addressEdited && !matches) address.value = origin + '/';
+    const label = node('origin');
+    label.title = origin || '';
+    label.hidden = !origin || !pane.addressEdited || !!matches;
+  }
+  address.oninput = () => {
+    if (pane) pane.addressEdited = true;
+    syncOrigin();
+  };
   function controls() {
     const busy = !pane || pane.busy;
     for (const button of commands) button.disabled = busy;
@@ -165,6 +179,7 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
     setNative(false);
     clearPreview('请先打开会话');
     address.value = '';
+    syncOrigin();
     node('state').textContent = '未连接';
     message('');
     controls();
@@ -199,7 +214,10 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
         owner.compositionOrigin = null;
         text.value = ime.value = '';
       }
-      owner.origin = frame.origin;
+      if (owner.origin !== frame.origin) {
+        owner.origin = frame.origin;
+        syncOrigin();
+      }
       node('state').textContent = owner.takeover ? '你在控制' : owner.active ? '模型在控制' : '未打开';
       node('state').dataset.state = frame.blocked ? 'warning' : owner.takeover ? 'takeover' : 'preview';
       if (native) {
@@ -222,7 +240,7 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
         node('origin').textContent = frame.origin ?? '';
       } else if (owner.active && frame.blocked) {
         node('state').textContent = owner.takeover ? '你在控制' : '访问受限';
-        clearPreview('超出授权站点');
+        clearPreview('跨站跳转受限，请在地址栏打开目标网址');
         node('origin').textContent = frame.origin ?? '';
       } else {
         clearPreview(owner.active ? '正在获取画面…' : '未打开');
@@ -278,6 +296,15 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
       if (!owner.polling) owner.timer = clock.setTimeout(() => void poll(owner), 40);
     } else owner.version++;
     message('');
+    if (action === 'navigate' || action === 'takeover') {
+      const preview = node('preview');
+      // A newly opened page gains the input bar and possibly a second toolbar row.
+      const bar = node('developer').offsetHeight + 6;
+      const width = preview.clientWidth;
+      const height = preview.clientHeight - (node('inputs').hidden ? bar : 0)
+        - (node('actions').hidden && width < 480 ? bar : 0);
+      if (width > 0 && height > 0) params = {...params, viewport:{width, height}};
+    }
     controls();
     try {
       if (input) {
@@ -290,12 +317,12 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
         }
       } else if (action !== 'frame') await request(owner, action, params);
       if (live(owner) && ['navigate','takeover','release','show','close'].includes(action)) {
+        if (action === 'navigate') owner.addressEdited = false;
         owner.active = action !== 'close';
         owner.takeover = owner.active && action !== 'release';
         if (owner.takeover) pointer.hidden = true;
-      }
-      if (live(owner) && (action === 'navigate' || action === 'close' || (action === 'release' && !desktop?.view))) {
-        clearPreview('正在获取画面…');
+        const resetStream = !desktop?.view && (action === 'release' || (action === 'takeover' && params?.viewport));
+        if (action === 'navigate' || action === 'close' || resetStream) clearPreview('正在获取画面…');
       }
     } catch (error) {
       if (live(owner)) showError(error);
@@ -333,7 +360,10 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
   node('close').onclick = () => send('close');
   node('open').onclick = () => {
     const url = previewUrl(address.value);
-    if (!url) { message('仅支持工作区回环地址，如 http://localhost:3000'); return; }
+    if (!url) { message('请输入完整的 HTTP 或 HTTPS 地址，不能包含用户名或密码。'); return; }
+    address.value = url;
+    if (pane) pane.addressEdited = true;
+    syncOrigin();
     return send('navigate', {url});
   };
   node('type').onclick = () => {

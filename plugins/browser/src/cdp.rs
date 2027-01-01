@@ -13,6 +13,7 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
+use pa_plugin_protocol::workspace::BrowserProxy;
 use serde_json::{Value, json};
 use tokio::{
     sync::{mpsc, oneshot},
@@ -40,6 +41,7 @@ struct Job {
 pub(super) struct Page {
     pub origin: Origin,
     pub bridge: Option<pa_plugin_protocol::workspace::BrowserBridge>,
+    pub proxy: BrowserProxy,
     pub takeover: bool,
     sender: mpsc::Sender<Job>,
     task: JoinHandle<()>,
@@ -51,6 +53,8 @@ impl Page {
         headless: bool,
         origin: Origin,
         bridge: Option<pa_plugin_protocol::workspace::BrowserBridge>,
+        webui_port: Option<u16>,
+        proxy: BrowserProxy,
     ) -> Result<Self> {
         let forward = match bridge {
             Some(route) => Some(crate::forward::Forward::open(route, &origin).await?),
@@ -60,7 +64,7 @@ impl Page {
         // initialization failures distinct from an interrupted navigation.
         let mut tab = match timeout(
             Duration::from_secs(12),
-            Tab::launch(dir, headless, origin.clone(), forward),
+            Tab::launch(dir, headless, origin.clone(), forward, webui_port, &proxy),
         )
         .await
         {
@@ -96,6 +100,7 @@ impl Page {
         Ok(Self {
             origin,
             bridge,
+            proxy,
             takeover: false,
             sender,
             task,
@@ -125,9 +130,12 @@ struct Tab {
     socket: connection::Connection,
     dir: PathBuf,
     origin: Origin,
+    webui_port: Option<u16>,
+    proxy: Option<BrowserProxy>,
     target: String,
     session: String,
     next_id: u64,
+    viewport_size: [u32; 2],
     ready: bool,
     loaded: bool,
     redirected: bool,
@@ -162,15 +170,25 @@ impl Tab {
         headless: bool,
         origin: Origin,
         forward: Option<crate::forward::Forward>,
+        webui_port: Option<u16>,
+        proxy: &BrowserProxy,
     ) -> Result<Self> {
-        let socket = connection::Connection::open(dir, headless, forward).await?;
+        let routes = forward.is_none().then(|| proxy.clone());
+        let socket = connection::Connection::open(dir, headless, forward, proxy).await?;
         let mut tab = Tab {
-            socket,
             dir: dir.to_owned(),
             origin,
+            webui_port: if socket.forward().is_some() {
+                None
+            } else {
+                webui_port
+            },
+            proxy: routes,
+            socket,
             target: String::new(),
             session: String::new(),
             next_id: 0,
+            viewport_size: [WIDTH, HEIGHT],
             ready: false,
             loaded: false,
             redirected: false,
@@ -306,14 +324,15 @@ impl Tab {
                 self.redirected = true;
             }
             "Fetch.requestPaused" => {
-                let command = if self.allowed(&p["request"]["url"]) {
-                    ("Fetch.continueRequest", json!({"requestId":p["requestId"]}))
-                } else {
-                    (
-                        "Fetch.failRequest",
-                        json!({"requestId":p["requestId"],"errorReason":"BlockedByClient"}),
-                    )
-                };
+                let command =
+                    if request_allowed(&self.origin, p, self.proxy.as_ref(), self.webui_port) {
+                        ("Fetch.continueRequest", json!({"requestId":p["requestId"]}))
+                    } else {
+                        (
+                            "Fetch.failRequest",
+                            json!({"requestId":p["requestId"],"errorReason":"BlockedByClient"}),
+                        )
+                    };
                 self.send(command.0, command.1).await?;
             }
             "Page.frameNavigated" if p["frame"].get("parentId").is_none() => {
@@ -372,6 +391,58 @@ impl Tab {
     }
 }
 
+// A page can load resources without acquiring control of another document.
+// The SSH resolver is bound to a single forwarded origin, including its port.
+fn request_allowed(
+    origin: &Origin,
+    event: &Value,
+    proxy: Option<&BrowserProxy>,
+    webui_port: Option<u16>,
+) -> bool {
+    let Some(url) = event["request"]["url"]
+        .as_str()
+        .and_then(|raw| address(raw, false, webui_port).ok())
+    else {
+        return false;
+    };
+    if url.origin() == *origin {
+        return true;
+    }
+    let Some(proxy) = proxy else {
+        return false;
+    };
+    // Chromium handles normal per-resource routing. Only unsupported schemes
+    // need a decision here so that they don't silently fall back to direct.
+    if proxy
+        .unsupported_schemes
+        .iter()
+        .any(|scheme| scheme == url.scheme())
+        && !pa_plugin_protocol::proxy::local_target(&url)
+        && !proxy
+            .bypass
+            .split(';')
+            .any(|rule| pa_plugin_protocol::proxy::matches_exception(rule, &url))
+    {
+        return false;
+    }
+    matches!(
+        event["resourceType"].as_str(),
+        Some(
+            "Stylesheet"
+                | "Script"
+                | "Image"
+                | "Media"
+                | "Font"
+                | "TextTrack"
+                | "XHR"
+                | "Fetch"
+                | "Preflight"
+                | "Manifest"
+                | "EventSource"
+        )
+    )
+}
+
 fn push(log: &mut VecDeque<Value>, entry: Value) {
     if log.len() == 40 {
         log.pop_front();
@@ -406,6 +477,69 @@ fn console_entry(params: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_origin_resources_do_not_grant_document_access_or_change_ssh_routes() {
+        let origin = url::Url::parse("https://app.test").unwrap().origin();
+        let allowed = |resource: &str, url: &str| {
+            request_allowed(
+                &origin,
+                &json!({"resourceType":resource,"request":{"url":url}}),
+                Some(&BrowserProxy::default()),
+                Some(8787),
+            )
+        };
+        for resource in [
+            "Image",
+            "Script",
+            "Stylesheet",
+            "Font",
+            "XHR",
+            "Fetch",
+            "Preflight",
+        ] {
+            assert!(allowed(resource, "https://cdn.test/assets"));
+            assert!(!allowed(resource, "http://other.test:8787/"));
+            assert!(!allowed(resource, "https://user@cdn.test/"));
+            assert!(!allowed(resource, "file:///index.html"));
+        }
+        assert!(allowed("Document", "https://app.test/path"));
+        for url in [
+            "http://app.test",
+            "https://app.test:8443",
+            "https://other.test",
+        ] {
+            assert!(!allowed("Document", url));
+        }
+        let remote = url::Url::parse("http://localhost:8787").unwrap().origin();
+        for (url, expected) in [
+            ("http://localhost:8787/script.js", true),
+            ("https://cdn.test/", false),
+        ] {
+            let event = json!({"resourceType":"Script","request":{"url":url}});
+            assert_eq!(request_allowed(&remote, &event, None, None), expected);
+        }
+    }
+
+    #[test]
+    fn unsupported_proxy_only_blocks_resources_that_need_it() {
+        let origin = url::Url::parse("http://app.test").unwrap().origin();
+        let proxy = BrowserProxy {
+            server: "http=http://proxy.test".into(),
+            bypass: "corp.test;100.64.0.0/10".into(),
+            unsupported_schemes: vec!["https".into()],
+        };
+        let allowed = |url: &str| {
+            let event = json!({"resourceType":"Script","request":{"url":url}});
+            request_allowed(&origin, &event, Some(&proxy), Some(8787))
+        };
+        assert!(allowed("http://cdn.test/app.js"));
+        assert!(!allowed("https://cdn.test/app.js"));
+        assert!(allowed("https://cdn.corp.test/app.js"));
+        assert!(allowed("https://192.168.1.1/app.js"));
+        assert!(allowed("https://100.64.1.1/app.js"));
+        assert!(!allowed("https://cdn.corp.test:8787/app.js"));
+    }
 
     #[test]
     fn network_history_omits_payloads_headers_and_query_strings() {

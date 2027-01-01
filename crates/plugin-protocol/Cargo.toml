@@ -6,10 +6,13 @@ rust-version = "1.95.0"
 license = "MIT"
 
 [features]
+proxy = ["dep:ipnet", "dep:url"]
 default = ["loopback"]
 loopback = ["dep:ring", "dep:tokio", "dep:zeroize"]
 
 [dependencies]
+ipnet = { version = "2", optional = true }
+url = { version = "2.5", optional = true }
 httpdate = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

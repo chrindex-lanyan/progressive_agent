@@ -95,13 +95,28 @@ async fn listen(parent: isize, dispatch: Dispatch) -> io::Result<SecretToken> {
     Ok(secret)
 }
 
-fn browser_args(ports: &Value) -> Option<String> {
-    if ports.is_null() {
-        return Some(String::new());
+fn browser_args(hello: &Value) -> Option<String> {
+    if !hello["ports"].is_null() {
+        let [remote, local] = serde_json::from_value::<[u16; 2]>(hello["ports"].clone()).ok()?;
+        return Some(format!(
+            r#"--no-proxy-server --host-resolver-rules="MAP *:{remote} 127.0.0.1:{local}, MAP * ~NOTFOUND""#
+        ));
     }
-    let [remote, local] = serde_json::from_value::<[u16; 2]>(ports.clone()).ok()?;
+    let proxy = &hello["proxy"];
+    if proxy.is_null() || proxy["server"] == "" {
+        return Some("--no-proxy-server".into());
+    }
+    let server = proxy["server"].as_str()?;
+    let bypass = proxy["bypass"].as_str()?;
+    // WebView2 takes a single command line, not an argv array.
+    if [server, bypass].iter().any(|s| {
+        s.chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\\'))
+    }) {
+        return None;
+    }
     Some(format!(
-        r#"--no-proxy-server --host-resolver-rules="MAP *:{remote} 127.0.0.1:{local}, MAP * ~NOTFOUND""#
+        "--proxy-server={server} --proxy-bypass-list={bypass}"
     ))
 }
 
@@ -138,7 +153,7 @@ async fn serve(
     if hello["token"].as_str() != Some(&token) {
         return Ok(());
     }
-    let Some(args) = browser_args(&hello["ports"]) else {
+    let Some(args) = browser_args(&hello) else {
         return Ok(());
     };
     let id = SecretToken::generate()

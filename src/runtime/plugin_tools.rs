@@ -17,6 +17,17 @@ fn loopback_navigation(args: &Value) -> bool {
 }
 
 impl RuntimeService {
+    pub(crate) fn browser_proxy(&self, args: &Value) -> Result<Value, RpcError> {
+        let url = args["url"]
+            .as_str()
+            .and_then(|raw| reqwest::Url::parse(raw).ok())
+            .ok_or_else(|| RpcError::invalid_params("invalid browser URL"))?;
+        self.proxy_routes()
+            .browser(&url)
+            .map(|proxy| json!(proxy))
+            .map_err(|code| RpcError::new(crate::wire::NOT_READY, code))
+    }
+
     fn browser_connection_error(&self, args: &Value) -> Option<&'static str> {
         if !loopback_navigation(args) {
             return None;
@@ -136,6 +147,8 @@ fn failure_effect(read_only: bool, browser: bool, message: &str) -> &'static str
                     | "browser_busy"
                     | "browser_unavailable"
                     | "browser_launch_failed"
+                    | "browser_proxy_unsupported"
+                    | "browser_proxy_failed"
                     | "browser_forward_unavailable"
                     | "browser_forward_denied"
                     | "browser_remote_unreachable"
@@ -356,6 +369,8 @@ pub(super) async fn call(
             if let Some(route) = runtime.browser_route(&args).await? {
                 tool_context["ssh_bridge"] = json!(route);
                 args["action"] = json!("navigate_ssh");
+            } else if args["action"] == "navigate" {
+                tool_context["browser_proxy"] = runtime.browser_proxy(&args)?;
             }
         }
         supervisor

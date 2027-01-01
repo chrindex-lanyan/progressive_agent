@@ -17,11 +17,11 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use pa_plugin_protocol::{
     CONFLICT, NOT_FOUND, NOT_READY, RpcError,
     workspace::{
-        FsEntry, FsListParams, FsListResult, FsMkdirParams, FsMkdirResult, FsReadEncoding,
-        FsReadParams, FsReadResult, FsRemoveParams, FsRemoveResult, FsRenameParams, FsRenameResult,
-        FsStatParams, FsStatResult, FsTextParams, FsTextResult, FsTextSelection, FsTextSlice,
-        FsWriteEncoding, FsWriteParams, FsWriteResult, MAX_EDIT_FILE_BYTES, MAX_TEXT_FILE_BYTES,
-        MAX_TEXT_SLICE_BYTES, RemoteEffect,
+        FsEntry, FsInstructionsParams, FsInstructionsResult, FsListParams, FsListResult,
+        FsMkdirParams, FsMkdirResult, FsReadEncoding, FsReadParams, FsReadResult, FsRemoveParams,
+        FsRemoveResult, FsRenameParams, FsRenameResult, FsStatParams, FsStatResult, FsTextParams,
+        FsTextResult, FsTextSelection, FsTextSlice, FsWriteEncoding, FsWriteParams, FsWriteResult,
+        MAX_EDIT_FILE_BYTES, MAX_TEXT_FILE_BYTES, MAX_TEXT_SLICE_BYTES, RemoteEffect,
     },
 };
 use serde_json::json;
@@ -151,6 +151,83 @@ pub fn resolve_existing_confined(root_canon: &Path, rel: &Path) -> Result<PathBu
         ));
     }
     Ok(canon)
+}
+
+/// A tool can observe a file, a directory, or a path about to be created.
+/// Resolve the deepest existing directory without probing outside this workspace.
+fn instruction_directory(root: &Path, raw: &str) -> Result<Option<String>, RpcError> {
+    // Core may retain the path of a read rejected by the helper's shorter path limit.
+    if raw.len() > MAX_REL_PATH_BYTES {
+        return Ok(None);
+    }
+    let (rel, _) = normalize_rel_path(raw, true)?;
+    let sensitive = |path: &Path| {
+        path.iter().any(|part| {
+            part.to_str()
+                .is_none_or(pa_linux_sandbox::workspace::secret_component)
+        })
+    };
+    if sensitive(&rel) {
+        return Ok(None);
+    }
+    let mut dir = root.to_path_buf();
+    for part in &rel {
+        dir.push(part);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => continue,
+            Ok(meta) if meta.is_symlink() => {
+                let Ok(target) = dir.canonicalize() else {
+                    return Ok(None);
+                };
+                if !target.starts_with(root) {
+                    return Ok(None);
+                }
+                dir = target;
+                if dir.is_dir() {
+                    continue;
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Ok(None),
+        }
+        dir.pop();
+        break;
+    }
+    let Ok(dir) = dir.strip_prefix(root) else {
+        return Ok(None);
+    };
+    Ok(dir
+        .to_str()
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= MAX_REL_PATH_BYTES
+                && !s.contains('\\')
+                && !s.chars().any(char::is_control)
+                && !sensitive(dir)
+        })
+        .map(str::to_owned))
+}
+
+pub fn instructions(
+    root: &Path,
+    params: FsInstructionsParams,
+) -> Result<FsInstructionsResult, RpcError> {
+    let mut scope_dirs = Vec::new();
+    for raw in &params.scope_dirs {
+        if let Some(dir) = instruction_directory(root, raw)?
+            && !scope_dirs.contains(&dir)
+        {
+            scope_dirs.push(dir);
+        }
+    }
+    let files = pa_linux_sandbox::instructions::read_project(root, &scope_dirs).map_err(
+        |(code, source)| {
+            RpcError::new(NOT_READY, "project instructions unavailable")
+                .with_data(json!({ "code": code, "source": source }))
+        },
+    )?;
+    Ok(FsInstructionsResult { scope_dirs, files })
 }
 
 fn ensure_parent_dir_confined(
@@ -1148,6 +1225,24 @@ pub fn rename(root_canon: &Path, params: FsRenameParams) -> Result<FsRenameResul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instruction_scopes_use_existing_ancestors_and_ignore_unsafe_observations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        std::os::unix::fs::symlink(".git", root.join("hidden")).unwrap();
+        std::os::unix::fs::symlink("..", root.join("outside")).unwrap();
+        let resolve = |path: &str| instruction_directory(&root, path).unwrap();
+        assert_eq!(resolve("src/new/deep"), Some("src".into()));
+        assert_eq!(resolve("deleted"), None);
+        assert_eq!(resolve(&"x".repeat(MAX_REL_PATH_BYTES + 1)), None);
+        assert_eq!(resolve(".git"), None);
+        assert_eq!(resolve("hidden"), None);
+        assert_eq!(resolve("outside"), None);
+        assert!(instruction_directory(&root, "../outside").is_err());
+    }
 
     #[test]
     fn selected_text_uses_one_file_digest_and_obeys_utf8_and_size_limits() {

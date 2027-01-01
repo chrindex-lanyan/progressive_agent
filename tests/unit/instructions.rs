@@ -394,6 +394,18 @@ fn scope_and_source_limits_are_enforced_without_partial_success() {
 }
 
 #[test]
+fn sibling_prefixes_replay_in_directory_order() {
+    let workspace = TempDir::new().unwrap();
+    write_text(workspace.path(), "src/AGENTS.md", "first");
+    write_text(workspace.path(), "src-old/AGENTS.md", "second");
+    let load = evaluate(workspace.path(), &scope_set(&["src-old", "src"]), None);
+    assert_eq!(paths(&load), ["src/AGENTS.md", "src-old/AGENTS.md"]);
+    let mut metadata = load.snapshot_json();
+    metadata["scope_dirs"] = serde_json::json!(["src", "src-old"]);
+    validate_frozen_asset(&metadata, load.prompt_suffix()).unwrap();
+}
+
+#[test]
 fn frozen_asset_verifies_each_source_and_rejects_metadata_or_body_tampering() {
     let workspace = TempDir::new().unwrap();
     write_text(workspace.path(), "AGENTS.md", "root-π\n---\n[not a source]");

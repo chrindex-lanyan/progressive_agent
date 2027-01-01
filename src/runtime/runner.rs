@@ -591,7 +591,7 @@ impl RuntimeService {
         let (model, prompt) = self
             .freeze_session_configuration(session, run, &configuration.prompts)
             .await?;
-        // Freeze the local instruction scopes and skill selection from the same
+        // Freeze the instruction scopes and skill selection from the same
         // physically verified step-boundary history. Their files and assets
         // are still checked separately, and writes recheck current rules.
         let (scope_dirs, skill_events, blackboard_enabled) = self
@@ -601,8 +601,18 @@ impl RuntimeService {
                 Ok((scope_dirs, skill_events, store.blackboard_mode(session)?))
             })
             .await?;
-        let (instructions, instruction_scope_dirs) =
-            instructions::load_for_step(self, session, scope_dirs).await?;
+        let cancel = self.token(session, run)?;
+        let (instructions, instruction_scope_dirs) = tokio::select! {
+            _ = cancel.cancelled() => return Err(problem("step cancelled")),
+            result = async {
+                if !self.is_standalone_compaction(session, run)
+                    && let Some(open) = self.backend.pending_open()
+                {
+                    open.await;
+                }
+                instructions::load_for_step(self, session, scope_dirs).await
+            } => result?,
+        };
         let skills = skills::load_for_step(self, skill_events, settings.skills.clone()).await?;
         let step_id = Uuid::new_v4();
         let mut c = self.lock();

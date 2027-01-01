@@ -8511,6 +8511,11 @@ html[data-desktop-shell="true"] .workspace:has(> #inspector[hidden]) .chat-heade
 :root[data-style="material-design"] #inspector-session-space .inspector-rows > details > summary::after{margin-inline-start:4px}
 .inspector-rows > details > summary .ui-icon{color:var(--muted)}
 #session-model-summary{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#project-instructions-sources{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 12px;margin:0;font-size:12px}
+#project-instructions-sources dt{color:var(--muted)}
+#project-instructions-sources dd{margin:0;overflow-wrap:anywhere;user-select:text}
+#project-instructions-note{overflow-wrap:anywhere}
+#project-instructions-summary[data-error]{color:var(--danger)}
 .overview-meta{flex:1;text-align:right;color:var(--muted);font-weight:400;font-size:12px;font-variant-numeric:tabular-nums}
 .overview-meta [data-state="active"]{color:var(--blue)}
 .overview-meta [data-state="blocked"]{color:var(--danger)}

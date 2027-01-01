@@ -33,6 +33,7 @@
     "fs.stat",
     "fs.read",
     "fs.read_text",
+    "fs.instructions",
     "fs.write",
     "fs.mkdir",
     "fs.remove",

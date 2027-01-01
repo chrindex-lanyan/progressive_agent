@@ -9,6 +9,7 @@
 //!   (UTF-8, base64, binary auto-omit, symlink escape rejection)
 //! - `fs.rename`, `fs.remove`
 //! - `fs.glob` and `fs.search`
+//! - `fs.instructions` for the root and observed directories
 //! - Read-only Git status and diff against the same helper-bound directory
 //! - Disconnect mid-mutation surfacing structured `effect: "unknown"` (never retried)
 
@@ -25,9 +26,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use pa_plugin_protocol::workspace::{
     FsGlobParams, FsListParams, FsMkdirParams, FsReadEncoding, FsReadParams, FsRemoveParams,
     FsRenameParams, FsSearchParams, FsStatParams, FsWriteEncoding, FsWriteParams, METHOD_FS_GLOB,
-    METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_READ_TEXT, METHOD_FS_REMOVE,
-    METHOD_FS_RENAME, METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_GIT_DIFF,
-    METHOD_GIT_REVIEW, METHOD_GIT_STATUS, METHOD_GIT_WRITE, METHOD_SSH_CLOSE,
+    METHOD_FS_INSTRUCTIONS, METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_READ_TEXT,
+    METHOD_FS_REMOVE, METHOD_FS_RENAME, METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE,
+    METHOD_GIT_DIFF, METHOD_GIT_REVIEW, METHOD_GIT_STATUS, METHOD_GIT_WRITE, METHOD_SSH_CLOSE,
     METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN, RemoteEffect, RemoteWorkspaceState, SshAuthRef,
     SshCloseParams, SshInstallHelperParams, SshOpenParams, SshTarget, WorkspaceCallEnvelope,
 };
@@ -850,6 +851,37 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
                 .contains("+pub fn remote_hello")
         );
     }
+
+    // Both observations must select the same canonical directory without leaking the host root.
+    fs::write(workspace.join("AGENTS.md"), "project").unwrap();
+    fs::write(workspace.join("src/AGENTS.md"), "目录规则").unwrap();
+    fs::write(workspace.join("src/example.txt"), "").unwrap();
+    std::os::unix::fs::symlink("src", workspace.join("alias")).unwrap();
+    let rules = rpc(
+        &rt,
+        103,
+        METHOD_FS_INSTRUCTIONS,
+        env_params(
+            "fs-box",
+            &workspace,
+            json!({"scope_dirs":["alias/example.txt","src"]}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        rules["result"],
+        json!({"scope_dirs":["src"], "files":[["AGENTS.md","project"],["src/AGENTS.md","目录规则"]]})
+    );
+    fs::write(workspace.join("src/AGENTS.md"), [0]).unwrap();
+    let invalid = rpc(
+        &rt,
+        104,
+        METHOD_FS_INSTRUCTIONS,
+        env_params("fs-box", &workspace, json!({"scope_dirs":["src"]})),
+    )
+    .await;
+    assert_eq!(invalid["error"]["data"]["code"], "nul_byte");
+    assert_eq!(invalid["error"]["data"]["source"], "src/AGENTS.md");
 
     // 8. Kill the live remote helper / server mid-session -> mutating fs.write must
     //    surface effect: "unknown" and evict the dead session (never auto-retry!).

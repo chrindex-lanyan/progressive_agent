@@ -382,14 +382,14 @@ test('team subagent roster prioritizes running members, folds excess members, an
   assert.equal(list.children.length, 4);
 });
 
-test('session tab keeps title and export visible around five collapsed rows', () => {
+test('session tab keeps title and export visible around collapsed rows', () => {
   const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
   const title = html.indexOf('<details id="management-panel">');
   const group = html.indexOf('<section id="model-panel" class="inspector-rows">');
   const end = html.indexOf('</section>', group);
   assert.ok(title >= 0 && title < group && end < html.indexOf('<details id="export-panel">'));
   const rows = [...html.slice(group, end).matchAll(/<details id="([^"]+)"(?: hidden)?><summary><svg class="ui-icon"/g)];
-  assert.deepEqual(rows.map(m => m[1]), ['model-diagnostics', 'session-prompt-details', 'session-identity', 'session-disk-usage', 'session-lifecycle-actions']);
+  assert.deepEqual(rows.map(m => m[1]), ['model-diagnostics', 'session-prompt-details', 'project-instructions', 'session-identity', 'session-disk-usage', 'session-lifecycle-actions']);
 });
 
 test('static index.html and styles.css wire all collapsible list toggles without hardcoded hex', () => {

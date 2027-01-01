@@ -19,7 +19,7 @@ pub const WORKSPACE_PROTOCOL_MAJOR: u16 = 1;
 pub const WORKSPACE_PROTOCOL_MINOR: u16 = 0;
 
 pub const HELPER_PROTOCOL_MAJOR: u16 = 1;
-pub const HELPER_PROTOCOL_MINOR: u16 = 5;
+pub const HELPER_PROTOCOL_MINOR: u16 = 6;
 
 pub const MAX_PROC_BATCH: usize = 16;
 pub const DEFAULT_JOB_TIMEOUT_MS: u64 = 30_000;
@@ -97,6 +97,7 @@ pub const METHOD_FS_LIST: &str = "fs.list";
 pub const METHOD_FS_STAT: &str = "fs.stat";
 pub const METHOD_FS_READ: &str = "fs.read";
 pub const METHOD_FS_READ_TEXT: &str = "fs.read_text";
+pub const METHOD_FS_INSTRUCTIONS: &str = "fs.instructions";
 pub const METHOD_FS_WRITE: &str = "fs.write";
 pub const METHOD_FS_MKDIR: &str = "fs.mkdir";
 pub const METHOD_FS_REMOVE: &str = "fs.remove";
@@ -645,8 +646,7 @@ impl HelperHandshakeResult {
         if self.protocol.major != HELPER_PROTOCOL_MAJOR {
             return Err("unsupported_helper_protocol");
         }
-        // Development builds can share a version while using different command
-        // protocols. Protocol 1.5 includes one-time host execution in proc.exec.
+        // Same-version development helpers before 1.6 lack fs.instructions.
         if self.helper_version != expected_version || self.protocol.minor < HELPER_PROTOCOL_MINOR {
             return Err("helper_version_mismatch");
         }
@@ -767,6 +767,22 @@ pub struct FsStatResult {
 pub const MAX_TEXT_FILE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_TEXT_SLICE_BYTES: usize = 128 * 1024;
 pub const MAX_EDIT_FILE_BYTES: usize = 512 * 1024;
+
+/// Load the workspace AGENTS.md chain in one request. User rules stay on the host.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsInstructionsParams {
+    pub scope_dirs: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsInstructionsResult {
+    /// Resolved workspace directories used to build the instruction snapshot.
+    pub scope_dirs: Vec<String>,
+    /// Workspace-relative paths and UTF-8 text, ordered from root to leaf.
+    pub files: Vec<(String, String)>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

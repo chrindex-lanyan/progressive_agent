@@ -2,7 +2,7 @@
 use super::approval::{ApprovalOutcome, ApprovalRoute};
 use super::*;
 use crate::permission::PermissionMode;
-use crate::tools::{CommandAuthority, PreparedTool, StartFn};
+use crate::tools::{CommandAuthority, InstructionScope, PreparedTool, StartFn};
 use crate::workspace_backend::RemoteToolPlan;
 
 /// Match each receipt to its assistant message. Never infer a version from
@@ -1557,7 +1557,7 @@ impl RuntimeService {
             policy,
             plan,
             &prepared.digest,
-            None,
+            Some(&prepared.instruction_scopes),
         )
         .await
     }
@@ -1575,14 +1575,6 @@ impl RuntimeService {
         external_dir_display: Option<&str>,
     ) -> Result<Option<(StartFn, Instant)>, RpcError> {
         let read_only = self.session_team_read_only(session);
-        // Fail closed before intent or approval when the target introduces a
-        // new/changed/removed rule set. This denial has no execution effect.
-        if let Some(outcome) = instructions::write_rejection(self, step, prepared).await? {
-            return self
-                .settle(session, slot, outcome, false, false)
-                .await
-                .map(|()| None);
-        }
         let mode = self.session_permission_mode(session);
         let policy = WorkspacePolicy::local(prepared, mode, !read_only);
         let mut plan = local_approval_plan(slot, host, prepared, policy);
@@ -1605,7 +1597,9 @@ impl RuntimeService {
             policy,
             plan,
             &prepared.digest,
-            Some(prepared),
+            // A session note is stored on the PA host even when SSH is offline.
+            (!is_blackboard || self.backend.location().is_local())
+                .then_some(&prepared.instruction_scopes),
         )
         .await
     }
@@ -1622,11 +1616,22 @@ impl RuntimeService {
         policy: WorkspacePolicy,
         plan: Value,
         hash: &str,
-        local: Option<&PreparedTool>,
+        scopes: Option<&[InstructionScope]>,
     ) -> Result<Option<(StartFn, Instant)>, RpcError> {
+        // A target with unseen rules needs a new model request before intent
+        // or approval, regardless of where the workspace lives.
+        if let Some(scopes) = scopes
+            && let Some(outcome) =
+                instructions::write_rejection(self, step, &slot.name, scopes).await?
+        {
+            return self
+                .settle(session, slot, outcome, false, false)
+                .await
+                .map(|()| None);
+        }
         let call_id = slot.call_id;
         let intent = json!({"run_id":run,"step_id":step.id,"call_id":call_id,"plan_hash":hash,
-            "instruction_scopes":local.map(instructions::durable_scopes).unwrap_or_default(),
+            "instruction_scopes":instructions::durable_scopes(scopes.unwrap_or_default()),
             "plan":plan});
         self.append(session, "tool.intent", intent).await?;
 
@@ -1687,8 +1692,9 @@ impl RuntimeService {
         // Approval authorizes the frozen plan. A rule can change while the
         // operator or approval model is deciding.
         if (human || policy.risk != Risk::Allow)
-            && let Some(prepared) = local
-            && let Some(outcome) = instructions::write_rejection(self, step, prepared).await?
+            && let Some(scopes) = scopes
+            && let Some(outcome) =
+                instructions::write_rejection(self, step, &slot.name, scopes).await?
         {
             return self
                 .settle(session, slot, outcome, false, false)

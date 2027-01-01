@@ -663,7 +663,7 @@ async fn successive_tool_labels_preserve_the_model_request_prefix() {
 }
 
 // Seed a real durable run and live owner without starting the background runner.
-async fn admission_owner(f: &Fixture) -> (Uuid, Step) {
+async fn admission_run(f: &Fixture) -> Uuid {
     let runtime = &f.runtime;
     let session = f.session;
     runtime.hydrate(session).await.unwrap();
@@ -693,7 +693,12 @@ async fn admission_owner(f: &Fixture) -> (Uuid, Step) {
         auto_continue_started_in_run: false,
         auto_continue_candidate: false,
     });
-    let step = runtime.begin_step(session, run).await.unwrap();
+    run
+}
+
+async fn admission_owner(f: &Fixture) -> (Uuid, Step) {
+    let run = admission_run(f).await;
+    let step = f.runtime.begin_step(f.session, run).await.unwrap();
     (run, step)
 }
 
@@ -759,12 +764,39 @@ async fn main_prefix_keeps_ssh_environment_and_tools_consistent_across_disconnec
 }
 
 #[tokio::test]
+async fn initial_ssh_instruction_load_waits_for_open_and_can_be_cancelled() {
+    let mut f = fixture(vec![], RuntimeSettings::default()).await;
+    let (backend, opening) = crate::workspace_backend::tests::pending_ssh_fixture(&f._temp);
+    Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
+    let run = admission_run(&f).await;
+    let step = f.runtime.begin_step(f.session, run);
+    tokio::pin!(step);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut step)
+            .await
+            .is_err()
+    );
+    f.runtime.token(f.session, run).unwrap().cancel();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), step)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(f.mock.requests.lock().unwrap().is_empty());
+    drop(opening);
+}
+
+#[tokio::test]
 async fn main_prefix_waits_for_ssh_capabilities_and_can_be_cancelled() {
     for stop in [false, true] {
         let mut f = fixture(vec![], RuntimeSettings::default()).await;
         let (backend, opening) = crate::workspace_backend::tests::pending_ssh_fixture(&f._temp);
+        // Model a reconnect starting *after* the step's instruction snapshot.
+        backend.set_connection_state(crate::workspace_backend::RemoteConnectionState::Disconnected);
         Arc::get_mut(&mut f.runtime).unwrap().backend = backend.clone();
         let (run, step) = admission_owner(&f).await;
+        backend.set_connection_state(crate::workspace_backend::RemoteConnectionState::Connecting);
         let history = events(&f).await;
         let prefix = f
             .runtime

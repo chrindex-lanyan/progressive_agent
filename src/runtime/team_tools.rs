@@ -872,12 +872,14 @@ impl Engine {
         )
         .await?
         {
-            outcome.result["retryable"] = json!(false);
-            outcome.result["retry_after"] = json!("leader_replan");
             outcome.result["not_executed"] = json!(true);
-            outcome.result["message"] = json!(
-                "Rules for this target are not in the member's fixed prompt; the leader must perform this change or re-dispatch the task."
-            );
+            if outcome.result["code"] == "project_instructions_required" {
+                outcome.result["retryable"] = json!(false);
+                outcome.result["retry_after"] = json!("leader_replan");
+                outcome.result["message"] = json!(
+                    "Rules for this target are not in the member's fixed prompt; the leader must perform this change or re-dispatch the task."
+                );
+            }
             let normalized = json!({
                 "status":"failed",
                 "effect":"none",
@@ -1364,6 +1366,13 @@ impl Engine {
                 Ok(plan) => plan,
                 Err(error) => return self.reject_preparation(step_index, slot, error).await,
             };
+            if mutating
+                && let Some(denied) = self
+                    .instruction_denial(step_index, slot, &prepared.instruction_scopes)
+                    .await?
+            {
+                return Ok(denied);
+            }
             let risk = match prepared.risk {
                 Risk::Allow => "allow",
                 Risk::Ask => "ask",
@@ -1381,7 +1390,14 @@ impl Engine {
             if let ApprovalRoute::Human(reason) = route {
                 let plan = self.runtime.remote_approval_plan(slot, &prepared, policy);
                 if let Some(denied) = self
-                    .approve_command(step_index, slot, &mut member_authority, plan, reason, &[])
+                    .approve_command(
+                        step_index,
+                        slot,
+                        &mut member_authority,
+                        plan,
+                        reason,
+                        &prepared.instruction_scopes,
+                    )
                     .await?
                 {
                     return Ok(denied);

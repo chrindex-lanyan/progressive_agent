@@ -852,6 +852,9 @@ pub struct FsReadParams {
     pub max_bytes: Option<usize>,
     #[serde(default)]
     pub encoding: FsReadEncoding,
+    /// Read-only consumers can avoid hashing the entire file for each chunk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omit_sha256: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

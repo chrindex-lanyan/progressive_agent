@@ -691,7 +691,7 @@ pub fn read(root_canon: &Path, params: FsReadParams) -> Result<FsReadResult, Rpc
 
     let file_len = meta.len();
     let in_git = touches_git_dir(&rel);
-    let sha256 = if file_len <= MAX_HASH_BYTES {
+    let sha256 = if !params.omit_sha256 && file_len <= MAX_HASH_BYTES {
         Some(sha256_file_hex(&file_canon)?)
     } else {
         None
@@ -1407,11 +1407,13 @@ mod tests {
                 offset: 0,
                 max_bytes: None,
                 encoding: FsReadEncoding::Auto,
+                omit_sha256: false,
             },
         )
         .unwrap();
         assert_eq!(rd.content.as_deref(), Some("hello world\n"));
         assert!(!rd.binary);
+        assert_eq!(rd.sha256.as_deref(), Some(wr2.sha256.as_str()));
 
         let rd_b64 = read(
             &root,
@@ -1420,10 +1422,12 @@ mod tests {
                 offset: 6,
                 max_bytes: Some(5),
                 encoding: FsReadEncoding::Base64,
+                omit_sha256: true,
             },
         )
         .unwrap();
         assert_eq!(rd_b64.encoding, "base64");
+        assert!(rd_b64.sha256.is_none());
         assert_eq!(BASE64.decode(rd_b64.content.unwrap()).unwrap(), b"world");
         assert!(rd_b64.has_more);
 
@@ -1492,6 +1496,7 @@ mod tests {
                 offset: 0,
                 max_bytes: None,
                 encoding: FsReadEncoding::Auto,
+                omit_sha256: false,
             },
         )
         .unwrap_err();
@@ -1523,6 +1528,7 @@ mod tests {
                     offset: 0,
                     max_bytes: None,
                     encoding: FsReadEncoding::Auto,
+                    omit_sha256: false,
                 },
             )
             .unwrap_err();

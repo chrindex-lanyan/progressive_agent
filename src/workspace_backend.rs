@@ -1123,7 +1123,6 @@ impl PluginWorkspaceBackend {
                 let mut offset = 0u64;
                 let mut bytes = Vec::new();
                 let mut resolved_path;
-                let mut sha256: Option<String> = None;
                 let mut chunks = 0usize;
                 loop {
                     chunks += 1;
@@ -1150,6 +1149,7 @@ impl PluginWorkspaceBackend {
                                 offset,
                                 max_bytes: Some(384 * 1024),
                                 encoding: FsReadEncoding::Base64,
+                                omit_sha256: true,
                             }),
                             remaining.min(REMOTE_FS_RPC_TIMEOUT),
                         )
@@ -1158,9 +1158,6 @@ impl PluginWorkspaceBackend {
                         RpcError::new(crate::wire::NOT_READY, "malformed remote fs.read response")
                     })?;
                     resolved_path = parsed.path;
-                    if sha256.is_none() {
-                        sha256 = parsed.sha256;
-                    }
                     if parsed.bytes > crate::office_inspect::MAX_OFFICE_INSPECT_BYTES as u64 {
                         return Err(RpcError::new(
                             crate::wire::NOT_READY,
@@ -1214,7 +1211,7 @@ impl PluginWorkspaceBackend {
                 Ok(json!({
                     "path": resolved_path,
                     "bytes": bytes.len(),
-                    "sha256": sha256,
+                    "sha256": crate::workspace_files::document_sha256(&bytes),
                     "document": inspected,
                 }))
             }
@@ -1302,6 +1299,7 @@ impl PluginWorkspaceBackend {
                     }));
                 }
                 let writable = workspace_writable
+                    && !req.omit_sha256
                     && !parsed.binary
                     && !parsed.symlink
                     && !parsed.in_git
@@ -1369,6 +1367,7 @@ impl PluginWorkspaceBackend {
                 offset,
                 max_bytes: Some(REMOTE_IMAGE_CHUNK_BYTES),
                 encoding: FsReadEncoding::Base64,
+                omit_sha256: true,
             });
             let raw = self
                 .call_remote_method(METHOD_FS_READ, params, REMOTE_FS_RPC_TIMEOUT)

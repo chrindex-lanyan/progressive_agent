@@ -14,6 +14,7 @@ import {copyPlainText} from '../renderers/messages.mjs';
 import {buildCodeViewer, detectLanguage, indentUnitFor, renderHighlightBackdrop, HIGHLIGHT_BACKDROP_MAX_CHARS} from '../renderers/code-highlight.mjs';
 import {
   OFFICE_PREVIEW_MAX_BYTES,
+  OFFICE_PREVIEW_EXTS,
   PDF_PREVIEW_MAX_BYTES,
   RICH_OFFICE_EXTS,
   SHEET_PREVIEW_EXTS,
@@ -544,6 +545,7 @@ export function createWorkspaceFilesView(state, {
         path,
         encoding: 'base64',
         offset,
+        omit_sha256: true,
         max_bytes: IMAGE_CHUNK_BYTES,
       });
       if (myEpoch !== epoch || myToken !== openToken || !active()) return null;
@@ -757,7 +759,9 @@ export function createWorkspaceFilesView(state, {
     const myReadToken = ++readToken;
     setStatus(`正在读取 ${path}…`);
     try {
-      const res = await rpc.call('workspace.files.read', {path});
+      const extHint = normalizedDocExt(path);
+      const binary = IMAGE_INLINE_EXTS.has(extHint) || extHint === 'pdf' || OFFICE_PREVIEW_EXTS.has(extHint);
+      const res = await rpc.call('workspace.files.read', binary ? {path, omit_sha256:true} : {path});
       if (myEpoch !== epoch || myReadToken !== readToken) return false;
       if (draftText !== initialDraft && !guardDirty(reason)) {
         setStatus('');
@@ -888,6 +892,7 @@ export function createWorkspaceFilesView(state, {
         path: targetPath,
         encoding: 'utf8',
         offset,
+        omit_sha256: true,
       });
       if (myEpoch !== epoch || myToken !== openToken || currentFile?.path !== targetPath) return;
       currentFile = {
@@ -1085,6 +1090,7 @@ export function createWorkspaceFilesView(state, {
           path,
           encoding: 'base64',
           offset,
+          omit_sha256: true,
         });
         if (myEpoch !== epoch) return false;
         if (res?.content) chunks.push(base64Bytes(res.content));

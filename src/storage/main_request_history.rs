@@ -165,14 +165,17 @@ impl LiveIndex {
             return Ok(());
         }
         let h = &self.history;
-        let mut reader = BufReader::new(file);
+        let cold_bytes = h
+            .offsets
+            .get(h.cold_end)
+            .copied()
+            .unwrap_or_else(|| self.version.point.file.bytes());
+        // Batch sequential reads only. Random lookups keep their small buffer.
+        let capacity = cold_bytes.min(256 * 1024) as usize;
+        let mut reader = BufReader::with_capacity(capacity, file.take(cold_bytes));
         let mut bytes = Vec::new();
         for i in 0..h.cold_end {
-            let end = h
-                .offsets
-                .get(i + 1)
-                .copied()
-                .unwrap_or_else(|| self.version.point.file.bytes());
+            let end = h.offsets.get(i + 1).copied().unwrap_or(cold_bytes);
             bytes.resize((end - h.offsets[i]) as usize, 0);
             reader.read_exact(&mut bytes)?;
             let mut row: JournalEvent = serde_json::from_slice(&bytes)?;

@@ -120,6 +120,58 @@ pub(super) fn dynamic_get(body: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn recall_reads_the_plan_and_summary_once_for_both_live_and_checkpoint_views() {
+    let f = super::manual_checkpoint::compacted(false, Some("retain the board note")).await;
+    submit(&f).await;
+    done(&f).await;
+    let history = events(&f).await;
+    let anchor = history
+        .iter()
+        .find(|e| e.payload["manual_compact"] == true && e.payload["projection_version"] == 4)
+        .unwrap();
+    let followup = history
+        .iter()
+        .find(|e| e.payload[crate::projection::CHECKPOINT_FIELD] == json!(anchor.event_id))
+        .unwrap();
+    let plan = &anchor.payload["context_plan_asset"]["sha256"];
+    let summary = &anchor.payload["context_plan_summary"]["l2"]["summary_asset"]["sha256"];
+    for snapshot in [anchor, followup] {
+        let plans = std::cell::Cell::new(0);
+        let summaries = std::cell::Cell::new(0);
+        let read = |asset: &AssetRef| {
+            if *plan == asset.sha256 {
+                plans.set(plans.get() + 1);
+            }
+            if *summary == asset.sha256 {
+                summaries.set(summaries.get() + 1);
+            }
+            f.runtime.store.lock().unwrap().read_asset(asset)
+        };
+        let (result, _) = crate::recall::execute(
+            &read,
+            &history,
+            crate::recall::Request {
+                session: f.session,
+                run: serde_json::from_value(snapshot.payload["run_id"].clone()).unwrap(),
+                step: serde_json::from_value(snapshot.payload["step_id"].clone()).unwrap(),
+                name: "context.search",
+                args: json!({"query":"early-raw-history","source":"human"}),
+                max_bytes: crate::recall::MAX_RESULT,
+            },
+            &[],
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(result["matches"][0]["representation"], "summary_only");
+        assert_eq!((plans.get(), summaries.get()), (1, 1));
+    }
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
 async fn recall_real_l2_search_get_loop_replays_and_exports_without_new_scan_or_model() {
     let f = fixture(
         vec![

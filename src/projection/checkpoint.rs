@@ -365,12 +365,23 @@ pub(super) fn resolve(
         } else {
             None
         };
-        if saved.is_none() {
-            let body = project_snapshot_inner(read, row, &history[..=index], checkpoint.as_ref())?;
-            if p["request_sha256"] != digest(&encode(&body)?) {
+        let (text, note) = if let Some(saved) = saved {
+            saved
+        } else {
+            let projected =
+                project_with_checkpoint(read, row, &history[..=index], checkpoint.as_ref())?;
+            if p["request_sha256"] != digest(&encode(&projected.body)?) {
                 return Err(problem("context checkpoint request digest mismatch"));
             }
-        }
+            let text = projected
+                .summary
+                .ok_or_else(|| problem("missing checkpoint summary"))?;
+            let note = projected
+                .plan
+                .and_then(|plan| plan.l2)
+                .and_then(|l2| l2.blackboard_hint);
+            (text, note)
+        };
         let summary = &p["context_plan_summary"]["l2"];
         let last: Uuid = parse(summary["covered"]["last_event_id"].clone())?;
         let last_pos = history[after..index]
@@ -402,19 +413,7 @@ pub(super) fn resolve(
         // The note belongs to the same historical interval as the summary.
         // Old receipts still use one-shot delivery.
         let retain_note = p[RETAIN_NOTE_FIELD] == true;
-        let (text, mut note) = match saved {
-            Some((text, note)) => (text, note.filter(|_| retain_note)),
-            None => {
-                let note = if retain_note {
-                    checked_context_plan(read, row, 4)?
-                        .l2
-                        .and_then(|l2| l2.blackboard_hint)
-                } else {
-                    None
-                };
-                (checkpoint_text(read, p)?, note)
-            }
-        };
+        let mut note = note.filter(|_| retain_note);
         // A direct reuse can be promoted while the board is disabled. Its
         // plan then has no visible hint. Recover the exact frozen wording.
         if retain_note

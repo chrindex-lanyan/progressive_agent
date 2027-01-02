@@ -1299,13 +1299,37 @@ pub(crate) fn validate_skills(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn project_snapshot(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     snapshot: &JournalEvent,
     history: &[JournalEvent],
 ) -> Result<Value, RpcError> {
     let checkpoint = context_checkpoint(read, history, snapshot)?;
-    project_snapshot_inner(read, snapshot, history, checkpoint.as_ref())
+    Ok(project_with_checkpoint(read, snapshot, history, checkpoint.as_ref())?.body)
+}
+
+pub(crate) fn read_context_plan(
+    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
+    snapshot: &JournalEvent,
+    version: u64,
+) -> Result<crate::compaction::Plan, RpcError> {
+    let p = &snapshot.payload;
+    let format = p["context_plan_format_version"].as_u64().unwrap_or(0);
+    if !crate::compaction::supports_plan_format(version, format) {
+        return Err(problem("invalid versioned context plan schema"));
+    }
+    let reference: AssetRef = parse(p["context_plan_asset"].clone())?;
+    if p["context_plan_sha256"] != reference.sha256 {
+        return Err(problem("context plan digest mismatch"));
+    }
+    let bytes = verified_asset(read, &reference)?;
+    let plan = crate::compaction::decode_plan_for_event(&bytes, &snapshot.kind)
+        .map_err(|_| problem("invalid frozen context plan"))?;
+    if u64::from(plan.version) != format {
+        return Err(problem("context plan format mismatch"));
+    }
+    Ok(plan)
 }
 
 fn checked_context_plan(
@@ -1314,25 +1338,7 @@ fn checked_context_plan(
     version: u64,
 ) -> Result<crate::compaction::Plan, RpcError> {
     let p = &snapshot.payload;
-    let format = p["context_plan_format_version"].as_u64().unwrap_or(0);
-    if !crate::compaction::supports_plan_format(version, format)
-        || p.get("context_plan_asset").is_none()
-        || p.get("context_plan_sha256").is_none()
-        || p.get("context_plan_summary").is_none()
-        || p.get("context_estimate_before_tokens").is_none()
-    {
-        return Err(problem("invalid versioned context plan schema"));
-    }
-    let reference: AssetRef = parse(p["context_plan_asset"].clone())?;
-    let bytes = verified_asset(read, &reference)?;
-    if p["context_plan_sha256"] != digest(&bytes) {
-        return Err(problem("context plan digest mismatch"));
-    }
-    let plan = crate::compaction::decode_plan_for_event(&bytes, &snapshot.kind)
-        .map_err(|_| problem("invalid frozen context plan"))?;
-    if u64::from(plan.version) != format {
-        return Err(problem("context plan format mismatch"));
-    }
+    let plan = read_context_plan(read, snapshot, version)?;
     if p["context_plan_summary"] != crate::compaction::plan_summary(&plan) {
         return Err(problem("context plan summary mismatch"));
     }
@@ -1357,12 +1363,21 @@ fn stored_parallel_tool_calls(
     stored.get("parallel_tool_calls").and_then(Value::as_bool)
 }
 
-fn project_snapshot_inner(
+/// Share the evidence used to reconstruct this body with recall and checkpoint
+/// resolution. None of it needs a second read or a cache across requests.
+pub(crate) struct ProjectedSnapshot {
+    pub body: Value,
+    pub ids: Vec<Uuid>,
+    pub plan: Option<crate::compaction::Plan>,
+    summary: Option<String>,
+}
+
+pub(crate) fn project_with_checkpoint(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     snapshot: &JournalEvent,
     history: &[JournalEvent],
     checkpoint: Option<&ContextCheckpoint>,
-) -> Result<Value, RpcError> {
+) -> Result<ProjectedSnapshot, RpcError> {
     let p = &snapshot.payload;
     let version = p["projection_version"]
         .as_u64()
@@ -1481,6 +1496,7 @@ fn project_snapshot_inner(
             .map_err(|_| problem("invalid auxiliary asset"))?;
         messages.extend(auxiliary);
     }
+    let mut summary = None;
     let plan = if matches!(version, 3 | 4) {
         let plan = checked_context_plan(read, snapshot, version)?;
         if !plan.l1.transforms.is_empty()
@@ -1544,7 +1560,7 @@ fn project_snapshot_inner(
             if plan.gate.window_fallback.is_some() && source.is_none() {
                 return Err(problem("window fallback lacks its validated L2 candidate"));
             }
-            apply_l2_context(
+            summary = Some(apply_l2_context(
                 read,
                 l2,
                 &ids,
@@ -1552,7 +1568,7 @@ fn project_snapshot_inner(
                 &mut messages,
                 &config,
                 (source.as_deref(), checkpoint),
-            )?;
+            )?);
             checkpoint_history =
                 checkpoint::reset_prefix(p, ids.len() - l2.covered.messages.len() + 1)?;
         }
@@ -1597,7 +1613,7 @@ fn project_snapshot_inner(
     {
         body = legacy;
     }
-    if let Some(plan) = plan {
+    if let Some(plan) = &plan {
         let bytes = encode(&body)?;
         if plan.gate.estimator != crate::compaction::ESTIMATOR {
             return Err(problem("frozen context request does not match its plan"));
@@ -1627,7 +1643,12 @@ fn project_snapshot_inner(
             return Err(problem("frozen context request does not match its plan"));
         }
     }
-    Ok(body)
+    Ok(ProjectedSnapshot {
+        body,
+        ids,
+        plan,
+        summary,
+    })
 }
 
 pub(crate) struct L2SummarySource {
@@ -1772,7 +1793,7 @@ fn apply_l2_context(
     messages: &mut Vec<Value>,
     config: &ProviderConfig,
     (source, checkpoint): (Option<&[L2SummarySource]>, Option<&ContextCheckpoint>),
-) -> Result<(), RpcError> {
+) -> Result<String, RpcError> {
     let covered = &l2.covered;
     let count = covered.messages.len();
     let start = l2.insertion_index as usize;
@@ -1900,7 +1921,7 @@ fn apply_l2_context(
             config,
         ),
     );
-    Ok(())
+    Ok(text)
 }
 
 #[cfg(test)]

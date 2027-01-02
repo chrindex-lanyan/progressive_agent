@@ -293,8 +293,35 @@ fn view(
         .as_u64()
         .filter(|v| matches!(v, 2..=4))
         .ok_or_else(|| fail("recall_view_invalid"))? as u32;
-    let ids: Vec<Uuid> = parse(p["context_event_ids"].clone())?;
     let request: AssetRef = parse(p["request_body_asset"].clone())?;
+    let checkpoint = crate::projection::context_checkpoint(read, history, snapshot)?;
+    let (ids, plan) = if verify_request {
+        let projected = crate::projection::project_with_checkpoint(
+            read,
+            snapshot,
+            history,
+            checkpoint.as_ref(),
+        )?;
+        if encode(&projected.body)? != crate::projection::verified_asset(read, &request)? {
+            return Err(fail("recall_view_invalid"));
+        }
+        (projected.ids, projected.plan)
+    } else {
+        // Replay of a prior receipt needs its omitted ranges, not a recursive
+        // reconstruction of every earlier request that contained one.
+        let plan = if matches!(version, 3 | 4) {
+            Some(crate::projection::read_context_plan(
+                read,
+                snapshot,
+                u64::from(version),
+            )?)
+        } else if p.get("context_plan_asset").is_some() {
+            return Err(fail("recall_view_invalid"));
+        } else {
+            None
+        };
+        (parse(p["context_event_ids"].clone())?, plan)
+    };
     let mut value = View {
         recall_view_version: 1,
         recall_text_version: 1,
@@ -308,28 +335,16 @@ fn view(
         projection_version: version,
         compaction_plan_version: None,
         compaction_plan_digest: None,
-        request_sha256: request.sha256.clone(),
+        request_sha256: request.sha256,
         snapshot_sha256: digest(snapshot)?,
         raw: ids.into_iter().collect(),
-        checkpoint_through: crate::projection::context_checkpoint(read, history, snapshot)?
-            .map(|anchor| seq(&anchor.last_seq))
-            .transpose()?,
+        checkpoint_through: checkpoint.map(|anchor| seq(&anchor.last_seq)).transpose()?,
         l1: BTreeMap::new(),
         l2: BTreeSet::new(),
     };
-    if matches!(version, 3 | 4) {
-        let reference: AssetRef = parse(p["context_plan_asset"].clone())?;
-        let bytes = crate::projection::verified_asset(read, &reference)?;
-        let plan =
-            crate::compaction::decode_plan(&bytes).map_err(|_| fail("recall_view_invalid"))?;
-        if p["context_plan_sha256"] != reference.sha256
-            || p["context_plan_format_version"] != plan.version
-            || !crate::compaction::supports_plan_format(u64::from(version), u64::from(plan.version))
-        {
-            return Err(fail("recall_view_invalid"));
-        }
+    if let Some(plan) = plan {
         value.compaction_plan_version = Some(plan.version);
-        value.compaction_plan_digest = Some(reference.sha256);
+        value.compaction_plan_digest = Some(parse(p["context_plan_sha256"].clone())?);
         for transform in plan.l1.transforms {
             if transform.kind != crate::compaction::KIND_TOOL_RESULT_REPLACE
                 || !value.raw.contains(&transform.target_event_id)
@@ -349,14 +364,6 @@ fn view(
             value
                 .l2
                 .extend(l2.covered.messages.into_iter().map(|m| m.event_id));
-        }
-    } else if p.get("context_plan_asset").is_some() {
-        return Err(fail("recall_view_invalid"));
-    }
-    if verify_request {
-        let projected = crate::projection::project_snapshot(read, snapshot, history)?;
-        if encode(&projected)? != crate::projection::verified_asset(read, &request)? {
-            return Err(fail("recall_view_invalid"));
         }
     }
     Ok(value)

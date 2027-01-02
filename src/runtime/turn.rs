@@ -934,7 +934,7 @@ impl RuntimeService {
     /// Hydrate at most the latest 2 valid PNG/JPEG tool artifacts into transient
     /// request messages for vision-capable models without altering journal events
     /// or blocking L1/L2 compaction. Uses the exact same selection/hydration logic
-    /// as `projection::project_snapshot_inner` so recall and replay stay byte-identical.
+    /// as `projection::project_with_checkpoint` so recall and replay stay byte-identical.
     async fn hydrate_tool_images<'a>(
         &self,
         config: &ProviderConfig,

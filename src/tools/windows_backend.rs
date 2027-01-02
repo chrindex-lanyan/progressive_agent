@@ -4048,8 +4048,7 @@ impl ToolHost {
                 (Plan::Write { args: a, target }, summary)
             }
             "command.execute" | "job.start" => {
-                crate::tools::normalize_command_args(&mut arguments);
-                let a: CommandArgs = decode(&arguments)?;
+                let a = CommandArgs::parse(&mut arguments)?;
                 if a.description.as_ref().is_some_and(|title| {
                     title.trim().is_empty()
                         || title.chars().count() > 80

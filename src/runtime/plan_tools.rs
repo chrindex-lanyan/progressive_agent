@@ -103,7 +103,7 @@ fn add_file_help_tips(tools: &mut [Value]) {
                     extra_tip = format!(" {usage}");
                     &extra_tip
                 } else if crate::prompts::supports_shell_text(params) {
-                    r#" Shell: command="pwd"."#
+                    r#" Use command="pwd" or args=["-c","pwd"], never both."#
                 } else if params["properties"]["command"].is_object() {
                     r#" For bash/sh use command="pwd" or args=["-c","pwd"]."#
                 } else {
@@ -166,6 +166,26 @@ fn file_help_tips_only_enrich_visible_descriptions() {
                 .unwrap()
                 .contains("expected_sha256")
         );
+    }
+}
+
+#[test]
+fn mixed_command_arguments_get_schema_aware_feedback() {
+    for name in ["command_execute", "job_start"] {
+        let mut tools = [
+            json!({"function":{"name":name,"description":"Run.","parameters":{
+                "properties":{"executor":{"enum":["sh"]},"command":{},"scripts":{"items":{"properties":{"command":{}}}}}
+            }}}),
+        ];
+        let code = "mutually_exclusive_arguments";
+        let hint = super::tool_loop::format_hint(name, code, &tools).unwrap();
+        assert!(hint.contains("mutually exclusive") && hint.contains("literal argv"));
+        add_file_help_tips(&mut tools);
+        let help = tools[0]["function"]["description"].as_str().unwrap();
+        assert!(help.contains("command=") && help.contains("args=") && help.contains("never both"));
+        tools[0]["function"]["parameters"]["properties"] = json!({"executor":{"enum":["pwsh"]}});
+        let hint = super::tool_loop::format_hint(name, code, &tools).unwrap();
+        assert!(hint.contains("Remove command") && hint.contains("args") && !hint.contains("bash"));
     }
 }
 

@@ -114,6 +114,7 @@ pub(super) fn has_format_hint(code: &str) -> bool {
             | "unknown_tool"
             | "invalid_arguments"
             | "invalid_arguments_json"
+            | "mutually_exclusive_arguments"
             | "invalid_batch"
             | "invalid_executor"
             | "unknown_executor"
@@ -181,12 +182,15 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
     }
     let mut example = match wire {
         "help" => return Some("Omit names to list available tools, then copy exact function names into the names array.".into()),
-        "job_read" => return Some("Use job_read with job_id from job.id. Set after_seq to output.next_seq for more logs. limit is 1..32; timeout_ms waits 0..30000 ms.".into()),
+        "job_read" => return Some("Use job_read with job_id=job.id. Resume at after_seq=output.next_seq (limit 1..32). timeout_ms=0 reads now. Wait up to 30000 ms for job completion.".into()),
         "command_execute" | "job_start" => {
             let shape = match code {
                 "invalid_item_timeout" => return Some(format!("Use a positive timeout_ms within the {wire} schema limit, or omit it.")),
                 "remote_job_single_script_only" => "Start one job per call.",
                 "invalid_batch" => "Check scripts count and timeout_ms against the schema.",
+                "mutually_exclusive_arguments" if params["properties"]["command"].is_object() =>
+                    "command and args are mutually exclusive. Use command for supported shell code or args for literal argv.",
+                "mutually_exclusive_arguments" => "Remove command. This schema takes literal args only.",
                 "unknown_executor" => return Some("Unregistered local executor. Use an executor listed in the schema or ask the user to register it in Tools settings. No approval is pending.".into()),
                 "invalid_executor" => return Some("Use a program name or path on the SSH host without whitespace. Pass arguments separately.".into()),
                 _ if crate::prompts::windows_executor(params) => return Some(crate::prompts::windows_command_usage(params, wire)),
@@ -328,6 +332,23 @@ pub(super) fn preparation_result(
     result
 }
 
+fn missing_rg(line: &str) -> bool {
+    [
+        "rg: not found",
+        "rg: command not found",
+        "command not found: rg",
+    ]
+    .iter()
+    .any(|message| {
+        line.strip_suffix(message)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(": "))
+    }) || line == "bwrap: execvp rg: No such file or directory"
+        || line.starts_with("'rg' is not recognized as an internal or external command")
+        || line.contains("The term 'rg' is not recognized as ")
+        || line.starts_with("'rg' 不是内部或外部命令")
+        || line.contains("无法将“rg”项识别为 cmdlet")
+}
+
 // An exit code alone never identifies a sandbox denial. These hints affect
 // the next model decision only, never approval or execution of this call.
 fn shell_usage_hint(
@@ -341,30 +362,35 @@ fn shell_usage_hint(
         "job.read" => &result["job"]["result"],
         _ => return None,
     };
-    let row = receipt["scripts"].as_array()?.last()?;
+    let scripts = receipt["scripts"].as_array()?;
+    let row = scripts.last()?;
     let exit = row["exit_code"].as_i64()?;
     if exit == 0 || row["cancelled"] == true || row["timed_out"] == true {
         return None;
     }
     let boundary = row["execution_boundary"].as_str().unwrap_or_default();
     let sandbox = boundary.starts_with("bubblewrap_");
+    let stderr = row["stderr"]
+        .as_str()
+        .or_else(|| row["stderr"]["preview"].as_str());
+    // Output pages have no script ordinal. Only a single script can own
+    // the whole page, including the merged stdout/stderr of an SSH job.
+    let chunks = result["output"]["chunks"]
+        .as_array()
+        .filter(|_| scripts.len() == 1)
+        .into_iter()
+        .flatten()
+        .filter(|c| c["stream"] == "stderr" || receipt["network"]["execution"] == "ssh")
+        .filter_map(|c| c["text"].as_str());
+    let mut lines = stderr
+        .into_iter()
+        .chain(chunks)
+        .flat_map(str::lines)
+        .map(str::trim);
+    if matches!(exit, 1 | 127 | 9009) && lines.clone().any(missing_rg) {
+        return Some("rg was not found. Use file_search with query if available.");
+    }
     if let Some(isolated) = receipt["network"]["isolated"].as_bool() {
-        let stderr = row["stderr"]
-            .as_str()
-            .or_else(|| row["stderr"]["preview"].as_str());
-        // SSH jobs merge both streams into the output page. Use only the
-        // evidence already returned to the caller, without reading more logs.
-        let chunks = result["output"]["chunks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|c| c["stream"] == "stderr" || receipt["network"]["execution"] == "ssh")
-            .filter_map(|c| c["text"].as_str());
-        let mut lines = stderr
-            .into_iter()
-            .chain(chunks)
-            .flat_map(str::lines)
-            .map(str::trim);
         if sandbox
             && isolated
             && lines.clone().any(|s| {
@@ -431,6 +457,58 @@ fn shell_usage_hint(
     .then_some(
         "The first argument is a script path. For inline code use command if available, or args=[\"-c\",\"code\"].",
     )
+}
+
+#[test]
+fn missing_rg_feedback_requires_a_failed_command_and_a_matching_diagnostic() {
+    let hint =
+        |row: Value| shell_usage_hint("command.execute", "{}", &json!({"scripts":[row]}), || false);
+    for (exit, stderr) in [
+        (127, "sh: 1: rg: not found"),
+        (127, "bash: line 1: rg: command not found"),
+        (127, "zsh:1: command not found: rg"),
+        (1, "bwrap: execvp rg: No such file or directory"),
+        (
+            1,
+            "rg : The term 'rg' is not recognized as the name of a cmdlet,",
+        ),
+        (
+            1,
+            "rg: The term 'rg' is not recognized as a name of a cmdlet,",
+        ),
+        (9009, "'rg' 不是内部或外部命令，也不是可运行的程序"),
+    ] {
+        for stream in [json!(stderr), json!({"preview":stderr})] {
+            let message = hint(json!({"exit_code":exit,"stderr":stream})).unwrap();
+            assert!(message.contains("file_search") && !message.contains("escalate"));
+        }
+    }
+    for row in [
+        json!({"exit_code":127}),
+        json!({"exit_code":127,"stderr":"sh: 1: other-rg: not found"}),
+        json!({"exit_code":127,"stderr":"rg: missing-file: No such file or directory"}),
+        json!({"exit_code":127,"stdout":"sh: 1: rg: not found"}),
+        json!({"exit_code":0,"stderr":"sh: 1: rg: not found"}),
+        json!({"exit_code":127,"stderr":"sh: 1: rg: not found","timed_out":true}),
+    ] {
+        assert!(hint(row).is_none());
+    }
+    let mut job = json!({
+        "job":{"result":{"network":{"execution":"ssh"},"scripts":[{"exit_code":127}]}},
+        "output":{"chunks":[{"stream":"stdout","text":"sh: 1: rg: not found\n"}]}
+    });
+    let job_hint = |job: &Value| shell_usage_hint("job.read", "{}", job, || false);
+    assert!(job_hint(&job).unwrap().contains("file_search"));
+    job["job"]["result"]["network"]["execution"] = json!("local");
+    assert!(job_hint(&job).is_none());
+    job["output"]["chunks"][0]["stream"] = json!("stderr");
+    assert!(job_hint(&job).unwrap().contains("file_search"));
+    // The first command used a fallback successfully. Its log does not
+    // explain the failure of an unrelated second command.
+    job["job"]["result"]["scripts"] = json!([{"exit_code":0},{"exit_code":1}]);
+    assert!(job_hint(&job).is_none());
+    job["job"]["result"]["scripts"][1]["stderr"] = json!("sh: 1: rg: not found");
+    assert!(job_hint(&job).unwrap().contains("file_search"));
 }
 
 #[test]

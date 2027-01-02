@@ -511,7 +511,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "command.execute",
-                "description": "Use executor with command or args, or scripts for a batch. Relative cwd (. for root). Bubblewrap mounts the project or child at /workspace with a fresh /tmp per script, offline by default. Keep shared files in a writable workspace.",
+                "description": "SSH host. Use one executor or a scripts batch. Never mix forms. Relative cwd (. for root). Bubblewrap mounts the project or child at /workspace with a fresh /tmp per script, offline by default. Keep shared files in a writable workspace.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -539,7 +539,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "job.start",
-                "description": "One Bubblewrap job with fresh /tmp. Relative cwd (. for root). Unread completion can wake the session. For browser preview outside private loopback bind 127.0.0.1 and request escalate=\"network\" with justification.",
+                "description": "SSH host. One Bubblewrap job with fresh /tmp. Relative cwd (. for root). Unread completion can wake the session. For browser preview outside private loopback bind 127.0.0.1 and request escalate=\"network\" with justification.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -954,8 +954,7 @@ pub fn prepare_remote_tool(
         }
         "command.execute" => {
             require_exec()?;
-            crate::tools::normalize_command_args(&mut arguments);
-            let a: CommandArgs = decode(&arguments)?;
+            let a = CommandArgs::parse(&mut arguments)?;
             a.validate_host_once(name, Some(mode))?;
             let host_once = a.escalate == Some(CommandEscalation::HostOnce);
             let (scripts, batch_timeout_ms, escalation) = prepare_scripts(a, None)?;
@@ -1006,8 +1005,7 @@ pub fn prepare_remote_tool(
         }
         "job.start" => {
             require_exec()?;
-            crate::tools::normalize_command_args(&mut arguments);
-            let a: CommandArgs = decode(&arguments)?;
+            let a = CommandArgs::parse(&mut arguments)?;
             a.validate_host_once(name, Some(mode))?;
             let (mut scripts, batch_timeout_ms, escalation) =
                 prepare_scripts(a, Some(job_default_timeout_ms))?;
@@ -2384,6 +2382,22 @@ pub(crate) mod tests {
                 !name.starts_with("ssh_") && !name.starts_with("root_"),
                 "legacy tool: {name}"
             );
+        }
+
+        for name in ["command.execute", "job.start"] {
+            let f = &full.iter().find(|d| d["function"]["name"] == name).unwrap()["function"];
+            assert!(f["description"].as_str().unwrap().contains("SSH host"));
+            let props = &f["parameters"]["properties"];
+            assert!(
+                props["command"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("POSIX sh")
+            );
+            if name == "job.start" {
+                assert_eq!(props["scripts"]["maxItems"], 1);
+                assert!(props["scripts"].get("description").is_none());
+            }
         }
 
         let fs_only =

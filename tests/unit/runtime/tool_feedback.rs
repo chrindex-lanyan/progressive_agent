@@ -318,7 +318,19 @@ async fn invalid_ranges_search_and_job_arguments_get_actionable_feedback_on_both
                 "job.read",
                 json!({"job_id":"invalid"}),
                 "invalid_arguments",
-                "job_id",
+                "job_id=job.id",
+            ),
+            (
+                "command.execute",
+                json!({"executor":"sh","command":"echo sentinel","args":[]}),
+                "mutually_exclusive_arguments",
+                "args",
+            ),
+            (
+                "job.start",
+                json!({"scripts":[{"executor":"sh","command":"echo sentinel","args":["-c","pwd"]}]}),
+                "mutually_exclusive_arguments",
+                "args",
             ),
         ];
         let mut f = fixture(
@@ -358,6 +370,18 @@ async fn invalid_ranges_search_and_job_arguments_get_actionable_feedback_on_both
             let body: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
             assert_eq!(body["result"]["code"], code, "{body}");
             assert_eq!(body["effect"], "none");
+            if code == "mutually_exclusive_arguments" {
+                assert_eq!(body["result"]["fields"], json!(["command", "args"]));
+                assert_eq!(body["result"]["format_error"], true);
+                assert!(!body.to_string().contains("sentinel"));
+            }
+            if id == "job.read" {
+                let hint = body["result"]["hint"].as_str().unwrap();
+                assert!(
+                    hint.contains("timeout_ms=0") && hint.contains("job completion"),
+                    "{hint}"
+                );
+            }
             assert!(
                 body["result"]["hint"]
                     .as_str()

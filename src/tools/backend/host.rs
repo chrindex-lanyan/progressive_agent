@@ -626,8 +626,7 @@ impl ToolHost {
                 (Plan::Write { args: a, target }, Risk::Ask, summary)
             }
             "command.execute" | "job.start" => {
-                crate::tools::normalize_command_args(&mut arguments);
-                let a: CommandArgs = decode(&arguments)?;
+                let a = CommandArgs::parse(&mut arguments)?;
                 a.validate_host_once(name, mode)?;
                 if a.description.as_ref().is_some_and(|title| {
                     title.trim().is_empty()

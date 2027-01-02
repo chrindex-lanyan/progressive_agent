@@ -432,6 +432,9 @@ impl ToolError {
 
     pub(crate) fn rejection_result(&self) -> Value {
         let mut result = json!({"code":self.code,"format_error":self.format_error});
+        if self.code == "mutually_exclusive_arguments" {
+            result["fields"] = json!(["command", "args"]);
+        }
         if let Some((ordinal, hint)) = self.command_preflight {
             result["preflight"] = json!({"ordinal":ordinal,"hint":hint});
         }
@@ -1189,6 +1192,21 @@ pub(crate) struct CommandArgs {
 }
 
 impl CommandArgs {
+    pub(crate) fn parse(arguments: &mut Value) -> Result<Self, ToolError> {
+        // Normalization moves top-level argv into scripts. Check the original
+        // objects first so mixed forms cannot be confused with a valid batch.
+        let mixed = |item: &Value| item.get("command").is_some() && item.get("args").is_some();
+        if mixed(arguments)
+            || arguments["scripts"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(mixed))
+        {
+            return Err(format_err("mutually_exclusive_arguments"));
+        }
+        normalize_command_args(arguments);
+        decode(arguments)
+    }
+
     /// A sole foreground script can specify its deadline at either level.
     /// Keep the original arguments intact for approval and history.
     pub(crate) fn batch_timeout_ms(
@@ -1300,15 +1318,16 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, Too
     serde_json::from_value(v.clone()).map_err(|_| format_err("invalid_arguments"))
 }
 const SINGLE_COMMAND_FIELDS: [&str; 4] = ["executor", "args", "cwd", "env"];
+const COMMAND_SHELLS: [&str; 3] = ["bash", "sh", "zsh"];
 
 /// Only explicit shell text becomes "-c". Literal argv (including script paths)
 /// is never reinterpreted. Mixed forms remain invalid for the strict decoder.
 fn normalize_shell_text(args: &mut serde_json::Map<String, Value>) {
     if !args.contains_key("args")
-        && matches!(
-            args.get("executor").and_then(Value::as_str),
-            Some("bash" | "sh" | "zsh")
-        )
+        && args
+            .get("executor")
+            .and_then(Value::as_str)
+            .is_some_and(|name| COMMAND_SHELLS.contains(&name))
         && args
             .get("command")
             .and_then(Value::as_str)
@@ -1349,23 +1368,37 @@ pub(crate) fn add_single_command_fields(command: &mut Value) {
     let parameters = &mut command["function"]["parameters"];
     parameters["required"] = json!(["description"]);
     let props = &mut parameters["properties"];
+    if foreground {
+        props["scripts"]["description"] = json!(
+            "A shell can mask earlier failures. Use scripts for separate exit codes. Stops on failure."
+        );
+    }
     props["scripts"]["items"]["properties"]["timeout_ms"]["description"] = json!(if foreground {
         "Per script. Sets the total only for one script with no top-level timeout_ms."
     } else {
-        "May shorten job limit."
+        "May shorten job."
     });
-    let shell = |name: &Value| matches!(name.as_str(), Some("bash" | "sh" | "zsh"));
-    if props["scripts"]["items"]["properties"]["executor"]["enum"]
-        .as_array()
-        .is_none_or(|names| names.iter().any(shell))
-    {
+    let executors = props["scripts"]["items"]["properties"]["executor"]["enum"].as_array();
+    let shells = COMMAND_SHELLS
+        .into_iter()
+        .filter(|name| executors.is_none_or(|names| names.iter().any(|v| v == name)))
+        .collect::<Vec<_>>();
+    if !shells.is_empty() {
         let script = &mut props["scripts"]["items"];
         script["required"] = json!(["executor"]);
         script["properties"]["command"] =
             json!({"type":"string","minLength":1,"maxLength":MAX_ARG});
         script["properties"]["args"]["description"] = json!("Literal argv. Omit command.");
         props["command"] = script["properties"]["command"].clone();
-        props["command"]["description"] = json!("bash/sh/zsh code. Adds -c. Omit args.");
+        let posix = if shells.contains(&"sh") {
+            " Assume POSIX sh."
+        } else {
+            ""
+        };
+        props["command"]["description"] = json!(format!(
+            "{} code. Adds -c.{posix} Omit args.",
+            shells.join("/")
+        ));
     }
     for field in SINGLE_COMMAND_FIELDS {
         let mut schema = props["scripts"]["items"]["properties"][field].clone();
@@ -1374,6 +1407,9 @@ pub(crate) fn add_single_command_fields(command: &mut Value) {
         }
         props[field] = schema;
     }
+    props["args"]["description"] = json!(format!(
+        "Literal argv without NUL. Batch max {MAX_ARG_BYTES} bytes including executors."
+    ));
 }
 
 #[derive(Deserialize)]
@@ -1446,7 +1482,7 @@ pub(crate) fn job_read_definition(remote: bool) -> Value {
         "Check local process leaders only."
     };
     json!({"type":"function","function":{"name":"job.read",
-    "description":"Use job.id as job_id, output.next_seq as after_seq. Wait 0-30000 ms for output. This does not stop the job.",
+    "description":"job_id=job.id. Resume at after_seq=output.next_seq. timeout_ms=0 reads now. Wait for job end or timeout even with logs.",
     "parameters":{"type":"object","additionalProperties":false,"required":["job_id"],"properties":{
         "job_id":{"type":"string","format":"uuid"},
         "inspect_process":{"type":"boolean","default":false,"description":inspection},
@@ -1526,9 +1562,9 @@ pub(crate) fn file_definitions(read_max: usize, write_max: usize) -> [Value; 6] 
 pub(crate) const WINDOWS_EXECUTOR_DESCRIPTION: &str = "Windows host executable.";
 
 pub(crate) const LOCAL_COMMAND_DESCRIPTION: &str = if cfg!(windows) {
-    "Run a single program or a scripts batch. Never mix forms. Windows host, no OS sandbox. A Job Object supervises the process tree. Use a workspace-relative cwd and paths relative to it. Batches stop on failure. A timeout may leave side effects."
+    "Local Windows host, no OS sandbox. A Job Object supervises the process tree. Use one executor or a scripts batch. Never mix forms. Use a workspace-relative cwd and paths relative to it. A timeout may leave side effects."
 } else {
-    "Use executor with command or args, or scripts for a batch. Never mix forms. Workspace sandboxes get a fresh /tmp per script. Keep shared files in a writable workspace. Bash (-c/-lc): read-only uses a filtered project view. Workspace-write provides a writable project mount. Use cwd=. for Git branches and commits. If root checks fail, a clean explicit child cwd may be mounted alone without the root .git. Sensitive files require approval. Unverified Bash fails without host fallback. Root or cwd is mounted at /workspace, offline by default. Batches stop on failure. Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths. Unknown shell shapes are not auto-approved by workspace rules. A timeout may leave side effects."
+    "Local Linux. Use one executor or a scripts batch. Never mix forms. Workspace sandboxes get a fresh /tmp per script. Keep shared files in a writable workspace. Bash (-c/-lc): read-only uses a filtered project view. Workspace-write provides a writable project mount. Use cwd=. for Git branches and commits. If root checks fail, a clean explicit child cwd may be mounted alone without the root .git. Sensitive files require approval. Unverified Bash fails without host fallback. Root or cwd is mounted at /workspace, offline by default. Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths. Unknown shell shapes are not auto-approved by workspace rules. A timeout may leave side effects."
 };
 
 pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
@@ -1536,9 +1572,9 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
         "{LOCAL_COMMAND_DESCRIPTION} After the 10-second foreground wait, job_accepted means the same command continues."
     );
     let job_description = if cfg!(windows) {
-        "Windows host job supervised by a Job Object, command_execute policy, no OS sandbox or stdin. Use workspace-relative paths. For browser preview bind 127.0.0.1. Unread completion can wake the session."
+        "Local Windows host, Job Object, command_execute policy, no OS sandbox or stdin. Use workspace-relative paths. For browser preview bind 127.0.0.1. Unread completion can wake the session."
     } else {
-        "command_execute policy. Bash /workspace. Sandbox loopback is private. Workspace sandboxes get fresh /tmp. For browser preview bind 127.0.0.1 and request escalate=\"network\" with justification. Unread completion can wake the session."
+        "Local Linux. command_execute policy. Bash /workspace. Fresh sandbox /tmp. Sandbox loopback is private. For browser preview bind 127.0.0.1 with escalate=\"network\" and justification. Unread completion may wake you."
     };
     let path = json!({"type":"string","minLength":1,"maxLength":MAX_PATH});
     let mut directory_path = path.clone();
@@ -1554,7 +1590,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
         "description":{"type":"string","minLength":1,"maxLength":80,"description":"Short user-facing title describing the purpose in the user's language, e.g. Find AAAA in source files. Do not copy the command or include secrets."},
         "scripts":{"type":"array","minItems":1,"maxItems":MAX_SCRIPTS,"items":{"type":"object","additionalProperties":false,"required":["executor","args"],"properties":{
             "executor":{"type":"string","enum":executors},
-            "args":{"type":"array","maxItems":MAX_ARGS,"items":{"type":"string","maxLength":MAX_ARG},"description":"Literal argv without NUL. Batch max 131072 bytes."},
+            "args":{"type":"array","maxItems":MAX_ARGS,"items":{"type":"string","maxLength":MAX_ARG}},
             "cwd":directory_path,
             "timeout_ms":{"type":"integer","minimum":1,"maximum":s.timeout_ms.max(MAX_TIMEOUT_MS)},
             "env":{"type":"object","default":{},"maxProperties":MAX_ENV,
@@ -1569,7 +1605,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
             json!({
                 "type": "string",
                 "enum": ["network", "host"],
-                "description": "network: sandbox networking. host: masked host access. Give justification."
+                "description": "Enable sandbox networking or masked host access."
             }),
         );
         props.insert(
@@ -1578,7 +1614,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": MAX_ESCALATION_JUSTIFICATION_CHARS,
-                "description": "Required with escalate; brief reason."
+                "description": "Required with escalate."
             }),
         );
     }
@@ -1608,8 +1644,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
         "type": "integer",
         "minimum": 1,
         "maximum": job_max_timeout,
-        "default": s.timeout_ms,
-        "description": "Max 30m."
+        "default": s.timeout_ms
     });
     background["function"]["parameters"]["properties"]["scripts"]["items"]["properties"]["timeout_ms"]
         ["maximum"] = json!(job_max_timeout);
@@ -1618,10 +1653,9 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
     // batch form compact, including for providers without schema references.
     let nested =
         &mut background["function"]["parameters"]["properties"]["scripts"]["items"]["properties"];
-    nested["executor"] = json!({"type":"string","description":"Same executor names."});
+    nested["executor"] = json!({"type":"string","description":"Same names."});
     nested["env"] = json!({"type":"object","additionalProperties":{"type":"string"}});
-    nested["args"] =
-        json!({"type":"array","items":{"type":"string"},"description":"Literal argv."});
+    nested["args"] = json!({"type":"array","items":{"type":"string"}});
     definitions.push(background);
     definitions.push(job_read_definition(false));
     append_help(&mut definitions);
@@ -2172,6 +2206,73 @@ mod preview_head_tail_tests {
         ));
         let hint = lost["hint"].as_str().unwrap();
         assert!(hint.contains("may still be running") && !hint.contains("/tmp"));
+    }
+
+    #[test]
+    fn mixed_command_arguments_are_diagnosed_per_script_before_normalization() {
+        use serde_json::json;
+        for mut call in [
+            json!({"executor":"sh","command":"pwd","args":[]}),
+            json!({"command":"git status","args":["git","status"]}),
+            json!({"scripts":[{"executor":"sh","command":"pwd"},{"executor":"sh","command":"pwd","args":null}]}),
+        ] {
+            let original = call.clone();
+            let error = super::CommandArgs::parse(&mut call).err().unwrap();
+            assert_eq!(call, original);
+            assert_eq!(
+                error.rejection_result(),
+                json!({
+                    "code":"mutually_exclusive_arguments","format_error":true,"fields":["command","args"]
+                })
+            );
+        }
+        let mut batch = json!({"scripts":[
+            {"executor":"sh","command":"false; pwd"},
+            {"executor":"sh","args":["-c","pwd"]}
+        ]});
+        let parsed = super::CommandArgs::parse(&mut batch).unwrap();
+        assert_eq!(parsed.scripts[0].args, ["-c", "false; pwd"]);
+        assert_eq!(parsed.scripts[1].args, ["-c", "pwd"]);
+    }
+
+    #[test]
+    fn command_guidance_reflects_local_registered_shells() {
+        let mut settings = super::ToolSettings::default();
+        for name in ["python3", "bash", "sh"] {
+            settings.executors.insert(
+                name.into(),
+                super::ExecutorSpec {
+                    program: format!("/bin/{name}").into(),
+                    env_allowlist: Vec::new(),
+                },
+            );
+            for tool in super::definitions_for(&settings) {
+                let f = &tool["function"];
+                if !matches!(f["name"].as_str(), Some("command.execute" | "job.start")) {
+                    continue;
+                }
+                let host = if cfg!(windows) {
+                    "Local Windows"
+                } else {
+                    "Local Linux"
+                };
+                assert!(f["description"].as_str().unwrap().contains(host));
+                let props = &f["parameters"]["properties"];
+                let argv = props["args"]["description"].as_str().unwrap();
+                assert!(argv.contains("131072 bytes"));
+                let command = props["command"]["description"].as_str().unwrap_or_default();
+                assert_eq!(command.is_empty(), name == "python3");
+                assert_eq!(command.contains("Adds -c"), name != "python3");
+                assert_eq!(command.contains("POSIX sh"), name == "sh");
+                assert!(!command.contains("zsh"));
+                if f["name"] == "command.execute" {
+                    let batch = props["scripts"]["description"].as_str().unwrap();
+                    assert!(
+                        batch.contains("separate exit codes") && batch.contains("Stops on failure")
+                    );
+                }
+            }
+        }
     }
 
     #[test]

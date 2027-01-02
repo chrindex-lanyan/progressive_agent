@@ -844,6 +844,7 @@ impl ToolHost {
                     risk_reasons.dedup();
                     check_start(cancel, Some(deadline))?;
                     scripts.push(Script {
+                        scratch: None,
                         spec: spec.clone(),
                         args: script.args,
                         program_id: (m.dev(), m.ino()),

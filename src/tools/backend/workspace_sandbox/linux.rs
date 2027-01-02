@@ -1087,6 +1087,9 @@ impl Inner {
                 cmd.arg("--setenv").arg(key).arg(value);
             }
         }
+        if let Some(scratch) = &script.scratch {
+            pa_linux_sandbox::bind_scratch(cmd, scratch.path()?);
+        }
         cmd.arg("--");
         #[cfg(test)]
         if scope.bash()

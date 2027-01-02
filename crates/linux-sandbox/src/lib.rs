@@ -103,6 +103,13 @@ fn mount_network(cmd: &mut Command) {
     }
 }
 
+/// Mount a private directory owned by the execution host. Keep /tmp per process.
+pub fn bind_scratch(cmd: &mut Command, path: &Path) {
+    cmd.arg("--bind")
+        .arg(path)
+        .args(["/scratch", "--setenv", "PA_SCRATCH", "/scratch"]);
+}
+
 /// Build the common workspace base before applying project-specific mounts.
 /// No raw parent environment is inherited. Any trusted caller overrides are
 /// appended separately after this baseline.

@@ -1413,6 +1413,8 @@ impl Engine {
             );
             let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
             let started = Instant::now();
+            let mut prepared = prepared;
+            prepared.bind_scratch(self.member_id);
             let outcome = match self.runtime.backend.execute_remote_tool(
                 prepared,
                 self.token.clone(),
@@ -1536,6 +1538,9 @@ impl Engine {
                 },
             }
         } else {
+            let mut prepared = prepared;
+            self.runtime
+                .bind_local_scratch(self.session, self.member_id, &mut prepared);
             self.runtime
                 .tools
                 .execute_with_deadline_and_revocation(

@@ -168,6 +168,7 @@ struct DirectoryTarget {
     dir: Dir,
 }
 struct Script {
+    scratch: Option<Arc<Scratch>>,
     spec: ExecutorSpec,
     args: Vec<String>,
     program_id: (u64, u64),
@@ -329,6 +330,23 @@ impl ToolHost {
 }
 
 impl PreparedTool {
+    pub(crate) fn bind_scratch(&mut self, scratch: Arc<Scratch>) {
+        if let Plan::Command {
+            scripts,
+            mode: Some(PermissionMode::WorkspaceWrite | PermissionMode::DangerFullAccess),
+            ..
+        } = &mut self.plan
+        {
+            for script in scripts {
+                if script.host_once_uid.is_none()
+                    && !script.sandbox_scope.is_some_and(|s| s.is_masked_host())
+                {
+                    script.scratch = Some(scratch.clone());
+                }
+            }
+        }
+    }
+
     /// Full access waives only the ordinary host-execution approval. Any
     /// additional or unknown risk reason keeps the entire batch manual.
     pub(crate) fn allows_full_access_host_command(&self) -> bool {

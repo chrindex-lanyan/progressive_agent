@@ -197,12 +197,21 @@ impl RuntimeService {
             .db(move |store| store.session_metadata(session))
             .await?;
         self.adopt_metadata(metadata.clone());
-        if metadata.lifecycle != crate::journal::SessionLifecycle::Active
-            && let Some(supervisor) = self.tool_supervisor()
-        {
-            // Retire the page after committing the lifecycle so a new
-            // navigation cannot be admitted while close is in progress.
-            let _ = supervisor.close_browser_session(session, None).await;
+        if metadata.lifecycle != crate::journal::SessionLifecycle::Active {
+            let scratch = self
+                .lock()
+                .sessions
+                .get_mut(&session)
+                .map(|state| std::mem::take(&mut state.scratch));
+            // Directory cleanup may touch many files. A running job still owns its lease.
+            if let Some(dirs) = scratch.filter(|dirs| !dirs.is_empty()) {
+                tokio::task::spawn_blocking(move || drop(dirs));
+            }
+            if let Some(supervisor) = self.tool_supervisor() {
+                // Retire the page after committing the lifecycle so a new
+                // navigation cannot be admitted while close is in progress.
+                let _ = supervisor.close_browser_session(session, None).await;
+            }
         }
         self.publish_management_event(session, record.event_id)
             .await?;

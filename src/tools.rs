@@ -1410,7 +1410,7 @@ pub(crate) fn add_single_command_fields(command: &mut Value) {
         props[field] = schema;
     }
     props["args"]["description"] = json!(format!(
-        "Literal argv without NUL. Batch max {MAX_ARG_BYTES} bytes including executors."
+        "Literal argv, no NUL. Batch max {MAX_ARG_BYTES} bytes incl. executors."
     ));
 }
 
@@ -1481,10 +1481,10 @@ pub(crate) fn job_read_definition(remote: bool) -> Value {
     let inspection = if remote {
         "Unavailable over SSH. Leave false."
     } else {
-        "Check local process leaders only."
+        "Local process leaders only."
     };
     json!({"type":"function","function":{"name":"job.read",
-    "description":"job_id=job.id. Resume at after_seq=output.next_seq. timeout_ms=0 reads now. Wait for job end or timeout even with logs.",
+    "description":"job_id=job.id. after_seq=output.next_seq. timeout_ms waits for exit, 0 reads now.",
     "parameters":{"type":"object","additionalProperties":false,"required":["job_id"],"properties":{
         "job_id":{"type":"string","format":"uuid"},
         "inspect_process":{"type":"boolean","default":false,"description":inspection},
@@ -1564,9 +1564,9 @@ pub(crate) fn file_definitions(read_max: usize, write_max: usize) -> [Value; 6] 
 pub(crate) const WINDOWS_EXECUTOR_DESCRIPTION: &str = "Windows host executable.";
 
 pub(crate) const LOCAL_COMMAND_DESCRIPTION: &str = if cfg!(windows) {
-    "Local Windows host, no OS sandbox. A Job Object supervises the process tree. Use one executor or a scripts batch. Never mix forms. Use a workspace-relative cwd and paths relative to it. A timeout may leave side effects."
+    "Local Windows host, Job Object, no OS sandbox. Use PA_SCRATCH for temporary files across commands. Use one executor or a scripts batch. Never mix forms. Use a workspace-relative cwd and paths relative to it. A timeout may leave side effects."
 } else {
-    "Local Linux. Use one executor or a scripts batch. Never mix forms. Workspace sandboxes get a fresh /tmp per script. Keep shared files in a writable workspace. Bash (-c/-lc): read-only uses a filtered project view. Workspace-write provides a writable project mount. Use cwd=. for Git branches and commits. If root checks fail, a clean explicit child cwd may be mounted alone without the root .git. Sensitive files require approval. Unverified Bash fails without host fallback. Root or cwd is mounted at /workspace, offline by default. Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths. Unknown shell shapes are not auto-approved by workspace rules. A timeout may leave side effects."
+    "Local Linux. Use one executor or a scripts batch. Never mix forms. Sandbox: fresh /tmp per script. Workspace-write: $PA_SCRATCH persists across commands. Bash (-c/-lc): read-only uses a filtered project view. Workspace-write provides a writable project mount. Use cwd=. for Git branches and commits. If root checks fail, a clean explicit child cwd may be mounted alone without the root .git. Sensitive files require approval. Unverified Bash fails without host fallback. Root or cwd is mounted at /workspace, offline by default. Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths. Unknown shell shapes are not auto-approved by workspace rules. A timeout may leave side effects."
 };
 
 pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
@@ -1574,9 +1574,9 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
         "{LOCAL_COMMAND_DESCRIPTION} After the 10-second foreground wait, job_accepted means the same command continues."
     );
     let job_description = if cfg!(windows) {
-        "Local Windows host, Job Object, command_execute policy, no OS sandbox or stdin. Use workspace-relative paths. For browser preview bind 127.0.0.1. Unread completion can wake the session."
+        "Local Windows host, Job Object, command_execute policy, no OS sandbox or stdin. Use workspace-relative paths or PA_SCRATCH for experiments. For browser preview bind 127.0.0.1. Unread completion can wake the session."
     } else {
-        "Local Linux. command_execute policy. Bash /workspace. Fresh sandbox /tmp. Sandbox loopback is private. For browser preview bind 127.0.0.1 with escalate=\"network\" and justification. Unread completion may wake you."
+        "Local Linux, command_execute policy. Bash /workspace. Sandbox loopback is private. For browser preview use 127.0.0.1, escalate=\"network\" + justification. Unread jobs can wake you."
     };
     let path = json!({"type":"string","minLength":1,"maxLength":MAX_PATH});
     let mut directory_path = path.clone();
@@ -1607,7 +1607,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
             json!({
                 "type": "string",
                 "enum": ["network", "host"],
-                "description": "Enable sandbox networking or masked host access."
+                "description": "Sandbox network or masked host."
             }),
         );
         props.insert(
@@ -1656,7 +1656,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
     // batch form compact, including for providers without schema references.
     let nested =
         &mut background["function"]["parameters"]["properties"]["scripts"]["items"]["properties"];
-    nested["executor"] = json!({"type":"string","description":"Same names."});
+    nested["executor"] = json!({"type":"string"});
     nested["env"] = json!({"type":"object","additionalProperties":{"type":"string"}});
     nested["args"] = json!({"type":"array","items":{"type":"string"}});
     definitions.push(background);
@@ -1702,6 +1702,40 @@ pub(crate) fn help_index(definitions: &[Value]) -> Value {
         "tools": tools,
         "hint": "Call help with names to read a complete schema.",
     })
+}
+
+// A command and its background continuation retain the same directory until
+// the last user releases it. Allocation happens only on the execution path.
+#[derive(Default)]
+pub(crate) struct Scratch(std::sync::OnceLock<tempfile::TempDir>);
+
+#[cfg(all(
+    test,
+    any(windows, all(target_os = "linux", not(target_env = "uclibc")))
+))]
+#[path = "../tests/unit/tools/scratch.rs"]
+mod scratch_tests;
+
+#[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
+impl Scratch {
+    fn path(&self) -> Result<&Path, ToolError> {
+        if let Some(dir) = self.0.get() {
+            return Ok(dir.path());
+        }
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("pa-scratch-");
+        #[cfg(target_os = "linux")]
+        let dir = {
+            use std::os::unix::fs::PermissionsExt;
+            builder
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in("/tmp")
+        };
+        #[cfg(windows)]
+        let dir = builder.tempdir();
+        let dir = dir.map_err(|_| err("scratch_unavailable"))?;
+        Ok(self.0.get_or_init(|| dir).path())
+    }
 }
 
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
@@ -1813,6 +1847,8 @@ mod unsupported {
         }
     }
     impl PreparedTool {
+        pub(crate) fn bind_scratch(&mut self, _: std::sync::Arc<Scratch>) {}
+
         pub(crate) fn allows_full_access_host_command(&self) -> bool {
             false
         }

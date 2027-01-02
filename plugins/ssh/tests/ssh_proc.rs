@@ -436,6 +436,7 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
             "proc-box",
             &workspace,
             ProcExecParams {
+                scratch_id: Some(uuid::Uuid::from_u128(17)),
                 mount: Some(serde_json::from_value(rw["result"][0].clone()).unwrap()),
                 exec_id: Some("e-1".into()),
                 program: "/bin/sh".into(),
@@ -445,6 +446,8 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
                         r#"set -e
                         pwd
                         test -s .env.example
+                        test "$PA_SCRATCH" = /scratch
+                        test -w "$PA_SCRATCH"
                         test -d .git
                         echo hello_bwrap > greeting.txt
                         test ! -e '{}' && echo NO_OUTSIDE
@@ -494,6 +497,7 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
                 "proc-box",
                 &ws_exec,
                 ProcExecParams {
+                    scratch_id: None,
                     mount: None,
                     exec_id: Some("cancel-target".into()),
                     program: "/bin/sh".into(),
@@ -534,6 +538,7 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
 
     // 3. Cancel and timeout must remain distinct over the same SSH session.
     let job = JobStartParams {
+        scratch_id: None,
         mount: None,
         program: "/bin/sh".into(),
         args: vec![
@@ -637,6 +642,7 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
                 "proc-box",
                 &ws_kill,
                 ProcExecParams {
+                    scratch_id: None,
                     mount: None,
                     exec_id: Some("mid-crash".into()),
                     program: "/bin/sh".into(),
@@ -788,6 +794,7 @@ async fn missing_bwrap_keeps_fs_working_and_fails_closed_for_proc_and_jobs() {
             "nobwrap-box",
             &workspace,
             ProcExecParams {
+                scratch_id: None,
                 mount: None,
                 exec_id: None,
                 program: "/bin/sh".into(),
@@ -812,6 +819,7 @@ async fn missing_bwrap_keeps_fs_working_and_fails_closed_for_proc_and_jobs() {
             "nobwrap-box",
             &workspace,
             JobStartParams {
+                scratch_id: None,
                 mount: None,
                 program: "/bin/sh".into(),
                 args: vec!["-c".into(), "echo should_not_run".into()],

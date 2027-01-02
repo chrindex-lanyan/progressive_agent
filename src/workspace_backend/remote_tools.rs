@@ -149,6 +149,7 @@ fn valid_remote_env_name(name: &str) -> bool {
 
 #[derive(Clone)]
 struct PreparedScript {
+    scratch_id: Option<Uuid>,
     mount: Option<ProcMount>,
     program: String,
     args: Vec<String>,
@@ -160,6 +161,7 @@ struct PreparedScript {
 impl PreparedScript {
     fn job_request(self, read_only: bool, allow_network: bool) -> JobStartParams {
         JobStartParams {
+            scratch_id: self.scratch_id,
             mount: self.mount,
             program: self.program,
             args: self.args,
@@ -254,6 +256,29 @@ pub struct RemoteToolPlan {
 }
 
 impl RemoteToolPlan {
+    // The command owner is fixed by Core. No client-specified host path
+    // crosses the SSH boundary.
+    pub(crate) fn bind_scratch(&mut self, owner: Uuid) {
+        let scripts = match &mut self.action {
+            RemoteAction::CommandExecute {
+                scripts,
+                read_only: false,
+                ..
+            } => scripts.as_mut_slice(),
+            RemoteAction::JobStart {
+                script,
+                read_only: false,
+                ..
+            } => std::slice::from_mut(script),
+            _ => return,
+        };
+        for script in scripts {
+            if !script.mount.is_some_and(|m| m.scope == ProcScope::HostOnce) {
+                script.scratch_id = Some(owner);
+            }
+        }
+    }
+
     pub(crate) fn host_once_account(&self) -> Option<(u32, u64)> {
         let RemoteAction::CommandExecute {
             scripts,
@@ -514,7 +539,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "command.execute",
-                "description": "SSH host. Use one executor or a scripts batch. Never mix forms. Relative cwd (. for root). Bubblewrap mounts the project or child at /workspace with a fresh /tmp per script, offline by default. Keep shared files in a writable workspace.",
+                "description": "SSH host. Use one executor or a scripts batch. Never mix forms. Relative cwd (. for root). Bubblewrap mounts the project or child at /workspace, offline by default. A fresh /tmp per script. Workspace-write: $PA_SCRATCH persists across commands.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -542,7 +567,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "job.start",
-                "description": "SSH host. One Bubblewrap job with fresh /tmp. Relative cwd (. for root). Unread completion can wake the session. For browser preview outside private loopback bind 127.0.0.1 and request escalate=\"network\" with justification.",
+                "description": "SSH host. One Bubblewrap job. Relative cwd (. for root). Fresh /tmp, $PA_SCRATCH in workspace-write. Unread jobs can wake you. For browser preview outside private loopback use 127.0.0.1, escalate=\"network\" + justification.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -652,6 +677,7 @@ fn prepare_scripts(
             return Err(format_err("invalid_environment"));
         }
         prepared.push(PreparedScript {
+            scratch_id: None,
             mount: None,
             program: script.executor,
             args: script.args,
@@ -2124,6 +2150,7 @@ pub async fn execute_remote_tool(
                 let effective_timeout_ms = script.timeout_ms.min(remaining_ms);
                 let exec_id = Uuid::new_v4().to_string();
                 let params = ProcExecParams {
+                    scratch_id: script.scratch_id,
                     mount: script.mount,
                     exec_id: Some(exec_id.clone()),
                     program: script.program.clone(),

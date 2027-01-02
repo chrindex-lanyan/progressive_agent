@@ -1054,6 +1054,7 @@ struct DirectoryTarget {
 }
 
 struct Script {
+    scratch: Option<Arc<Scratch>>,
     spec: ExecutorSpec,
     args: Vec<String>,
     program_path: PathBuf,
@@ -1158,6 +1159,19 @@ impl fmt::Debug for PreparedTool {
 }
 
 impl PreparedTool {
+    pub(crate) fn bind_scratch(&mut self, scratch: Arc<Scratch>) {
+        if let Plan::Command {
+            scripts,
+            mode: Some(PermissionMode::WorkspaceWrite | PermissionMode::DangerFullAccess),
+            ..
+        } = &mut self.plan
+        {
+            for script in scripts {
+                script.scratch = Some(scratch.clone());
+            }
+        }
+    }
+
     pub(crate) fn allows_full_access_host_command(&self) -> bool {
         let Plan::Command {
             scripts,
@@ -3325,6 +3339,12 @@ async fn run_windows_process(
         .kill_on_drop(false);
     inherit_windows_baseline_env_tokio(&mut command);
     command.envs(&script.env);
+    if let Some(scratch) = &script.scratch {
+        command.env(
+            "PA_SCRATCH",
+            scratch.path().map_err(ProcessFailure::BeforeSpawn)?,
+        );
+    }
     configure_no_window_tokio(&mut command);
 
     let child = command
@@ -4124,6 +4144,7 @@ impl ToolHost {
                     risk_reasons.sort();
                     risk_reasons.dedup();
                     scripts.push(Script {
+                        scratch: None,
                         spec: spec.clone(),
                         args: script.args,
                         program_path,

@@ -1194,6 +1194,9 @@ pub struct ProcMount {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ProcExecParams {
+    /// Core-owned session or member identity, never a path on the SSH host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_id: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount: Option<ProcMount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1250,6 +1253,9 @@ pub struct ProcCancelResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct JobStartParams {
+    /// Shares the issuing session's scratch directory with foreground commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_id: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount: Option<ProcMount>,
     pub program: String,
@@ -1590,6 +1596,7 @@ mod tests {
     #[test]
     fn proc_and_job_types_roundtrip_and_deny_unknown() {
         let p = ProcExecParams {
+            scratch_id: Some(uuid::Uuid::from_u128(1)),
             mount: None,
             exec_id: Some("e1".into()),
             program: "/bin/sh".into(),

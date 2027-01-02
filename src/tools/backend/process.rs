@@ -369,6 +369,9 @@ impl Inner {
             } else {
                 let mut command = Command::new(&script.spec.program);
                 command.env_clear().envs(&script.env);
+                if let Some(scratch) = &script.scratch {
+                    command.env("PA_SCRATCH", scratch.path()?);
+                }
                 command
             };
             command.args(&script.args);

@@ -904,6 +904,19 @@ pub(super) async fn prepare_command_on_worker(
 }
 
 impl RuntimeService {
+    pub(super) fn bind_local_scratch(
+        &self,
+        session: Uuid,
+        owner: Uuid,
+        prepared: &mut PreparedTool,
+    ) {
+        if matches!(prepared.name.as_str(), "command.execute" | "job.start")
+            && let Some(state) = self.lock().sessions.get_mut(&session)
+        {
+            prepared.bind_scratch(state.scratch.entry(owner).or_default().clone());
+        }
+    }
+
     #[cfg(test)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) async fn call(
@@ -1601,6 +1614,8 @@ impl RuntimeService {
         else {
             return Ok(());
         };
+        let mut prepared = prepared;
+        prepared.bind_scratch(session);
         // Preserve the SSH plan, approval and one-shot permit, but never
         // let a model-supplied job ID address the helper directly.
         if slot.name == "job.read" {
@@ -1949,6 +1964,8 @@ impl RuntimeService {
         else {
             return Ok(());
         };
+        let mut prepared = prepared;
+        self.bind_local_scratch(session, session, &mut prepared);
         let started = Instant::now();
         if slot.name == "job.start" {
             let outcome = match self.jobs() {

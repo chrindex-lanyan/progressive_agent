@@ -347,6 +347,7 @@ fn missing_rg(line: &str) -> bool {
         || line.contains("The term 'rg' is not recognized as ")
         || line.starts_with("'rg' 不是内部或外部命令")
         || line.contains("无法将“rg”项识别为 cmdlet")
+        || line.contains("术语 'rg' 不会被识别为 cmdlet")
 }
 
 // An exit code alone never identifies a sandbox denial. These hints affect
@@ -477,6 +478,14 @@ fn missing_rg_feedback_requires_a_failed_command_and_a_matching_diagnostic() {
             "rg: The term 'rg' is not recognized as a name of a cmdlet,",
         ),
         (9009, "'rg' 不是内部或外部命令，也不是可运行的程序"),
+        (
+            1,
+            "rg : 无法将“rg”项识别为 cmdlet、函数、脚本文件或可运行程序的名称。",
+        ),
+        (
+            1,
+            "\x1b[31;1mrg: \x1b[31;1m术语 'rg' 不会被识别为 cmdlet、函数、脚本文件或可执行程序的名称。\x1b[0m",
+        ),
     ] {
         for stream in [json!(stderr), json!({"preview":stderr})] {
             let message = hint(json!({"exit_code":exit,"stderr":stream})).unwrap();
@@ -486,6 +495,7 @@ fn missing_rg_feedback_requires_a_failed_command_and_a_matching_diagnostic() {
     for row in [
         json!({"exit_code":127}),
         json!({"exit_code":127,"stderr":"sh: 1: other-rg: not found"}),
+        json!({"exit_code":1,"stderr":"术语 'other-rg' 不会被识别为 cmdlet"}),
         json!({"exit_code":127,"stderr":"rg: missing-file: No such file or directory"}),
         json!({"exit_code":127,"stdout":"sh: 1: rg: not found"}),
         json!({"exit_code":0,"stderr":"sh: 1: rg: not found"}),

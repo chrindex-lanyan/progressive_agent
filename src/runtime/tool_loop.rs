@@ -212,6 +212,9 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
             }
             return Some(hint);
         }
+        crate::tools::GIT_DIFF_TOOL if code == "invalid_range" && params["properties"]["hunk"].is_object() => return Some(
+            "Use git_diff with path and hunk (starting at 1), or offset=next_offset without hunk.".into()
+        ),
         crate::tools::GIT_DIFF_TOOL => return Some(
             "Use git_diff with base and optional head for commits, or group for workspace changes. List first, then pass the exact path.".into()
         ),

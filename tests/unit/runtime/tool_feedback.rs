@@ -7,6 +7,9 @@ fn git_diff_argument_errors_use_the_visible_tool_schema() {
         json!({"head":"HEAD"}),
         json!({"base":"main","group":"staged"}),
         json!({"path":"../file"}),
+        json!({"hunk":1}),
+        json!({"path":"a","offset":3,"hunk":1}),
+        json!({"path":"a","hunk":0}),
     ] {
         let slot = call_slots(&calls(&[("query", "git_diff", args.clone())]).1)
             .unwrap()
@@ -14,6 +17,9 @@ fn git_diff_argument_errors_use_the_visible_tool_schema() {
         let error = crate::tools::git_diff::parse(&args).unwrap_err();
         let result = tool_loop::preparation_result(&slot, &error, Some(&tools));
         assert!(result["hint"].as_str().unwrap().contains("git_diff"));
+        if args.get("hunk").is_some() {
+            assert!(result["hint"].as_str().unwrap().contains("hunk"));
+        }
         assert!(tool_loop::preparation_result(&slot, &error, Some(&[]))["hint"].is_null());
     }
 }

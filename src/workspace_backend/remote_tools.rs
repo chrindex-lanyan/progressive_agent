@@ -3155,8 +3155,13 @@ for raw in sys.stdin:
             "capabilities": ["fs", "search", "exec", "job", "sandbox", "shell"],
         })
     elif method == "git.query_diff":
-        assert p["path"] == "hello.txt" and p["base"] == "v1" and p["offset"] == 64
-        reply(rid, {"path":"hello.txt","patch":"+remote\n","truncated":False,"binary":False})
+        assert p["path"] == "hello.txt" and p["base"] == "v1"
+        if p.get("hunk"):
+            assert p["hunk"] == 2 and p["offset"] == 0
+            reply(rid, {"path":"hello.txt","hunk":2,"next_hunk":3,"patch":"@@ -9 +9 @@\n-x\n+y\n","truncated":True,"binary":False})
+        else:
+            assert p["offset"] == 64
+            reply(rid, {"path":"hello.txt","patch":"+remote\n","truncated":False,"binary":False})
     elif method == "fs.instructions":
         scopes = p["scope_dirs"]
         rules = []
@@ -3628,6 +3633,15 @@ for raw in sys.stdin:
         .await;
         assert_eq!(page.effect, "read");
         assert_eq!(page.result["patch"], "+remote\n");
+        let hunk = run_tool(
+            GIT_DIFF_TOOL,
+            json!({"path":"hello.txt","base":"v1","hunk":2}),
+            PermissionMode::ReadOnly,
+        )
+        .await;
+        assert_eq!(hunk.effect, "read");
+        assert_eq!(hunk.result["next_hunk"], 3);
+        assert_eq!(hunk.result["patch"], "@@ -9 +9 @@\n-x\n+y\n");
 
         // Inspect the budget at proc.exec, without sleeping for the default 30 seconds.
         let sent = run_tool(

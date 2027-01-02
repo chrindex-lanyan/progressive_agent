@@ -4,13 +4,14 @@ pub(crate) use pa_plugin_protocol::git_read::DiffQuery;
 
 pub(crate) fn definition() -> Value {
     json!({"type":"function","function":{"name":GIT_DIFF_TOOL,
-        "description":"List workspace changes (optional group) or compare base to head (default HEAD). Pass an exact path for a patch. Continue with offset=next_offset.",
+        "description":"List changes (optional group) or compare base to head (default HEAD). Pass path for a patch, optionally hunk (1-based @@). Continue with hunk=next_hunk or offset=next_offset.",
         "parameters":{"type":"object","additionalProperties":false,"properties":{
             "base":{"type":"string","minLength":1},
             "head":{"type":"string","minLength":1},
             "group":{"type":"string","enum":["staged","unstaged","untracked"]},
             "path":{"type":"string","minLength":1},
-            "offset":{"type":"integer","minimum":0}
+            "offset":{"type":"integer","minimum":0},
+            "hunk":{"type":"integer","minimum":1}
         }}
     }})
 }
@@ -58,7 +59,9 @@ pub(crate) fn feedback(mut outcome: ToolOutcome) -> ToolOutcome {
         Some("git_invalid_revision") => {
             "Use an existing local commit, branch or tag. Omit group when comparing revisions."
         }
-        Some("invalid_range") => "Start at offset 0 or use next_offset from the same comparison.",
+        Some("invalid_range") => {
+            "Start at offset 0. Continue with next_offset or next_hunk from the same comparison."
+        }
         _ => return outcome,
     };
     outcome.result["hint"] = json!(hint);
@@ -135,7 +138,24 @@ async fn git_diff_respects_read_access_and_does_not_change_the_index() {
     assert_eq!(list.result["files"][0]["path"], "visible.txt");
     let patch = read(json!({"path":"visible.txt"})).await;
     assert!(patch.result["patch"].as_str().unwrap().contains("+visible"));
+    let first = read(json!({"path":"visible.txt","hunk":1})).await;
+    assert_eq!(first.result["patch"], patch.result["patch"]);
+    assert_eq!(first.result["hunk"], 1);
     assert_eq!(read(json!({"path":"private.txt"})).await.status, "failed");
+    assert_eq!(
+        read(json!({"path":"private.txt","hunk":1})).await.status,
+        "failed"
+    );
+    assert_eq!(
+        prepare(json!({"hunk":1})).unwrap_err().code,
+        "invalid_range"
+    );
+    assert_eq!(
+        prepare(json!({"path":"visible.txt","hunk":1,"offset":1}))
+            .unwrap_err()
+            .code,
+        "invalid_range"
+    );
     assert_eq!(
         prepare(json!({"path":".env"})).unwrap_err().code,
         "sensitive_path_denied"

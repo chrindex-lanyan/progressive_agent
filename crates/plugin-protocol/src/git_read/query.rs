@@ -1,11 +1,12 @@
 //! Paged, read-only Git evidence for model tools. Each call runs on the
-//! repository host. A page cursor is an offset, not a retained diff or index.
+//! repository host and retains no patch or index between calls.
 use super::{
-    Diff, Entry, INVALID_PATH, Repository, Window, diff_output, review, run, run_window,
-    valid_path, worktree_patch,
+    Diff, Entry, FAILED, INVALID_PATH, Output, Repository, Window, diff_output, review, run,
+    run_window, valid_path, worktree_patch,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 const PAGE_BYTES: usize = 32 * 1024;
@@ -20,12 +21,20 @@ pub struct DiffQuery {
     pub group: Option<String>,
     #[serde(default)]
     pub offset: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hunk: Option<usize>,
 }
 
 impl DiffQuery {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.path.as_deref().is_some_and(|path| !valid_path(path)) {
             return Err(INVALID_PATH);
+        }
+        if self
+            .hunk
+            .is_some_and(|n| n == 0 || self.path.is_none() || self.offset != 0)
+        {
+            return Err("invalid_range");
         }
         if let Some(group) = self.group.as_deref()
             && (self.base.is_some() || !matches!(group, "staged" | "unstaged" | "untracked"))
@@ -83,6 +92,7 @@ pub fn query_diff(
     let window = Window {
         offset: query.offset,
         limit: PAGE_BYTES,
+        hunk: query.hunk,
     };
     let group = query.group.as_deref();
     let mut data = json!({});
@@ -169,6 +179,66 @@ fn file_page(mut data: Value, files: Vec<Entry>, offset: usize, truncated: bool)
     data
 }
 
+#[derive(Debug)]
+pub(super) struct Hunk {
+    number: usize,
+    offset: usize,
+    next: bool,
+}
+
+/// The first hunk owns the file header, including binary and rename-only
+/// patches. Discard preceding lines while reading Git's single stdout stream.
+pub(super) fn read_hunk(source: impl Read, number: usize) -> Result<Output, &'static str> {
+    let mut reader = BufReader::new(source);
+    let mut hunk = Hunk {
+        number,
+        offset: 0,
+        next: false,
+    };
+    let mut current = 0;
+    let mut data = Vec::new();
+    let truncated = loop {
+        let start = data.len();
+        // Always see enough to distinguish an @@ header at the page edge.
+        let budget = (PAGE_BYTES + 1 - start).max(3);
+        let n = reader
+            .by_ref()
+            .take(budget as u64)
+            .read_until(b'\n', &mut data)
+            .map_err(|_| FAILED)?;
+        if n == 0 {
+            if number > 1 && current < number {
+                return Err("invalid_range");
+            }
+            break false;
+        }
+        if data[start..].starts_with(b"@@ ") {
+            current += 1;
+            if current > number {
+                data.truncate(start);
+                hunk.next = true;
+                break true;
+            }
+        }
+        if number > 1 && current < number {
+            hunk.offset += n;
+            if !data.ends_with(b"\n") {
+                hunk.offset += reader.skip_until(b'\n').map_err(|_| FAILED)?;
+            }
+            data.clear();
+        } else if data.len() > PAGE_BYTES {
+            // The ordinary byte cursor resumes even inside a single long line.
+            data.truncate(PAGE_BYTES);
+            break true;
+        }
+    };
+    Ok(Output {
+        data,
+        truncated,
+        hunk: Some(hunk),
+    })
+}
+
 fn patch_page(mut data: Value, mut diff: Diff, offset: usize) -> Value {
     data["path"] = Value::String(diff.path);
     if diff.group != "committed" {
@@ -177,6 +247,15 @@ fn patch_page(mut data: Value, mut diff: Diff, offset: usize) -> Value {
     if let Some(old) = diff.old_path {
         data["old_path"] = Value::String(old);
     }
+    let offset = if let Some(hunk) = diff.hunk {
+        data["hunk"] = json!(hunk.number);
+        if hunk.next {
+            data["next_hunk"] = json!(hunk.number + 1);
+        }
+        hunk.offset
+    } else {
+        offset
+    };
     data["offset"] = json!(offset);
     data["binary"] = json!(diff.binary);
     data["truncated"] = json!(diff.truncated);
@@ -190,4 +269,25 @@ fn patch_page(mut data: Value, mut diff: Diff, offset: usize) -> Value {
     }
     data["patch"] = Value::String(diff.patch);
     data
+}
+
+#[cfg(test)]
+#[test]
+fn hunk_headers_at_the_byte_limit_and_after_oversized_lines() {
+    let mut first = String::from("diff --git a/a b/a\n@@ -1 +1 @@\n+");
+    first.push_str(&"a".repeat(PAGE_BYTES - first.len() - 1));
+    first.push('\n');
+    let second = format!("@@ -12 +12 @@\n+{}\n", "b".repeat(PAGE_BYTES * 2));
+    let third = "@@ -42 +42 @@\n+tail";
+    let raw = format!("{first}{second}{third}");
+    let page = read_hunk(raw.as_bytes(), 1).unwrap();
+    assert_eq!(page.data, first.as_bytes());
+    assert!(page.truncated && page.hunk.unwrap().next);
+    let page = read_hunk(raw.as_bytes(), 2).unwrap();
+    assert_eq!(page.data, &second.as_bytes()[..PAGE_BYTES]);
+    assert!(page.truncated && !page.hunk.unwrap().next);
+    let page = read_hunk(raw.as_bytes(), 3).unwrap();
+    assert_eq!(page.hunk.unwrap().offset, first.len() + second.len());
+    assert_eq!(page.data, third.as_bytes());
+    assert!(!page.truncated);
 }

@@ -66,28 +66,36 @@ pub struct Diff {
     pub patch: String,
     pub binary: bool,
     pub truncated: bool,
+    #[serde(skip)]
+    hunk: Option<query::Hunk>,
 }
 
 pub(crate) struct Output {
     pub(crate) data: Vec<u8>,
     pub(crate) truncated: bool,
+    hunk: Option<query::Hunk>,
 }
 
 #[derive(Clone, Copy)]
 struct Window {
     offset: usize,
     limit: usize,
+    hunk: Option<usize>,
 }
 
 const PREVIEW: Window = Window {
     offset: 0,
     limit: OUTPUT_LIMIT,
+    hunk: None,
 };
 
 impl Window {
     // Keep both the skip and read inside the command's existing timeout.
     // Earlier patch pages pass through the pipe without accumulating in memory.
-    fn read(self, mut source: impl Read) -> Result<Vec<u8>, &'static str> {
+    fn read(self, mut source: impl Read) -> Result<Output, &'static str> {
+        if let Some(hunk) = self.hunk {
+            return query::read_hunk(source, hunk);
+        }
         let skip = self.offset as u64;
         if skip > 0
             && io::copy(&mut source.by_ref().take(skip), &mut io::sink()).map_err(|_| FAILED)?
@@ -100,7 +108,13 @@ impl Window {
             .take((self.limit + 1) as u64)
             .read_to_end(&mut data)
             .map_err(|_| FAILED)?;
-        Ok(data)
+        let truncated = data.len() > self.limit;
+        data.truncate(self.limit);
+        Ok(Output {
+            data,
+            truncated,
+            hunk: None,
+        })
     }
 }
 
@@ -119,17 +133,15 @@ fn run_window(cmd: &mut Command, allow_one: bool, window: Window) -> Result<Outp
         let _ = send.send(window.read(stdout));
     });
     let result = recv.recv_timeout(Duration::from_secs(5));
-    if !matches!(&result, Ok(Ok(data)) if data.len() <= window.limit) {
+    if !matches!(&result, Ok(Ok(output)) if !output.truncated) {
         let _ = child.kill();
     }
     let exit = child.wait().map_err(|_| FAILED)?;
-    let mut data = result.map_err(|_| "git_timeout")??;
-    let truncated = data.len() > window.limit;
-    if !(truncated || exit.success() || allow_one && exit.code() == Some(1)) {
+    let output = result.map_err(|_| "git_timeout")??;
+    if !(output.truncated || exit.success() || allow_one && exit.code() == Some(1)) {
         return Err(FAILED);
     }
-    data.truncate(window.limit);
-    Ok(Output { data, truncated })
+    Ok(output)
 }
 
 fn command(executable: &Path, root: &Path) -> Command {
@@ -606,6 +618,7 @@ fn diff_output(output: Output, group: &str, path: &str) -> Result<Diff, &'static
         patch,
         binary,
         truncated: output.truncated,
+        hunk: output.hunk,
     })
 }
 
@@ -817,6 +830,15 @@ mod tests {
                 .contains("-delete this")
         );
         assert_eq!(read("binary").unwrap()["binary"], true);
+        let select = |path| {
+            model_diff(
+                root,
+                json!({"path":path,"base":base,"head":list["head"],"hunk":1}),
+            )
+        };
+        assert_eq!(select("renamed").unwrap_err(), INVALID_PATH);
+        assert_eq!(select("second").unwrap()["patch"], moved["patch"]);
+        assert_eq!(select("binary").unwrap()["binary"], true);
         for bad in [
             json!({"head":"HEAD"}),
             json!({"base":"--help"}),
@@ -828,6 +850,57 @@ mod tests {
             model_diff(root, json!({"base":"release","group":"staged"})).unwrap_err(),
             "git_invalid_group"
         );
+    }
+
+    #[test]
+    fn model_diff_hunks_round_trip_worktree_and_commit_patches() {
+        let tmp = fixture();
+        let root = tmp.path();
+        let path = "sample.txt";
+        let original = (0..60).map(|n| format!("line {n}\n")).collect::<String>();
+        fs::write(root.join(path), &original).unwrap();
+        git(root, &["add", path]);
+        git(root, &["commit", "-m", "original"]);
+        let changed = original
+            .replace("line 4\n", "@@ looks like a header\n")
+            .replace("line 24\n", "中间\n")
+            .replace("line 44\n", "last change\n");
+        fs::write(root.join(path), changed).unwrap();
+
+        for committed in [false, true] {
+            let mut args = json!({"path":path});
+            if committed {
+                git(root, &["add", path]);
+                git(root, &["commit", "-m", "three hunks"]);
+                args["base"] = json!("HEAD~1");
+            }
+            let ordinary = model_diff(root, args.clone()).unwrap();
+            assert!(ordinary.get("hunk").is_none());
+            let mut full = String::new();
+            for i in 1..=3 {
+                args["hunk"] = json!(i);
+                let page = model_diff(root, args.clone()).unwrap();
+                assert_eq!(page["hunk"], i);
+                assert_eq!(page["offset"], full.len());
+                let part = page["patch"].as_str().unwrap();
+                assert_eq!(part.starts_with("diff --git "), i == 1);
+                assert_eq!(
+                    part.lines().filter(|line| line.starts_with("@@ ")).count(),
+                    1
+                );
+                full.push_str(part);
+                assert_eq!(page["truncated"], i < 3);
+                if i < 3 {
+                    assert_eq!(page["next_hunk"], i + 1);
+                    assert_eq!(page["next_offset"], full.len());
+                } else {
+                    assert!(page.get("next_hunk").is_none() && page.get("next_offset").is_none());
+                }
+            }
+            assert_eq!(full, ordinary["patch"].as_str().unwrap());
+            args["hunk"] = json!(4);
+            assert_eq!(model_diff(root, args).unwrap_err(), "invalid_range");
+        }
     }
 
     #[test]
@@ -858,11 +931,14 @@ mod tests {
         assert!(original.len() > OUTPUT_LIMIT);
         let mut found = String::new();
         loop {
-            let page = model_diff(
-                root,
-                json!({"base":"HEAD~1","path":path,"offset":found.len()}),
-            )
-            .unwrap();
+            let mut args = json!({"base":"HEAD~1","path":path});
+            if found.is_empty() {
+                args["hunk"] = json!(1);
+            } else {
+                args["offset"] = json!(found.len());
+            }
+            let page = model_diff(root, args).unwrap();
+            assert!(page.get("next_hunk").is_none());
             let fragment = page["patch"].as_str().unwrap();
             assert!(!fragment.is_empty() && fragment.len() <= 32 * 1024);
             found.push_str(fragment);

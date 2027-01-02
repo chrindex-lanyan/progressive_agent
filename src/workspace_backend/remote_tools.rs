@@ -1676,11 +1676,19 @@ pub async fn execute_remote_tool(
                     start_line,
                     end_line,
                     truncated,
+                    next_offset,
                     content,
-                } => json!({
-                    "path":path,"bytes":bytes,"lines":lines,"sha256":sha256,
-                    "start_line":start_line,"end_line":end_line,"truncated":truncated,"content":content
-                }),
+                } => {
+                    let mut result = json!({
+                        "path":path,"bytes":bytes,"lines":lines,"sha256":sha256,
+                        "truncated":truncated,"content":content
+                    });
+                    crate::tools::set_visible_lines(&mut result, start_line, end_line, truncated);
+                    if let Some(offset) = next_offset {
+                        result["next_offset"] = json!(offset);
+                    }
+                    result
+                }
                 FsTextSlice::Bytes {
                     offset,
                     next_offset,

@@ -878,7 +878,83 @@ impl ReadArgs {
     fn line_mode(&self) -> bool {
         self.start_line.is_some() || self.end_line.is_some()
     }
+
+    /// Local backends supply the same verified bytes after their OS-specific checks.
+    #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
+    fn text_result(&self, bytes: &[u8], preview_bytes: usize) -> Result<ToolOutcome, ToolError> {
+        let text = std::str::from_utf8(bytes).map_err(|_| err("not_utf8"))?;
+        let mut result = json!({"sha256":hash(bytes),"size":bytes.len(),"encoding":"utf-8"});
+        let mut artifacts = Vec::new();
+        if self.metadata_only {
+            result["line_count"] = json!(text.lines().count());
+        } else {
+            let (offset, selected, preview) = if self.line_mode() {
+                let first = self.start_line.unwrap_or(1);
+                let page = pa_plugin_protocol::workspace::text_line_page(
+                    text,
+                    first,
+                    self.end_line.unwrap_or(usize::MAX),
+                    preview_bytes,
+                )
+                .ok_or_else(|| format_err("invalid_range"))?;
+                result["line_count"] = json!(page.lines);
+                set_visible_lines(
+                    &mut result,
+                    first,
+                    page.end_line,
+                    page.visible.len() < page.selected.len(),
+                );
+                (page.offset, page.selected, page.visible)
+            } else {
+                let offset = self.offset.unwrap_or(0);
+                let rest = text
+                    .get(offset..)
+                    .ok_or_else(|| format_err("invalid_range"))?;
+                let selected = &rest[..rest.floor_char_boundary(self.limit.unwrap_or(rest.len()))];
+                (
+                    offset,
+                    selected,
+                    &selected[..selected.floor_char_boundary(preview_bytes)],
+                )
+            };
+            // The byte span and attachment describe the original selection.
+            // Cursors always follow what was actually visible to the model.
+            result["offset"] = json!(offset);
+            result["end"] = json!(offset + selected.len());
+            result["selected_bytes"] = json!(selected.len());
+            result["preview"] = json!(preview);
+            result["preview_truncated"] = json!(preview.len() < selected.len());
+            if preview.len() < selected.len() {
+                if !preview.is_empty() {
+                    result["next_offset"] = json!(offset + preview.len());
+                }
+                let asset = Artifact {
+                    sha256: hash(selected.as_bytes()),
+                    bytes: selected.as_bytes().to_vec(),
+                    media_type: "text/plain; charset=utf-8".into(),
+                };
+                result["artifact"] = json!({"sha256":asset.sha256,"bytes":asset.bytes.len(),"media_type":asset.media_type});
+                artifacts.push(asset);
+            }
+        }
+        Ok(ToolOutcome {
+            status: "completed".into(),
+            result,
+            effect: "none".into(),
+            artifacts,
+        })
+    }
 }
+
+pub(crate) fn set_visible_lines(result: &mut Value, first: usize, last: usize, truncated: bool) {
+    result["start_line"] = json!(first);
+    // A fragment of an oversized first line can only be resumed by byte offset.
+    result["end_line"] = json!((!truncated || last >= first).then_some(last));
+    if truncated && last >= first {
+        result["next_line"] = json!(last + 1);
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WriteArgs {
@@ -1396,10 +1472,10 @@ pub(crate) fn file_definitions(read_max: usize, write_max: usize) -> [Value; 6] 
     directory_path["default"] = json!(".");
     [
         json!({"type":"function","function":{"name":"file.read",
-            "description":"Read UTF-8 workspace text. Choose a byte range, inclusive 1-based lines, or metadata_only.",
+            "description":"Read UTF-8 by bytes, inclusive 1-based lines or metadata_only. Resume with start_line=next_line or offset=next_offset.",
             "parameters":{"type":"object","additionalProperties":false,"required":["path"],"properties":{
-                "path":path,"offset":{"type":"integer","minimum":0,"maximum":read_max,"description":"Byte offset at a UTF-8 boundary; default 0. Do not combine with line ranges."},
-                "limit":{"type":"integer","minimum":1,"maximum":read_max,"description":"Byte count. Omit for the default window."},
+                "path":path,"offset":{"type":"integer","minimum":0,"maximum":read_max,"description":"UTF-8 byte boundary, default 0. Omit line ranges."},
+                "limit":{"type":"integer","minimum":1,"maximum":read_max,"description":"Maximum bytes."},
                 "start_line":{"type":"integer","minimum":1,"maximum":read_max,"description":"First line, default 1."},
                 "end_line":{"type":"integer","minimum":1,"maximum":read_max,"description":"Last line, default EOF."},
                 "metadata_only":{"type":"boolean","description":"Return only size, line count, encoding and SHA-256. Do not combine with a range."}}}}}),
@@ -1989,6 +2065,36 @@ pub(crate) fn preview_head_tail(text: &str, limit: usize) -> (String, bool) {
 #[cfg(test)]
 mod preview_head_tail_tests {
     use super::preview_head_tail;
+
+    #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
+    #[test]
+    fn file_read_line_pages_keep_the_selection_and_resume_inside_long_lines() {
+        let bytes = "head\na\r\n界\nlast".as_bytes();
+        let page = |first, budget| {
+            super::decode::<super::ReadArgs>(&serde_json::json!({"path":"f", "start_line":first}))
+                .unwrap()
+                .text_result(bytes, budget)
+                .unwrap()
+        };
+        let first = page(2, 6);
+        assert_eq!(first.result["preview"], "a\r\n");
+        assert_eq!(first.result["end_line"], 2);
+        assert_eq!(first.result["next_line"], 3);
+        assert_eq!(first.result["end"], bytes.len());
+        assert_eq!(first.artifacts[0].bytes, &bytes[5..]);
+
+        let long = page(3, 3);
+        assert_eq!(long.result["preview"], "界");
+        assert!(long.result["end_line"].is_null());
+        assert!(long.result.get("next_line").is_none());
+        assert_eq!(long.result["next_offset"], 11);
+        assert_eq!(long.result["sha256"], first.result["sha256"]);
+        let rest = page(4, 4);
+        assert_eq!(rest.result["preview"], "last");
+        assert_eq!(rest.result["end_line"], 4);
+        assert!(rest.result.get("next_line").is_none());
+        assert!(rest.artifacts.is_empty());
+    }
 
     #[test]
     fn command_timeout_hint_uses_the_interrupted_scripts_actual_boundary() {

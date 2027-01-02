@@ -487,6 +487,43 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
     .await;
     assert_eq!(selected["result"]["slice"]["content"], "fn");
     assert_eq!(selected["result"]["sha256"], sha2);
+
+    // Resume a line that is wider than the helper page, including a UTF-8
+    // character straddling the limit. The cursor is absolute within the file.
+    let limit = pa_plugin_protocol::workspace::MAX_TEXT_SLICE_BYTES;
+    let text = format!("first\r\n{}中\n", "a".repeat(limit - 1));
+    let long = workspace.join("large-line.txt");
+    fs::write(&long, &text).unwrap();
+    let read_page = |selection: Value| {
+        env_params(
+            "fs-box",
+            &workspace,
+            json!({"path":"large-line.txt","selection":selection}),
+        )
+    };
+    let page = rpc(
+        &rt,
+        201,
+        METHOD_FS_READ_TEXT,
+        read_page(json!({"kind":"lines","start":2,"end":2})),
+    )
+    .await;
+    let first = &page["result"]["slice"];
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["end_line"], 1);
+    assert_eq!(first["next_offset"], "first\r\n".len() + limit - 1);
+    let rest = rpc(
+        &rt,
+        202,
+        METHOD_FS_READ_TEXT,
+        read_page(json!({"kind":"bytes","offset":first["next_offset"],"limit":limit})),
+    )
+    .await;
+    assert_eq!(rest["result"]["sha256"], page["result"]["sha256"]);
+    assert_eq!(rest["result"]["slice"]["content"], "中\n");
+    assert_eq!(rest["result"]["slice"]["truncated"], false);
+    fs::remove_file(long).unwrap();
+
     let escaped = rpc(
         &rt,
         102,

@@ -235,6 +235,24 @@ test('renderToolPretty renders Core file.read preview, line_count, size, and pre
   assert.match(text, /fn main\(\) \{\}/);
 });
 
+test('file.read distinguishes partial long lines, byte offsets and legacy ranges', () => {
+  const read = (args, result) => allText(renderToolPretty(makeDoc(), {
+    call: {function: {name: 'file.read'}}, args, hasResult: true,
+    resultValue: {status: 'completed', result},
+  }));
+  const range = {start_line: 3, end_line: 900};
+  const partial = read(range, {start_line: 3, end_line: null, lines: 912, truncated: true, content: 'x'});
+  assert.match(partial, /L3（部分）.*共 912 行/);
+  assert.doesNotMatch(partial, /900/);
+  const next = read({offset: 131072, limit: 1024}, {offset: 131072, content: 'y'});
+  assert.match(next, /字节偏移 131072/);
+  assert.doesNotMatch(next, /L131072/);
+  assert.match(read(range, {preview: 'legacy'}), /L3–L900/);
+  const empty = read({start_line: 1}, {start_line: 1, end_line: 0, lines: 0, content: ''});
+  assert.match(empty, /共 0 行/);
+  assert.doesNotMatch(empty, /L1/);
+});
+
 test('renderToolPretty renders Core file.edit old/new diffs, change_count, and directory/search count listings', () => {
   const doc = makeDoc();
   const editRoot = renderToolPretty(doc, {

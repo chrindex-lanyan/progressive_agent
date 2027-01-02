@@ -1662,13 +1662,6 @@ fn clipped(text: &str, limit: usize) -> (String, bool) {
     let preview = preview_text(text, limit);
     (preview.to_owned(), preview.len() != text.len())
 }
-fn artifact(bytes: Vec<u8>, media_type: &str) -> Artifact {
-    Artifact {
-        sha256: hash(&bytes),
-        bytes,
-        media_type: media_type.into(),
-    }
-}
 fn sync_dir(dir: &Dir) -> Result<(), ToolError> {
     // Dir may hold an O_PATH descriptor, which cannot be fsync'ed.
     // Reopen dot through the same capability, not an ambient path.

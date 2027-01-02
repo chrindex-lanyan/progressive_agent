@@ -22,6 +22,7 @@ use pa_plugin_protocol::{
         FsRemoveResult, FsRenameParams, FsRenameResult, FsStatParams, FsStatResult, FsTextParams,
         FsTextResult, FsTextSelection, FsTextSlice, FsWriteEncoding, FsWriteParams, FsWriteResult,
         MAX_EDIT_FILE_BYTES, MAX_TEXT_FILE_BYTES, MAX_TEXT_SLICE_BYTES, RemoteEffect,
+        text_line_page,
     },
 };
 use serde_json::json;
@@ -613,6 +614,7 @@ pub fn read_text(root_canon: &Path, params: FsTextParams) -> Result<FsTextResult
         .ok()
         .filter(|s| !s.contains('\0'))
         .ok_or_else(|| read_error("binary_file", "file is binary or not UTF-8"))?;
+    let mut lines = None;
     let slice = match params.selection {
         FsTextSelection::Metadata => FsTextSlice::Metadata,
         FsTextSelection::Edit => FsTextSlice::Edit {
@@ -636,39 +638,22 @@ pub fn read_text(root_canon: &Path, params: FsTextParams) -> Result<FsTextResult
             }
         }
         FsTextSelection::Lines { start, end } => {
-            if start == 0 || end < start {
-                return Err(RpcError::invalid_params("invalid line range"));
-            }
-            let mut content = String::new();
-            let mut end_line = start - 1;
-            let mut truncated = false;
-            for line in text
-                .split_inclusive('\n')
-                .skip(start - 1)
-                .take(end - start + 1)
-            {
-                if content.len() + line.len() > MAX_TEXT_SLICE_BYTES {
-                    if content.is_empty() {
-                        content.push_str(&line[..line.floor_char_boundary(MAX_TEXT_SLICE_BYTES)]);
-                        end_line += 1;
-                    }
-                    truncated = true;
-                    break;
-                }
-                content.push_str(line);
-                end_line += 1;
-            }
+            let page = text_line_page(text, start, end, MAX_TEXT_SLICE_BYTES)
+                .ok_or_else(|| read_error("invalid_range", "invalid line range"))?;
+            lines = Some(page.lines);
+            let truncated = page.visible.len() < page.selected.len();
             FsTextSlice::Lines {
                 start_line: start,
-                end_line,
+                end_line: page.end_line,
                 truncated,
-                content,
+                next_offset: truncated.then_some(page.offset + page.visible.len()),
+                content: page.visible.to_owned(),
             }
         }
     };
     Ok(FsTextResult {
         bytes: buf.len(),
-        lines: text.lines().count(),
+        lines: lines.unwrap_or_else(|| text.lines().count()),
         sha256: sha256_hex(&buf),
         slice,
     })
@@ -1272,10 +1257,17 @@ mod tests {
         assert!(
             matches!(lines.slice,FsTextSlice::Lines {content,truncated:false,end_line:2,..} if content=="ab\r\n第2行\n")
         );
+        let first = select(FsTextSelection::Lines { start: 2, end: 3 }).unwrap();
+        let offset = "ab\r\n第2行\n".len();
+        assert!(matches!(first.slice,
+            FsTextSlice::Lines { content, truncated: true, end_line: 2, next_offset: Some(n), .. }
+            if n == offset && content == "第2行\n"
+        ));
         let long = select(FsTextSelection::Lines { start: 3, end: 3 }).unwrap();
-        assert!(
-            matches!(long.slice,FsTextSlice::Lines{content,truncated:true,..} if content.len()==MAX_TEXT_SLICE_BYTES)
-        );
+        assert!(matches!(long.slice,
+            FsTextSlice::Lines { content, truncated: true, end_line: 2, next_offset: Some(n), .. }
+            if content.len() == MAX_TEXT_SLICE_BYTES && n == offset + content.len()
+        ));
         let bytes = select(FsTextSelection::Bytes {
             offset: 0,
             limit: 5,

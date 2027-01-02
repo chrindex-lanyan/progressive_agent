@@ -3190,6 +3190,7 @@ impl Inner {
                     artifacts,
                     result: json!({
                         "business_success": false,
+                        "exit_code": process.exit_code,
                         "scripts": results,
                         "network": {"execution":"local","isolated":false},
                         "not_started": not_started_rows(ordinal + 1, total, "previous_business_failure"),

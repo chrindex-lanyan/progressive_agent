@@ -43,17 +43,14 @@ fn script_options_are_optional_and_only_advertised_on_batch_items() {
 async fn script_ids_and_nonzero_exits_survive_foreground_and_background_batches() {
     let workspace = tempfile::tempdir().unwrap();
     #[cfg(windows)]
-    let (program, fail, ok) = (
+    let (program, exit) = (
         PathBuf::from(std::env::var_os("COMSPEC").unwrap()),
-        json!(["/D", "/C", "exit /b 7"]),
-        json!(["/D", "/C", "exit /b 0"]),
+        |code: i32| json!(["/D", "/C", format!("exit /b {code}")]),
     );
     #[cfg(target_os = "linux")]
-    let (program, fail, ok) = (
-        PathBuf::from("/bin/sh"),
-        json!(["-c", "exit 7"]),
-        json!(["-c", "exit 0"]),
-    );
+    let (program, exit) = (PathBuf::from("/bin/sh"), |code: i32| {
+        json!(["-c", format!("exit {code}")])
+    });
     let mut settings = ToolSettings::default();
     settings.executors.insert(
         "test".into(),
@@ -64,10 +61,10 @@ async fn script_ids_and_nonzero_exits_survive_foreground_and_background_batches(
     );
     let host = ToolHost::new(workspace.path(), settings).unwrap();
     for tool in ["command.execute", "job.start"] {
-        for keep_going in [false, true] {
+        for (keep_going, last_exit) in [(false, 0), (true, 0), (true, 9)] {
             let mut args = json!({"scripts":[
-                {"id":"检查","executor":"test","args":fail},
-                {"id":"inspect","executor":"test","args":ok}
+                {"id":"检查","executor":"test","args":exit(7)},
+                {"id":"inspect","executor":"test","args":exit(last_exit)}
             ]});
             if keep_going {
                 args["scripts"][0]["continue_on_error"] = json!(true);
@@ -92,9 +89,12 @@ async fn script_ids_and_nonzero_exits_survive_foreground_and_background_batches(
             assert_eq!(result["business_success"], false);
             assert_eq!(result["scripts"][0]["id"], "检查");
             assert_eq!(result["scripts"][0]["exit_code"], 7);
+            assert_eq!(
+                result["exit_code"],
+                if last_exit == 0 { 7 } else { last_exit }
+            );
             let second = if keep_going {
-                assert_eq!(result["exit_code"], 7);
-                assert_eq!(result["scripts"][1]["exit_code"], 0);
+                assert_eq!(result["scripts"][1]["exit_code"], last_exit);
                 &result["scripts"][1]
             } else {
                 assert_eq!(result["scripts"].as_array().unwrap().len(), 1);

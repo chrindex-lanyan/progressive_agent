@@ -526,7 +526,9 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
     assert_eq!(rest["result"]["sha256"], page["result"]["sha256"]);
     assert_eq!(rest["result"]["slice"]["content"], "中\n");
     assert_eq!(rest["result"]["slice"]["next_offset"], end);
-    assert_eq!(rest["result"]["slice"]["truncated"], true);
+    assert_eq!(rest["result"]["slice"]["end"], end);
+    assert_eq!(rest["result"]["slice"]["truncated"], false);
+    assert!(rest["result"]["bytes"].as_u64().unwrap() as usize > end);
     let tail = rpc(
         &rt,
         203,

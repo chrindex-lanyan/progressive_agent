@@ -1657,7 +1657,7 @@ pub async fn execute_remote_tool(
             } else {
                 FsTextSelection::Bytes {
                     offset: offset.unwrap_or(0),
-                    limit: limit.unwrap_or(MAX_TEXT_SLICE_BYTES),
+                    limit: limit.unwrap_or(MAX_REMOTE_READ_BYTES),
                 }
             };
             let FsTextResult {
@@ -1693,12 +1693,13 @@ pub async fn execute_remote_tool(
                 }
                 FsTextSlice::Bytes {
                     offset,
+                    end,
                     next_offset,
                     truncated,
                     content,
                 } => json!({
                     "path":path,"bytes":bytes,"lines":lines,"sha256":sha256,
-                    "offset":offset,"next_offset":next_offset,"truncated":truncated,"content":content
+                    "offset":offset,"end":end,"next_offset":next_offset,"truncated":truncated,"content":content
                 }),
                 FsTextSlice::Edit { .. } => return malformed_read(),
             };
@@ -3056,7 +3057,8 @@ for raw in sys.stdin:
         elif s["kind"] == "bytes":
             off = s["offset"]
             end = min(off+s["limit"],len(data))
-            part.update(offset=off,next_offset=end,truncated=end<len(data),content=data[off:end].decode())
+            next_off = min(off+128*1024,end)
+            part.update(offset=off,end=end,next_offset=next_off,truncated=next_off<end,content=data[off:next_off].decode())
         elif s["kind"] == "edit":
             part.update(base64=base64.b64encode(data).decode())
         reply(rid, {"bytes":len(data),"lines":len(lines),"sha256":sha(data),"slice":part})
@@ -3525,6 +3527,8 @@ for raw in sys.stdin:
         .await;
         assert_eq!(bytes.result["content"], "beta");
         assert_eq!(bytes.result["next_offset"], 10);
+        assert_eq!(bytes.result["truncated"], false);
+        assert_eq!(bytes.result["end"], 10);
         assert_eq!(bytes.result["sha256"], sha);
 
         // A prior edit can introduce overlapping matches. Never publish a partial batch.
@@ -3714,6 +3718,26 @@ for raw in sys.stdin:
         assert_eq!(line_page["matches"][1]["path"], "b.txt");
         assert_eq!(line_page["next_offset"], 251);
         assert_eq!(line_page["truncated"], false);
+
+        // Omitting the range requests the whole file, even when the helper
+        // can return only the first page.
+        let size = MAX_TEXT_SLICE_BYTES + 5;
+        let written = run_tool(
+            "file.write",
+            json!({"path":"large.txt", "content":"a".repeat(size), "create_new":true}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(written.status, "completed");
+        let first = run_tool(
+            "file.read",
+            json!({"path":"large.txt"}),
+            PermissionMode::ReadOnly,
+        )
+        .await;
+        assert_eq!(first.result["next_offset"], MAX_TEXT_SLICE_BYTES);
+        assert_eq!(first.result["truncated"], true);
+        assert_eq!(first.result["end"], size);
 
         // 4b. F7-2 approval inspection plan fields + F7-4 non-zero exit status=completed
         let cmd_plan = backend

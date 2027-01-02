@@ -628,19 +628,22 @@ pub fn read_text(root_canon: &Path, params: FsTextParams) -> Result<FsTextResult
                     "offset splits a character",
                 ));
             }
-            let end = text
-                .floor_char_boundary((offset + limit.min(MAX_TEXT_SLICE_BYTES)).min(text.len()));
+            // The requested range and a transport page have separate ends.
+            // Finishing a range mid-file must not invite a read past it.
+            let end = offset + text[offset..].floor_char_boundary(limit);
             if end == offset && offset < text.len() {
                 return Err(read_error(
                     "limit_too_small_for_utf8",
                     "increase limit to fit the next UTF-8 character",
                 ));
             }
+            let next_offset = text.floor_char_boundary(end.min(offset + MAX_TEXT_SLICE_BYTES));
             FsTextSlice::Bytes {
                 offset,
-                next_offset: end,
-                truncated: end < text.len(),
-                content: text[offset..end].to_owned(),
+                end,
+                next_offset,
+                truncated: next_offset < end,
+                content: text[offset..next_offset].to_owned(),
             }
         }
         FsTextSelection::Lines { start, end } => {
@@ -1283,10 +1286,20 @@ mod tests {
         assert!(matches!(
             bytes.slice,
             FsTextSlice::Bytes {
+                end: 4,
                 next_offset: 4,
-                truncated: true,
+                truncated: false,
                 ..
             }
+        ));
+        let large = select(FsTextSelection::Bytes {
+            offset,
+            limit: MAX_TEXT_SLICE_BYTES + 7,
+        })
+        .unwrap();
+        assert!(matches!(large.slice,
+            FsTextSlice::Bytes { end, next_offset, truncated: true, .. }
+            if next_offset == offset + MAX_TEXT_SLICE_BYTES && end == next_offset + 7
         ));
         assert_eq!(
             select(FsTextSelection::Bytes {

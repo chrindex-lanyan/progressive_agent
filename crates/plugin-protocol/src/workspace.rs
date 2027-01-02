@@ -871,6 +871,8 @@ pub enum FsTextSlice {
     Metadata,
     Bytes {
         offset: usize,
+        /// Exclusive byte end of the selection, rounded to a UTF-8 boundary.
+        end: usize,
         next_offset: usize,
         truncated: bool,
         content: String,

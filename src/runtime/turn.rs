@@ -1712,11 +1712,13 @@ impl RuntimeService {
                 recent.find(|e| e.kind == "model.response" && e.payload["purpose"] == "main")
             && response.payload["run_id"] == json!(run)
         {
-            // Adjacent user messages may belong to an older, interrupted step.
-            // Only the inputs consumed by this request prompted its tool batch.
+            // An overflow retry reuses the step's inputs without consuming them
+            // again. A goal round has one prompt but no queued input IDs.
             let inputs = recent
-                .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
-                .and_then(|e| e.payload["input_ids"].as_array())
+                .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+                .take_while(|e| e.payload["step_id"] == response.payload["step_id"])
+                .filter_map(|e| e.payload["input_ids"].as_array())
+                .find(|ids| !ids.is_empty())
                 .map_or(1, Vec::len);
             crate::compaction::pending_tool_tail(&view, inputs)
         } else {

@@ -161,6 +161,68 @@ async fn large_tool_group_does_not_summarize_its_own_prompt_before_delivery() {
 }
 
 #[tokio::test]
+async fn overflow_retry_keeps_all_queued_inputs_until_the_first_tool_delivery() {
+    let mut read = batch(4);
+    read.1["__mock_usage"] =
+        json!({"prompt_tokens":60_000, "completion_tokens":10, "total_tokens":60_010});
+    let f = fixture(
+        vec![
+            l2_fallback::structured_overflow_400(),
+            l2_reply("older history"),
+            read,
+            text("done"),
+        ],
+        RuntimeSettings {
+            context_budget_tokens: Some(128_000),
+            compaction: crate::compaction::CompactionSettings {
+                soft_trigger_pct: Some(25),
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime
+        .append(
+            f.session,
+            "user.message",
+            old_user_payload("old ".repeat(5000)),
+        )
+        .await
+        .unwrap();
+    seed_batch(&f, 4);
+    let prompts = [
+        "review selected files ".repeat(480),
+        "check tests ".repeat(200),
+    ];
+    for prompt in &prompts {
+        f.runtime
+            .submit(f.session, Uuid::new_v4(), prompt.clone())
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    done(&f).await;
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        let main: Vec<_> = requests.iter().map(|r| r["tools"].is_array()).collect();
+        assert_eq!(main, [true, false, true, true]);
+        let delivered = requests[3]["messages"].to_string();
+        assert!(delivered.contains("middle-3"));
+        for prompt in prompts {
+            assert!(delivered.contains(&prompt));
+        }
+    }
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
 async fn oversized_batch_needs_only_one_summary_of_older_history() {
     let f = fixture(
         vec![

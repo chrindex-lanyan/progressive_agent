@@ -1071,3 +1071,69 @@ fn request_history_across_mapping_limit() {
     );
     report_history_phases(phases);
 }
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+#[ignore = "alternating long and short sessions; run explicitly with --release --nocapture"]
+fn interleaved_history_across_cache_budget() {
+    use std::time::Instant;
+
+    for count in [32_000, 100_000] {
+        let root = tempfile::tempdir().unwrap();
+        let LongHistory { session, ids, .. } = LongHistory::seed(&root, count);
+        let mut store = Storage::open(&root.path().join("data"), root.path()).unwrap();
+        let peers =
+            ["one", "two"].map(|name| store.create_session(Uuid::new_v4(), name).unwrap().id);
+        append_index_note(&mut store, session);
+        store.main_request_history(session, true).unwrap();
+        for peer in peers {
+            append_index_note(&mut store, peer);
+        }
+        let scans = journal_scan_count_for_test();
+        let mut phases = [Vec::new(), Vec::new()];
+        for peer in peers.into_iter().cycle().take(8) {
+            let AppendOutcome::Committed(last) = store.append(EventDraft {
+                event_id: Uuid::new_v4(),
+                session_id: peer,
+                kind: "audit.note".into(),
+                created_at: now_timestamp(),
+                payload: json!({"text":"p".repeat(16_000)}),
+            }) else {
+                panic!("peer append failed");
+            };
+            assert_eq!(
+                store.event_tail(peer, 1).unwrap().0[0].event_id,
+                last.event_id
+            );
+            let note = append_index_note(&mut store, session);
+            // Measure the next request and then a repeated read of the same version.
+            for samples in &mut phases {
+                let start = Instant::now();
+                {
+                    let (rows, _, total) = store.main_request_history(session, true).unwrap();
+                    assert_eq!(total.to_string(), note.seq);
+                    let visible = crate::projection::live_model_history(&rows);
+                    assert!(
+                        rows.iter()
+                            .filter(|r| visible(r))
+                            .map(|r| r.event_id)
+                            .eq(ids.iter().copied())
+                    );
+                }
+                samples.push(start.elapsed().as_micros());
+            }
+        }
+        let rescans = journal_scan_count_for_test() - scans;
+        let (mapped, bytes) = store
+            .verified_offsets(session)
+            .unwrap()
+            .unwrap()
+            .mapped_stats();
+        println!(
+            "events={count} scans={rescans} mapped={mapped} mapped_bytes={bytes} phase0=after_peer phase1=warm"
+        );
+        report_history_phases(phases);
+        assert_eq!(rescans, 0);
+        assert!(mapped > 0);
+    }
+}

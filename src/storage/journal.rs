@@ -1923,26 +1923,17 @@ impl Storage {
             }
             return false;
         };
-        if let Some(index) = &self.live_index
-            && (index.session == session || index.charge() > remaining)
-        {
-            self.live_index = None;
-        }
-        // Sum stored charges without traversing retained history.
+        // Keep the complete journals within budget before sharing the
+        // remaining space with the mapped index.
         while self.journal_cache.len() >= MAX_CACHED_JOURNALS
             || self
                 .journal_cache
                 .iter()
-                .try_fold(
-                    self.live_index.as_ref().map_or(0, LiveIndex::charge),
-                    |bytes, cached| bytes.checked_add(cached.accounted_bytes),
-                )
-                .is_none_or(|bytes| bytes > remaining)
+                .map(|cached| cached.accounted_bytes)
+                .sum::<usize>()
+                > remaining
         {
             self.journal_cache.remove(0);
-        }
-        if self.oversized_journal.is_some_and(|(id, _)| id == session) {
-            self.oversized_journal = None;
         }
         self.journal_cache.push(CachedJournal {
             session,
@@ -1953,6 +1944,19 @@ impl Storage {
             event_heap_bytes,
             accounted_bytes,
         });
+        if let Some(index) = self.live_index.take()
+            && index.session != session
+        {
+            self.install_live_index(index);
+            if self.journal_cache.is_empty() {
+                // Even the index's non-evictable facts and this newest
+                // entry cannot coexist. No full cache slot was reserved.
+                return false;
+            }
+        }
+        if self.oversized_journal.is_some_and(|(id, _)| id == session) {
+            self.oversized_journal = None;
+        }
         true
     }
 

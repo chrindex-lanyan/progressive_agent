@@ -161,9 +161,19 @@ impl LiveIndex {
         self.history.cold_end != 0
     }
 
-    fn trim_to(&mut self, limit: usize, mut release: impl FnMut(JournalEvent)) {
+    fn trim_to(&mut self, limit: usize, release: impl FnMut(JournalEvent)) {
+        if !self.trim_rows_to(limit, release) {
+            // The step ledger itself exceeds the entire budget. Never expose
+            // a partial one, even while streaming a very long journal.
+            self.step_events = None;
+            self.history.skill_calls = HashSet::new();
+            self.history.heap = 0;
+        }
+    }
+
+    fn trim_rows_to(&mut self, limit: usize, mut release: impl FnMut(JournalEvent)) -> bool {
         if self.charge() <= limit {
-            return;
+            return true;
         }
         let h = &mut self.history;
         if h.rows.capacity() > h.rows.len() + h.rows.len() / 2 {
@@ -172,11 +182,7 @@ impl LiveIndex {
         while self.charge() > limit {
             let h = &mut self.history;
             let Some(row) = h.rows.pop_front() else {
-                // A partial skill or budget ledger must never be published.
-                self.step_events = None;
-                h.skill_calls = HashSet::new();
-                h.heap = 0;
-                break;
+                return false;
             };
             if !h.exact && required_for_main(&row) {
                 h.cold_main.push(ColdRow {
@@ -198,6 +204,7 @@ impl LiveIndex {
                 h.rows.shrink_to(h.rows.len() + h.rows.len() / 8);
             }
         }
+        true
     }
 
     // A complete deque has only ever been pushed at the back.
@@ -712,27 +719,31 @@ impl Storage {
     }
 
     pub(super) fn install_live_index(&mut self, mut idx: LiveIndex) {
+        // Admit complete journals and the live suffix against one budget.
+        // A peer can displace decoded bodies, never the active step ledger.
+        let mut peers: usize = self.journal_cache.iter().map(|c| c.accounted_bytes).sum();
+        let budget = self.journal_cache_max_bytes;
+        idx.trim_rows_to(budget.saturating_sub(peers), drop);
         // Keep the verified byte positions when the decoded rows no longer
         // fit. An offset-only index must never stand in for an empty session.
-        idx.trim_to(self.journal_cache_max_bytes, drop);
-        if idx.step_events.is_none() || idx.charge() > self.journal_cache_max_bytes {
+        if idx.step_events.is_none() || idx.charge() > budget {
             idx.step_events = None;
             idx.history = History {
                 offsets: idx.history.offsets,
                 ..History::default()
             };
         }
-        let Some(remaining) = self.journal_cache_max_bytes.checked_sub(idx.charge()) else {
+        let Some(remaining) = budget.checked_sub(idx.charge()) else {
             return;
         };
-        while self
-            .journal_cache
-            .iter()
-            .map(|c| c.accounted_bytes)
-            .sum::<usize>()
-            > remaining
-        {
-            self.journal_cache.remove(0);
+        while peers > remaining {
+            let evicted = self.journal_cache.remove(0);
+            peers -= evicted.accounted_bytes;
+            if self.journal_cache.is_empty() {
+                // The newest peer cannot fit beside the non-evictable facts.
+                // Let it use the streamed path when it becomes active.
+                self.oversized_journal = Some((evicted.session, evicted.version.bytes()));
+            }
         }
         self.live_index = Some(idx);
     }

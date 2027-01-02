@@ -1011,6 +1011,112 @@ fn journal_cache_bounds_sessions_and_keeps_interleaved_ones_warm() {
 
 #[cfg(any(target_os = "linux", windows))]
 #[test]
+fn small_journals_share_the_mapped_index_budget_in_both_directions() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let large = store.create_session(Uuid::new_v4(), "mapped").unwrap().id;
+    let peers = ["one", "two"].map(|name| store.create_session(Uuid::new_v4(), name).unwrap().id);
+    for _ in 0..16 {
+        let [mut draft, _] = read_results(large);
+        draft.payload["message"] = json!({"role":"tool","content":"x".repeat(8192)});
+        assert!(matches!(store.append(draft), AppendOutcome::Committed(_)));
+    }
+    let expected = store.main_request_history(large, true).unwrap().0;
+    store.clear_journal_caches();
+    store.journal_cache_max_bytes = 96 * 1024;
+    append_audit(&mut store, large, "prime writer");
+    store.main_request_history(large, true).unwrap();
+    let mapped = store
+        .verified_offsets(large)
+        .unwrap()
+        .unwrap()
+        .mapped_stats();
+    assert!(mapped.0 > 0);
+    for peer in peers {
+        append_audit(&mut store, peer, "prime peer");
+    }
+    let scans = journal_scan_count_for_test();
+    for _ in 0..3 {
+        for peer in peers {
+            let last = append_audit(&mut store, peer, &"p".repeat(4096));
+            let tail = store.event_tail(peer, 1).unwrap().0;
+            assert_eq!(tail[0].event_id, last.event_id);
+            let note = append_audit(&mut store, large, &"a".repeat(2048));
+            let (actual, _, total) = store.main_request_history(large, true).unwrap();
+            assert_eq!(total.to_string(), note.seq);
+            assert_eq!(
+                serde_json::to_vec(&actual).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+            let index = store.verified_offsets(large).unwrap().unwrap();
+            assert!(index.mapped_stats().1 >= mapped.1);
+            assert!(index.charge() + budget::accounted(&store) <= store.journal_cache_max_bytes);
+            assert_eq!(store.journal_cache.len(), 2);
+        }
+    }
+    // More than half the budget can be shared while both peers still fit.
+    append_audit(&mut store, peers[0], &"p".repeat(32 * 1024));
+    assert_eq!(store.journal_cache.len(), 2);
+    // Once the complete journals no longer fit, evict the older one.
+    append_audit(&mut store, peers[0], &"p".repeat(40 * 1024));
+    assert!(store.cached_journal_index(peers[0]).is_some());
+    assert!(store.cached_journal_index(peers[1]).is_none());
+    let index = store.verified_offsets(large).unwrap().unwrap();
+    assert!(index.charge() + budget::accounted(&store) <= store.journal_cache_max_bytes);
+    assert!(index.hot_rows().next().is_some());
+    assert_eq!(journal_scan_count_for_test(), scans);
+    let original = store.verified_journal(large).unwrap();
+    drop(store);
+    let store = open_store(&temp);
+    assert_eq!(
+        serde_json::to_vec(&store.verified_journal(large).unwrap()).unwrap(),
+        serde_json::to_vec(&original).unwrap()
+    );
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn peer_pressure_does_not_invalidate_a_complete_step_ledger() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let large = store.create_session(Uuid::new_v4(), "facts").unwrap().id;
+    let peer = store.create_session(Uuid::new_v4(), "peer").unwrap().id;
+    store.journal_cache_max_bytes = 32 * 1024;
+    let [mut draft, _] = read_results(large);
+    draft.kind = "budget.admitted".into();
+    draft.payload = json!({"text":"x".repeat(24 * 1024)});
+    let id = draft.event_id;
+    assert!(matches!(store.append(draft), AppendOutcome::Committed(_)));
+    append_audit(&mut store, large, &"a".repeat(40 * 1024));
+    store.main_request_history(large, true).unwrap();
+    let peer_tail = append_audit(&mut store, peer, &"b".repeat(16 * 1024));
+    let index = store.verified_offsets(large).unwrap().unwrap();
+    assert!(index.step_rows().unwrap().any(|e| e.event_id == id));
+    assert!(index.charge() + budget::accounted(&store) <= store.journal_cache_max_bytes);
+    assert_eq!(
+        store
+            .verified_journal(peer)
+            .unwrap()
+            .last()
+            .unwrap()
+            .event_id,
+        peer_tail.event_id
+    );
+    // If the ledgers cannot coexist, a peer that remains active must still
+    // be able to warm its own reads and appends under the same total budget.
+    append_audit(&mut store, peer, "warm");
+    store.main_request_history(peer, true).unwrap();
+    let scans = journal_scan_count_for_test();
+    for _ in 0..3 {
+        let last = append_audit(&mut store, peer, "next");
+        let (_, _, count) = store.main_request_history(peer, true).unwrap();
+        assert_eq!(count.to_string(), last.seq);
+    }
+    assert_eq!(journal_scan_count_for_test(), scans);
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
 fn legacy_progress_in_the_cold_prefix_does_not_force_a_full_transcript() {
     let temp = tempfile::tempdir().unwrap();
     let mut store = open_store(&temp);

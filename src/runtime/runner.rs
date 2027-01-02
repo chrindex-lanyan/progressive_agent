@@ -873,13 +873,13 @@ impl RuntimeService {
                                 )
                             }
                             crate::journal::InputOrigin::JobCompletion => {
-                                let expected = self
+                                let (finished_at, expected, delivery) = self
                                     .db(move |s| s.background_job_notice(session, id))
                                     .await?;
                                 if input.id != input.operation_id
-                                    || expected.0 != input.created_at
+                                    || finished_at != input.created_at
                                     || !crate::context::job_notice_matches(
-                                        &expected.1,
+                                        &expected,
                                         &input.content,
                                     )
                                 {
@@ -889,7 +889,10 @@ impl RuntimeService {
                                     input.origin,
                                     &input.created_at,
                                     &injected_at,
-                                    &input.content,
+                                    delivery
+                                        .as_deref()
+                                        .filter(|_| expected == input.content)
+                                        .unwrap_or(&input.content),
                                 )
                             }
                             crate::journal::InputOrigin::User

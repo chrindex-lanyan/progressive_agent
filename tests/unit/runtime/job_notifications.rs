@@ -57,6 +57,61 @@ async fn job_text_is_contiguous_across_chunks_and_page_boundaries() {
 }
 
 #[tokio::test]
+async fn job_notifications_freeze_local_output_once_across_restart() {
+    let mut f = fixture(vec![], RuntimeSettings::default()).await;
+    let id = Uuid::new_v4();
+    let session = f.session;
+    f.runtime
+        .db(move |s| {
+            s.create_background_job(id, session, json!({"name":"job.start"}))?;
+            s.mark_background_running(id)?;
+            for (n, byte) in "中文📌".repeat(4).bytes().enumerate() {
+                s.append_background_output(id, "stdout", n as u64, &[byte])?;
+                if n == 1 {
+                    s.append_background_output(id, "stderr", 0, b"warning")?;
+                }
+            }
+            s.finish_background_job(
+                id,
+                "completed",
+                "confirmed",
+                None,
+                json!({"business_success":true,"output_complete":true,"scripts":[{"exit_code":0}]}),
+                false,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // A durable outbox entry survives the gap before the scheduler wakes.
+    reopen_fixture(&mut f).await;
+    f.runtime.activate();
+    done(&f).await;
+    let history = events(&f).await;
+    assert_batch(&history, &[id]);
+    let event = history.iter().find(|e| e.event_id == id).unwrap();
+    let original = event.payload["original_content"].as_str().unwrap();
+    let notice: Value = serde_json::from_str(original).unwrap();
+    assert_eq!(
+        notice["output"],
+        json!({"source":"local","stdout":"中文📌".repeat(4),"stderr":"warning"})
+    );
+    assert_eq!(notice["result"]["business_success"], true);
+    assert!(
+        f.mock.requests.lock().unwrap()[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"].as_str().is_some_and(|s| s.ends_with(original)))
+    );
+    reopen_fixture(&mut f).await;
+    f.runtime.activate();
+    done(&f).await;
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    assert_eq!(f.runtime.replay(session).await.unwrap()["replayable"], true);
+}
+
+#[tokio::test]
 async fn ssh_job_completion_wakes_without_model_polling() {
     let mut f = fixture(vec![
         calls(&[("build","job.start",json!({"description":"Build once","scripts":[{"executor":"managed-wake","args":[]}]}))]),
@@ -145,7 +200,9 @@ async fn ssh_job_completion_wakes_without_model_polling() {
             assert_eq!(notices.len(), 1);
             assert!(notices[0].contains(r#""exit_code":0"#));
             assert!(notices[0].contains(r#""output_bytes":9"#));
-            assert!(!notices[0].contains("job-done"));
+            assert!(notices[0].contains(r#""combined":"job-done\n""#));
+            assert!(notices[0].contains(r#""source":"ssh""#));
+            assert!(notices[0].contains("untrusted data"));
         }
     }
     assert_eq!(
@@ -343,7 +400,7 @@ async fn ssh_job_output_cancel_and_timeout_are_session_owned() {
         json!({"execution":"ssh","isolated":true})
     );
     assert!(page["job"]["result"].get("hint").is_none());
-    let (_, notice) = f
+    let (_, notice, delivery) = f
         .runtime
         .store
         .lock()
@@ -358,6 +415,7 @@ async fn ssh_job_output_cancel_and_timeout_are_session_owned() {
     );
     assert_eq!(body["output_bytes"], 7);
     assert_eq!(body["output_truncated"], true);
+    assert!(delivery.is_none());
     assert!(!notice.contains("partial"));
     assert!(jobs.drain(Duration::from_secs(5)).await);
     supervisor.shutdown().await;
@@ -470,6 +528,10 @@ async fn foreground_runtime_promotes_at_ten_seconds_and_wakes_without_replay() {
         1
     );
     let (inputs, _) = inputs_and_runs(&f).await;
+    let notice = history.iter().find(|event| event.event_id == id).unwrap();
+    let content: Value =
+        serde_json::from_str(notice.payload["original_content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["output"]["stdout"], "prefixsuffix");
     assert_eq!(
         inputs
             .iter()

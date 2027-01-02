@@ -758,6 +758,15 @@ impl Storage {
         Ok((self.live_version(session)?.as_ref() == Some(&idx.version)).then_some(idx))
     }
 
+    pub(in crate::storage) fn recent_index_rows(
+        &self,
+        session: Uuid,
+    ) -> std::result::Result<Option<impl Iterator<Item = &JournalEvent>>, RpcError> {
+        Ok(self
+            .verified_offsets(session)?
+            .map(|idx| idx.history.rows.iter().rev()))
+    }
+
     pub(super) fn live_index_for(
         &self,
         session: Uuid,

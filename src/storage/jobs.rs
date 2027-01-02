@@ -1,6 +1,7 @@
 //! Durable noninteractive background jobs and bounded incremental output.
 //! Numeric process identifiers never enter these records or authorize a signal.
 use super::*;
+use crate::context::{JobNoticeOutput, MAX_JOB_NOTICE_OUTPUT_BYTES};
 
 pub const MAX_ACTIVE_JOBS: usize = 4;
 pub const MAX_JOBS_PER_SESSION: usize = 64;
@@ -156,19 +157,164 @@ fn notice_content(job: &BackgroundJob) -> std::result::Result<String, RpcError> 
     Ok(content)
 }
 
+fn decoded_log(bytes: &[u8]) -> Option<String> {
+    let (text, encoding) = crate::platform::decode_command_output(bytes);
+    if encoding == "lossy-utf-8" || text.contains(['\0', '\u{fffd}']) {
+        return None;
+    }
+    Some(text.into_owned())
+}
+
 impl Storage {
     pub(crate) fn background_job_notice(
         &self,
         session: Uuid,
         id: Uuid,
-    ) -> std::result::Result<(String, String), RpcError> {
+    ) -> std::result::Result<(String, String, Option<String>), RpcError> {
         let job = self.background_job(session, id)?;
         let content = notice_content(&job)?;
+        let delivery =
+            crate::context::with_job_notice_output(&content, self.short_job_output(&job)?);
         Ok((
             job.finished_at
                 .ok_or_else(|| storage_error("job completion has no finish time"))?,
             content,
+            delivery,
         ))
+    }
+
+    // Only the contiguous tail since admission matters. If that prefix was
+    // evicted, leave the cursor-based read path intact without scanning disk.
+    fn job_output_unread<'a>(
+        &self,
+        job_id: Uuid,
+        recent: impl Iterator<Item = &'a JournalEvent>,
+    ) -> bool {
+        let id = job_id.to_string();
+        let mut results = HashMap::new();
+        let receipt = |event: &JournalEvent| -> Option<Value> {
+            let message =
+                crate::projection::model_message_from_reader(&|r| self.read_asset(r), event)
+                    .ok()?;
+            serde_json::from_str(message["content"].as_str()?).ok()
+        };
+        for event in recent {
+            let p = &event.payload;
+            match event.kind.as_str() {
+                "job.started" if p["job_id"] == id => return true,
+                "tool.result" if p["call_id"] == id => {
+                    // After recovery a start may already include local previews.
+                    // A terminal SSH status alone does not convey the merged log.
+                    let Some(start) = receipt(event) else {
+                        return false;
+                    };
+                    let scripts = &start["result"]["job"]["result"]["scripts"];
+                    if scripts.as_array().is_some_and(|rows| {
+                        rows.iter().any(|row| {
+                            ["stdout", "stderr"].iter().any(|&key| {
+                                row[key]
+                                    .as_str()
+                                    .or_else(|| row[key]["preview"].as_str())
+                                    .is_some_and(|s| !s.is_empty())
+                            })
+                        })
+                    }) {
+                        return false;
+                    }
+                }
+                "tool.result" if p["effect"] == "read" => {
+                    if let Some(call) = p["call_id"].as_str() {
+                        results.insert(call, event);
+                    }
+                }
+                "tool.intent" => {
+                    // Discard unrelated results as soon as we pass their intent.
+                    let result = p["call_id"].as_str().and_then(|call| results.remove(call));
+                    if p["plan"]["name"] != "job.read"
+                        || p["plan"]["arguments"]["job_id"]
+                            .as_str()
+                            .and_then(|value| Uuid::parse_str(value).ok())
+                            != Some(job_id)
+                    {
+                        continue;
+                    }
+                    // A timed-out poll can still carry output. Only a proven
+                    // empty page permits a later notice to include the log.
+                    let empty = result.and_then(receipt).is_some_and(|r| {
+                        r["result"]["job"]["id"] == id
+                            && r["result"]["output"]["chunks"]
+                                .as_array()
+                                .is_some_and(Vec::is_empty)
+                    });
+                    if !empty {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn short_job_output(
+        &self,
+        job: &BackgroundJob,
+    ) -> std::result::Result<Option<JobNoticeOutput>, RpcError> {
+        let result = job.result.as_ref().unwrap_or(&Value::Null);
+        if job.status != "completed"
+            || job.effect != "confirmed"
+            || job.output_truncated
+            || result["output_complete"] != true
+            || !result["business_success"].is_boolean()
+            || !(1..=MAX_JOB_NOTICE_OUTPUT_BYTES as u64).contains(&job.output_bytes)
+        {
+            return Ok(None);
+        }
+        let unread = if let Some(rows) = self.recent_index_rows(job.session_id)? {
+            self.job_output_unread(job.id, rows)
+        } else {
+            self.live_rows(job.session_id)?
+                .is_some_and(|(_, rows)| self.job_output_unread(job.id, rows.iter().rev()))
+        };
+        if !unread {
+            return Ok(None);
+        }
+
+        // Page boundaries can split text. Join each pipe's durable bytes
+        // before decoding, including jobs with more than 32 tiny writes.
+        let mut statement = self.db.prepare_cached(
+            "SELECT stream,offset,bytes FROM background_job_output WHERE job_id=?1 ORDER BY seq",
+        ).map_err(storage_error)?;
+        let mut rows = statement
+            .query([job.id.to_string()])
+            .map_err(storage_error)?;
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        while let Some(row) = rows.next().map_err(storage_error)? {
+            let stream = match row.get::<_, String>(0).map_err(storage_error)?.as_str() {
+                "stdout" => &mut stdout,
+                "stderr" => &mut stderr,
+                _ => return Ok(None),
+            };
+            let bytes: Vec<u8> = row.get(2).map_err(storage_error)?;
+            if row.get::<_, usize>(1).map_err(storage_error)? != stream.len() {
+                return Ok(None);
+            }
+            stream.extend_from_slice(&bytes);
+        }
+        if (stdout.len() + stderr.len()) as u64 != job.output_bytes {
+            return Ok(None);
+        }
+        let (Some(stdout), Some(stderr)) = (decoded_log(&stdout), decoded_log(&stderr)) else {
+            return Ok(None);
+        };
+        Ok(if job.request["source"] == "ssh" {
+            // The SSH helper merges both pipes into its stdout channel.
+            stderr
+                .is_empty()
+                .then_some(JobNoticeOutput::Ssh { combined: stdout })
+        } else {
+            Some(JobNoticeOutput::Local { stdout, stderr })
+        })
     }
 
     pub fn background_job(

@@ -446,6 +446,86 @@ fn synthetic_observation_timing_separates_index_and_validated_log_reads() {
 }
 
 #[test]
+fn recall_history_reuses_verified_rows_without_substituting_a_partial_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut store = Storage::open(&data, dir.path()).unwrap();
+    let session = store.create_session(Uuid::new_v4(), "recall").unwrap().id;
+    let run = Uuid::new_v4();
+    let user = Uuid::new_v4();
+    let snapshot = Uuid::new_v4();
+    for (event_id, kind, payload) in [
+        (
+            user,
+            "user.message",
+            json!({"message":{"role":"user","content":"cold source"}}),
+        ),
+        (
+            snapshot,
+            "request.snapshot",
+            json!({"purpose":"main","run_id":run,
+              "skills":{"catalog":[]},"context_event_ids":[user]}),
+        ),
+        (
+            Uuid::new_v4(),
+            "audit.note",
+            json!({"text":"x".repeat(65_536)}),
+        ),
+        (
+            Uuid::new_v4(),
+            "request.snapshot",
+            json!({"purpose":"main","run_id":run,"context_event_ids":[]}),
+        ),
+        (
+            Uuid::new_v4(),
+            "tool.intent",
+            json!({"run_id":run,"plan":{"name":"context.search"}}),
+        ),
+    ] {
+        assert!(matches!(
+            store.append(EventDraft {
+                session_id: session,
+                event_id,
+                kind: kind.into(),
+                created_at: now_timestamp(),
+                payload
+            }),
+            AppendOutcome::Committed(_)
+        ));
+    }
+    let full = store.observed_journal(session).unwrap();
+    drop(store);
+    // A packed cold prefix, an exhausted mapping and the complete decoded cache.
+    for (cache, mapping) in [(16 << 10, 256 << 20), (16 << 10, 1), (2 << 20, 1)] {
+        let mut store = Storage::open_with_settings(
+            &data,
+            dir.path(),
+            StorageSettings {
+                journal_cache_max_bytes: cache,
+                journal_map_max_bytes: mapping,
+            },
+        )
+        .unwrap();
+        // Real sessions append the intent before recall.
+        append_index_note(&mut store, session);
+        store.main_request_history(session, true).unwrap();
+        let before = journal_scan_count_for_test();
+        let history = store.recall_history(session, run, &|| Ok(())).unwrap();
+        for id in [user, snapshot] {
+            let restored = history.iter().find(|e| e.event_id == id).unwrap();
+            let original = full.iter().find(|e| e.event_id == id).unwrap();
+            assert_eq!(json!(restored), json!(original));
+        }
+        assert_eq!(journal_scan_count_for_test(), before);
+        drop(history);
+        store.clear_journal_caches();
+        let cold = store.recall_history(session, run, &|| Ok(())).unwrap();
+        assert!(cold.iter().any(|e| e.event_id == user));
+        assert_eq!(journal_scan_count_for_test(), before + 1);
+    }
+}
+
+#[test]
 fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");

@@ -22,9 +22,9 @@ impl Storage {
             return Err(RpcError::new(CONFLICT, "recall_view_invalid"));
         }
         let guard = || check().map_err(|e| anyhow::anyhow!(e.message));
-        let result = self.verified_journal_controlled(session, &guard);
+        let result = self.recall_history(session, run, &guard);
         check()?;
-        let history = result.map_err(storage_error)?;
+        let history = result?;
         let intent = history
             .iter()
             .find(|e| {

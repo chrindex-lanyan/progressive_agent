@@ -4,7 +4,7 @@ use super::{
     valid_path,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, process::Command};
 
 const PAGE: usize = 30;
 const STALE: &str = "git_revision_changed";
@@ -264,59 +264,83 @@ impl Repository<'_> {
     fn changes(&self, target: Target, file: Option<File>) -> Result<Review, &'static str> {
         let (base, head) = self.revisions(target)?;
         let range = format!("{base}..{head}");
-        let tree = || {
-            let mut cmd = self.git();
-            cmd.args([
-                "-c",
-                "diff.suppressBlankEmpty=false",
-                "diff-tree",
-                "--root",
-                "--no-commit-id",
-                "-r",
-            ])
-            .args(DIFF_OPTIONS);
-            if !base.is_empty() {
-                cmd.arg(&base);
-            }
-            cmd.arg(&head);
-            cmd
-        };
         if let Some(file) = file {
             if file.range != range {
                 return Err(STALE);
             }
-            let paths = |cmd: &mut std::process::Command| {
-                cmd.arg("--").args(file.old_path.as_deref()).arg(&file.path);
-            };
-            if !valid_path(&file.path) || file.old_path.as_deref().is_some_and(|p| !valid_path(p)) {
-                return Err(INVALID_PATH);
-            }
-            // Even a literal pathspec can select a whole directory. Require
-            // one exact change, including both sides of a rename.
-            let mut check = tree();
-            paths(check.args(["--name-status", "-z"]));
-            let names = run(&mut check, false)?;
-            let mut fields = complete_fields(&names);
-            let kind = fields.next().ok_or(INVALID_PATH)?;
-            if names.truncated
-                || kind.starts_with(b"R") != file.old_path.is_some()
-                || !fields.eq(file
-                    .old_path
-                    .as_deref()
-                    .into_iter()
-                    .chain([file.path.as_str()])
-                    .map(str::as_bytes))
-            {
-                return Err(INVALID_PATH);
-            }
-            let mut cmd = tree();
-            paths(cmd.args(["-p", "-U3"]));
+            let (mut cmd, _) =
+                self.patch_command(&base, &head, &file.path, file.old_path.as_deref())?;
             return diff_output(run(&mut cmd, false)?, "committed", &file.path).map(Review::Patch);
         }
-        let output = run(
-            tree().args(["--raw", "--abbrev=8", "--numstat", "-z", "--"]),
-            false,
-        )?;
+        let (files, truncated) = self.committed_files(&base, &head, true)?;
+        Ok(Review::Changes {
+            range,
+            files,
+            truncated,
+        })
+    }
+
+    fn diff_tree(&self, base: &str, head: &str) -> Command {
+        let mut cmd = self.git();
+        cmd.args([
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            "diff-tree",
+            "--root",
+            "--no-commit-id",
+            "-r",
+        ])
+        .args(DIFF_OPTIONS);
+        if !base.is_empty() {
+            cmd.arg(base);
+        }
+        cmd.arg(head);
+        cmd
+    }
+
+    pub(super) fn patch_command(
+        &self,
+        base: &str,
+        head: &str,
+        path: &str,
+        old: Option<&str>,
+    ) -> Result<(Command, u8), &'static str> {
+        let paths = |cmd: &mut Command| {
+            cmd.arg("--").args(old).arg(path);
+        };
+        if !valid_path(path) || old.is_some_and(|p| !valid_path(p)) {
+            return Err(INVALID_PATH);
+        }
+        // Even a literal pathspec can select a whole directory. Require
+        // one exact change, including both sides of a rename.
+        let mut check = self.diff_tree(base, head);
+        paths(check.args(["--name-status", "-z"]));
+        let names = run(&mut check, false)?;
+        let mut fields = complete_fields(&names);
+        let kind = *fields.next().and_then(|s| s.first()).ok_or(INVALID_PATH)?;
+        if names.truncated
+            || (kind == b'R') != old.is_some()
+            || !fields.eq(old.into_iter().chain([path]).map(str::as_bytes))
+        {
+            return Err(INVALID_PATH);
+        }
+        let mut cmd = self.diff_tree(base, head);
+        paths(cmd.args(["-p", "-U3"]));
+        Ok((cmd, kind))
+    }
+
+    pub(super) fn committed_files(
+        &self,
+        base: &str,
+        head: &str,
+        stats: bool,
+    ) -> Result<(Vec<Entry>, bool), &'static str> {
+        let mut tree = self.diff_tree(base, head);
+        tree.args(["--raw", "--abbrev=8"]);
+        if stats {
+            tree.arg("--numstat");
+        }
+        let output = run(tree.args(["-z", "--"]), false)?;
         let mut fields = complete_fields(&output).peekable();
         let mut files = Vec::new();
         let mut truncated = output.truncated;
@@ -357,12 +381,10 @@ impl Repository<'_> {
                 lines: None,
             });
         }
-        apply_stats(files.iter_mut(), fields);
-        Ok(Review::Changes {
-            range,
-            files,
-            truncated,
-        })
+        if stats {
+            apply_stats(files.iter_mut(), fields);
+        }
+        Ok((files, truncated))
     }
 }
 

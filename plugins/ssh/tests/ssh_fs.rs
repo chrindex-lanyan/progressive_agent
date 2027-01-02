@@ -380,6 +380,10 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
     assert_eq!(wr1["result"]["created"], true);
     let sha1 = wr1["result"]["sha256"].as_str().unwrap().to_string();
 
+    let source = format!(
+        "pub fn remote_hello() -> &'static str {{ \"phase4\" }}\n{}// end\n",
+        "// context\n".repeat(12)
+    );
     let wr2 = rpc(
         &rt,
         6,
@@ -389,7 +393,7 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
             &workspace,
             FsWriteParams {
                 path: "src/app.rs".into(),
-                content: "pub fn remote_hello() -> &'static str { \"phase4\" }\n".into(),
+                content: source.clone(),
                 encoding: FsWriteEncoding::Utf8,
                 expected_sha256: Some(sha1.clone()),
                 create: false,
@@ -488,6 +492,24 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
     .await;
     assert_eq!(selected["result"]["slice"]["content"], "fn");
     assert_eq!(selected["result"]["sha256"], sha2);
+
+    let missing = rpc(
+        &rt,
+        208,
+        METHOD_FS_READ_TEXT,
+        env_params(
+            "fs-box",
+            &workspace,
+            json!({"path":"src/appp.rs","selection":{"kind":"bytes","offset":0,"limit":2}}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        missing["error"]["data"]["same_directory_candidates"],
+        json!(["app.rs"]),
+        "{missing}"
+    );
+    assert!(!workspace.join("src/appp.rs").exists());
 
     // Resume a line that is wider than the helper page, including a UTF-8
     // character straddling the limit. Neither page should include the next line.
@@ -934,6 +956,41 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
                 .unwrap()
                 .contains("+pub fn remote_hello")
         );
+
+        // The staged rename and two unstaged hunks share a path. Read only
+        // the requested group and compare both pages with Git's full patch.
+        fs::write(
+            workspace.join("src/renamed.rs"),
+            source
+                .replace("phase4", "新版本")
+                .replace("// end", "// tail"),
+        )
+        .unwrap();
+        let params = |n| {
+            env_params(
+                "fs-box",
+                &workspace,
+                json!({"path":"src/renamed.rs","group":"unstaged","hunk":n}),
+            )
+        };
+        let all = rpc(
+            &rt,
+            209,
+            METHOD_GIT_DIFF,
+            env_params(
+                "fs-box",
+                &workspace,
+                json!({"path":"src/renamed.rs","group":"unstaged"}),
+            ),
+        )
+        .await;
+        let first = rpc(&rt, 210, METHOD_GIT_QUERY_DIFF, params(1)).await;
+        assert_eq!(first["result"]["next_hunk"], 2, "{first}");
+        let last = rpc(&rt, 211, METHOD_GIT_QUERY_DIFF, params(2)).await;
+        assert_eq!(last["result"]["truncated"], false, "{last}");
+        let patch = first["result"]["patch"].as_str().unwrap().to_owned()
+            + last["result"]["patch"].as_str().unwrap();
+        assert_eq!(all["result"]["patch"], patch);
     }
 
     // Both observations must select the same canonical directory without leaking the host root.

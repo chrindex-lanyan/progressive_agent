@@ -977,7 +977,7 @@ async fn ctx01_recall_accepts_plan_v4_above_the_hard_trigger() {
     let run: Uuid = serde_json::from_value(main.payload["run_id"].clone()).unwrap();
     let step: Uuid = serde_json::from_value(main.payload["step_id"].clone()).unwrap();
     let store = f.runtime.store.lock().unwrap();
-    let search = crate::recall::execute(
+    let (search, _) = crate::recall::execute(
         &|reference| store.read_asset(reference),
         &history,
         crate::recall::Request {
@@ -997,7 +997,7 @@ async fn ctx01_recall_accepts_plan_v4_above_the_hard_trigger() {
     assert_eq!(matches[0]["representation"], "summary_only");
     let view_ref = search["view_ref"].as_str().unwrap().to_owned();
     let event_id = matches[0]["event_id"].clone();
-    let read = crate::recall::execute(
+    let (read, _) = crate::recall::execute(
         &|reference| store.read_asset(reference),
         &history,
         crate::recall::Request {
@@ -1011,6 +1011,7 @@ async fn ctx01_recall_accepts_plan_v4_above_the_hard_trigger() {
         &[crate::recall::Previous {
             call: Uuid::new_v4(),
             result: search,
+            args: &Value::Null,
         }],
         &|| Ok(()),
     )

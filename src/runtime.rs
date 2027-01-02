@@ -3379,7 +3379,7 @@ mod settings_tests;
 // OpenAI-compatible wire names exclude dots. This fixed, injective projection
 // belongs to runtime; tools retain their canonical internal names. Historical
 // messages and actual wire schemas are persisted unchanged for replay.
-fn wire_tool_name(name: &str) -> &str {
+pub(crate) fn wire_tool_name(name: &str) -> &str {
     match name {
         "file.read" => "file_read",
         "file.write" => "file_write",

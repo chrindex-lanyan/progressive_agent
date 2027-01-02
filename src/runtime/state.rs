@@ -62,6 +62,7 @@ pub(super) struct VisibleVersions {
     pub(super) files: HashMap<String, String>,
     pub(super) plan_revision: Option<u64>,
     pub(super) required_descriptions: HashSet<String>,
+    pub(super) recall_refs: bool,
 }
 
 #[derive(Clone)]

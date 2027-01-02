@@ -4685,6 +4685,13 @@ impl RuntimeService {
         }
         versions.required_descriptions =
             tool_description::required_descriptions(prefix.title_version, &prefix.tools);
+        // A protected continuation can still carry the old long-reference schema.
+        versions.recall_refs = prefix.tools.iter().any(|tool| {
+            tool["function"]["name"] == "context_event_get"
+                && tool["function"]["parameters"]["properties"]
+                    .get("ref")
+                    .is_some()
+        });
         Ok(((id, body), versions))
     }
 

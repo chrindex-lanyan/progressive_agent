@@ -2291,6 +2291,35 @@ impl RuntimeService {
             .await
     }
 
+    pub(super) async fn settle_recall(
+        &self,
+        session: Uuid,
+        slot: &CallSlot,
+        result: Value,
+        remaining: Option<crate::recall::Remaining>,
+    ) -> Result<(), RpcError> {
+        let outcome = ToolOutcome {
+            status: "completed".into(),
+            effect: "read".into(),
+            result,
+            artifacts: Vec::new(),
+        };
+        let mut prepared = self
+            .prepare_result(session, slot, outcome, false, false, None)
+            .await?;
+        if let Some(remaining) = remaining {
+            // Both views are frozen in the same primary event. The entire
+            // unabridged receipt is already bounded to 32 KiB.
+            prepared.payload["model_content"] =
+                Value::String(crate::tool_receipts::recall_content(
+                    slot.call_id,
+                    &prepared.normalized["result"],
+                    remaining,
+                ));
+        }
+        self.settle_prepared(session, slot, prepared, false).await
+    }
+
     pub(super) fn tool_feedback(
         &self,
         slot: &CallSlot,

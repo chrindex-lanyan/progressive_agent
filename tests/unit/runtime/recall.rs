@@ -40,6 +40,10 @@ async fn outcome(f: &Fixture, slot: &CallSlot) -> Value {
     outcome
 }
 async fn seeded() -> (Fixture, Uuid, Step, Uuid) {
+    seeded_extra(0).await
+}
+
+async fn seeded_extra(extra: usize) -> (Fixture, Uuid, Step, Uuid) {
     let f = fixture(vec![l2_reply("old observations")], settings()).await;
     let (run, mut step) = admission_owner(&f).await;
     let old = f
@@ -51,6 +55,16 @@ async fn seeded() -> (Fixture, Uuid, Step, Uuid) {
         )
         .await
         .unwrap();
+    for index in 0..extra {
+        f.runtime
+            .append(
+                f.session,
+                "user.message",
+                old_user_payload(format!("{index} {}", "old ".repeat(1000))),
+            )
+            .await
+            .unwrap();
+    }
     for _ in 0..3 {
         f.runtime
             .append(
@@ -98,7 +112,11 @@ pub(super) fn dynamic_get(body: &Value) -> Value {
     assert_eq!(result["status"], "completed");
     let r = &result["result"];
     assert_eq!(r["matches"][0]["representation"], "summary_only");
-    calls(&[("get-old","context.event.get",json!({"view_ref":r["view_ref"],"event_id":r["matches"][0]["event_id"],"offset":r["matches"][0]["match_start"],"max_bytes":128}))]).1
+    assert_eq!(r["matches"][0]["source"], "human");
+    assert!(r.get("view_ref").is_none() && r["matches"][0].get("event_id").is_none());
+    assert_eq!(r["remaining"]["calls"], 7);
+    assert_eq!(r["instruction_authority"], "none");
+    calls(&[("get-old","context.event.get",json!({"ref":r["matches"][0]["ref"],"offset":r["matches"][0]["match_start"],"max_bytes":128}))]).1
 }
 
 #[tokio::test]
@@ -109,7 +127,7 @@ async fn recall_real_l2_search_get_loop_replays_and_exports_without_new_scan_or_
             calls(&[(
                 "find-old",
                 "context.search",
-                json!({"query":"unique_needle","roles":["user"]}),
+                json!({"query":"unique_needle","source":"human"}),
             )]),
             text("__recall_test_dynamic_get__"),
             text("answer grounded in recalled evidence"),
@@ -265,10 +283,9 @@ async fn recall_l1_marker_reads_the_original_without_search_and_replays_after_re
             .find(|m| m["tool_call_id"] == "recover")
             .unwrap();
         let receipt: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
-        assert_eq!(
-            receipt["result"]["source"]["event_id"],
-            json!(original.event_id)
-        );
+        assert_eq!(receipt["result"]["source"], "tool");
+        assert_eq!(receipt["result"]["seq"], original.seq);
+        assert!(receipt["result"]["ref"].is_string());
         assert!(
             receipt["result"]["text"]
                 .as_str()
@@ -289,6 +306,107 @@ async fn recall_l1_marker_reads_the_original_without_search_and_replays_after_re
         crate::projection::replay_events(session, &history, &read).unwrap()["replayable"],
         true
     );
+}
+
+#[tokio::test]
+async fn recall_charges_full_results_and_follows_only_returned_short_links() {
+    let (f, run, step, _) = seeded_extra(1).await;
+    let mut bytes = crate::recall::MAX_RUN_BYTES;
+    let mut cursor = Value::Null;
+    let mut reference = Value::Null;
+    for i in 0..6 {
+        let call = match i {
+            0 => slot(
+                "context.search",
+                json!({"query":"old","source":"human","limit":1,"snippet_bytes":4096}),
+            ),
+            1 => slot("context.search", json!({"cursor":cursor, "query":"old"})),
+            2 => slot("context.search", json!({"cursor":cursor})),
+            3 => slot(
+                "context.event.get",
+                json!({"ref":reference,"call_id":Uuid::new_v4()}),
+            ),
+            _ => slot("context.event.get", json!({"ref":reference})),
+        };
+        f.runtime.call(f.session, run, &step, &call).await.unwrap();
+        let h = events(&f).await;
+        let event = h
+            .iter()
+            .find(|e| e.event_id == call.primary_result_event_id)
+            .unwrap();
+        let read = |r: &AssetRef| f.runtime.store.lock().unwrap().read_asset(r);
+        crate::recall::validate_frozen(&read, event, &h).unwrap();
+        let full = crate::projection::message_from_reader(&read, event).unwrap();
+        let size = full["content"].as_str().unwrap().len();
+        bytes -= size;
+        let visible = crate::projection::model_message_from_reader(&read, event).unwrap();
+        let content = visible["content"].as_str().unwrap();
+        let value: Value = serde_json::from_str(content).unwrap();
+        let r = &value["result"];
+        if matches!(i, 1 | 3) {
+            assert!(size <= 256);
+            assert_eq!(r["code"], "invalid_recall_arguments");
+            assert!(
+                r["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains(if i == 1 { "cursor" } else { "ref" })
+            );
+            continue;
+        }
+        assert_eq!(r["remaining"], json!({"calls":7-i,"bytes":bytes}));
+        assert!(!content.contains("view_ref") && !content.contains("sha256"));
+        match i {
+            0 => {
+                cursor = r["next_cursor"].clone();
+                assert!(cursor.as_str().unwrap().starts_with("p."));
+                assert_eq!(r["effective"]["snippet_bytes"], 2048);
+            }
+            2 => {
+                reference = r["matches"][0]["ref"].clone();
+                assert!(reference.as_str().unwrap().starts_with("e."));
+                assert!(!r["has_more"].as_bool().unwrap());
+            }
+            4 => {
+                assert_eq!(r["source"], "human");
+                assert!(r["text"].as_str().unwrap().len() > 4000);
+                assert_eq!(r["end_of_event"], true);
+            }
+            5 => {
+                assert_eq!(r["status"], "duplicate");
+                assert!(r.get("duplicate_of_call_id").is_none());
+                assert!(
+                    full["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("duplicate_of_call_id")
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn recall_legacy_schema_keeps_long_refs_and_the_unstated_page_size() {
+    let (f, run, mut step, id) = seeded().await;
+    step.versions.recall_refs = false;
+    let query = slot("context.search", json!({"query":"needle"}));
+    f.runtime.call(f.session, run, &step, &query).await.unwrap();
+    let found = outcome(&f, &query).await;
+    let get = slot(
+        "context.event.get",
+        json!({"view_ref":found["result"]["view_ref"],"event_id":id}),
+    );
+    f.runtime.call(f.session, run, &step, &get).await.unwrap();
+    let page = outcome(&f, &get).await;
+    assert_eq!(page["result"]["text"].as_str().unwrap().len(), 1024);
+    let h = events(&f).await;
+    let read = |r: &AssetRef| f.runtime.store.lock().unwrap().read_asset(r);
+    for event in h.iter().filter(|e| e.kind == "tool.result") {
+        assert!(event.payload.get("model_content").is_none());
+        crate::recall::validate_frozen(&read, event, &h).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -328,7 +446,7 @@ async fn capped_recall_receipts_include_limits_and_replay_with_duplicates() {
 
 #[tokio::test]
 async fn recall_frozen_results_reject_tampering_cross_run_view_and_missing_assets() {
-    let (f, run, step, id) = seeded().await;
+    let (f, run, step, id) = seeded_extra(5).await;
     let search = slot("context.search", json!({"query":"old"}));
     f.runtime
         .call(f.session, run, &step, &search)
@@ -558,6 +676,8 @@ async fn recall_registry_is_opt_in_and_matches_named_and_generic_help() {
             .unwrap();
         let params = &get["function"]["parameters"];
         assert_eq!(params["properties"]["call_id"]["type"], "string");
+        assert_eq!(params["properties"]["ref"]["type"], "string");
+        assert_eq!(params["properties"]["max_bytes"]["default"], 16384);
         assert!(
             !params["required"]
                 .as_array()
@@ -588,7 +708,8 @@ async fn recall_registry_is_opt_in_and_matches_named_and_generic_help() {
 
 #[tokio::test]
 async fn recall_cumulative_result_bytes_include_metadata_and_failures() {
-    let (f, run, step, _) = seeded().await;
+    // Each event can now supply at most one match per query.
+    let (f, run, step, _) = seeded_extra(8).await;
     let mut total = 0usize;
     let mut limited = false;
     for query in ["old", "ld", "d", "o", "ol", "old ", "ld ", "d o"] {

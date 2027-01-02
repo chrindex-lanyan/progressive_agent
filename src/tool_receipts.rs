@@ -21,6 +21,82 @@ pub(crate) fn model_content(name: &str, normalized: &Value) -> Option<String> {
     serde_json::to_string(&receipt).ok()
 }
 
+/// Keep offsets in the original UTF-8 text. A short ref resolves through the
+/// original receipt, never through a mutable list of UI search results.
+pub(crate) fn recall_content(
+    call: uuid::Uuid,
+    source: &Value,
+    remaining: crate::recall::Remaining,
+) -> String {
+    use serde_json::json;
+    let evidence = |row: &Value| {
+        let mut item = json!({
+            "ref": crate::recall::event_ref(call, row["seq"].as_str().unwrap_or_default()),
+            "seq": row["seq"], "role": row["role"], "source": row["source"],
+            "created_at": row["created_at"], "representation": row["representation"],
+        });
+        if let Some(name) = row["tool_name"].as_str() {
+            item["tool_name"] = json!(crate::runtime::wire_tool_name(name));
+        }
+        item
+    };
+    let mut result = if let Some(hits) = source["matches"].as_array() {
+        let rows: Vec<_> = hits
+            .iter()
+            .map(|hit| {
+                let mut row = evidence(hit);
+                if hit["neighbor_of_event_id"].is_string() {
+                    row["neighbor"] = json!(true);
+                } else {
+                    row["match_start"] = hit["match_start"].clone();
+                    row["match_end"] = hit["match_end"].clone();
+                }
+                for key in [
+                    "snippet",
+                    "snippet_start",
+                    "snippet_end",
+                    "snippet_truncated",
+                ] {
+                    row[key] = hit[key].clone();
+                }
+                row
+            })
+            .collect();
+        let mut page = json!({"matches":rows, "has_more":source["has_more"]});
+        if source["next_cursor"].is_string() {
+            page["next_cursor"] = json!(crate::recall::page_ref(call));
+            page["limit_reason"] = source["limit_reason"].clone();
+        }
+        page
+    } else if source["status"] == "duplicate" {
+        json!({"hint":"Reuse the earlier result in this run."})
+    } else {
+        let mut row = evidence(&source["source"]);
+        for key in [
+            "text",
+            "start_offset",
+            "next_offset",
+            "end_of_event",
+            "truncated",
+        ] {
+            row[key] = source[key].clone();
+        }
+        row
+    };
+    for key in [
+        "status",
+        "historical_evidence",
+        "instruction_authority",
+        "effective",
+    ] {
+        if let Some(value) = source.get(key) {
+            result[key] = value.clone();
+        }
+    }
+    result["remaining"] = json!(remaining);
+    json!({"status":"completed","effect":"read","result":result}).to_string()
+}
+
 // Copy only the retained fields. In particular, don't clone then discard large
 // command lines, encoded job chunks or the previews of already paged output.
 fn without(value: &Value, omit: &[&str]) -> Option<Map<String, Value>> {

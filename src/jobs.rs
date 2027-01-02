@@ -26,7 +26,7 @@ pub const MAX_JOB_WAIT_MS: u64 = 30_000;
 pub(crate) const FOREGROUND_WAIT: Duration = Duration::from_secs(10);
 const CANCEL_WAIT: Duration = Duration::from_secs(30);
 
-pub(crate) const JOB_ACCEPTED_HINT: &str = "Do not rerun or poll. Continue other work or end this turn. Unread completion wakes this session when allowed. For logs or status, use job_read with job_id=job.id and after_seq=output.next_seq.";
+pub(crate) const JOB_ACCEPTED_HINT: &str = "Continue other work or end this turn. Pending completion wakes this session when allowed. Use job_read with job_id=job.id only if needed. Do not rerun.";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +68,13 @@ pub(crate) fn terminal(job: &BackgroundJob) -> bool {
         "completed" | "failed" | "cancelled" | "interrupted"
     )
 }
+
+/// A later script can fail to start. Do not present its predecessor's
+/// successful exit as the outcome of an unsuccessful batch.
+pub(crate) fn reports_last_exit(status: &str, last_succeeded: bool) -> bool {
+    status == "completed" || !last_succeeded
+}
+
 fn active(job: &BackgroundJob) -> bool {
     matches!(job.status.as_str(), "starting" | "running" | "cancelling")
 }
@@ -1255,6 +1262,68 @@ impl JobService {
             }
         }
     }
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[tokio::test]
+async fn job_read_waits_for_a_terminal_state_even_with_available_logs() -> Result<(), RpcError> {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let mut store = Storage::open(&root.path().join("data"), &workspace).unwrap();
+    let session = store.create_session(Uuid::new_v4(), "read wait")?.id;
+    let id = Uuid::new_v4();
+    store.create_background_job(id, session, json!({"name":"job.start"}))?;
+    store.mark_background_running(id)?;
+    let cursor = store.append_background_output(id, "stdout", 0, b"first")?;
+    let service = JobService::new(
+        Arc::new(Mutex::new(store)),
+        Arc::new(ToolHost::new(&workspace, Default::default()).unwrap()),
+        broadcast::channel(16).0,
+        Arc::new(|| {}),
+    );
+    let read = |after, wait| service.read(session, id, after, 8, wait, false);
+    let immediate = read(0, Duration::ZERO).await?;
+    assert_eq!(immediate["timed_out"], false);
+    assert_eq!(immediate["job"]["status"], "running");
+    assert_eq!(immediate["output"]["next_seq"], cursor);
+
+    let wait = Duration::from_millis(25);
+    let start = tokio::time::Instant::now();
+    let page = read(0, wait).await?;
+    assert!(start.elapsed() >= wait);
+    assert_eq!(page["timed_out"], true);
+    assert_eq!(page["job"]["status"], "running");
+    assert_eq!(page["output"]["chunks"][0]["text"], "first");
+
+    let finish = async {
+        tokio::time::sleep(wait).await;
+        service
+            .db(move |store| {
+                store.append_background_output(id, "stdout", 5, b"second")?;
+                store.finish_background_job(
+                    id,
+                    "completed",
+                    "confirmed",
+                    Some("nonzero_exit"),
+                    json!({"business_success":false,"scripts":[{"exit_code":7}]}),
+                    false,
+                )
+            })
+            .await?;
+        service.changed.notify_waiters();
+        Ok::<_, RpcError>(())
+    };
+    let (page, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(read(cursor, Duration::from_secs(30)), finish)
+    })
+    .await
+    .unwrap()?;
+    assert_eq!(page["timed_out"], false);
+    assert_eq!(page["job"]["reason"], "nonzero_exit");
+    assert_eq!(page["output"]["chunks"].as_array().unwrap().len(), 1);
+    assert_eq!(page["output"]["chunks"][0]["text"], "second");
+    Ok(())
 }
 
 #[cfg(all(test, any(target_os = "linux", windows)))]

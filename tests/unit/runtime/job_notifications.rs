@@ -129,6 +129,29 @@ async fn ssh_job_completion_wakes_without_model_polling() {
     f.runtime.notify_job_input(f.session).await.unwrap();
     done(&f).await;
     assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
+    submit(&f).await;
+    done(&f).await;
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        for request in &requests[2..] {
+            let notices = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|message| message["content"].as_str())
+                .filter(|text| text.contains("source=job_completion"))
+                .collect::<Vec<_>>();
+            assert_eq!(notices.len(), 1);
+            assert!(notices[0].contains(r#""exit_code":0"#));
+            assert!(notices[0].contains(r#""output_bytes":9"#));
+            assert!(!notices[0].contains("job-done"));
+        }
+    }
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
     assert!(jobs.drain(Duration::from_secs(5)).await);
     supervisor.shutdown().await;
 }
@@ -327,10 +350,15 @@ async fn ssh_job_output_cancel_and_timeout_are_session_owned() {
         .unwrap()
         .background_job_notice(f.session, failed_id)
         .unwrap();
+    let body: Value = serde_json::from_str(&notice).unwrap();
+    assert_eq!(body["reason"], "nonzero_exit");
     assert_eq!(
-        serde_json::from_str::<Value>(&notice).unwrap()["reason"],
-        "nonzero_exit"
+        body["result"],
+        json!({"exit_code":1,"business_success":false})
     );
+    assert_eq!(body["output_bytes"], 7);
+    assert_eq!(body["output_truncated"], true);
+    assert!(!notice.contains("partial"));
     assert!(jobs.drain(Duration::from_secs(5)).await);
     supervisor.shutdown().await;
     let history = events(&f).await;

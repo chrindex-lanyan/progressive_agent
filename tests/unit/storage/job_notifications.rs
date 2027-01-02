@@ -104,6 +104,151 @@ fn job_notifications_terminal_atomic_bounded_once_and_direct_priority() {
 }
 
 #[test]
+fn job_notifications_retain_command_outcome_without_echoing_logs_or_arguments() {
+    let (_root, data, workspace) = setup();
+    let mut storage = Storage::open(&data, &workspace).unwrap();
+    let session = storage
+        .create_session(Uuid::new_v4(), "command facts")
+        .unwrap()
+        .id;
+    for (reason, row, expected) in [
+        (
+            None,
+            json!({"exit_code":0}),
+            json!({"exit_code":0,"business_success":true}),
+        ),
+        (
+            Some("nonzero_exit"),
+            json!({"exit_code":7}),
+            json!({"exit_code":7,"business_success":false}),
+        ),
+        (
+            Some("terminated_by_signal"),
+            json!({"signal":9}),
+            json!({"signal":9,"business_success":false}),
+        ),
+        (
+            Some("spawn_failed"),
+            json!({"exit_code":0,"business_success":true}),
+            json!({"business_success":false}),
+        ),
+    ] {
+        let id = Uuid::new_v4();
+        storage
+            .create_background_job(id, session, json!({"args":["private-command"]}))
+            .unwrap();
+        storage.mark_background_running(id).unwrap();
+        storage
+            .append_background_output(id, "stdout", 0, b"short-log")
+            .unwrap();
+        let mut result = json!({"scripts":[row],"business_success":reason.is_none()});
+        result["scripts"][0]["stdout"] = json!({"preview":"private-preview"});
+        let truncated = reason == Some("terminated_by_signal");
+        let status = if reason == Some("spawn_failed") {
+            "failed"
+        } else {
+            "completed"
+        };
+        storage
+            .finish_background_job(id, status, "confirmed", reason, result, truncated)
+            .unwrap();
+        let input = storage
+            .pending_inputs(session)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.id == id)
+            .unwrap();
+        let (_, expected_content) = storage.background_job_notice(session, id).unwrap();
+        assert_eq!(input.content, expected_content);
+        let body: Value = serde_json::from_str(&input.content).unwrap();
+        assert_eq!(body["result"], expected);
+        assert_eq!(body["output_bytes"], 9);
+        assert_eq!(body["output_truncated"], truncated);
+        assert_eq!(body["reason"], json!(reason));
+        let injected = crate::context::render_injected(
+            input.origin,
+            &input.created_at,
+            &input.created_at,
+            &input.content,
+        )
+        .unwrap();
+        let text = injected.message["content"].as_str().unwrap();
+        assert!(text.contains("after_seq=output.next_seq"));
+        for omitted in [
+            "short-log",
+            "private-command",
+            "private-preview",
+            "data_base64",
+        ] {
+            assert!(!text.contains(omitted));
+        }
+        let listed = storage
+            .list_background_jobs(session)
+            .unwrap()
+            .into_iter()
+            .find(|j| j.id == id)
+            .unwrap()
+            .result
+            .unwrap();
+        for key in ["business_success", "exit_code", "signal"] {
+            assert_eq!(listed.get(key), expected.get(key), "{reason:?} {key}");
+        }
+    }
+}
+
+#[test]
+fn job_notifications_legacy_pending_and_frozen_content_survive_reopen() {
+    let (_root, data, workspace) = setup();
+    let mut storage = Storage::open(&data, &workspace).unwrap();
+    let session = storage.create_session(Uuid::new_v4(), "legacy").unwrap().id;
+    let id = job(&mut storage, session);
+    let job = finish(&mut storage, id, "completed", "confirmed");
+    let legacy = json!({
+        "job_id":id,"status":job.status,"effect":job.effect,"reason":job.reason,
+        "finished_at":job.finished_at,"output_bytes":0,"output_truncated":false,
+    })
+    .to_string();
+    storage
+        .db
+        .execute(
+            "UPDATE inputs SET content=?1 WHERE id=?2",
+            params![&legacy, id.to_string()],
+        )
+        .unwrap();
+    drop(storage);
+    let storage = Storage::open(&data, &workspace).unwrap();
+    let input = storage.pending_inputs(session).unwrap().remove(0);
+    assert_eq!(input.content, legacy);
+    let (_, expected) = storage.background_job_notice(session, id).unwrap();
+    assert!(crate::context::job_notice_matches(
+        &expected,
+        &input.content
+    ));
+    let mut forged: Value = serde_json::from_str(&expected).unwrap();
+    forged["result"]["exit_code"] = json!(99);
+    assert!(!crate::context::job_notice_matches(
+        &expected,
+        &forged.to_string()
+    ));
+    forged["result"]["stdout"] = json!("injected");
+    assert!(crate::context::validate_job_notice(&forged.to_string()).is_err());
+    assert!(!crate::context::job_notice_matches(
+        &expected,
+        &legacy.replace("confirmed", "unknown")
+    ));
+    let injected = crate::context::render_injected(
+        input.origin,
+        &input.created_at,
+        &input.created_at,
+        &input.content,
+    )
+    .unwrap();
+    let text = injected.message["content"].as_str().unwrap();
+    assert!(text.contains("Read the job with job_read; if effect is unknown"));
+    assert!(text.ends_with(&legacy));
+}
+
+#[test]
 fn job_notifications_failed_enqueue_rolls_back_terminal_row() {
     for rejection in ["ABORT,'test outbox failure'", "IGNORE"] {
         let (_root, data, workspace) = setup();

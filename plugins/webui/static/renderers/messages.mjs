@@ -1,4 +1,5 @@
-import {el,clipped,markdown,boundedPre,codePreview,patchChildren,MAX_CHARS} from './safe.mjs';
+import {el,clipped,markdown,boundedPre,codePreview,patchChildren,formatBytes,MAX_CHARS} from './safe.mjs';
+import {jobExitCode,jobOutcome} from '../jobs.mjs';
 const MESSAGE_PREVIEW_CHARS=64*1024;
 import {canRenderPretty,commandOutcome,renderToolPretty,toolResultFailed} from './tool-pretty.mjs';
 import {uiIcon} from '../ui-icons.mjs';
@@ -150,6 +151,7 @@ function noticeObject(value,origin) {
   }
   if(origin==='team_completion')return Number.isInteger(parsed.notice_version)?parsed:null;
   if(origin==='team_manual_completion')return Number.isInteger(parsed.manual_notice_version)?parsed:null;
+  if(origin==='job_completion')return typeof parsed.job_id==='string'&&typeof parsed.status==='string'?parsed:null;
   return null;
 }
 // The notice body mirrors the tool card's readable view: labelled sections,
@@ -184,8 +186,20 @@ function noticeKv(doc,parent,obj) {
   }
   parent.append(dl);
 }
-function noticePretty(doc,parsed) {
+function noticePretty(doc,parsed,origin) {
   const box=el(doc,'div','tool-card-pretty system-notice-pretty');
+  if(origin==='job_completion'){
+    const {label,tone}=jobOutcome(parsed),exit=jobExitCode(parsed);
+    const unknown=tone==='is-ok'&&exit===null&&parsed.result?.business_success!==true;
+    const chips=[unknown?noticeChip(doc,'已结束，命令结果未知'):noticeChip(doc,label,tone)];
+    if(exit!==null)chips.push(noticeChip(doc,'退出码 '+exit));
+    if(Number.isSafeInteger(parsed.result?.signal))chips.push(noticeChip(doc,'信号 '+parsed.result.signal));
+    if(Number.isSafeInteger(parsed.output_bytes))chips.push(noticeChip(doc,parsed.output_bytes?formatBytes(parsed.output_bytes):'未记录输出'));
+    if(parsed.output_truncated===true)chips.push(noticeChip(doc,'已截断','is-warn'));
+    noticeSection(doc,box,'作业结果',chips);
+    noticeKv(doc,box,{'作业 ID':parsed.job_id});
+    return box;
+  }
   const envelope=Object.fromEntries(Object.entries(parsed)
     .filter(([key])=>!noticeTechnicalFields.has(key)&&!noticeOutcomeFields.has(key)));
   if(Object.keys(envelope).length){noticeSection(doc,box,'通知');noticeKv(doc,box,envelope);}
@@ -247,13 +261,13 @@ function noticePretty(doc,parsed) {
   }
   return box;
 }
-function noticeView(doc,value,parsed,body,bar) {
+function noticeView(doc,value,parsed,body,bar,origin) {
   const toggle=el(doc,'button','tool-raw-toggle');
   toggle.type='button';
   toggle.textContent='原始 JSON';
   toggle.setAttribute('aria-pressed','false');
   toggle.setAttribute('title','切换可读视图与原始 JSON');
-  const pretty=noticePretty(doc,parsed);
+  const pretty=noticePretty(doc,parsed,origin);
   const raw=boundedPre(doc,value,'tool-pretty-pre system-notice-raw');
   raw.hidden=true;
   toggle.onclick=event=>{
@@ -398,7 +412,7 @@ export function messageNode(doc,item,options) {
     const bar=el(doc,'div','msg-head tool-card-meta system-notice-toolbar');
     if(stamp)bar.append(stamp);
     if(stamp||parsedNotice)noticeBody.append(bar);
-    if(parsedNotice)noticeView(doc,value,parsedNotice,noticeBody,bar);
+    if(parsedNotice)noticeView(doc,value,parsedNotice,noticeBody,bar,injectionOrigin);
     bodyHost=noticeBody;
   }
   if(!parsedNotice){

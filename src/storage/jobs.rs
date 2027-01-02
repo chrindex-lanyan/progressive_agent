@@ -135,8 +135,21 @@ fn notice_content(job: &BackgroundJob) -> std::result::Result<String, RpcError> 
         }
         &reason[..end]
     });
+    let result = job.result.as_ref().unwrap_or(&Value::Null);
+    let last = result["scripts"]
+        .as_array()
+        .and_then(|rows| rows.last())
+        .filter(|row| crate::jobs::reports_last_exit(&job.status, row["business_success"] == true))
+        .unwrap_or(result);
+    let code = |field: &str| last[field].as_i64().and_then(|n| i32::try_from(n).ok());
+    let outcome = crate::context::JobNoticeResult {
+        business_success: result["business_success"].as_bool(),
+        exit_code: code("exit_code"),
+        signal: code("signal"),
+    };
     let content = serde_json::to_string(&json!({
         "job_id":job.id,"status":job.status,"effect":job.effect,"reason":reason,
+        "result":outcome,
         "finished_at":job.finished_at,"output_bytes":job.output_bytes,"output_truncated":job.output_truncated,
     })).map_err(storage_error)?;
     crate::context::validate_job_notice(&content).map_err(storage_error)?;
@@ -204,8 +217,10 @@ impl Storage {
                                     'spawned',result_json->'spawned','reaped',result_json->'reaped',
                                     'output_complete',result_json->'output_complete',
                                     'artifacts',result_json->'artifacts',
-                                    'exit_code',result_json->'$.scripts[#-1].exit_code') END,
-                    updated_at,finished_at,json_type(result_json,'$.artifacts') IS NOT NULL
+                                    'exit_code',result_json->'$.scripts[#-1].exit_code',
+                                    'signal',result_json->'$.scripts[#-1].signal') END,
+                    updated_at,finished_at,json_type(result_json,'$.artifacts') IS NOT NULL,
+                    result_json->'$.scripts[#-1].business_success' IS 'true'
                FROM background_jobs WHERE session_id=?1 ORDER BY created_at DESC,id DESC LIMIT ?2",
         ).map_err(storage_error)?;
         let rows = statement
@@ -222,8 +237,11 @@ impl Storage {
                         if !row.get::<_, bool>(12)? {
                             summary.remove("artifacts");
                         }
-                        if !summary.get("exit_code").is_some_and(Value::is_i64) {
-                            summary.remove("exit_code");
+                        let show_exit = crate::jobs::reports_last_exit(&job.status, row.get(13)?);
+                        for key in ["exit_code", "signal"] {
+                            if !show_exit || !summary.get(key).is_some_and(Value::is_i64) {
+                                summary.remove(key);
+                            }
                         }
                     }
                     Ok(job)
@@ -697,6 +715,7 @@ impl Storage {
         finished.status = status.into();
         finished.effect = effect.into();
         finished.reason = reason.map(str::to_owned);
+        finished.result = Some(result);
         finished.output_truncated = output_truncated;
         finished.finished_at = Some(now.clone());
         let notice = if notify {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {renderToolPretty} from '../../static/renderers/tool-pretty.mjs';
+import {commandOutcome,renderToolPretty} from '../../static/renderers/tool-pretty.mjs';
 
 function makeDoc() {
   function makeNode(tag) {
@@ -127,6 +127,18 @@ test('command deadlines distinguish total, shorter steps, old requests and job w
   assert.match(ended,/作业限时 120s/);
   assert.match(ended,/读取等待上限 5s/);
   assert.doesNotMatch(ended,/总限时|请求限时/);
+});
+
+test('job read does not present an earlier successful exit as the result of a failed batch',()=>{
+  const call={function:{name:'job_read'}};
+  const resultValue={status:'completed',result:{job:{id:'j',status:'failed',reason:'spawn_failed',result:{
+    business_success:false,scripts:[{exit_code:0,business_success:true}],not_started:[{ordinal:1}]
+  }}}};
+  const text=allText(renderToolPretty(makeDoc(),{
+    call,args:{job_id:'j'},hasResult:true,resultValue,callLazy:false,resultLazy:false,
+  }));
+  assert.equal(commandOutcome(call,resultValue,'confirmed')?.label,'执行失败');
+  assert.doesNotMatch(text,/exit 0/);
 });
 
 test('SSH timeout distinguishes a terminated script from an expired batch', () => {

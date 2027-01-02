@@ -116,6 +116,23 @@ test('older Core: absent capability never reads; method-not-found is remembered 
   assert.match(card.textContent,/#—/);assert.doesNotMatch(card.textContent,/详情：/);assert.doesNotMatch(card.textContent,/阻塞原因|完成时间/);
 });
 
+test('job notices distinguish unsuccessful commands from successful completion and keep raw evidence',()=>{
+  const render=(fields)=>{
+    const content=JSON.stringify({job_id:'job-7',status:'completed',output_bytes:2048,...fields});
+    return messageNode(doc,{event_id:'ended',message:{role:'user',content},injection:{origin:'job_completion'}});
+  };
+  const failed=render({result:{business_success:false,exit_code:7},output_truncated:true});
+  assert.match(failed.textContent,/执行失败/);
+  assert.match(failed.textContent,/退出码 7/);
+  assert.match(failed.textContent,/2 KB/);
+  assert.match(failed.textContent,/已截断/);
+  assert.match(failed.textContent,/原始 JSON/);
+  assert.match(render({reason:'nonzero_exit'}).textContent,/执行失败/);
+  assert.match(render({reason:null}).textContent,/命令结果未知/);
+  assert.match(render({result:{signal:15}}).textContent,/信号 15/);
+  assert.match(render({result:{business_success:true,exit_code:0},output_bytes:0}).textContent,/未记录输出/);
+});
+
 test('job_completion is machine context in both transcript and activity, not a user or a team authorization',()=>{
   const input={id:'job-note',origin:'job_completion',content:'检查完成'},msg=messageNode(doc,{event_id:'m',injection:input,message:{role:'user',content:input.content}}),queue=inputNode(doc,input);
   assert.match(msg.className,/msg-system/);assert.equal(msg.children[0].children[0].children[0].textContent,'作业通知');

@@ -878,7 +878,10 @@ impl RuntimeService {
                                     .await?;
                                 if input.id != input.operation_id
                                     || expected.0 != input.created_at
-                                    || expected.1 != input.content
+                                    || !crate::context::job_notice_matches(
+                                        &expected.1,
+                                        &input.content,
+                                    )
                                 {
                                     return Err(problem("job completion input source mismatch"));
                                 }

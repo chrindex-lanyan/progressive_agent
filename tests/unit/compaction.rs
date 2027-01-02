@@ -326,6 +326,19 @@ fn effective_recent_keep_is_bounded_by_configuration_and_budget() {
 }
 
 #[test]
+fn pending_batch_keeps_its_two_inputs_and_later_notice_but_not_an_older_prompt() {
+    let messages = [
+        json!({"role":"user","content":"older interrupted turn"}),
+        json!({"role":"user","content":"first queued input"}),
+        json!({"role":"user","content":"second queued input"}),
+        json!({"role":"assistant","tool_calls":[{"id":"read"}]}),
+        json!({"role":"tool","tool_call_id":"read","content":"result"}),
+        json!({"role":"user","content":"later notice"}),
+    ];
+    assert_eq!(pending_tool_tail(&messages, 2), 5);
+}
+
+#[test]
 fn effective_keep_protects_the_recent_tool_pair_and_l1_never_edits_it() {
     let old_call = Uuid::new_v4();
     let recent_call = Uuid::new_v4();

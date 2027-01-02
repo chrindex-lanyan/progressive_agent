@@ -480,7 +480,7 @@ const MIN_RECENT_KEEP: usize = 2;
 
 /// The model has not replied to this tool batch yet. An inbox message or a
 /// reminder can follow the results before the next request is prepared.
-pub(crate) fn pending_tool_tail(messages: &[Value]) -> usize {
+pub(crate) fn pending_tool_tail(messages: &[Value], input_count: usize) -> usize {
     let Some(call) = messages.iter().rposition(|m| m["role"] == "assistant") else {
         return 0;
     };
@@ -492,6 +492,7 @@ pub(crate) fn pending_tool_tail(messages: &[Value]) -> usize {
     let inputs = messages[..call]
         .iter()
         .rev()
+        .take(input_count)
         .take_while(|message| message["role"] == "user")
         .count();
     messages.len() - call + inputs

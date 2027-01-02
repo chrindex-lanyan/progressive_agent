@@ -1704,16 +1704,21 @@ impl RuntimeService {
         // A provider overflow retry must still be able to shrink the batch.
         // A new user turn after a stopped run can still end in an old tool
         // group. Only the active run is waiting for its first delivery.
+        let mut recent = history.iter().rev();
         let pending_tail = if !overflow_recovery
             && !manual
             && (gate.is_none() || settings.l1_enabled)
-            && history
-                .iter()
-                .rev()
-                .find(|e| e.kind == "model.response" && e.payload["purpose"] == "main")
-                .is_some_and(|e| e.payload["run_id"] == json!(run))
+            && let Some(response) =
+                recent.find(|e| e.kind == "model.response" && e.payload["purpose"] == "main")
+            && response.payload["run_id"] == json!(run)
         {
-            crate::compaction::pending_tool_tail(&view)
+            // Adjacent user messages may belong to an older, interrupted step.
+            // Only the inputs consumed by this request prompted its tool batch.
+            let inputs = recent
+                .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+                .and_then(|e| e.payload["input_ids"].as_array())
+                .map_or(1, Vec::len);
+            crate::compaction::pending_tool_tail(&view, inputs)
         } else {
             0
         };

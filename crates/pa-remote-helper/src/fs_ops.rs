@@ -175,10 +175,7 @@ fn nearby_files(root: &Path, rel: &Path) -> Option<Vec<String>> {
     }
     // fs.list would sort the entire directory, even for a one-entry page.
     let mut files = Vec::new();
-    for (i, entry) in fs::read_dir(parent).ok()?.enumerate() {
-        if i >= SUGGESTION_SCAN_LIMIT {
-            return None;
-        }
+    for entry in fs::read_dir(parent).ok()?.take(SUGGESTION_SCAN_LIMIT) {
         let Ok(entry) = entry else { continue };
         let Ok(file) = entry.file_name().into_string() else {
             continue;
@@ -1288,6 +1285,17 @@ mod tests {
         assert_eq!(resolve("hidden"), None);
         assert_eq!(resolve("outside"), None);
         assert!(instruction_directory(&root, "../outside").is_err());
+    }
+
+    #[test]
+    fn missing_file_suggestions_keep_matches_at_the_scan_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for i in 0..=pa_plugin_protocol::workspace::SUGGESTION_SCAN_LIMIT {
+            fs::write(root.join(format!("module_{i:03}.rs")), "").unwrap();
+        }
+        let names = nearby_files(&root, Path::new("module_xyz.rs")).unwrap();
+        assert_eq!(names.len(), 3);
     }
 
     #[test]

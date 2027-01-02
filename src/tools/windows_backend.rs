@@ -2382,7 +2382,7 @@ impl Inner {
                 if args.missing.is_some()
                     && index >= pa_plugin_protocol::workspace::SUGGESTION_SCAN_LIMIT
                 {
-                    return Err(err("not_found"));
+                    break;
                 }
                 if index >= MAX_LIST_SCAN {
                     return Err(err("directory_too_large"));

@@ -2604,6 +2604,38 @@ mod preview_head_tail_tests {
 
     #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
+    async fn missing_file_suggestions_keep_matches_at_the_scan_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        // Every entry is a close match, regardless of directory iteration order.
+        for i in 0..=pa_plugin_protocol::workspace::SUGGESTION_SCAN_LIMIT {
+            std::fs::write(dir.path().join(format!("module_{i:03}.rs")), "").unwrap();
+        }
+        let host = super::ToolHost::new(dir.path(), super::ToolSettings::default()).unwrap();
+        let plan = host
+            .prepare(
+                uuid::Uuid::new_v4(),
+                "file.read",
+                serde_json::json!({"path":"module_xyz.rs"}),
+            )
+            .unwrap();
+        let outcome = host
+            .execute(
+                plan,
+                tokio_util::sync::CancellationToken::new(),
+                Box::new(|| Ok(())),
+            )
+            .await;
+        assert_eq!(outcome.result["code"], "not_found");
+        assert_eq!(
+            outcome.result["same_directory_candidates"]
+                .as_array()
+                .map(Vec::len),
+            Some(3)
+        );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
     async fn missing_file_suggestions_require_admission_and_never_redirect_writes() {
         use serde_json::json;
         use tokio_util::sync::CancellationToken;

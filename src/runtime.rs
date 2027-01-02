@@ -684,6 +684,9 @@ impl TeamInputAuthority {
 fn message_from(store: &Storage, event: &JournalEvent) -> Result<Value, RpcError> {
     message_from_reader(&|reference| store.read_asset(reference), event)
 }
+fn model_message_from(store: &Storage, event: &JournalEvent) -> Result<Value, RpcError> {
+    crate::projection::model_message_from_reader(&|reference| store.read_asset(reference), event)
+}
 fn presentation_message(message: &Value, operator_model_response: bool) -> (Value, bool) {
     let (value, truncated, _) =
         presentation_message_sections(message, operator_model_response, None);
@@ -1078,6 +1081,7 @@ impl RuntimeService {
             "file.list",
             "file.glob",
             "file.search",
+            crate::tools::GIT_DIFF_TOOL,
             crate::tools::SYSTEM_TIME_TOOL,
             "help",
             "task.plan.get",
@@ -3375,7 +3379,7 @@ mod settings_tests;
 // OpenAI-compatible wire names exclude dots. This fixed, injective projection
 // belongs to runtime; tools retain their canonical internal names. Historical
 // messages and actual wire schemas are persisted unchanged for replay.
-fn wire_tool_name(name: &str) -> &str {
+pub(crate) fn wire_tool_name(name: &str) -> &str {
     match name {
         "file.read" => "file_read",
         "file.write" => "file_write",
@@ -3549,6 +3553,7 @@ fn decode_wire_arguments(name: &str, mut arguments: Value) -> Result<Value, Tool
                         | "file_glob"
                         | "file_search"
                         | "file_edit"
+                        | crate::tools::GIT_DIFF_TOOL
                         | "command_execute"
                         | "job_start"
                         | "job_read"

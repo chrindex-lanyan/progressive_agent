@@ -186,16 +186,17 @@ impl CoreProcess {
                     Ok(_) => {}
                 }
                 let line = line.trim_end_matches(['\r', '\n']);
-                // Every reported endpoint is forwarded: a bounded plugin restart
-                // publishes a replacement address that a test may need to observe.
+                {
+                    let mut logs = reader_logs
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if logs.len() < MAX_LOG_LINES {
+                        logs.push(truncate_log_line(line));
+                    }
+                }
+                // A waiter may inspect the restart line as soon as it receives the endpoint.
                 if let Some(endpoint) = parse_endpoint(line) {
                     let _ = ready_tx.send(endpoint);
-                }
-                let mut logs = reader_logs
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if logs.len() < MAX_LOG_LINES {
-                    logs.push(truncate_log_line(line));
                 }
             }
         });

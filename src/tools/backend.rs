@@ -168,6 +168,8 @@ struct DirectoryTarget {
     dir: Dir,
 }
 struct Script {
+    scratch: Option<Arc<Scratch>>,
+    continue_on_error: bool,
     spec: ExecutorSpec,
     args: Vec<String>,
     program_id: (u64, u64),
@@ -197,6 +199,7 @@ enum SearchTarget {
 
 enum Plan {
     GetSystemTime,
+    GitDiff(git_diff::DiffQuery),
     List {
         args: ListArgs,
         target: DirectoryTarget,
@@ -328,6 +331,23 @@ impl ToolHost {
 }
 
 impl PreparedTool {
+    pub(crate) fn bind_scratch(&mut self, scratch: Arc<Scratch>) {
+        if let Plan::Command {
+            scripts,
+            mode: Some(PermissionMode::WorkspaceWrite | PermissionMode::DangerFullAccess),
+            ..
+        } = &mut self.plan
+        {
+            for script in scripts {
+                if script.host_once_uid.is_none()
+                    && !script.sandbox_scope.is_some_and(|s| s.is_masked_host())
+                {
+                    script.scratch = Some(scratch.clone());
+                }
+            }
+        }
+    }
+
     /// Full access waives only the ordinary host-execution approval. Any
     /// additional or unknown risk reason keeps the entire batch manual.
     pub(crate) fn allows_full_access_host_command(&self) -> bool {
@@ -572,12 +592,13 @@ fn plan_binding(plan: &Plan) -> Value {
                         "workspace_mounted":s.sandbox_scope.map(|scope| scope != Scope::RuntimeOnly),
                         "allow_network":s.allow_network,
                         "execution_boundary":s.execution_boundary()});
+                    if s.continue_on_error { binding["continue_on_error"] = json!(true); }
                     if let Some(uid) = s.host_once_uid { binding["host_once_uid"] = json!(uid); }
                     if s.sandbox_scope.is_some_and(Scope::directory_only) { binding["working_directory_only"] = json!(true); }
                     if let Some(code) = s.root_rejection { binding["workspace_root_rejection"] = json!(code); }
                     binding
                 }).collect::<Vec<_>>()}),
-        Plan::GetSystemTime | Plan::Help { .. } => json!({}),
+        Plan::GetSystemTime | Plan::GitDiff(_) | Plan::Help { .. } => json!({}),
     }
 }
 fn instruction_scopes(plan: &Plan) -> Vec<InstructionScope> {
@@ -587,6 +608,7 @@ fn instruction_scopes(plan: &Plan) -> Vec<InstructionScope> {
         dir: path.to_string_lossy().into_owned(),
     };
     match plan {
+        Plan::GitDiff(query) => return git_diff::scopes(query),
         Plan::Read { target, .. }
         | Plan::Search {
             target: SearchTarget::File(target),
@@ -1661,13 +1683,6 @@ fn preview_text(text: &str, limit: usize) -> &str {
 fn clipped(text: &str, limit: usize) -> (String, bool) {
     let preview = preview_text(text, limit);
     (preview.to_owned(), preview.len() != text.len())
-}
-fn artifact(bytes: Vec<u8>, media_type: &str) -> Artifact {
-    Artifact {
-        sha256: hash(&bytes),
-        bytes,
-        media_type: media_type.into(),
-    }
 }
 fn sync_dir(dir: &Dir) -> Result<(), ToolError> {
     // Dir may hold an O_PATH descriptor, which cannot be fsync'ed.

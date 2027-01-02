@@ -5,6 +5,7 @@ import {el,clipped,boundedPre,codePreview,formatBytes} from './safe.mjs';
 import {browserErrors} from '../browser-errors.mjs';
 import {remoteConnectionErrors} from '../workspace-copy.mjs';
 import {jobExitCode,jobOutcome} from '../jobs.mjs';
+import {gitGroups,gitStatuses} from './change-diff.mjs';
 
 function isObject(value){
   return !!value&&typeof value==='object'&&!Array.isArray(value);
@@ -202,7 +203,8 @@ function renderCommand(doc,parent,key,args,env,interruption){
     for(let i=0;i<count;i++){
       const req=reqScripts?.[i]??null;
       const res=resScripts?.find(r=>r.ordinal===i)??resScripts?.[i]??null;
-      if(count>1)appendSectionLabel(doc,parent,`步骤 #${i+1}`);
+      const label=res?.id??req?.id;
+      if(count>1||label)appendSectionLabel(doc,parent,`步骤 #${i+1}`+(typeof label==='string'&&label?' · '+label:''));
       const parts=formatCmdParts(req);
       if(parts.length){
         const bar=el(doc,'div','tool-pretty-cmd');
@@ -210,6 +212,8 @@ function renderCommand(doc,parent,key,args,env,interruption){
         parent.append(bar);
       }
       const sChips=[];
+      if(req?.continue_on_error===true&&i+1<count)sChips.push(chip(doc,'非零退出时继续'));
+      if(!res&&Array.isArray(p?.not_started)&&p.not_started.some(row=>row?.ordinal===i))sChips.push(chip(doc,'未执行'));
       if(Number.isFinite(res?.timeout_ms)){
         if(res.timeout_ms!==total)sChips.push(chip(doc,'步骤限时 '+formatLimit(res.timeout_ms)));
       }else if(Array.isArray(a?.scripts)&&Number.isFinite(req?.timeout_ms)){
@@ -292,22 +296,29 @@ function renderFileRead(doc,parent,args,env){
   const path=p?.path??a?.path??'';
   const chips=[];
   if(path)chips.push(chip(doc,String(path),'is-path'));
-  const start=p?.start_line??a?.start_line??a?.offset;
-  const end=p?.end_line??a?.end_line;
-  const limit=a?.limit??a?.max_lines;
+  const totalLines=[p?.total_lines,p?.line_count,p?.lines].find(Number.isSafeInteger)??null;
+  const byteSize=Number.isSafeInteger(p?.bytes)?p.bytes:Number.isSafeInteger(p?.size)?p.size:null;
+  const emptyFile=byteSize===0||totalLines===0;
+  const truncated=p?.truncated===true||p?.preview_truncated===true;
+  const content=typeof p?.content==='string'?p.content:typeof p?.text==='string'?p.text:typeof p?.preview==='string'?p.preview:null;
+  // Older successful reads can have text but no range in the receipt.
+  const legacy=content&&!truncated&&env.ok!==false?a:null;
+  const start=emptyFile?null:p?.start_line??legacy?.start_line;
+  const end=p?.end_line===undefined?legacy?.end_line:p.end_line;
+  const offset=p?.offset??legacy?.offset;
+  const limit=legacy?.max_lines;
   if(Number.isSafeInteger(start)&&Number.isSafeInteger(end))chips.push(chip(doc,`L${start}–L${end}`));
+  else if(Number.isSafeInteger(start)&&end===null)chips.push(chip(doc,`L${start}（部分）`));
   else if(Number.isSafeInteger(start)&&Number.isSafeInteger(limit))chips.push(chip(doc,`L${start} (+${limit})`));
   else if(Number.isSafeInteger(start))chips.push(chip(doc,`从 L${start}`));
-  const totalLines=Number.isSafeInteger(p?.total_lines)?p.total_lines:Number.isSafeInteger(p?.line_count)?p.line_count:null;
+  else if(Number.isSafeInteger(offset)&&offset>0)chips.push(chip(doc,`字节偏移 ${offset}`));
   if(totalLines!==null)chips.push(chip(doc,`共 ${totalLines} 行`));
-  const byteSize=Number.isSafeInteger(p?.bytes)?p.bytes:Number.isSafeInteger(p?.size)?p.size:null;
   if(byteSize!==null)chips.push(chip(doc,formatBytes(byteSize)));
-  if(p?.truncated===true||p?.preview_truncated===true)chips.push(chip(doc,'已截断','is-warn'));
+  if(truncated)chips.push(chip(doc,'已截断','is-warn'));
   if(chips.length){const row=el(doc,'div','tool-pretty-chips');row.append(...chips);parent.append(row);}
   if(env.ok===false){appendErrorCallout(doc,parent,env.error,env.obj);return;}
-  const content=typeof p?.content==='string'?p.content:typeof p?.text==='string'?p.text:typeof p?.preview==='string'?p.preview:null;
   if(content!==null){
-    if(!content.length)parent.append(el(doc,'p','tool-pretty-empty','（空文件）'));
+    if(!content.length)parent.append(el(doc,'p','tool-pretty-empty',emptyFile?'（空文件）':'（本页无内容）'));
     else{
       const ext=extOf(path);
       const pre=ext?codePreview(doc,content,ext):boundedPre(doc,content,'tool-pretty-pre');
@@ -363,6 +374,34 @@ function renderFileWrite(doc,parent,args,env){
     const pre=ext?codePreview(doc,a.content,ext):boundedPre(doc,a.content,'tool-pretty-pre');
     pre.className=(pre.className?pre.className+' ':'')+'tool-pretty-pre';
     parent.append(pre);
+  }
+}
+function renderGitDiff(doc,parent,args,env){
+  const p=env.payload;
+  const base=args?.base??p?.base,head=args?.head??p?.head;
+  const label=base?`${base} → ${head??'HEAD'}`:gitGroups[args?.group??p?.group]||'工作区';
+  const files=p?.files;
+  const more=Number.isSafeInteger(p?.next_offset);
+  appendSectionLabel(doc,parent,label,[
+    Array.isArray(files)&&chip(doc,`${files.length} 项`),
+    more&&chip(doc,'还有下一页'),
+    p?.list_truncated&&chip(doc,'文件列表已截断','is-warn')
+  ]);
+  if(env.ok===false){appendErrorCallout(doc,parent,env.error,env.obj);return;}
+  if(Array.isArray(files)){
+    const lines=files.map(file=>{
+      const group=gitGroups[file.group],status=gitStatuses[file.status]??file.status;
+      const path=file.old_path?`${file.old_path} → ${file.path}`:file.path;
+      const stats=file.lines?`+${file.lines.added} −${file.lines.removed}`:'';
+      return [group,group!==status&&status,path,stats].filter(Boolean).join('  ');
+    });
+    parent.append(lines.length?boundedPre(doc,lines.join('\n'),'tool-pretty-pre tool-pretty-list')
+      :el(doc,'p','tool-pretty-empty','没有可显示的改动'));
+  }else if(p?.binary){
+    parent.append(el(doc,'p','tool-pretty-empty','二进制文件'));
+  }else if(typeof p?.patch==='string'){
+    // A page can start inside a hunk. Keep its leading lines intact.
+    parent.append(boundedPre(doc,p.patch,'tool-pretty-pre'));
   }
 }
 function renderListing(doc,parent,key,args,env){
@@ -481,6 +520,8 @@ export function renderToolPretty(doc,{call,args,resultValue,hasResult,callLazy,r
     renderFileEdit(doc,box,activeArgs,env);
   }else if(['file_write','root_file_write','ssh_write'].includes(key)){
     renderFileWrite(doc,box,activeArgs,env);
+  }else if(key==='git_diff'){
+    renderGitDiff(doc,box,activeArgs,env);
   }else if(['file_search','root_file_search','file_glob','root_file_glob','file_list','root_file_list','ssh_list'].includes(key)){
     renderListing(doc,box,key,activeArgs,env);
   }else if(['task_plan_set','task_plan_get'].includes(key)){

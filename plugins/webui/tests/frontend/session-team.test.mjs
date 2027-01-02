@@ -78,6 +78,18 @@ test('same session ID after a connection epoch change clears drafts and rejects 
   assert.deepEqual(f.calls, ['team.get','team.get','team.message.list']);
 });
 
+test('the roster marks only explicitly read-only members', async t => {
+  const team = snapshot('Inherited');
+  team.members.push({id:'m2', name:'Reviewer', role:'member', status:'active', read_only:true});
+  const f = fixture(t, method => method === 'team.get' ? team : []);
+  f.view.syncSession(true);
+  await settle();
+  const rows = descendants(f.node('settings-team-members')).filter(n => n.dataset?.memberId && n.tagName === 'DETAILS');
+  assert.equal(rows.length, 2);
+  assert.doesNotMatch(rows.find(n => n.dataset.memberId === 'm1').textContent, /只读/);
+  assert.match(rows.find(n => n.dataset.memberId === 'm2').textContent, /只读/);
+});
+
 test('old Core renders members and tasks without interpreting unavailable metrics as zero', async t => {
   const f = fixture(t, method => method === 'team.get' ? snapshot('Old Core') : [], false);
   f.view.syncSession(true);

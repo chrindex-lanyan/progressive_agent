@@ -8,13 +8,29 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+mod refs;
+pub(crate) use refs::{event_ref, page_ref};
+
 pub(crate) const NAMES: [&str; 2] = ["context.search", "context.event.get"];
 pub(crate) const MAX_RESULT: usize = 32_768;
 pub(crate) const MAX_RUN_BYTES: usize = 131_072;
 pub(crate) const MAX_CALLS: usize = 8;
+pub(crate) const MAX_GET_BYTES: usize = 16_384;
 const MAX_CURSOR_BYTES: usize = 2048;
 const MAX_EVENTS: usize = 1000;
 const MAX_SCAN: usize = 1024 * 1024;
+
+pub(crate) fn argument_limits(name: &str) -> &'static [(&'static str, usize)] {
+    match name {
+        "context.search" => &[
+            ("limit", 8),
+            ("snippet_bytes", 2048),
+            ("neighbor_events", 1),
+        ],
+        "context.event.get" => &[("max_bytes", MAX_GET_BYTES)],
+        _ => &[],
+    }
+}
 
 #[cfg(test)]
 #[path = "../tests/unit/recall.rs"]
@@ -44,11 +60,23 @@ fn four() -> usize {
 fn snippet_bytes() -> usize {
     256
 }
+// Old event_get intents omitted this field. Keep their fingerprint and range.
 fn read_bytes() -> usize {
     1024
 }
 fn case_sensitive() -> String {
     "sensitive".into()
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum SearchSource {
+    Human,
+    Team,
+    Job,
+    Operator,
+    Assistant,
+    Tool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -61,6 +89,9 @@ pub(crate) struct Search {
     pub event_kinds: Vec<String>,
     #[serde(default)]
     pub roles: Vec<String>,
+    // Existing request and cursor digests omit this field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<SearchSource>,
     pub run_id: Option<Uuid>,
     pub step_id: Option<Uuid>,
     pub call_id: Option<Uuid>,
@@ -183,9 +214,17 @@ pub(crate) struct Request<'a> {
     /// Remaining budget for the entire serialized tool outcome, including envelope.
     pub max_bytes: usize,
 }
-pub(crate) struct Previous {
+pub(crate) struct Previous<'a> {
     pub call: Uuid,
     pub result: Value,
+    /// Continuations borrow the initial query, even after a restart.
+    pub args: &'a Value,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Remaining {
+    pub calls: usize,
+    pub bytes: usize,
 }
 
 /// Count the actual canonical tool-result JSON, not just its inner payload.
@@ -254,8 +293,37 @@ fn view(
         .as_u64()
         .filter(|v| matches!(v, 2..=4))
         .ok_or_else(|| fail("recall_view_invalid"))? as u32;
-    let ids: Vec<Uuid> = parse(p["context_event_ids"].clone())?;
     let request: AssetRef = parse(p["request_body_asset"].clone())?;
+    let checkpoint = crate::projection::context_checkpoint(read, history, snapshot)?;
+    let (ids, plan) = if verify_request {
+        let copy = crate::projection::verified_asset(read, &request)?;
+        let projected = crate::projection::project_with_checkpoint(
+            read,
+            snapshot,
+            history,
+            checkpoint.as_ref(),
+            Some(&copy),
+        )?;
+        if projected.bytes != copy {
+            return Err(fail("recall_view_invalid"));
+        }
+        (projected.ids, projected.plan)
+    } else {
+        // Replay of a prior receipt needs its omitted ranges, not a recursive
+        // reconstruction of every earlier request that contained one.
+        let plan = if matches!(version, 3 | 4) {
+            Some(crate::projection::read_context_plan(
+                read,
+                snapshot,
+                u64::from(version),
+            )?)
+        } else if p.get("context_plan_asset").is_some() {
+            return Err(fail("recall_view_invalid"));
+        } else {
+            None
+        };
+        (parse(p["context_event_ids"].clone())?, plan)
+    };
     let mut value = View {
         recall_view_version: 1,
         recall_text_version: 1,
@@ -269,28 +337,16 @@ fn view(
         projection_version: version,
         compaction_plan_version: None,
         compaction_plan_digest: None,
-        request_sha256: request.sha256.clone(),
+        request_sha256: request.sha256,
         snapshot_sha256: digest(snapshot)?,
         raw: ids.into_iter().collect(),
-        checkpoint_through: crate::projection::context_checkpoint(read, history, snapshot)?
-            .map(|anchor| seq(&anchor.last_seq))
-            .transpose()?,
+        checkpoint_through: checkpoint.map(|anchor| seq(&anchor.last_seq)).transpose()?,
         l1: BTreeMap::new(),
         l2: BTreeSet::new(),
     };
-    if matches!(version, 3 | 4) {
-        let reference: AssetRef = parse(p["context_plan_asset"].clone())?;
-        let bytes = crate::projection::verified_asset(read, &reference)?;
-        let plan =
-            crate::compaction::decode_plan(&bytes).map_err(|_| fail("recall_view_invalid"))?;
-        if p["context_plan_sha256"] != reference.sha256
-            || p["context_plan_format_version"] != plan.version
-            || !crate::compaction::supports_plan_format(u64::from(version), u64::from(plan.version))
-        {
-            return Err(fail("recall_view_invalid"));
-        }
+    if let Some(plan) = plan {
         value.compaction_plan_version = Some(plan.version);
-        value.compaction_plan_digest = Some(reference.sha256);
+        value.compaction_plan_digest = Some(parse(p["context_plan_sha256"].clone())?);
         for transform in plan.l1.transforms {
             if transform.kind != crate::compaction::KIND_TOOL_RESULT_REPLACE
                 || !value.raw.contains(&transform.target_event_id)
@@ -311,14 +367,6 @@ fn view(
                 .l2
                 .extend(l2.covered.messages.into_iter().map(|m| m.event_id));
         }
-    } else if p.get("context_plan_asset").is_some() {
-        return Err(fail("recall_view_invalid"));
-    }
-    if verify_request {
-        let projected = crate::projection::project_snapshot(read, snapshot, history)?;
-        if encode(&projected)? != crate::projection::verified_asset(read, &request)? {
-            return Err(fail("recall_view_invalid"));
-        }
     }
     Ok(value)
 }
@@ -332,6 +380,23 @@ struct Source<'a> {
     step: Option<Uuid>,
     call: Option<Uuid>,
     tool: Option<String>,
+}
+impl Source<'_> {
+    fn origin(&self) -> Option<SearchSource> {
+        match self.role {
+            "assistant" => Some(SearchSource::Assistant),
+            "tool" => Some(SearchSource::Tool),
+            _ if crate::projection::is_direct_turn(self.event) => Some(SearchSource::Human),
+            _ => match self.event.payload["origin"].as_str()? {
+                "team_message" | "team_completion" | "team_manual_completion" => {
+                    Some(SearchSource::Team)
+                }
+                "job_completion" => Some(SearchSource::Job),
+                "operator_verification" => Some(SearchSource::Operator),
+                _ => None,
+            },
+        }
+    }
 }
 fn identity(value: &Value) -> Option<Uuid> {
     value
@@ -411,10 +476,21 @@ fn canonical(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     source: &Source<'_>,
 ) -> Result<String, RpcError> {
-    let message = crate::projection::message_from_reader(read, source.event)?;
+    let (mut message, original) = if source.event.kind == "user.message" {
+        crate::projection::message_and_original_from_reader(read, source.event)?
+    } else {
+        (
+            crate::projection::model_message_from_reader(read, source.event)?,
+            None,
+        )
+    };
     if message["role"] != source.role {
         return Err(fail("recall_source_invalid"));
     }
+    if let Some(original) = original {
+        return Ok(original);
+    }
+    // An unversioned journal can still carry a separate original.
     if source.event.kind == "user.message" {
         if let Some(text) = source
             .event
@@ -432,8 +508,8 @@ fn canonical(
             .map_err(|_| fail("recall_source_invalid"));
         }
     }
-    match message.get("content") {
-        Some(Value::String(text)) => Ok(text.clone()),
+    match message.get_mut("content").map(Value::take) {
+        Some(Value::String(text)) => Ok(text),
         Some(Value::Null) | None => Ok(String::new()),
         _ => Err(fail("recall_source_invalid")),
     }
@@ -522,13 +598,15 @@ fn allowed(source: &Source<'_>, args: &Search) -> Result<bool, RpcError> {
     Ok(
         (args.event_kinds.is_empty() || args.event_kinds.contains(&event.kind))
             && (args.roles.is_empty() || args.roles.iter().any(|r| r == source.role))
+            && (args.source.is_none() || args.source == source.origin())
             && args.run_id.is_none_or(|id| source.run == Some(id))
             && args.step_id.is_none_or(|id| source.step == Some(id))
             && args.call_id.is_none_or(|id| source.call == Some(id))
-            && args
-                .tool_name
-                .as_ref()
-                .is_none_or(|name| source.tool.as_ref() == Some(name))
+            // Filter by the model-visible name without changing the spelling
+            // used in a frozen query or cursor digest.
+            && args.tool_name.as_deref().is_none_or(|name| {
+                source.tool.as_deref() == Some(crate::runtime::core_tool_name(name))
+            })
             && args
                 .after_seq
                 .as_deref()
@@ -569,12 +647,19 @@ fn boundary_after(text: &str, offset: usize) -> usize {
     }
     n
 }
-fn source_info(source: &Source<'_>, view: &View, text: &str) -> Result<Value, RpcError> {
-    Ok(
-        json!({"event_id":source.event.event_id,"seq":source.event.seq,"created_at":source.event.created_at,"kind":source.event.kind,"role":source.role,
+fn source_info(
+    source: &Source<'_>,
+    view: &View,
+    text: &str,
+    include_origin: bool,
+) -> Result<Value, RpcError> {
+    let mut info = json!({"event_id":source.event.event_id,"seq":source.event.seq,"created_at":source.event.created_at,"kind":source.event.kind,"role":source.role,
         "run_id":source.run,"step_id":source.step,"call_id":source.call,"tool_name":source.tool,"representation":view.representation(source),
-        "source_sha256":digest(source.event)?,"text_sha256":crate::compaction::digest(text.as_bytes())}),
-    )
+        "source_sha256":digest(source.event)?,"text_sha256":crate::compaction::digest(text.as_bytes())});
+    if include_origin {
+        info["source"] = json!(source.origin());
+    }
+    Ok(info)
 }
 fn response(view: &View, reference: &str, fingerprint: &str, operation: &str) -> Value {
     let mut result = json!(view);
@@ -638,7 +723,7 @@ fn hit(
     let padding = limit.saturating_sub(end - start) / 2;
     let first = boundary_after(text, start.saturating_sub(padding).max(range.0));
     let last = boundary_before(text, first.saturating_add(limit).min(range.1));
-    let mut value = source_info(source, view, text)?;
+    let mut value = source_info(source, view, text, true)?;
     value["match_start"] = json!(start);
     value["match_end"] = json!(end);
     value["snippet_start"] = json!(first);
@@ -651,19 +736,17 @@ fn hit(
 pub(crate) fn execute(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     history: &[JournalEvent],
-    request: Request<'_>,
+    mut request: Request<'_>,
     previous: &[Previous],
     check: &dyn Fn() -> Result<(), RpcError>,
-) -> Result<Value, RpcError> {
+) -> Result<(Value, usize), RpcError> {
     check()?;
+    refs::expand(request.name, &mut request.args, previous)?;
     let reference = request.args.get("view_ref").and_then(Value::as_str);
     if reference
         .is_some_and(|reference| !previous.iter().any(|p| p.result["view_ref"] == reference))
     {
         return Err(fail("recall_view_invalid"));
-    }
-    if request.name == "context.event.get" && reference.is_none() {
-        return Err(RpcError::invalid_params("view_ref is required"));
     }
     let snapshot = snapshot(history, &request, reference)?;
     let guarded_read = |r: &AssetRef| {
@@ -694,13 +777,14 @@ pub(crate) fn execute(
             &all,
             &view,
             &resolved,
-            parse(request.args)?,
+            resolve_get(request.args, &all, &view, &resolved)?,
             previous,
             max_bytes,
         )?,
         _ => return Err(RpcError::invalid_params("unknown recall operation")),
     };
-    if result_bytes(&result)? > max_bytes {
+    let size = result_bytes(&result)?;
+    if size > max_bytes {
         return Err(fail("recall_budget_exceeded"));
     }
     if let Err(error) = check()
@@ -708,7 +792,7 @@ pub(crate) fn execute(
     {
         return Err(error);
     }
-    Ok(result)
+    Ok((result, size))
 }
 
 fn search(
@@ -780,7 +864,7 @@ fn search(
     let mut scanned_bytes = 0;
     let mut reason = "none";
     let mut next = None;
-    let mut last_hit_index = None;
+    let mut neighbor_source = None;
     let target = args.limit.saturating_sub(args.neighbor_events).max(1);
     'events: while index < eligible.len() {
         let source = eligible[index];
@@ -856,12 +940,8 @@ fn search(
                 continue;
             }
             let matched_end = pos + args.query.len();
-            let complete = matched_end >= range.1;
-            let following = if complete && index + 1 >= eligible.len() {
-                None
-            } else {
-                Some(resume_at(source, matched_end, complete))
-            };
+            // The first match represents the entire event, including any unscanned tail.
+            let following = (index + 1 < eligible.len()).then(|| resume_at(source, range.1, true));
             let mut size = args.snippet_bytes;
             loop {
                 let candidate = hit(source, view, &text, range, pos, matched_end, size)?;
@@ -887,10 +967,9 @@ fn search(
                 }
                 size = (size / 2).max(64);
             }
-            last_hit_index = Some(index);
-            pos = matched_end;
+            neighbor_source = eligible.get(index + 1).copied();
+            scanned_bytes += matched_end - begin;
             if hits.len() >= target {
-                scanned_bytes += pos - begin;
                 next = following;
                 reason = if next.is_some() {
                     "match_limit"
@@ -899,6 +978,8 @@ fn search(
                 };
                 break 'events;
             }
+            index += 1;
+            continue 'events;
         }
         scanned_bytes += end - begin;
         if end < range.1 {
@@ -911,18 +992,13 @@ fn search(
         }
         index += 1;
     }
+    // Sources are in reverse journal order. The next eligible event after the
+    // last match is always older than all hits already added to this page.
     if args.neighbor_events == 1
         && hits.len() < args.limit
         && scanned_events < MAX_EVENTS
         && scanned_bytes < MAX_SCAN
-        && let Some(source) = last_hit_index
-            .and_then(|i| eligible.get(i + 1))
-            .copied()
-            .filter(|s| {
-                !hits
-                    .iter()
-                    .any(|h| h["event_id"] == json!(s.event.event_id))
-            })
+        && let (Some(source), Some(parent)) = (neighbor_source, hits.last())
     {
         match check() {
             Err(error) if error.message != "recall_deadline" => return Err(error),
@@ -934,7 +1010,7 @@ fn search(
                     if size >= 4 && range.0 < range.1 {
                         let end = boundary_before(&text, (range.0 + size).min(range.1));
                         let mut neighbor = hit(source, view, &text, range, range.0, range.0, size)?;
-                        neighbor["neighbor_of_event_id"] = hits.last().unwrap()["event_id"].clone();
+                        neighbor["neighbor_of_event_id"] = parent["event_id"].clone();
                         neighbor["match_start"] = Value::Null;
                         neighbor["match_end"] = Value::Null;
                         scanned_events += 1;
@@ -959,18 +1035,6 @@ fn search(
             },
         }
     }
-    hits.sort_by(|a, b| {
-        seq(b["seq"].as_str().unwrap())
-            .unwrap()
-            .cmp(&seq(a["seq"].as_str().unwrap()).unwrap())
-            .then_with(|| a["event_id"].as_str().cmp(&b["event_id"].as_str()))
-            .then_with(|| {
-                a["match_start"]
-                    .as_u64()
-                    .or(a["snippet_start"].as_u64())
-                    .cmp(&b["match_start"].as_u64().or(b["snippet_start"].as_u64()))
-            })
-    });
     page(
         &mut result,
         &hits,
@@ -983,6 +1047,38 @@ fn search(
     Ok(result)
 }
 
+/// A marker identifies a gap in the current request, not an arbitrary past
+/// call. Normalize to the existing event key so paging, duplicates and replay
+/// use the same frozen bytes as a search followed by an event read.
+fn resolve_get(
+    args: Value,
+    all: &[Source<'_>],
+    view: &View,
+    reference: &str,
+) -> Result<Get, RpcError> {
+    if args.get("call_id").is_none() {
+        return parse(args);
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ByCall {
+        call_id: Uuid,
+        offset: Option<usize>,
+        max_bytes: Option<usize>,
+    }
+    let args: ByCall = parse(args)?;
+    let source = all
+        .iter()
+        .find(|s| s.call == Some(args.call_id) && view.representation(s) == "l1_transformed")
+        .ok_or_else(|| fail("event_not_recallable"))?;
+    Ok(Get {
+        view_ref: reference.into(),
+        event_id: source.event.event_id,
+        offset: args.offset,
+        max_bytes: args.max_bytes.unwrap_or(MAX_GET_BYTES),
+    })
+}
+
 fn get(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     all: &[Source<'_>],
@@ -992,7 +1088,7 @@ fn get(
     previous: &[Previous],
     max_bytes: usize,
 ) -> Result<Value, RpcError> {
-    if args.event_id.is_nil() || args.max_bytes == 0 || args.max_bytes > 16_384 {
+    if args.event_id.is_nil() || args.max_bytes == 0 || args.max_bytes > MAX_GET_BYTES {
         return Err(RpcError::invalid_params("invalid recall read limit"));
     }
     let source = all
@@ -1014,7 +1110,7 @@ fn get(
         return Ok(result);
     }
     let mut result = response(view, reference, &fingerprint, "event_get");
-    result["source"] = source_info(source, view, &text)?;
+    result["source"] = source_info(source, view, &text, true)?;
     let mut size = args.max_bytes;
     loop {
         let end = boundary_before(&text, start.saturating_add(size).min(range.1));
@@ -1039,13 +1135,13 @@ fn get(
 
 /// Persisted accounting uses the ordinary intent/result chain. No cache or
 /// caller-supplied counter can reset a run's quota or manufacture a cursor.
-pub(crate) fn previous(
+pub(crate) fn previous<'a>(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
-    history: &[JournalEvent],
+    history: &'a [JournalEvent],
     session: Uuid,
     run: Uuid,
     before: u64,
-) -> Result<(usize, usize, Vec<Previous>), RpcError> {
+) -> Result<(usize, usize, Vec<Previous<'a>>), RpcError> {
     let intents = history
         .iter()
         .filter(|e| {
@@ -1071,12 +1167,15 @@ pub(crate) fn previous(
                 .as_str()
                 .ok_or_else(|| fail("recall_evidence_invalid"))?;
             bytes = bytes.saturating_add(text.len());
-            let outcome: Value =
+            let mut outcome: Value =
                 serde_json::from_str(text).map_err(|_| fail("recall_evidence_invalid"))?;
             if outcome["status"] == "completed" {
+                let args = &intent.payload["plan"]["arguments"];
+                let args = refs::page(args, &values)?.map_or(args, |page| page.args);
                 values.push(Previous {
                     call,
-                    result: outcome["result"].clone(),
+                    result: outcome["result"].take(),
+                    args,
                 });
             }
         }
@@ -1132,7 +1231,8 @@ pub(crate) fn validate_frozen(
     let text = message["content"]
         .as_str()
         .ok_or_else(|| fail("recall_evidence_invalid"))?;
-    let outcome: Value = serde_json::from_str(text).map_err(|_| fail("recall_evidence_invalid"))?;
+    let mut outcome: Value =
+        serde_json::from_str(text).map_err(|_| fail("recall_evidence_invalid"))?;
     if outcome["status"] != "completed" {
         return Ok(());
     }
@@ -1144,11 +1244,29 @@ pub(crate) fn validate_frozen(
     {
         return Err(fail("recall_evidence_invalid"));
     }
+    // A clamped request records its effective limits beside the evidence.
+    // Check those against the admitted call before comparing the frozen body.
+    if let Some(effective) = outcome["result"]
+        .as_object_mut()
+        .and_then(|r| r.remove("effective"))
+    {
+        let limits = argument_limits(name);
+        let args = &intent.payload["plan"]["arguments"];
+        if !effective.as_object().is_some_and(|fields| {
+            !fields.is_empty()
+                && fields.iter().all(|(key, value)| {
+                    args.get(key) == Some(value)
+                        && limits.iter().any(|(k, max)| key == k && value == *max)
+                })
+        }) {
+            return Err(fail("recall_evidence_invalid"));
+        }
+    }
     let result = &outcome["result"];
     let reference = result["view_ref"]
         .as_str()
         .ok_or_else(|| fail("recall_evidence_invalid"))?;
-    let request = Request {
+    let mut request = Request {
         session: event.session_id,
         run: parse(intent.payload["run_id"].clone())?,
         step: parse(intent.payload["step_id"].clone())?,
@@ -1156,6 +1274,14 @@ pub(crate) fn validate_frozen(
         args: intent.payload["plan"]["arguments"].clone(),
         max_bytes: MAX_RESULT,
     };
+    let (calls, bytes, prior) = previous(
+        read,
+        history,
+        request.session,
+        request.run,
+        seq(&intent.seq)?,
+    )?;
+    refs::expand(name, &mut request.args, &prior)?;
     let requested_view = request.args.get("view_ref").and_then(Value::as_str);
     let snapshot = snapshot(history, &request, requested_view)?;
     if seq(&snapshot.seq)? >= seq(&intent.seq)? {
@@ -1165,16 +1291,8 @@ pub(crate) fn validate_frozen(
     if view.reference()? != reference {
         return Err(fail("recall_view_invalid"));
     }
-    let (calls, bytes, prior) = previous(
-        read,
-        history,
-        request.session,
-        request.run,
-        seq(&intent.seq)?,
-    )?;
     if requested_view
         .is_some_and(|r| r != reference || !prior.iter().any(|p| p.result["view_ref"] == r))
-        || (name == "context.event.get" && requested_view.is_none())
     {
         return Err(fail("recall_view_invalid"));
     }
@@ -1218,7 +1336,7 @@ pub(crate) fn validate_frozen(
         search_args = Some(args);
         fingerprint
     } else {
-        let mut args: Get = parse(request.args)?;
+        let mut args = resolve_get(request.args, &all, &view, reference)?;
         let source = all
             .iter()
             .find(|s| s.event.event_id == args.event_id)
@@ -1227,7 +1345,7 @@ pub(crate) fn validate_frozen(
         let range = view.range(source, &text)?;
         args.offset = Some(args.offset.unwrap_or(range.0));
         let fingerprint = digest(&json!({"tool":name,"args":args}))?;
-        get_args = Some(args);
+        get_args = Some((args, source, text, range));
         fingerprint
     };
     if result["status"] == "duplicate" {
@@ -1284,6 +1402,9 @@ pub(crate) fn validate_frozen(
         {
             return Err(fail("recall_evidence_invalid"));
         }
+        // Earlier receipts have no source labels and can cite several offsets per event.
+        let grouped =
+            args.source.is_some() || hits.first().is_some_and(|h| h.get("source").is_some());
         let mut neighbors = 0;
         let mut order = None;
         for hit in hits {
@@ -1310,7 +1431,7 @@ pub(crate) fn validate_frozen(
             {
                 return Err(fail("recall_evidence_invalid"));
             }
-            let mut metadata = source_info(source, &view, &text)?;
+            let mut metadata = source_info(source, &view, &text, grouped)?;
             if let Some(parent) = hit.get("neighbor_of_event_id") {
                 neighbors += 1;
                 if neighbors > args.neighbor_events
@@ -1382,7 +1503,11 @@ pub(crate) fn validate_frozen(
             let key = (
                 std::cmp::Reverse(source.seq),
                 id,
-                hit["match_start"].as_u64().unwrap_or(first as u64),
+                if grouped {
+                    0
+                } else {
+                    hit["match_start"].as_u64().unwrap_or(first as u64)
+                },
             );
             if order.as_ref().is_some_and(|old| *old >= key) {
                 return Err(fail("recall_evidence_invalid"));
@@ -1447,17 +1572,13 @@ pub(crate) fn validate_frozen(
                 "truncated",
             ],
         )?;
-        let args = get_args.unwrap();
-        let source = all
-            .iter()
-            .find(|s| s.event.event_id == args.event_id)
-            .ok_or_else(|| fail("recall_evidence_invalid"))?;
-        let text = canonical(read, source)?;
-        let range = view.range(source, &text)?;
+        let (args, source, text, range) =
+            get_args.ok_or_else(|| fail("recall_evidence_invalid"))?;
         let start = number(&result["start_offset"])?;
         let end = number(&result["next_offset"])?;
+        let include_origin = result["source"].get("source").is_some();
         if args.max_bytes == 0
-            || args.max_bytes > 16_384
+            || args.max_bytes > MAX_GET_BYTES
             || Some(start) != args.offset
             || start < range.0
             || end > range.1
@@ -1468,7 +1589,7 @@ pub(crate) fn validate_frozen(
             || result["text"] != text[start..end]
             || result["end_of_event"] != json!(end == range.1)
             || result["truncated"] != json!(end < range.1)
-            || result["source"] != source_info(source, &view, &text)?
+            || result["source"] != source_info(source, &view, &text, include_origin)?
         {
             return Err(fail("recall_evidence_invalid"));
         }

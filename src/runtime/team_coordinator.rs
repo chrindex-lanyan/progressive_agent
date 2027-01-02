@@ -17,7 +17,7 @@ use uuid::Uuid;
 use super::{ActiveRunRegistry, RuntimeService, RuntimeSettings};
 use crate::providers::registry::ActiveModel;
 use crate::storage::Storage;
-use crate::team::{FinalizedRun, MemberRunProgress, TeamMessage};
+use crate::team::{FinalizedRun, MemberRunProgress, TeamMember, TeamMessage};
 use crate::wire::{self, RpcError};
 
 #[cfg(debug_assertions)]
@@ -329,7 +329,7 @@ impl TeamCoordinator {
                 }
             };
             let (messages, member_instructions) = match runtime
-                .member_system_prompt(&member.name, &member.context, model.capabilities.tools)
+                .member_system_prompt(&member, model.capabilities.tools)
                 .await
             {
                 Ok((system, instructions)) => {
@@ -453,7 +453,7 @@ impl TeamCoordinator {
             if !self
                 .spawn_provider(
                     session,
-                    member_id,
+                    member,
                     run_id,
                     messages,
                     member_instructions,
@@ -475,7 +475,7 @@ impl TeamCoordinator {
     async fn spawn_provider(
         &self,
         session: Uuid,
-        member_id: Uuid,
+        member: TeamMember,
         run_id: Uuid,
         messages: Vec<serde_json::Value>,
         instructions: crate::instructions::InstructionLoad,
@@ -495,6 +495,7 @@ impl TeamCoordinator {
         let dispatch_ready = self.dispatch_ready.clone();
         let activity_ready = self.activity_ready.clone();
         let process_epoch = self.process_epoch.clone();
+        let member_id = member.id;
         let mut providers = self.providers.lock().await;
         providers.spawn(async move {
             let _run_guard = RunGuard {
@@ -512,7 +513,7 @@ impl TeamCoordinator {
                 runs.clone(),
                 session,
                 run_id,
-                member_id,
+                &member,
                 model,
                 settings,
                 messages,

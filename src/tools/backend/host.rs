@@ -111,6 +111,9 @@ fn command_summary(
     {
         summary.push_str(". Workspace writes in this read-only session require one-time human approval; the Bubblewrap boundary remains in effect");
     }
+    if scripts.windows(2).any(|pair| pair[0].continue_on_error) {
+        summary.push_str(". Marked scripts can continue after nonzero exit");
+    }
     summary
 }
 
@@ -388,7 +391,7 @@ impl ToolHost {
                     "conditional publication coordinates in-process writers, not external editors"]})
     }
     pub fn definitions(&self) -> Vec<Value> {
-        definitions_for(&self.inner.settings)
+        definitions_with_sources(&self.inner.settings, &self.inner.executor_sources)
     }
 
     /// Read-only merged executor view for `tool.executors.discover`.
@@ -464,6 +467,31 @@ impl ToolHost {
         {
             return Err(err("outside_workspace"));
         }
+        // Name suggestions run through the same read admission and filtering
+        // as file.list. Never broaden a selected file, note or external scope.
+        let missing_read = |error: ToolError, arguments: Value| {
+            if error.code != "not_found"
+                || self.inner.selected_read_file.is_some()
+                || self.inner.read_only_external_dir
+                || self.inner.note_file.is_some()
+            {
+                return Err(error);
+            }
+            let Some(args) = ListArgs::for_missing_file(&arguments) else {
+                return Err(error);
+            };
+            let target = self
+                .inner
+                .directory(args.path.as_deref().unwrap_or("."))
+                .map_err(|_| error)?;
+            Ok(self.seal_prepared(
+                call_id,
+                name,
+                arguments,
+                Plan::List { args, target },
+                "Suggest similar filenames in the same directory".into(),
+            ))
+        };
         let s = &self.inner.settings;
         let (plan, _risk, summary) = match name {
             SYSTEM_TIME_TOOL => {
@@ -476,10 +504,18 @@ impl ToolHost {
                     "Read host system time".into(),
                 )
             }
+            GIT_DIFF_TOOL => (
+                Plan::GitDiff(git_diff::parse(&arguments)?),
+                Risk::Allow,
+                "Read Git changes".into(),
+            ),
             "file.read" => {
                 let a: ReadArgs = decode(&arguments)?;
                 a.validate_range(s.max_file_bytes)?;
-                let target = self.inner.resolve(self.inner.relative(&a.path)?, false)?;
+                let target = match self.inner.resolve(self.inner.relative(&a.path)?, false) {
+                    Ok(target) => target,
+                    Err(error) => return missing_read(error, arguments),
+                };
                 (
                     Plan::Read { args: a, target },
                     Risk::Allow,
@@ -560,7 +596,7 @@ impl ToolHost {
                         check_search_start_path(&file.resolved)?;
                         SearchTarget::File(file)
                     }
-                    Err(e) => return Err(e),
+                    Err(error) => return missing_read(error, arguments),
                 };
                 (
                     Plan::Search {
@@ -626,8 +662,7 @@ impl ToolHost {
                 (Plan::Write { args: a, target }, Risk::Ask, summary)
             }
             "command.execute" | "job.start" => {
-                crate::tools::normalize_command_args(&mut arguments);
-                let a: CommandArgs = decode(&arguments)?;
+                let a = CommandArgs::parse(&mut arguments)?;
                 a.validate_host_once(name, mode)?;
                 if a.description.as_ref().is_some_and(|title| {
                     title.trim().is_empty()
@@ -840,6 +875,8 @@ impl ToolHost {
                     risk_reasons.dedup();
                     check_start(cancel, Some(deadline))?;
                     scripts.push(Script {
+                        scratch: None,
+                        continue_on_error: script.continue_on_error,
                         spec: spec.clone(),
                         args: script.args,
                         program_id: (m.dev(), m.ino()),
@@ -1079,7 +1116,8 @@ impl ToolHost {
     ) -> ToolOutcome {
         if let Err(e) = check_start(&cancel, not_after) {
             if let Plan::Command { scripts, .. } = &prepared.plan {
-                return command_not_started(e, vec![], vec![], 0, scripts.len());
+                return command_not_started(e, vec![], vec![], 0, scripts.len())
+                    .with_script_ids(&prepared.arguments);
             }
             return before_start_failure(e);
         }
@@ -1088,6 +1126,17 @@ impl ToolHost {
         }
         let ExecutionAdmission { start, before_read } = admission;
         match prepared.plan {
+            Plan::GitDiff(query) => {
+                let host = Self {
+                    inner: self.inner.clone(),
+                };
+                git_diff::execute(host, query, move || {
+                    check_read_preflight(before_read, &cancel, not_after)?;
+                    check_start(&cancel, not_after)?;
+                    start()
+                })
+                .await
+            }
             Plan::GetSystemTime => {
                 if let Err(error) = start() {
                     return failure(error, "none");
@@ -1137,22 +1186,22 @@ impl ToolHost {
                 scripts,
                 timeout_ms,
                 ..
-            } => {
-                self.inner
-                    .clone()
-                    .commands(
-                        scripts,
-                        timeout_ms,
-                        cancel,
-                        CommandExecutionOptions {
-                            start,
-                            not_after,
-                            revoked,
-                            background,
-                        },
-                    )
-                    .await
-            }
+            } => self
+                .inner
+                .clone()
+                .commands(
+                    scripts,
+                    timeout_ms,
+                    cancel,
+                    CommandExecutionOptions {
+                        start,
+                        not_after,
+                        revoked,
+                        background,
+                    },
+                )
+                .await
+                .with_script_ids(&prepared.arguments),
             Plan::List { args, target } => {
                 let inner = self.inner.clone();
                 match tokio::task::spawn_blocking(move || {

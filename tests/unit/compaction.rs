@@ -165,6 +165,7 @@ fn facts(call_id: Uuid, provider_call_id: &str, status: &str, effect: &str) -> T
         effect: effect.into(),
         verified: false,
         observed: false,
+        direct_read: false,
     }
 }
 
@@ -322,6 +323,19 @@ fn effective_recent_keep_is_bounded_by_configuration_and_budget() {
     let effective = effective_keep_recent_messages(&large, 64, 10_000);
     assert_eq!(effective, 2);
     assert!(effective <= 64);
+}
+
+#[test]
+fn pending_batch_keeps_its_two_inputs_and_later_notice_but_not_an_older_prompt() {
+    let messages = [
+        json!({"role":"user","content":"older interrupted turn"}),
+        json!({"role":"user","content":"first queued input"}),
+        json!({"role":"user","content":"second queued input"}),
+        json!({"role":"assistant","tool_calls":[{"id":"read"}]}),
+        json!({"role":"tool","tool_call_id":"read","content":"result"}),
+        json!({"role":"user","content":"later notice"}),
+    ];
+    assert_eq!(pending_tool_tail(&messages, 2), 5);
 }
 
 #[test]
@@ -510,6 +524,25 @@ fn protected_set_refuses_recent_unknown_and_already_compacted_results() {
     )
     .unwrap();
     assert_eq!(recent.reason(2), Some(ProtectedReason::RecentWindow));
+    let threshold = limits().candidate_threshold();
+    assert!(!recent_results_pageable(
+        &recent_messages,
+        &recent_sources,
+        2,
+        threshold
+    ));
+    let mut pending = recent_sources.clone();
+    let result = pending[2].tool_result.as_mut().unwrap();
+    result.direct_read = true;
+    result.effect = "unknown".into();
+    assert!(recent_results_pageable(
+        &recent_messages,
+        &pending,
+        2,
+        threshold
+    ));
+    let emergency = ProtectedSet::build(&recent_messages, &pending, 0, &BTreeSet::new()).unwrap();
+    assert_eq!(emergency.reason(2), Some(ProtectedReason::UnknownEffect));
 
     let mut unknown = selectable_view(&content);
     let call = unknown.sources[2].tool_result.as_ref().unwrap().call_id;
@@ -1020,6 +1053,57 @@ fn truncation_respects_utf8_boundaries_and_never_grows() {
     assert!(truncate_tool_content("short", Uuid::new_v4(), "x", 256, 75).is_none());
     assert!(truncate_tool_content("", Uuid::new_v4(), "x", 256, 75).is_none());
     assert!(truncate_tool_content("x".repeat(100).as_str(), Uuid::new_v4(), "x", 0, 75).is_none());
+}
+
+#[test]
+fn direct_read_marker_respects_the_asset_limit_and_reuses_frozen_text() {
+    let mut view = selectable_view(&"中".repeat(40_000));
+    let mut limits = limits();
+    limits.min_result_bytes = 65_536;
+    limits.preview_bytes = MAX_REPLACEMENT_BYTES as usize;
+    let draft = |view: &View| {
+        plan_l1(
+            &view.messages,
+            &view.sources,
+            &limits,
+            &BTreeSet::new(),
+            &contract(),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let old = draft(&view);
+    let target = &old.transforms[0];
+    view.sources[2].tool_result.as_mut().unwrap().direct_read = true;
+    let fresh = draft(&view);
+    let text = std::str::from_utf8(&fresh.replacements[0].content).unwrap();
+    assert!(text.contains("context_event_get"));
+    assert!(text.len() <= MAX_REPLACEMENT_BYTES as usize);
+    let new = &fresh.transforms[0];
+    assert_eq!(
+        new.head_bytes + new.tail_bytes + new.omitted_bytes,
+        new.original_bytes
+    );
+    assert_eq!(new.head_bytes % 3, 0);
+    assert_eq!(new.tail_bytes % 3, 0);
+    let pins = BTreeMap::from([(
+        target.target_event_id,
+        target.replacement_asset.sha256.clone(),
+    )]);
+    let restored = plan_l1_pinned_only(
+        &view.messages,
+        &view.sources,
+        &limits,
+        &BTreeSet::new(),
+        &contract(),
+        &pins,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        restored.replacements[0].content,
+        old.replacements[0].content
+    );
 }
 
 #[test]

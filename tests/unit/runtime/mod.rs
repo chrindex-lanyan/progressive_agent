@@ -93,6 +93,7 @@ mod subscription_v2;
 mod team_wake;
 #[path = "title_tools.rs"]
 mod title_tool_tests;
+mod tool_delivery;
 mod tool_feedback;
 pub(super) mod tool_labels;
 mod tool_recovery;
@@ -710,13 +711,19 @@ async fn offline_ssh_member_reports_a_workspace_failure_before_sending() {
     drop(opening);
     Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
     let (_, step) = admission_owner(&f).await;
+    let session = f.session;
+    let member = f
+        .runtime
+        .db(move |store| store.create_member(session, "tester", None, ""))
+        .await
+        .unwrap();
     let failure = f
         .runtime
         .member_tool_loop_with_cancel(
             ActiveRunRegistry::new(),
             f.session,
             Uuid::new_v4(),
-            Uuid::new_v4(),
+            &member,
             step.model,
             step.settings,
             vec![],
@@ -2626,6 +2633,7 @@ async fn read_batch_recovery_keeps_completed_results_and_interrupts_only_missing
         ("a", "file.read", json!({"path":"first"})),
         ("b", "file.list", json!({"path":"."})),
         ("c", "file.glob", json!({"pattern":"*"})),
+        ("d", "git_diff", json!({"base":"HEAD~1"})),
     ])
     .1;
     let slots = call_slots(&message).unwrap();
@@ -2666,7 +2674,7 @@ async fn read_batch_recovery_keeps_completed_results_and_interrupts_only_missing
     f.runtime.reconcile_calls(f.session).await.unwrap();
     let history = events(&f).await;
     let results: Vec<_> = history.iter().filter(|e| e.kind == "tool.result").collect();
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), slots.len());
     for (i, result) in results.iter().enumerate() {
         assert_eq!(result.event_id, slots[i].primary_result_event_id);
         assert_eq!(result.payload["effect"], "read");
@@ -2969,6 +2977,7 @@ fn fixed_wire_aliases_are_injective_and_do_not_repair_bad_help_names() {
         "file.glob",
         "file.search",
         "file.edit",
+        "git_diff",
         "command.execute",
         "task.plan.get",
         "task.plan.set",
@@ -2986,8 +2995,12 @@ fn fixed_wire_aliases_are_injective_and_do_not_repair_bad_help_names() {
         json!({"names":["task.plan.get"]})
     );
     assert_eq!(
-        decode_wire_arguments("help", json!({"names":["file_glob","file_search"]})).unwrap(),
-        json!({"names":["file.glob","file.search"]})
+        decode_wire_arguments(
+            "help",
+            json!({"names":["file_glob","file_search","git_diff"]})
+        )
+        .unwrap(),
+        json!({"names":["file.glob","file.search","git_diff"]})
     );
     assert!(decode_wire_arguments("help", json!({"names":["file.read"]})).is_err());
     assert!(decode_wire_arguments("help", json!({"names":["task.plan.get"]})).is_err());
@@ -5750,6 +5763,7 @@ async fn read_only_registry_and_help_are_synced_before_any_tool_call() {
             "file_list",
             "file_glob",
             "file_search",
+            "git_diff",
             "help",
             "task_plan_get",
             "skill_read"
@@ -5773,6 +5787,7 @@ async fn read_only_registry_and_help_are_synced_before_any_tool_call() {
             "file.list",
             "file.glob",
             "file.search",
+            "git_diff",
             "get_system_time",
             "help",
             "task.plan.get",
@@ -6558,6 +6573,7 @@ async fn read_only_help_results_hide_write_definitions_and_sync_max_items() {
         "file_list",
         "file_glob",
         "file_search",
+        "git_diff",
         "get_system_time",
         "help",
         "task_plan_get",
@@ -6600,6 +6616,7 @@ async fn read_only_help_results_hide_write_definitions_and_sync_max_items() {
                     json!("file_list"),
                     json!("file_glob"),
                     json!("file_search"),
+                    json!("git_diff"),
                     json!("get_system_time"),
                     json!("help"),
                     json!("task_plan_get"),
@@ -6608,7 +6625,7 @@ async fn read_only_help_results_hide_write_definitions_and_sync_max_items() {
             );
             assert_eq!(
                 help["function"]["parameters"]["properties"]["names"]["maxItems"],
-                json!(8)
+                json!(9)
             );
         }
     }

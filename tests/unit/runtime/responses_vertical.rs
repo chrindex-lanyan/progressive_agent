@@ -619,6 +619,34 @@ async fn responses_text_turn_persists_usage_and_replays() {
     assert_eq!(replay_requests.len(), 1);
     assert_eq!(replay_requests[0]["matches"], true);
     assert_eq!(replay_requests[0]["projection_version"], 2);
+
+    let snapshot = events
+        .iter()
+        .find(|e| e.kind == "request.snapshot")
+        .unwrap();
+    let copy = &snapshot.payload["request_body_asset"]["sha256"];
+    let reads = std::cell::Cell::new(0);
+    crate::recall::execute(
+        &|asset| {
+            if *copy == asset.sha256 {
+                reads.set(reads.get() + 1);
+            }
+            f.runtime.store.lock().unwrap().read_asset(asset)
+        },
+        &events,
+        crate::recall::Request {
+            session: f.session,
+            run: serde_json::from_value(snapshot.payload["run_id"].clone()).unwrap(),
+            step: serde_json::from_value(snapshot.payload["step_id"].clone()).unwrap(),
+            name: "context.search",
+            args: json!({"query":"one sentence","source":"human"}),
+            max_bytes: crate::recall::MAX_RESULT,
+        },
+        &[],
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(reads.get(), 1);
 }
 
 #[tokio::test]
@@ -705,6 +733,38 @@ async fn responses_text_l2_projects_only_assistant_text_and_replays_v4() {
             .iter()
             .all(|request| request["matches"] == true)
     );
+
+    // A later switch to Chat still resolves the checkpoint in the original
+    // Responses layout. Do not load the request to try a Chat-only shortcut.
+    let snapshot = events
+        .iter()
+        .rfind(|e| crate::projection::is_main_projection(e))
+        .unwrap();
+    assert_eq!(
+        snapshot.payload["context_plan_summary"]["l2"]["insertion_index"],
+        0
+    );
+    let copy = &snapshot.payload["request_body_asset"]["sha256"];
+    let reads = std::cell::Cell::new(0);
+    let mut cache = None;
+    let checkpoint = crate::projection::live_checkpoint(
+        &|asset| {
+            if *copy == asset.sha256 {
+                reads.set(reads.get() + 1);
+            }
+            f.runtime.store.lock().unwrap().read_asset(asset)
+        },
+        &events,
+        &json!({"provider":"chat"}),
+        &ProviderConfig::default(),
+        true,
+        &crate::projection::live_model_history(&events),
+        &mut cache,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(checkpoint.snapshot_id, snapshot.event_id);
+    assert_eq!(reads.get(), 1);
 }
 
 #[test]

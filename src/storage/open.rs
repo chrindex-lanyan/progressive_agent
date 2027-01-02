@@ -1132,6 +1132,14 @@ pub(super) fn migrate_schema_to(
         )?;
         tx.commit()?;
     }
+    if target_version >= 40 && version < 40 {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "ALTER TABLE team_members ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0 CHECK(read_only IN (0,1));
+             PRAGMA user_version=40;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 

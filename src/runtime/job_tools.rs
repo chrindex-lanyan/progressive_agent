@@ -48,6 +48,13 @@ pub(super) fn clipped_receipt(message: &Value) -> Option<Value> {
         exit_code: Option<i32>,
         signal: Option<i32>,
         reaped: Option<bool>,
+        scripts: Option<Vec<ScriptExit>>,
+    }
+    #[derive(Deserialize)]
+    struct ScriptExit {
+        business_success: Option<bool>,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
     }
     fn tag(value: Option<&str>) -> Option<&str> {
         value.filter(|s| s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
@@ -56,9 +63,18 @@ pub(super) fn clipped_receipt(message: &Value) -> Option<Value> {
     let payload = receipt.result;
     if let Some(job) = payload.job {
         let result = job.result.map(|r| {
+            let last = r
+                .scripts
+                .as_ref()
+                .and_then(|rows| rows.last())
+                .filter(|row| {
+                    crate::jobs::reports_last_exit(job.status, row.business_success == Some(true))
+                });
             json!({
                 "business_success":r.business_success,"code":tag(r.code),
-                "exit_code":r.exit_code,"signal":r.signal,"reaped":r.reaped
+                "exit_code":r.exit_code.or_else(|| last.and_then(|row| row.exit_code)),
+                "signal":r.signal.or_else(|| last.and_then(|row| row.signal)),
+                "reaped":r.reaped
             })
         });
         Some(json!({"code":tag(payload.code),"job":{
@@ -75,7 +91,7 @@ pub(super) fn clipped_receipt(message: &Value) -> Option<Value> {
 fn accepted(job: crate::storage::BackgroundJob) -> ToolOutcome {
     // Recovery may find a terminal job whose original acceptance receipt was lost.
     let hint = if crate::jobs::terminal(&job) {
-        "Job ended. Check job.status and job.effect before continuing. Use job_read for logs. Do not rerun."
+        "Job ended. Check job.status, job.effect and business_success. Use job_read for logs if needed. Do not rerun."
     } else {
         crate::jobs::JOB_ACCEPTED_HINT
     };
@@ -234,6 +250,26 @@ pub(super) async fn read(
 #[cfg(test)]
 mod argument_tests {
     use super::*;
+
+    #[test]
+    fn clipped_job_receipt_keeps_script_exit_without_logs() {
+        for exit in [json!({"exit_code":7}), json!({"signal":15})] {
+            let content = json!({"result":{"job":{"status":"completed","result":{
+                "business_success":false,"scripts":[{"exit_code":0,"stdout":"private-log"},exit]
+            }}}});
+            let clipped = clipped_receipt(&json!({"content":content.to_string()})).unwrap();
+            let result = &clipped["job"]["result"];
+            assert_eq!(result["exit_code"], exit["exit_code"]);
+            assert_eq!(result["signal"], exit["signal"]);
+            assert!(!clipped.to_string().contains("private-log"));
+        }
+        let content = json!({"result":{"job":{"status":"failed","result":{
+            "business_success":false,"code":"spawn_failed",
+            "scripts":[{"exit_code":0,"business_success":true}]
+        }}}});
+        let clipped = clipped_receipt(&json!({"content":content.to_string()})).unwrap();
+        assert!(clipped["job"]["result"]["exit_code"].is_null());
+    }
 
     #[test]
     fn process_inspection_defaults_off_and_requires_a_boolean() {

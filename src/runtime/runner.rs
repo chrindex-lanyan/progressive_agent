@@ -744,7 +744,7 @@ impl RuntimeService {
                     step.model.clone(),
                 );
             }
-            let inputs = self.db(move |s| s.pending_inputs(session)).await?;
+            let (inputs, new_ids) = self.db(move |s| s.pending_input_batch(session)).await?;
             {
                 let mut c = self.lock();
                 if let Some(owner) = c
@@ -797,9 +797,7 @@ impl RuntimeService {
             while let Some(input) = input_iter.next() {
                 self.wait_control(session, run, step.id).await?;
                 let id = input.id;
-                // Stable input UUID is also its user.message event identity.
-                let exists = self.db(move |s| s.event_status(session, id)).await?;
-                if exists.is_none() {
+                if new_ids.contains(&id) {
                     let injected_at = now();
                     match input.origin {
                         crate::journal::InputOrigin::TeamMessage
@@ -873,12 +871,15 @@ impl RuntimeService {
                                 )
                             }
                             crate::journal::InputOrigin::JobCompletion => {
-                                let expected = self
+                                let (finished_at, expected, delivery) = self
                                     .db(move |s| s.background_job_notice(session, id))
                                     .await?;
                                 if input.id != input.operation_id
-                                    || expected.0 != input.created_at
-                                    || expected.1 != input.content
+                                    || finished_at != input.created_at
+                                    || !crate::context::job_notice_matches(
+                                        &expected,
+                                        &input.content,
+                                    )
                                 {
                                     return Err(problem("job completion input source mismatch"));
                                 }
@@ -886,7 +887,10 @@ impl RuntimeService {
                                     input.origin,
                                     &input.created_at,
                                     &injected_at,
-                                    &input.content,
+                                    delivery
+                                        .as_deref()
+                                        .filter(|_| expected == input.content)
+                                        .unwrap_or(&input.content),
                                 )
                             }
                             crate::journal::InputOrigin::User

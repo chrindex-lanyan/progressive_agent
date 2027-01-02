@@ -62,6 +62,7 @@ pub(super) struct VisibleVersions {
     pub(super) files: HashMap<String, String>,
     pub(super) plan_revision: Option<u64>,
     pub(super) required_descriptions: HashSet<String>,
+    pub(super) recall_refs: bool,
 }
 
 #[derive(Clone)]
@@ -196,6 +197,7 @@ pub(super) struct SessionGrantKey {
 }
 #[derive(Default)]
 pub(super) struct Session {
+    pub(super) scratch: HashMap<Uuid, Arc<crate::tools::Scratch>>,
     pub(super) controls: SessionControls,
     pub(super) metadata: Option<SessionMetadata>,
     pub(super) management: Option<Uuid>,

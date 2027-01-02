@@ -481,6 +481,11 @@ impl Inner {
             self.record_list_read();
             for (index, entry) in target.dir.entries().map_err(io_error)?.enumerate() {
                 check_start(cancel, not_after)?;
+                if args.missing.is_some()
+                    && index >= pa_plugin_protocol::workspace::SUGGESTION_SCAN_LIMIT
+                {
+                    break;
+                }
                 if index >= MAX_LIST_SCAN {
                     return Err(err("directory_too_large"));
                 }
@@ -511,6 +516,9 @@ impl Inner {
             self.verify_directory(&target)?;
             if before != stamp(&target.dir.dir_metadata().map_err(io_error)?) {
                 return Err(err("conflict"));
+            }
+            if let Some(name) = &args.missing {
+                return Ok(missing_file_result(name, entries));
             }
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             let offset = args.offset.unwrap_or(0);
@@ -987,78 +995,7 @@ impl Inner {
             let (bytes, _) = snapshot(&mut file, self.settings.max_file_bytes, cancel)?;
             self.check_handle_location(file.as_raw_fd(), &target.resolved)?;
             self.verify(&target, false)?;
-            let text = std::str::from_utf8(&bytes).map_err(|_| err("not_utf8"))?;
-            let mut result = json!({"sha256":hash(&bytes),"size":bytes.len(),"encoding":"utf-8"});
-            if args.metadata_only {
-                result["line_count"] = json!(text.lines().count());
-                return Ok(ToolOutcome {
-                    status: "completed".into(),
-                    result,
-                    effect: "none".into(),
-                    artifacts: Vec::new(),
-                });
-            }
-            let (offset, end) = if args.line_mode() {
-                let first = args.start_line.unwrap_or(1);
-                let last = args.end_line.unwrap_or(usize::MAX);
-                let mut offset = 0;
-                let mut end = 0;
-                let mut line_count = 0;
-                for (index, line) in text.split_inclusive('\n').enumerate() {
-                    let number = index + 1;
-                    line_count = number;
-                    if number < first {
-                        offset += line.len();
-                    }
-                    if number <= last {
-                        end += line.len();
-                    }
-                }
-                if first > line_count && !(line_count == 0 && first == 1) {
-                    return Err(format_err("invalid_range"));
-                }
-                result["line_count"] = json!(line_count);
-                result["start_line"] = json!(first);
-                result["end_line"] = json!(last.min(line_count));
-                (offset, end)
-            } else {
-                let offset = args.offset.unwrap_or(0);
-                if offset > bytes.len() || !text.is_char_boundary(offset) {
-                    return Err(format_err("invalid_range"));
-                }
-                let mut end = offset
-                    .saturating_add(args.limit.unwrap_or(self.settings.max_file_bytes))
-                    .min(bytes.len());
-                // A byte limit is an upper bound: do not cut a UTF-8 character.
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                (offset, end)
-            };
-            let selected = &text[offset..end];
-            let preview = preview_text(selected, self.settings.preview_bytes);
-            let mut artifacts = Vec::new();
-            result["offset"] = json!(offset);
-            result["end"] = json!(end);
-            result["selected_bytes"] = json!(end - offset);
-            result["preview"] = json!(preview);
-            result["preview_truncated"] = json!(preview.len() != selected.len());
-            if preview.len() != selected.len() {
-                // `end` describes the selection, not the visible prefix. Resume
-                // after that prefix; never advertise a cursor that cannot advance.
-                if !preview.is_empty() {
-                    result["next_offset"] = json!(offset + preview.len());
-                }
-                let asset = artifact(selected.as_bytes().to_vec(), "text/plain; charset=utf-8");
-                result["artifact"] = json!({"sha256":asset.sha256,"bytes":asset.bytes.len(),"media_type":asset.media_type});
-                artifacts.push(asset);
-            }
-            Ok(ToolOutcome {
-                status: "completed".into(),
-                result,
-                effect: "none".into(),
-                artifacts,
-            })
+            args.text_result(&bytes, self.settings.preview_bytes)
         })();
         match result {
             Ok(v) => v,

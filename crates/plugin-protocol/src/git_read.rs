@@ -3,7 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+mod query;
 mod review;
+pub use query::{DiffQuery, query_diff};
 pub use review::{Review, ReviewParams, review};
 use std::{
     collections::BTreeMap,
@@ -64,14 +66,63 @@ pub struct Diff {
     pub patch: String,
     pub binary: bool,
     pub truncated: bool,
+    #[serde(skip)]
+    hunk: Option<query::Hunk>,
 }
 
 pub(crate) struct Output {
     pub(crate) data: Vec<u8>,
     pub(crate) truncated: bool,
+    hunk: Option<query::Hunk>,
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    offset: usize,
+    limit: usize,
+    hunk: Option<usize>,
+}
+
+const PREVIEW: Window = Window {
+    offset: 0,
+    limit: OUTPUT_LIMIT,
+    hunk: None,
+};
+
+impl Window {
+    // Keep both the skip and read inside the command's existing timeout.
+    // Earlier patch pages pass through the pipe without accumulating in memory.
+    fn read(self, mut source: impl Read) -> Result<Output, &'static str> {
+        if let Some(hunk) = self.hunk {
+            return query::read_hunk(source, hunk);
+        }
+        let skip = self.offset as u64;
+        if skip > 0
+            && io::copy(&mut source.by_ref().take(skip), &mut io::sink()).map_err(|_| FAILED)?
+                < skip
+        {
+            return Err("invalid_range");
+        }
+        let mut data = Vec::new();
+        source
+            .take((self.limit + 1) as u64)
+            .read_to_end(&mut data)
+            .map_err(|_| FAILED)?;
+        let truncated = data.len() > self.limit;
+        data.truncate(self.limit);
+        Ok(Output {
+            data,
+            truncated,
+            hunk: None,
+        })
+    }
 }
 
 pub(crate) fn run(cmd: &mut Command, allow_one: bool) -> Result<Output, &'static str> {
+    run_window(cmd, allow_one, PREVIEW)
+}
+
+fn run_window(cmd: &mut Command, allow_one: bool, window: Window) -> Result<Output, &'static str> {
     let mut child = cmd.spawn().map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => "git_unavailable",
         _ => FAILED,
@@ -79,24 +130,18 @@ pub(crate) fn run(cmd: &mut Command, allow_one: bool) -> Result<Output, &'static
     let stdout = child.stdout.take().ok_or(FAILED)?;
     let (send, recv) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let mut data = Vec::new();
-        let result = stdout
-            .take((OUTPUT_LIMIT + 1) as u64)
-            .read_to_end(&mut data);
-        let _ = send.send(result.map(|_| data));
+        let _ = send.send(window.read(stdout));
     });
     let result = recv.recv_timeout(Duration::from_secs(5));
-    if !matches!(&result, Ok(Ok(data)) if data.len() <= OUTPUT_LIMIT) {
+    if !matches!(&result, Ok(Ok(output)) if !output.truncated) {
         let _ = child.kill();
     }
     let exit = child.wait().map_err(|_| FAILED)?;
-    let mut data = result.map_err(|_| "git_timeout")?.map_err(|_| FAILED)?;
-    let truncated = data.len() > OUTPUT_LIMIT;
-    if !(truncated || exit.success() || allow_one && exit.code() == Some(1)) {
+    let output = result.map_err(|_| "git_timeout")??;
+    if !(output.truncated || exit.success() || allow_one && exit.code() == Some(1)) {
         return Err(FAILED);
     }
-    data.truncate(OUTPUT_LIMIT);
-    Ok(Output { data, truncated })
+    Ok(output)
 }
 
 fn command(executable: &Path, root: &Path) -> Command {
@@ -444,16 +489,29 @@ pub fn diff_with_rename_check(
     if !valid_path(path) {
         return Err(INVALID_PATH);
     }
-    let repo = Repository::open(root)?;
-    let mut target = root.to_path_buf();
+    worktree_patch(
+        &Repository::open(root)?,
+        path,
+        Some(group),
+        source_visible,
+        None,
+    )
+}
+
+fn worktree_patch(
+    repo: &Repository<'_>,
+    path: &str,
+    group: Option<&str>,
+    source_visible: impl Fn(&str) -> bool,
+    model_page: Option<Window>,
+) -> Result<Diff, &'static str> {
+    let mut target = repo.root.to_path_buf();
+    let mut oversized = false;
     for part in path.split('/') {
         target.push(part);
         match fs::symlink_metadata(&target) {
             Ok(meta) if is_link(&meta) => return Err(INVALID_PATH),
-            Ok(meta) if group != "staged" && meta.is_file() && meta.len() > 4 * 1024 * 1024 => {
-                return Err("git_file_too_large");
-            }
-            Ok(_) => (),
+            Ok(meta) => oversized = meta.is_file() && meta.len() > 4 * 1024 * 1024,
             Err(e) if e.kind() == io::ErrorKind::NotFound => break,
             Err(_) => return Err(INVALID_PATH),
         }
@@ -461,19 +519,42 @@ pub fn diff_with_rename_check(
     // A literal path may still match a directory. Require the exact entry,
     // including for deleted files and newly ignored untracked paths.
     let list = repo.status(path)?;
-    let mut selected = list.files.iter().filter(|f| f.group == group);
+    let mut selected = list
+        .files
+        .iter()
+        .filter(|f| group.is_none_or(|g| f.group == g));
     let entry = selected.next().ok_or(INVALID_PATH)?;
-    if list.truncated || entry.path != path || selected.next().is_some() {
+    if list.truncated || entry.path != path {
         return Err(INVALID_PATH);
+    }
+    if selected.next().is_some() {
+        return Err(if group.is_none() {
+            "git_group_required"
+        } else {
+            INVALID_PATH
+        });
+    }
+    let group = entry.group.as_str();
+    // A staged patch reads the index, even when the group was inferred.
+    if group != "staged" && oversized {
+        return Err("git_file_too_large");
     }
     // A single-path query makes Git report the destination of a rename as
     // an addition. Resolve its source on the Git host, never from user input.
-    let old_path = if group == "staged" && entry.status == "A" {
-        repo.status_for(&["."], false)?
+    let old_path = if group == "staged"
+        && (entry.status == "A" || model_page.is_some() && entry.status == "D")
+    {
+        let tracked = repo
+            .status_for(&["."], false)?
             .files
             .into_iter()
-            .find(|f| f.group == group && f.path == path && f.status == "R")
-            .and_then(|f| f.old_path)
+            .find(|f| f.group == group && f.path == path);
+        // If the name is absent (a rename source or a capped list), the
+        // model cannot establish that both names are visible.
+        if model_page.is_some() && tracked.is_none() {
+            return Err(INVALID_PATH);
+        }
+        tracked.filter(|f| f.status == "R").and_then(|f| f.old_path)
     } else {
         entry.old_path.clone()
     };
@@ -517,9 +598,10 @@ pub fn diff_with_rename_check(
     if group == "untracked" {
         cmd.arg("/dev/null");
     }
-    let output = run(
+    let output = run_window(
         cmd.args(old_path.as_deref()).arg(path),
         group == "untracked",
+        model_page.unwrap_or(PREVIEW),
     )?;
     let mut result = diff_output(output, group, path)?;
     result.old_path = old_path;
@@ -536,6 +618,7 @@ fn diff_output(output: Output, group: &str, path: &str) -> Result<Diff, &'static
         patch,
         binary,
         truncated: output.truncated,
+        hunk: output.hunk,
     })
 }
 
@@ -555,6 +638,7 @@ fn patch_text(data: Vec<u8>, truncated: bool) -> Result<String, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
     fn git(root: &Path, args: &[&str]) {
         // Use the same repository/environment isolation when this suite is
@@ -584,6 +668,295 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         git(tmp.path(), &["init", "--initial-branch=main"]);
         tmp
+    }
+
+    fn model_diff(root: &Path, request: Value) -> Result<Value, &'static str> {
+        query_diff(root, &serde_json::from_value(request).unwrap(), |path| {
+            !path.starts_with("hidden")
+        })
+    }
+
+    #[test]
+    fn model_diff_paginates_filtered_files_and_requires_an_unambiguous_group() {
+        let tmp = fixture();
+        let root = tmp.path();
+        fs::write(root.join("hidden"), "private").unwrap();
+        for i in 0..101 {
+            fs::write(root.join(format!("sample-{i:03}")), "new").unwrap();
+        }
+        let first = model_diff(root, json!({})).unwrap();
+        assert_eq!(first["files"].as_array().unwrap().len(), 100);
+        assert_eq!(first["files"][0]["path"], "sample-000");
+        assert_eq!(first["next_offset"], 100);
+        assert!(!first.to_string().contains("hidden"));
+        let last = model_diff(root, json!({"offset":first["next_offset"]})).unwrap();
+        assert_eq!(
+            last["files"],
+            json!([{"path":"sample-100","status":"?","group":"untracked"}])
+        );
+        assert!(last["next_offset"].is_null());
+        assert_eq!(last["truncated"], false);
+        for path in ["hidden", "..", ".git/config", "missing"] {
+            assert_eq!(
+                model_diff(root, json!({"path":path})).unwrap_err(),
+                INVALID_PATH
+            );
+        }
+        git(root, &["add", "sample-100"]);
+        fs::write(root.join("sample-100"), "worktree\n").unwrap();
+        let before = fs::read(root.join(".git/index")).unwrap();
+        assert_eq!(
+            model_diff(root, json!({"path":"sample-100"})).unwrap_err(),
+            "git_group_required"
+        );
+        for (group, expected) in [("staged", "+new"), ("unstaged", "+worktree")] {
+            let entries = model_diff(root, json!({"group":group})).unwrap();
+            assert_eq!(entries["files"].as_array().unwrap().len(), 1);
+            assert_eq!(entries["files"][0]["lines"]["added"], 1);
+            let patch = model_diff(root, json!({"path":"sample-100","group":group})).unwrap();
+            assert!(patch["patch"].as_str().unwrap().contains(expected));
+        }
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), before);
+    }
+
+    #[test]
+    fn model_diff_infers_staged_before_checking_the_worktree_size_limit() {
+        let tmp = fixture();
+        let root = tmp.path();
+        fs::File::create(root.join("large.bin"))
+            .unwrap()
+            .set_len(4 * 1024 * 1024 + 1)
+            .unwrap();
+        git(root, &["add", "large.bin"]);
+        let explicit = model_diff(root, json!({"path":"large.bin","group":"staged"})).unwrap();
+        assert_eq!(explicit["binary"], true);
+        assert_eq!(
+            model_diff(root, json!({"path":"large.bin"})).unwrap(),
+            explicit
+        );
+        fs::File::options()
+            .write(true)
+            .open(root.join("large.bin"))
+            .unwrap()
+            .set_len(4 * 1024 * 1024 + 2)
+            .unwrap();
+        assert_eq!(
+            model_diff(root, json!({"path":"large.bin"})).unwrap_err(),
+            "git_group_required"
+        );
+        assert_eq!(
+            model_diff(root, json!({"path":"large.bin","group":"unstaged"})).unwrap_err(),
+            "git_file_too_large"
+        );
+    }
+
+    #[test]
+    fn model_diff_reads_a_rename_to_the_former_directory_name() {
+        let tmp = fixture();
+        let root = tmp.path();
+        fs::create_dir(root.join("item")).unwrap();
+        fs::write(root.join("item/source"), "unchanged\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "before"]);
+        fs::rename(root.join("item"), root.join("former")).unwrap();
+        fs::rename(root.join("former/source"), root.join("item")).unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-m", "after"]);
+        let args = json!({"base":"HEAD~1","path":"item"});
+        let patch = model_diff(root, args.clone()).unwrap();
+        assert_eq!(patch["old_path"], "item/source");
+        assert!(patch["patch"].as_str().unwrap().contains("rename to item"));
+        let request = serde_json::from_value(args).unwrap();
+        assert_eq!(
+            query_diff(root, &request, |path| path != "item/source").unwrap_err(),
+            INVALID_PATH
+        );
+    }
+
+    #[test]
+    fn model_diff_uses_exact_commits_and_filters_both_rename_paths() {
+        let tmp = fixture();
+        let root = tmp.path();
+        fs::write(root.join("hidden"), "private\n").unwrap();
+        fs::write(root.join("was-public"), "moved to private\n").unwrap();
+        fs::write(root.join("first"), "move and keep\n").unwrap();
+        fs::write(root.join("deleted"), "delete this\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "base"]);
+        git(root, &["tag", "release"]);
+        git(root, &["mv", "hidden", "renamed"]);
+        git(root, &["mv", "was-public", "hidden-target"]);
+        git(root, &["mv", "first", "second"]);
+        git(root, &["rm", "deleted"]);
+        let staged = model_diff(root, json!({"group":"staged"})).unwrap();
+        assert_eq!(staged["files"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            model_diff(root, json!({"path":"second"})).unwrap()["old_path"],
+            "first"
+        );
+        for path in ["renamed", "was-public"] {
+            assert_eq!(
+                model_diff(root, json!({"path":path})).unwrap_err(),
+                INVALID_PATH
+            );
+        }
+        fs::write(root.join("binary"), [0, 1, 2]).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "changes"]);
+        let list = model_diff(root, json!({"base":"release"})).unwrap();
+        assert_eq!(list["files"].as_array().unwrap().len(), 3);
+        assert!(!list.to_string().contains("renamed"));
+        assert!(!list.to_string().contains("hidden"));
+        let base = &list["base"].as_str().unwrap()[..8];
+        git(root, &["rm", "second"]);
+        git(root, &["commit", "-m", "advance"]);
+        let read =
+            |path: &str| model_diff(root, json!({"base":base,"head":list["head"],"path":path}));
+        assert_eq!(read("renamed").unwrap_err(), INVALID_PATH);
+        assert_eq!(read("was-public").unwrap_err(), INVALID_PATH);
+        let moved = read("second").unwrap();
+        assert_eq!(moved["base"], list["base"]);
+        assert_eq!(moved["old_path"], "first");
+        assert!(
+            moved["patch"]
+                .as_str()
+                .unwrap()
+                .contains("rename from first")
+        );
+        assert!(
+            read("deleted").unwrap()["patch"]
+                .as_str()
+                .unwrap()
+                .contains("-delete this")
+        );
+        assert_eq!(read("binary").unwrap()["binary"], true);
+        let select = |path| {
+            model_diff(
+                root,
+                json!({"path":path,"base":base,"head":list["head"],"hunk":1}),
+            )
+        };
+        assert_eq!(select("renamed").unwrap_err(), INVALID_PATH);
+        assert_eq!(select("second").unwrap()["patch"], moved["patch"]);
+        assert_eq!(select("binary").unwrap()["binary"], true);
+        for bad in [
+            json!({"head":"HEAD"}),
+            json!({"base":"--help"}),
+            json!({"base":"no-such-ref"}),
+        ] {
+            assert_eq!(model_diff(root, bad).unwrap_err(), "git_invalid_revision");
+        }
+        assert_eq!(
+            model_diff(root, json!({"base":"release","group":"staged"})).unwrap_err(),
+            "git_invalid_group"
+        );
+    }
+
+    #[test]
+    fn model_diff_hunks_round_trip_worktree_and_commit_patches() {
+        let tmp = fixture();
+        let root = tmp.path();
+        let path = "sample.txt";
+        let original = (0..60).map(|n| format!("line {n}\n")).collect::<String>();
+        fs::write(root.join(path), &original).unwrap();
+        git(root, &["add", path]);
+        git(root, &["commit", "-m", "original"]);
+        let changed = original
+            .replace("line 4\n", "@@ looks like a header\n")
+            .replace("line 24\n", "中间\n")
+            .replace("line 44\n", "last change\n");
+        fs::write(root.join(path), changed).unwrap();
+
+        for committed in [false, true] {
+            let mut args = json!({"path":path});
+            if committed {
+                git(root, &["add", path]);
+                git(root, &["commit", "-m", "three hunks"]);
+                args["base"] = json!("HEAD~1");
+            }
+            let ordinary = model_diff(root, args.clone()).unwrap();
+            assert!(ordinary.get("hunk").is_none());
+            let mut full = String::new();
+            for i in 1..=3 {
+                args["hunk"] = json!(i);
+                let page = model_diff(root, args.clone()).unwrap();
+                assert_eq!(page["hunk"], i);
+                assert_eq!(page["offset"], full.len());
+                let part = page["patch"].as_str().unwrap();
+                assert_eq!(part.starts_with("diff --git "), i == 1);
+                assert_eq!(
+                    part.lines().filter(|line| line.starts_with("@@ ")).count(),
+                    1
+                );
+                full.push_str(part);
+                assert_eq!(page["truncated"], i < 3);
+                if i < 3 {
+                    assert_eq!(page["next_hunk"], i + 1);
+                    assert_eq!(page["next_offset"], full.len());
+                } else {
+                    assert!(page.get("next_hunk").is_none() && page.get("next_offset").is_none());
+                }
+            }
+            assert_eq!(full, ordinary["patch"].as_str().unwrap());
+            args["hunk"] = json!(4);
+            assert_eq!(model_diff(root, args).unwrap_err(), "invalid_range");
+        }
+    }
+
+    #[test]
+    fn model_diff_reassembles_utf8_patches_larger_than_the_ui_preview() {
+        let tmp = fixture();
+        let root = tmp.path();
+        git(root, &["commit", "--allow-empty", "-m", "start"]);
+        let path = "large.txt";
+        fs::write(root.join(path), format!("{}\nlast\n", "大".repeat(46_000))).unwrap();
+        let first = model_diff(root, json!({"path":path})).unwrap();
+        assert_eq!(first["group"], "untracked");
+        assert_eq!(first["truncated"], true);
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "big"]);
+        let original = command(Path::new("git"), root)
+            .args([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "HEAD~1",
+                "HEAD",
+                "--",
+                path,
+            ])
+            .output()
+            .unwrap()
+            .stdout;
+        assert!(original.len() > OUTPUT_LIMIT);
+        let mut found = String::new();
+        loop {
+            let mut args = json!({"base":"HEAD~1","path":path});
+            if found.is_empty() {
+                args["hunk"] = json!(1);
+            } else {
+                args["offset"] = json!(found.len());
+            }
+            let page = model_diff(root, args).unwrap();
+            assert!(page.get("next_hunk").is_none());
+            let fragment = page["patch"].as_str().unwrap();
+            assert!(!fragment.is_empty() && fragment.len() <= 32 * 1024);
+            found.push_str(fragment);
+            if page["truncated"] == false {
+                assert!(page["next_offset"].is_null());
+                break;
+            }
+            assert_eq!(page["next_offset"], found.len());
+        }
+        assert_eq!(found.as_bytes(), original);
+        assert_eq!(
+            model_diff(
+                root,
+                json!({"base":"HEAD~1","path":path,"offset":found.len()+1})
+            )
+            .unwrap_err(),
+            "invalid_range"
+        );
     }
 
     #[test]

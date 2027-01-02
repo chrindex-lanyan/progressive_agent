@@ -88,7 +88,7 @@ fn add_file_help_tips(tools: &mut [Value]) {
         let params = &tool["function"]["parameters"];
         let tip = match tool["function"]["name"].as_str().map(super::core_tool_name) {
             Some("file.read") => {
-                " Use workspace-relative paths. For byte paging, resume at offset=next_offset without line parameters. When end is present, cap limit at end minus next_offset."
+                " Use workspace-relative paths. Resume truncated pages at offset=next_offset without line parameters. Stop at the original end even if the file continues."
             }
             Some(name @ ("command.execute" | "job.start")) => {
                 if crate::prompts::windows_executor(params) {
@@ -103,7 +103,7 @@ fn add_file_help_tips(tools: &mut [Value]) {
                     extra_tip = format!(" {usage}");
                     &extra_tip
                 } else if crate::prompts::supports_shell_text(params) {
-                    r#" Shell: command="pwd"."#
+                    r#" Use command="pwd" or args=["-c","pwd"], never both."#
                 } else if params["properties"]["command"].is_object() {
                     r#" For bash/sh use command="pwd" or args=["-c","pwd"]."#
                 } else {
@@ -119,6 +119,9 @@ fn add_file_help_tips(tools: &mut [Value]) {
             }
             Some("file.list") => " Use this instead of ls to inspect one directory.",
             Some("file.glob") => " Use **/*.rs (not *.rs) to find Rust files recursively.",
+            Some(crate::tools::GIT_DIFF_TOOL) => {
+                " Set base to HEAD~1 to review the last commit. Use the returned base and head to keep the comparison fixed."
+            }
             Some("file.search") => {
                 " Omit path for the workspace root. Use path for one file, glob for a directory filter, mode=regex for regular expressions."
             }
@@ -166,6 +169,26 @@ fn file_help_tips_only_enrich_visible_descriptions() {
                 .unwrap()
                 .contains("expected_sha256")
         );
+    }
+}
+
+#[test]
+fn mixed_command_arguments_get_schema_aware_feedback() {
+    for name in ["command_execute", "job_start"] {
+        let mut tools = [
+            json!({"function":{"name":name,"description":"Run.","parameters":{
+                "properties":{"executor":{"enum":["sh"]},"command":{},"scripts":{"items":{"properties":{"command":{}}}}}
+            }}}),
+        ];
+        let code = "mutually_exclusive_arguments";
+        let hint = super::tool_loop::format_hint(name, code, &tools).unwrap();
+        assert!(hint.contains("mutually exclusive") && hint.contains("literal argv"));
+        add_file_help_tips(&mut tools);
+        let help = tools[0]["function"]["description"].as_str().unwrap();
+        assert!(help.contains("command=") && help.contains("args=") && help.contains("never both"));
+        tools[0]["function"]["parameters"]["properties"] = json!({"executor":{"enum":["pwsh"]}});
+        let hint = super::tool_loop::format_hint(name, code, &tools).unwrap();
+        assert!(hint.contains("Remove command") && hint.contains("args") && !hint.contains("bash"));
     }
 }
 
@@ -677,6 +700,7 @@ fn canonical_help_name(name: &str) -> Option<String> {
     if canonical == "task.plan.get"
         || canonical == "task.plan.set"
         || super::wire_tool_name(&canonical) != canonical
+        || canonical == crate::tools::GIT_DIFF_TOOL
         || canonical == "help"
     {
         Some(canonical)

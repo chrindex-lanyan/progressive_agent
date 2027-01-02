@@ -7,8 +7,9 @@ impl Storage {
         &self,
         mut request: Request<'_>,
         call: Uuid,
+        effective: Value,
         check: &dyn Fn() -> std::result::Result<(), RpcError>,
-    ) -> std::result::Result<Value, RpcError> {
+    ) -> std::result::Result<(Value, recall::Remaining), RpcError> {
         let (session, run, step, name) = (request.session, request.run, request.step, request.name);
         check()?;
         self.require_active(session)
@@ -21,9 +22,9 @@ impl Storage {
             return Err(RpcError::new(CONFLICT, "recall_view_invalid"));
         }
         let guard = || check().map_err(|e| anyhow::anyhow!(e.message));
-        let result = self.verified_journal_controlled(session, &guard);
+        let result = self.recall_history(session, run, &guard);
         check()?;
-        let history = result.map_err(storage_error)?;
+        let history = result?;
         let intent = history
             .iter()
             .find(|e| {
@@ -53,8 +54,30 @@ impl Storage {
         }
         // Leave room for bounded diagnostic outcomes in the remaining admitted
         // slots; quota refusal itself carries no historical evidence.
-        request.max_bytes =
+        let remaining =
             (recall::MAX_RUN_BYTES - bytes).saturating_sub((recall::MAX_CALLS - calls - 1) * 256);
-        recall::execute(&read, &history, request, &previous, check)
+        request.max_bytes = request.max_bytes.min(remaining).min(recall::MAX_RESULT);
+        // Reserve and charge the same bytes. The serialized field replaces
+        // the closing brace with a comma.
+        let extra = if effective.is_null() {
+            0
+        } else {
+            serde_json::to_vec(&json!({"effective":effective}))
+                .map_err(storage_error)?
+                .len()
+                - 1
+        };
+        request.max_bytes = request.max_bytes.saturating_sub(extra);
+        let (mut result, size) = recall::execute(&read, &history, request, &previous, check)?;
+        if !effective.is_null() {
+            result["effective"] = effective;
+        }
+        Ok((
+            result,
+            recall::Remaining {
+                calls: recall::MAX_CALLS - calls - 1,
+                bytes: recall::MAX_RUN_BYTES - bytes - size - extra,
+            },
+        ))
     }
 }

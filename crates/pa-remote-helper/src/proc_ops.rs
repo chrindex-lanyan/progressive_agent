@@ -40,6 +40,7 @@ use pa_plugin_protocol::{
         RemoteEffect,
     },
 };
+use tempfile::TempDir;
 use uuid::Uuid;
 
 use crate::{fs_ops::coded_error, mounts::Directories};
@@ -203,6 +204,7 @@ fn validate_command_inputs(
 
 struct BwrapSpec<'a> {
     bwrap_bin: &'a Path,
+    scratch: Option<&'a Path>,
     root_canon: &'a Path,
     dirs: &'a Directories,
     mount: Option<ProcMount>,
@@ -226,6 +228,7 @@ fn build_bwrap_command_with_host_env(
 ) -> Result<Command, RpcError> {
     let BwrapSpec {
         bwrap_bin,
+        scratch,
         root_canon,
         dirs,
         mount,
@@ -256,6 +259,9 @@ fn build_bwrap_command_with_host_env(
     }
     for (k, v) in env {
         cmd.arg("--setenv").arg(k).arg(v);
+    }
+    if let Some(path) = scratch {
+        pa_linux_sandbox::bind_scratch(&mut cmd, path);
     }
     cmd.arg("--").arg(program).args(args);
     cmd.stdin(Stdio::null())
@@ -342,16 +348,51 @@ struct JobRecord {
 }
 
 #[derive(Default)]
-struct Foreground {
+struct LaunchState {
     active: HashMap<String, Arc<AtomicBool>>,
     early_cancels: VecDeque<String>,
+    scratch: HashMap<Uuid, Arc<TempDir>>,
     stopping: bool,
+}
+
+impl LaunchState {
+    fn scratch(
+        &mut self,
+        id: Option<Uuid>,
+        read_only: bool,
+        mount: Option<ProcMount>,
+    ) -> Result<Option<Arc<TempDir>>, RpcError> {
+        if self.stopping {
+            return Err(cancelled_before_launch());
+        }
+        let Some(id) = id else { return Ok(None) };
+        if read_only || mount.is_some_and(|m| m.scope == ProcScope::HostOnce) {
+            return Ok(None);
+        }
+        if let Some(dir) = self.scratch.get(&id) {
+            return Ok(Some(Arc::clone(dir)));
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("pa-scratch-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .map_err(|err| {
+                coded_error(
+                    NOT_READY,
+                    "scratch_unavailable",
+                    format!("cannot create a private scratch directory: {}", err.kind()),
+                )
+            })?;
+        let dir = Arc::new(dir);
+        self.scratch.insert(id, Arc::clone(&dir));
+        Ok(Some(dir))
+    }
 }
 
 pub struct ProcManager {
     bwrap_bin: Option<PathBuf>,
     view_ready: AtomicBool,
-    foreground: Mutex<Foreground>,
+    launches: Mutex<LaunchState>,
     jobs: Mutex<HashMap<String, JobRecord>>,
 }
 
@@ -360,7 +401,7 @@ impl ProcManager {
         Self {
             bwrap_bin,
             view_ready: AtomicBool::new(false),
-            foreground: Mutex::default(),
+            launches: Mutex::default(),
             jobs: Mutex::new(HashMap::new()),
         }
     }
@@ -389,25 +430,30 @@ impl ProcManager {
     }
 
     pub fn shutdown(&self) {
-        if let Ok(mut execs) = self.foreground.lock() {
+        let scratch = if let Ok(mut execs) = self.launches.lock() {
             execs.stopping = true;
             for flag in execs.active.values() {
                 flag.store(true, Ordering::Release);
             }
-        }
+            std::mem::take(&mut execs.scratch)
+        } else {
+            HashMap::new()
+        };
         if let Ok(jobs) = self.jobs.lock() {
             for rec in jobs.values() {
                 rec.cancel.store(true, Ordering::Release);
             }
         }
-        // On SSH EOF let foreground workers signal their process groups and reap.
+        // The watchdog exits without running destructors. Release the registry
+        // here, after workers have had a chance to reap their children.
         let deadline = Instant::now() + Duration::from_secs(1);
         thread::sleep(Duration::from_millis(50));
         while Instant::now() < deadline
-            && self
-                .foreground
+            && (self
+                .launches
                 .lock()
                 .is_ok_and(|execs| !execs.active.is_empty())
+                || scratch.values().any(|dir| Arc::strong_count(dir) > 1))
         {
             thread::sleep(POLL_INTERVAL);
         }
@@ -437,14 +483,11 @@ impl ProcManager {
             .clamp(MIN_OUTPUT_BYTES, MAX_OUTPUT_BYTES);
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        {
+        let scratch = {
             let mut guard = self
-                .foreground
+                .launches
                 .lock()
                 .map_err(|_| coded_error(NOT_READY, "lock_poisoned", "proc lock poisoned"))?;
-            if guard.stopping {
-                return Err(cancelled_before_launch());
-            }
             if let Some(index) = guard.early_cancels.iter().position(|id| id == &exec_id) {
                 guard.early_cancels.remove(index);
                 return Err(cancelled_before_launch());
@@ -456,10 +499,12 @@ impl ProcManager {
                     "an execution with this exec_id is already running",
                 ));
             }
+            let scratch = guard.scratch(params.scratch_id, params.read_only, params.mount)?;
             guard
                 .active
                 .insert(exec_id.clone(), Arc::clone(&cancel_flag));
-        }
+            scratch
+        };
 
         struct ExecCleanup<'a> {
             mgr: &'a ProcManager,
@@ -467,7 +512,7 @@ impl ProcManager {
         }
         impl Drop for ExecCleanup<'_> {
             fn drop(&mut self) {
-                if let Ok(mut guard) = self.mgr.foreground.lock() {
+                if let Ok(mut guard) = self.mgr.launches.lock() {
                     guard.active.remove(&self.exec_id);
                 }
             }
@@ -493,6 +538,7 @@ impl ProcManager {
         } else {
             build_bwrap_command(BwrapSpec {
                 bwrap_bin,
+                scratch: scratch.as_deref().map(TempDir::path),
                 root_canon,
                 dirs: &dirs,
                 mount: params.mount,
@@ -606,7 +652,7 @@ impl ProcManager {
         let _ = self.require_bwrap()?;
         let exec_id = checked_exec_id(&params.exec_id)?;
         let mut guard = self
-            .foreground
+            .launches
             .lock()
             .map_err(|_| coded_error(NOT_READY, "lock_poisoned", "proc lock poisoned"))?;
         let cancelled = if let Some(flag) = guard.active.get(&exec_id) {
@@ -674,8 +720,14 @@ impl ProcManager {
             }
         }
 
+        let scratch = self
+            .launches
+            .lock()
+            .map_err(|_| coded_error(NOT_READY, "lock_poisoned", "proc lock poisoned"))?
+            .scratch(params.scratch_id, params.read_only, params.mount)?;
         let mut cmd = build_bwrap_command(BwrapSpec {
             bwrap_bin,
+            scratch: scratch.as_deref().map(TempDir::path),
             root_canon,
             dirs: &dirs,
             mount: params.mount,
@@ -738,6 +790,7 @@ impl ProcManager {
             };
             let _ = out_thread.join();
             let _ = err_thread.join();
+            drop(scratch);
             if let Ok(mut entry) = wait_inner.lock() {
                 entry.exit_code = status.and_then(|s| s.code());
                 entry.signal = status.and_then(|s| s.signal());
@@ -886,20 +939,87 @@ fn pump_pipe_to_ring<R: Read>(pipe: Option<R>, inner: Arc<Mutex<JobEntry>>) {
     let Some(mut reader) = pipe else {
         return;
     };
-    let mut chunk = [0u8; 4096];
-    while let Ok(n) = reader.read(&mut chunk) {
-        if n == 0 {
-            break;
+    // The ring merges both pipes. A poll or a write from the other pipe must
+    // not split a character. Retain only an unfinished suffix in this pump.
+    let mut chunk = [0u8; 4096 + 3];
+    let mut pending = 0;
+    loop {
+        let n = match reader.read(&mut chunk[pending..pending + 4096]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(0) | Err(_) => {
+                if pending != 0
+                    && let Ok(mut entry) = inner.lock()
+                {
+                    entry.ring.push(&chunk[..pending]);
+                }
+                return;
+            }
+            Ok(n) => pending + n,
+        };
+        let ready = chunk[..n]
+            .iter()
+            .rposition(|b| b & 0xc0 != 0x80)
+            .filter(|&start| {
+                std::str::from_utf8(&chunk[start..n]).is_err_and(|e| e.error_len().is_none())
+            })
+            .unwrap_or(n);
+        if ready != 0
+            && let Ok(mut entry) = inner.lock()
+        {
+            entry.ring.push(&chunk[..ready]);
         }
-        if let Ok(mut entry) = inner.lock() {
-            entry.ring.push(&chunk[..n]);
-        }
+        chunk.copy_within(ready..n, 0);
+        pending = n - ready;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_text_joins_split_characters_before_merging_pipes_and_flushes_raw_eof() {
+        struct Pipe {
+            inner: Arc<Mutex<JobEntry>>,
+            reads: usize,
+        }
+        impl Read for Pipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                let bytes: &[u8] = match self.reads {
+                    1 => b"A\xff\xf0\x9f",
+                    2 => {
+                        // A running read sees the complete prefix; the other
+                        // pipe may write before the rest of the character.
+                        assert_eq!(self.inner.lock().unwrap().ring.read_from(0, 64).3, b"A\xff");
+                        pump_pipe_to_ring(Some(&b"warn"[..]), self.inner.clone());
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                    3 => b"\x93\x8c\xe4\xb8",
+                    _ => return Ok(0),
+                };
+                buf[..bytes.len()].copy_from_slice(bytes);
+                Ok(bytes.len())
+            }
+        }
+        let inner = Arc::new(Mutex::new(JobEntry {
+            ring: BoundedRing::new(64),
+            state: "running".into(),
+            reason: None,
+            exit_code: None,
+            signal: None,
+            finished_at: None,
+        }));
+        let pipe = Pipe {
+            inner: inner.clone(),
+            reads: 0,
+        };
+        pump_pipe_to_ring(Some(pipe), inner.clone());
+        let (_, next, lossy, bytes, more) = inner.lock().unwrap().ring.read_from(0, 64);
+        assert_eq!(bytes, b"A\xffwarn\xf0\x9f\x93\x8c\xe4\xb8");
+        assert_eq!(next, bytes.len() as u64);
+        assert!(!lossy && !more);
+    }
 
     #[test]
     fn exec_timeout_never_extends_a_short_approved_budget() {
@@ -934,6 +1054,7 @@ mod tests {
             .exec(
                 &root,
                 ProcExecParams {
+                    scratch_id: None,
                     mount: None,
                     exec_id: None,
                     program: "/bin/sh".into(),
@@ -953,6 +1074,7 @@ mod tests {
             .start_job(
                 &root,
                 JobStartParams {
+                    scratch_id: None,
                     mount: None,
                     program: "/bin/sh".into(),
                     args: vec!["-c".into(), "echo hi".into()],
@@ -1000,6 +1122,7 @@ mod tests {
         assert_eq!(mount.scope, ProcScope::HostOnce);
         assert_eq!(mount.host_uid, Some(uid));
         let params = ProcExecParams {
+            scratch_id: Some(Uuid::new_v4()),
             mount: Some(mount),
             exec_id: None,
             program: "/bin/sh".into(),
@@ -1042,6 +1165,7 @@ mod tests {
             assert!(mgr.exec(root, invalid).is_err());
         }
         let job = JobStartParams {
+            scratch_id: None,
             mount: params.mount,
             program: params.program.clone(),
             args: params.args.clone(),
@@ -1062,6 +1186,7 @@ mod tests {
             mgr.exec(root, params).unwrap_err().data.unwrap()["code"],
             "conflict"
         );
+        assert!(mgr.launches.lock().unwrap().scratch.is_empty());
         assert!(!root.join("src/executed").exists());
     }
 
@@ -1099,7 +1224,7 @@ mod tests {
         let error = mgr.exec(tmp.path(), params).unwrap_err();
         assert_eq!(error.data.unwrap()["code"], "cancelled");
         assert!(!tmp.path().join("ran").exists());
-        let execs = mgr.foreground.lock().unwrap();
+        let execs = mgr.launches.lock().unwrap();
         assert_eq!(
             execs.early_cancels.len(),
             crate::linux::MAX_CONCURRENT_EXECS - 1
@@ -1130,6 +1255,7 @@ mod tests {
                 )
                 .unwrap()[0];
             let params = ProcExecParams {
+                scratch_id: None,
                 mount: Some(mount),
                 exec_id: Some("one".into()),
                 program: "/bin/sh".into(),
@@ -1196,6 +1322,7 @@ mod tests {
             mgr.exec(
                 root,
                 ProcExecParams {
+                    scratch_id: None,
                     mount: Some(mount),
                     exec_id: None,
                     program: "/bin/sh".into(),
@@ -1269,6 +1396,97 @@ mod tests {
     }
 
     #[test]
+    fn scratch_is_private_and_outlives_its_registry_while_in_use() {
+        let mut state = LaunchState::default();
+        let id = Some(Uuid::new_v4());
+        assert!(state.scratch(id, true, None).unwrap().is_none());
+        assert!(state.scratch.is_empty());
+        let held = state.scratch(id, false, None).unwrap().unwrap();
+        let path = held.path().to_path_buf();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(Arc::ptr_eq(
+            &held,
+            &state.scratch(id, false, None).unwrap().unwrap()
+        ));
+        drop(state);
+        assert!(path.is_dir());
+        drop(held);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn bwrap_scratch_survives_failed_commands_and_jobs_but_not_shutdown() {
+        let Some(bwrap) = probe_bwrap() else { return };
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let mgr = ProcManager::new(Some(bwrap));
+        let id = Uuid::new_v4();
+        let exec = |owner, read_only, script: &str| {
+            mgr.exec(
+                root,
+                ProcExecParams {
+                    scratch_id: Some(owner),
+                    mount: None,
+                    exec_id: None,
+                    program: "/bin/sh".into(),
+                    args: vec!["-ec".into(), script.into()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(5_000),
+                    max_output_bytes: None,
+                    read_only,
+                    allow_network: false,
+                },
+            )
+            .unwrap()
+        };
+        let failed = exec(
+            id,
+            false,
+            r#"test "$PA_SCRATCH" = /scratch; touch /tmp/transient; echo probe > "$PA_SCRATCH/code"; exit 7"#,
+        );
+        assert_eq!(failed.exit_code, Some(7), "{failed:?}");
+        let verify =
+            r#"test ! -e /tmp/transient; cd "$PA_SCRATCH"; grep -qx probe code; echo ok > result"#;
+        let job = mgr
+            .start_job(
+                root,
+                JobStartParams {
+                    scratch_id: Some(id),
+                    mount: None,
+                    program: "/bin/sh".into(),
+                    args: vec!["-ec".into(), verify.into()],
+                    cwd: None,
+                    env: BTreeMap::new(),
+                    timeout_ms: Some(5_000),
+                    read_only: false,
+                    allow_network: false,
+                },
+            )
+            .unwrap();
+        let done = read_finished_job(&mgr, &job.job_id);
+        assert_eq!(done.exit_code, Some(0), "{done:?}");
+        assert_eq!(exec(id, false, "cat /scratch/result").stdout, "ok\n");
+        let peer = exec(
+            Uuid::new_v4(),
+            false,
+            "test -d /scratch; test ! -e /scratch/result",
+        );
+        assert_eq!(peer.exit_code, Some(0), "{peer:?}");
+        let read = exec(id, true, r#"test -z "$PA_SCRATCH"; test ! -e /scratch"#);
+        assert_eq!(read.exit_code, Some(0), "{read:?}");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+        let path = mgr.launches.lock().unwrap().scratch[&id]
+            .path()
+            .to_path_buf();
+        mgr.shutdown();
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn bwrap_exec_and_job_isolate_workspace_and_enforce_read_only_and_timeout() {
         let Some(bwrap_bin) = probe_bwrap() else {
             return;
@@ -1287,6 +1505,7 @@ mod tests {
             .exec(
                 &root,
                 ProcExecParams {
+                    scratch_id: None,
                     mount: None,
                     exec_id: Some("e-iso".into()),
                     program: "/bin/sh".into(),
@@ -1320,6 +1539,7 @@ mod tests {
             .exec(
                 &root,
                 ProcExecParams {
+                    scratch_id: None,
                     mount: None,
                     exec_id: None,
                     program: "/bin/sh".into(),
@@ -1341,6 +1561,7 @@ mod tests {
             .exec(
                 &root,
                 ProcExecParams {
+                    scratch_id: None,
                     mount: None,
                     exec_id: None,
                     program: "/bin/sh".into(),
@@ -1361,6 +1582,7 @@ mod tests {
             .start_job(
                 &root,
                 JobStartParams {
+                    scratch_id: None,
                     mount: None,
                     program: "/bin/sh".into(),
                     args: vec!["-c".into(), "echo line1; sleep 10".into()],
@@ -1422,6 +1644,7 @@ mod tests {
         let root = fs::canonicalize(tmp.path()).unwrap();
         let mgr = ProcManager::new(Some(bwrap_bin));
         let mut params = JobStartParams {
+            scratch_id: None,
             mount: None,
             program: "/bin/sh".into(),
             args: vec!["-c".into(), "echo done".into()],
@@ -1533,6 +1756,7 @@ echo REMOTE_OK
         let out = build_bwrap_command_with_host_env(
             BwrapSpec {
                 bwrap_bin: &bwrap_bin,
+                scratch: None,
                 root_canon: &ws,
                 dirs: &dirs,
                 mount: None,

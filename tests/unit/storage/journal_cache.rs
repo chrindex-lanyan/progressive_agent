@@ -171,6 +171,74 @@ fn verified_append_supplies_the_next_main_and_ui_reads_without_a_scan() {
 
 #[cfg(any(target_os = "linux", windows))]
 #[test]
+fn pending_input_batch_uses_one_history_even_after_restart_and_eviction() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store.create_session(Uuid::new_v4(), "inputs").unwrap().id;
+    let before = journal_scan_count_for_test();
+    assert!(store.pending_input_batch(session).unwrap().0.is_empty());
+    assert_eq!(journal_scan_count_for_test(), before);
+
+    let [first, second, third] = ["one", "two", "three"].map(|text| {
+        store
+            .enqueue_input(session, Uuid::new_v4(), text)
+            .unwrap()
+            .id
+    });
+    // Crash after the first message, before the consuming snapshot.
+    assert!(matches!(
+        store.append(EventDraft {
+            event_id: first,
+            session_id: session,
+            kind: "user.message".into(),
+            created_at: now_timestamp(),
+            payload: json!({"input_id":first}),
+        }),
+        AppendOutcome::Committed(_)
+    ));
+    append_audit(&mut store, session, &"x".repeat(32 * 1024));
+    let check = |store: &Storage, scans| {
+        let before = journal_scan_count_for_test();
+        let (inputs, new_ids) = store.pending_input_batch(session).unwrap();
+        assert!(inputs.iter().map(|i| i.id).eq([first, second, third]));
+        assert_eq!(new_ids, HashSet::from([second, third]));
+        assert_eq!(journal_scan_count_for_test() - before, scans);
+    };
+    check(&store, 0);
+    drop(store);
+    let mut store = open_store(&temp);
+    store.clear_journal_caches();
+    store.journal_cache_max_bytes = 8 * 1024;
+    check(&store, 1);
+    store.main_request_history(session, true).unwrap();
+    assert!(store.verified_offsets(session).unwrap().unwrap().partial());
+    check(&store, 0);
+
+    let other = store.create_session(Uuid::new_v4(), "peer").unwrap().id;
+    store
+        .db
+        .execute(
+            "UPDATE event_index SET session_id=?1 WHERE event_id=?2",
+            params![other.to_string(), first.to_string()],
+        )
+        .unwrap();
+    assert_eq!(
+        store.pending_input_batch(session).unwrap_err().code,
+        CONFLICT
+    );
+    store
+        .db
+        .execute(
+            "DELETE FROM event_index WHERE event_id=?1",
+            [first.to_string()],
+        )
+        .unwrap();
+    store.clear_journal_caches();
+    check(&store, 1);
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
 fn live_history_spills_snapshot_lists_but_preserves_raw_pages_and_counts() {
     let temp = tempfile::tempdir().unwrap();
     let mut store = open_store(&temp);

@@ -266,7 +266,11 @@ impl RuntimeService {
                     {
                         super::job_tools::recover_start(self, session, &slot).await?
                     } else if started
-                        && (super::tool_loop::is_file_read(&slot.name) || slot.name == "job.read")
+                        && (super::tool_loop::is_file_read(&slot.name)
+                            || matches!(
+                                slot.name.as_str(),
+                                "job.read" | crate::tools::GIT_DIFF_TOOL
+                            ))
                     {
                         // The read may have run, but it cannot have changed the workspace.
                         synthetic("interrupted", "read")

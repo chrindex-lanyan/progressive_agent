@@ -107,6 +107,8 @@ fn step_fact(event: &JournalEvent, skill_calls: &mut HashSet<Uuid>) -> Option<Jo
             .and_then(|s| Uuid::parse_str(s).ok())
     };
     match event.kind.as_str() {
+        // Only the stable ID is needed to resume injection before a snapshot.
+        "user.message" => return Some(with_payload(event, Value::Null)),
         "skill.selection"
         | crate::team::MODE_EVENT
         | "budget.opened"
@@ -241,9 +243,12 @@ impl LiveIndex {
     pub(super) fn visit_cold(
         &self,
         file: &mut File,
-        visit: impl FnMut(usize, JournalEvent),
+        mut visit: impl FnMut(usize, JournalEvent),
     ) -> Result<()> {
-        self.visit_indices(file, 0..self.history.cold_end, visit)
+        self.visit_indices(file, 0..self.history.cold_end, |i, row| {
+            visit(i, row);
+            Ok(())
+        })
     }
 
     #[cfg(test)]
@@ -275,7 +280,7 @@ impl LiveIndex {
         &self,
         file: &mut File,
         indices: impl Iterator<Item = usize>,
-        mut visit: impl FnMut(usize, JournalEvent),
+        mut visit: impl FnMut(usize, JournalEvent) -> Result<()>,
     ) -> Result<()> {
         if !self.partial() {
             return Ok(());
@@ -324,30 +329,29 @@ impl LiveIndex {
             if !h.exact {
                 h.retire_if_old(i, &mut row);
             }
-            visit(i, row);
+            visit(i, row)?;
         }
         Ok(())
     }
 
     fn main_rows(
-        &mut self,
+        &self,
         file: &mut File,
-        limit: usize,
         mut rows: Vec<JournalEvent>,
+        check: impl Fn() -> Result<()>,
     ) -> Result<Vec<JournalEvent>> {
         let h = &self.history;
-        if h.exact {
-            // An image or legacy recall marker can appear after eviction.
-            drop(rows);
-            return self.hydrated_rows(file, limit);
-        }
         let hot = h.rows.iter().filter(|row| required_for_main(row));
         if rows.is_empty() {
             rows.reserve_exact(h.cold_main.len() + hot.clone().count());
             self.visit_indices(
                 file,
                 h.cold_main.iter().map(|entry| entry.index),
-                |_, row| rows.push(row),
+                |_, row| {
+                    check()?;
+                    rows.push(row);
+                    Ok(())
+                },
             )?;
         } else {
             // During the first scan a snapshot may have left the deque
@@ -356,7 +360,10 @@ impl LiveIndex {
                 h.retire_if_old(entry.index, row);
             }
         }
-        rows.extend(hot.cloned());
+        for row in hot {
+            check()?;
+            rows.push(row.clone());
+        }
         Ok(rows)
     }
 
@@ -758,6 +765,15 @@ impl Storage {
         Ok((self.live_version(session)?.as_ref() == Some(&idx.version)).then_some(idx))
     }
 
+    pub(in crate::storage) fn recent_index_rows(
+        &self,
+        session: Uuid,
+    ) -> std::result::Result<Option<impl Iterator<Item = &JournalEvent>>, RpcError> {
+        Ok(self
+            .verified_offsets(session)?
+            .map(|idx| idx.history.rows.iter().rev()))
+    }
+
     pub(super) fn live_index_for(
         &self,
         session: Uuid,
@@ -909,6 +925,51 @@ impl Storage {
         Ok(Some(index))
     }
 
+    /// A live recall uses the same evidence as main request construction.
+    /// Its committed intent pins the original snapshot lists for this run.
+    /// Never substitute a recent tail or an offsets-only index.
+    pub(in crate::storage) fn recall_history(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        check: &dyn Fn() -> Result<()>,
+    ) -> std::result::Result<std::borrow::Cow<'_, [JournalEvent]>, RpcError> {
+        use std::borrow::Cow;
+        if let Some(cached) = self.live_cached_journal(session)? {
+            return Ok(Cow::Borrowed(&cached.events));
+        }
+        let Some(idx) = self
+            .verified_offsets(session)?
+            .filter(|idx| !idx.history.exact && idx.history.recall_runs.contains(&run))
+        else {
+            return self
+                .verified_journal_controlled(session, check)
+                .map(Cow::Owned)
+                .map_err(storage_error);
+        };
+        let path = self.journal_path(session);
+        let mut file = open_journal_for_read(&path).map_err(storage_error)?;
+        let rows = idx
+            .main_rows(&mut file, Vec::new(), check)
+            .map_err(storage_error)?;
+        let (rows, _, _) = idx.history.project(
+            |i, row| {
+                check()?;
+                idx.history.restore(&mut file, i, row)
+            },
+            rows,
+            true,
+            idx.len(),
+        )?;
+        self.confirm_observation(
+            &path,
+            session,
+            &idx.version.point.file,
+            &idx.version.point.head,
+        )?;
+        Ok(Cow::Owned(rows))
+    }
+
     pub(crate) fn main_request_history(
         &mut self,
         session: Uuid,
@@ -923,9 +984,14 @@ impl Storage {
             } else {
                 0
             };
-            let rows = idx
-                .main_rows(&mut file, self.journal_cache_max_bytes, rows)
-                .map_err(storage_error)?;
+            let rows = if idx.history.exact {
+                // An image or legacy recall marker can appear after eviction.
+                drop(rows);
+                idx.hydrated_rows(&mut file, self.journal_cache_max_bytes)
+            } else {
+                idx.main_rows(&mut file, rows, || Ok(()))
+            }
+            .map_err(storage_error)?;
             let result = idx.history.project(
                 |i, row| {
                     if i < originals {

@@ -404,6 +404,58 @@ fn all_deepseek_assistant_history_requires_original_reasoning_with_tools() {
 }
 
 #[test]
+fn compact_receipt_remains_a_stable_tool_pair_across_wire_profiles() {
+    let text = crate::tool_receipts::model_content(
+        "job.read",
+        &json!({"status":"completed","effect":"read","result":{
+            "job":{"id":"one","request":{"args":["raw-only"]},"status":"completed",
+                   "result":{"business_success":false,"scripts":[{"exit_code":7}]}},
+            "output":{"next_seq":1,"has_more":false,
+                      "chunks":[{"text":"中文","data_base64":"raw-only"}]}
+        }}),
+    )
+    .unwrap();
+    assert!(!text.contains("raw-only"));
+    let messages = [
+        json!({"role":"system","content":"system"}),
+        json!({"role":"user","content":"read the job"}),
+        json!({"role":"assistant","content":null,"tool_calls":[
+            {"id":"call_one","type":"function","function":{"name":"job_read","arguments":r#"{"job_id":"one"}"#}}
+        ]}),
+        json!({"role":"tool","tool_call_id":"call_one","content":text}),
+        json!({"role":"assistant","content":"done"}),
+    ];
+    for profile in [
+        Profile::OpenAi,
+        Profile::OpenAiResponses,
+        Profile::AnthropicMessages,
+        Profile::DeepSeek,
+    ] {
+        let config = ProviderConfig {
+            profile,
+            ..Default::default()
+        };
+        let mut messages = messages.clone();
+        if profile == Profile::DeepSeek {
+            messages[2]["reasoning_content"] = json!("check status");
+            messages[4]["reasoning_content"] = json!("report failure");
+        }
+        let initial = build_request(&config, &messages[..4], &[]).unwrap();
+        let extended = build_request(&config, &messages, &[]).unwrap();
+        let (field, result) = match profile {
+            Profile::OpenAiResponses => ("input", &initial["input"][2]["output"]),
+            Profile::AnthropicMessages => {
+                ("messages", &initial["messages"][2]["content"][0]["content"])
+            }
+            _ => ("messages", &initial["messages"][3]["content"]),
+        };
+        assert_eq!(result, &text);
+        let before = initial[field].as_array().unwrap();
+        assert!(extended[field].as_array().unwrap().starts_with(before));
+    }
+}
+
+#[test]
 fn tool_history_pairs_exactly_and_reuses_ids_only_after_batch_completion() {
     let adapter = client(Profile::OpenAi);
     let history = [

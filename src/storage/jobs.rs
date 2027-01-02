@@ -1,6 +1,7 @@
 //! Durable noninteractive background jobs and bounded incremental output.
 //! Numeric process identifiers never enter these records or authorize a signal.
 use super::*;
+use crate::context::{JobNoticeOutput, MAX_JOB_NOTICE_OUTPUT_BYTES};
 
 pub const MAX_ACTIVE_JOBS: usize = 4;
 pub const MAX_JOBS_PER_SESSION: usize = 64;
@@ -135,12 +136,40 @@ fn notice_content(job: &BackgroundJob) -> std::result::Result<String, RpcError> 
         }
         &reason[..end]
     });
+    let result = job.result.as_ref().unwrap_or(&Value::Null);
+    let last = result["scripts"]
+        .as_array()
+        .and_then(|rows| rows.last())
+        .filter(|row| crate::jobs::reports_last_exit(&job.status, row["business_success"] == true))
+        .unwrap_or(result);
+    // A continued batch can end with a successful script after an earlier failure.
+    let code = |field: &str| {
+        result[field]
+            .as_i64()
+            .filter(|_| job.status == "completed")
+            .or_else(|| last[field].as_i64())
+            .and_then(|n| i32::try_from(n).ok())
+    };
+    let outcome = crate::context::JobNoticeResult {
+        business_success: result["business_success"].as_bool(),
+        exit_code: code("exit_code"),
+        signal: code("signal"),
+    };
     let content = serde_json::to_string(&json!({
         "job_id":job.id,"status":job.status,"effect":job.effect,"reason":reason,
+        "result":outcome,
         "finished_at":job.finished_at,"output_bytes":job.output_bytes,"output_truncated":job.output_truncated,
     })).map_err(storage_error)?;
     crate::context::validate_job_notice(&content).map_err(storage_error)?;
     Ok(content)
+}
+
+fn decoded_log(bytes: &[u8]) -> Option<String> {
+    let (text, encoding) = crate::platform::decode_command_output(bytes);
+    if encoding == "lossy-utf-8" || text.contains(['\0', '\u{fffd}']) {
+        return None;
+    }
+    Some(text.into_owned())
 }
 
 impl Storage {
@@ -148,13 +177,203 @@ impl Storage {
         &self,
         session: Uuid,
         id: Uuid,
-    ) -> std::result::Result<(String, String), RpcError> {
+    ) -> std::result::Result<(String, String, Option<String>), RpcError> {
         let job = self.background_job(session, id)?;
         let content = notice_content(&job)?;
+        let delivery = self.job_notice_delivery(&job, &content)?;
         Ok((
             job.finished_at
                 .ok_or_else(|| storage_error("job completion has no finish time"))?,
             content,
+            delivery,
+        ))
+    }
+
+    // Only the contiguous tail since admission matters. If that prefix was
+    // evicted, leave the cursor-based read path intact without scanning disk.
+    fn unread_after_seq<'a>(
+        &self,
+        job_id: Uuid,
+        recent: impl Iterator<Item = &'a JournalEvent>,
+    ) -> Option<u64> {
+        let id = job_id.to_string();
+        let mut results = HashMap::new();
+        let mut pages = Vec::new();
+        let receipt = |event: &JournalEvent| -> Option<Value> {
+            let message =
+                crate::projection::model_message_from_reader(&|r| self.read_asset(r), event)
+                    .ok()?;
+            serde_json::from_str(message["content"].as_str()?).ok()
+        };
+        for event in recent {
+            let p = &event.payload;
+            match event.kind.as_str() {
+                "job.started" if p["job_id"] == id => {
+                    // Replay the read ranges in issue order. A guessed cursor
+                    // beyond the delivered prefix cannot acknowledge the gap.
+                    return pages
+                        .into_iter()
+                        .rev()
+                        .try_fold(0_u64, |seen, (after, end)| {
+                            (after <= seen).then_some(seen.max(end))
+                        });
+                }
+                "tool.result" if p["call_id"] == id => {
+                    // After recovery a start may already include local previews.
+                    // A terminal SSH status alone does not convey the merged log.
+                    let start = receipt(event)?;
+                    let scripts = &start["result"]["job"]["result"]["scripts"];
+                    if scripts.as_array().is_some_and(|rows| {
+                        rows.iter().any(|row| {
+                            ["stdout", "stderr"].iter().any(|&key| {
+                                row[key]
+                                    .as_str()
+                                    .or_else(|| row[key]["preview"].as_str())
+                                    .is_some_and(|s| !s.is_empty())
+                            })
+                        })
+                    }) {
+                        return None;
+                    }
+                }
+                "tool.result" if p["effect"] == "read" => {
+                    if let Some(call) = p["call_id"].as_str() {
+                        results.insert(call, event);
+                    }
+                }
+                "tool.intent" => {
+                    // Discard unrelated results as soon as we pass their intent.
+                    let result = p["call_id"].as_str().and_then(|call| results.remove(call));
+                    if p["plan"]["name"] != "job.read"
+                        || p["plan"]["arguments"]["job_id"]
+                            .as_str()
+                            .and_then(|value| Uuid::parse_str(value).ok())
+                            != Some(job_id)
+                    {
+                        continue;
+                    }
+                    // Even a timed-out poll may have delivered complete chunks.
+                    let page = receipt(result?)?;
+                    if page["result"]["job"]["id"] != id {
+                        return None;
+                    }
+                    if let Some(last) = page["result"]["output"]["chunks"].as_array()?.last() {
+                        let after = p["plan"]["arguments"]["after_seq"].as_u64().unwrap_or(0);
+                        pages.push((after, last["seq"].as_u64()?));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn job_notice_delivery(
+        &self,
+        job: &BackgroundJob,
+        content: &str,
+    ) -> std::result::Result<Option<String>, RpcError> {
+        let result = job.result.as_ref().unwrap_or(&Value::Null);
+        if job.status != "completed"
+            || job.effect != "confirmed"
+            || job.output_truncated
+            || result["output_complete"] != true
+            || !result["business_success"].is_boolean()
+            || job.output_bytes == 0
+        {
+            return Ok(None);
+        }
+        let cursor = if let Some(rows) = self.recent_index_rows(job.session_id)? {
+            self.unread_after_seq(job.id, rows)
+        } else {
+            self.live_rows(job.session_id)?
+                .and_then(|(_, rows)| self.unread_after_seq(job.id, rows.iter().rev()))
+        };
+        let Some(after) = cursor else { return Ok(None) };
+        let preview = job.output_bytes > MAX_JOB_NOTICE_OUTPUT_BYTES as u64;
+        if !preview && after != 0 {
+            return Ok(None);
+        }
+
+        // Walk the (job_id, seq) index backwards, never materializing the
+        // whole log. A preview does not advance the durable read cursor.
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT stream,offset,bytes FROM background_job_output
+             WHERE job_id=?1 AND seq>?2 ORDER BY seq DESC",
+            )
+            .map_err(storage_error)?;
+        let mut rows = statement
+            .query(params![job.id.to_string(), after])
+            .map_err(storage_error)?;
+        let mut stdout = (Vec::new(), None);
+        let mut stderr = (Vec::new(), None);
+        let mut remaining = MAX_JOB_NOTICE_OUTPUT_BYTES;
+        while remaining > 0
+            && let Some(row) = rows.next().map_err(storage_error)?
+        {
+            let (stream, start) = match row
+                .get_ref(0)
+                .map_err(storage_error)?
+                .as_str()
+                .map_err(storage_error)?
+            {
+                "stdout" => &mut stdout,
+                "stderr" => &mut stderr,
+                _ => return Ok(None),
+            };
+            let bytes = row
+                .get_ref(2)
+                .map_err(storage_error)?
+                .as_blob()
+                .map_err(storage_error)?;
+            let offset = row.get::<_, usize>(1).map_err(storage_error)?;
+            if start.is_some_and(|next| next != offset + bytes.len()) {
+                return Ok(None);
+            }
+            let take = remaining.min(bytes.len());
+            stream.extend(bytes.iter().rev().take(take).copied());
+            *start = Some(offset + bytes.len() - take);
+            remaining -= take;
+        }
+        if !preview && (stdout.0.len() + stderr.0.len()) as u64 != job.output_bytes {
+            return Ok(None);
+        }
+        let decode = |(mut bytes, start): (Vec<u8>, Option<usize>)| {
+            bytes.reverse();
+            if start.unwrap_or(0) != 0 {
+                if !preview {
+                    return None;
+                }
+                // The window may begin inside a UTF-8 character. Only show
+                // complete text, and don't guess a code page from a suffix.
+                let skip = bytes
+                    .iter()
+                    .take(3)
+                    .take_while(|b| **b & 0xc0 == 0x80)
+                    .count();
+                let text = std::str::from_utf8(&bytes[skip..]).ok()?;
+                return (!text.contains(['\0', '\u{fffd}'])).then(|| text.to_owned());
+            }
+            decoded_log(&bytes)
+        };
+        let (Some(stdout), Some(stderr)) = (decode(stdout), decode(stderr)) else {
+            return Ok(None);
+        };
+        let output = if job.request["source"] == "ssh" {
+            // The SSH helper merges both pipes into its stdout channel.
+            if !stderr.is_empty() {
+                return Ok(None);
+            }
+            JobNoticeOutput::Ssh { combined: stdout }
+        } else {
+            JobNoticeOutput::Local { stdout, stderr }
+        };
+        Ok(crate::context::with_job_notice_output(
+            content,
+            output,
+            preview.then_some(after),
         ))
     }
 
@@ -204,8 +423,11 @@ impl Storage {
                                     'spawned',result_json->'spawned','reaped',result_json->'reaped',
                                     'output_complete',result_json->'output_complete',
                                     'artifacts',result_json->'artifacts',
-                                    'exit_code',result_json->'$.scripts[#-1].exit_code') END,
-                    updated_at,finished_at,json_type(result_json,'$.artifacts') IS NOT NULL
+                                    'exit_code',coalesce(CASE WHEN status='completed' THEN result_json->>'exit_code' END,
+                                                         result_json->>'$.scripts[#-1].exit_code'),
+                                    'signal',result_json->'$.scripts[#-1].signal') END,
+                    updated_at,finished_at,json_type(result_json,'$.artifacts') IS NOT NULL,
+                    result_json->'$.scripts[#-1].business_success' IS 'true'
                FROM background_jobs WHERE session_id=?1 ORDER BY created_at DESC,id DESC LIMIT ?2",
         ).map_err(storage_error)?;
         let rows = statement
@@ -222,8 +444,11 @@ impl Storage {
                         if !row.get::<_, bool>(12)? {
                             summary.remove("artifacts");
                         }
-                        if !summary.get("exit_code").is_some_and(Value::is_i64) {
-                            summary.remove("exit_code");
+                        let show_exit = crate::jobs::reports_last_exit(&job.status, row.get(13)?);
+                        for key in ["exit_code", "signal"] {
+                            if !show_exit || !summary.get(key).is_some_and(Value::is_i64) {
+                                summary.remove(key);
+                            }
                         }
                     }
                     Ok(job)
@@ -488,8 +713,69 @@ impl Storage {
         after_seq: u64,
         limit: usize,
     ) -> std::result::Result<BackgroundJobOutputPage, RpcError> {
-        self.background_job_snapshot(session, id, after_seq, limit)
+        self.background_job_snapshot(session, id, after_seq, limit, |_| {})
             .map(|(_, page)| page)
+    }
+
+    /// A page can begin inside a UTF-8 code point. At most three preceding
+    /// bytes of the same stream can contribute to that first character.
+    pub(crate) fn background_utf8_prefix(
+        &self,
+        id: Uuid,
+        stream: &str,
+        after_seq: u64,
+    ) -> std::result::Result<Vec<u8>, RpcError> {
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT substr(bytes,-3) FROM background_job_output
+             WHERE job_id=?1 AND stream=?2 AND seq<=?3 ORDER BY seq DESC LIMIT 3",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map(
+                params![id.to_string(), stream, after_seq.to_string()],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .map_err(storage_error)?;
+        let mut prefix = Vec::with_capacity(3);
+        for row in rows {
+            for byte in row.map_err(storage_error)?.into_iter().rev() {
+                prefix.push(byte);
+                if byte & 0xc0 != 0x80 || prefix.len() == 3 {
+                    prefix.reverse();
+                    return Ok(
+                        if std::str::from_utf8(&prefix).is_err_and(|e| e.error_len().is_none()) {
+                            prefix
+                        } else {
+                            Vec::new()
+                        },
+                    );
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// A page can have more rows but none for this stream. Only a continuation
+    /// byte on the same pipe can complete its pending UTF-8 suffix.
+    pub(crate) fn background_utf8_continues(
+        &self,
+        id: Uuid,
+        stream: &str,
+        seq: u64,
+    ) -> std::result::Result<bool, RpcError> {
+        let next = self
+            .db
+            .query_row(
+                "SELECT substr(bytes,1,1) FROM background_job_output
+             WHERE job_id=?1 AND stream=?2 AND seq>?3 ORDER BY seq LIMIT 1",
+                params![id.to_string(), stream, seq.to_string()],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        Ok(next.is_some_and(|bytes| bytes.first().is_some_and(|b| b & 0xc0 == 0x80)))
     }
 
     pub(crate) fn background_job_snapshot(
@@ -498,6 +784,7 @@ impl Storage {
         id: Uuid,
         after_seq: u64,
         limit: usize,
+        mut observe_bytes: impl FnMut(Vec<u8>),
     ) -> std::result::Result<(BackgroundJob, BackgroundJobOutputPage), RpcError> {
         if limit == 0 || limit > MAX_OUTPUT_CHUNKS_PER_PAGE {
             return Err(RpcError::invalid_params(
@@ -512,53 +799,31 @@ impl Storage {
              WHERE job_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
             )
             .map_err(storage_error)?;
-        let rows = statement
-            .query_map(
-                params![id.to_string(), after_seq.to_string(), (limit + 1) as i64],
-                |row| {
-                    let bytes: Vec<u8> = row.get(3)?;
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        bytes,
-                        row.get::<_, String>(4)?,
-                    ))
-                },
-            )
+        let mut rows = statement
+            .query(params![id.to_string(), after_seq.to_string(), limit + 1])
             .map_err(storage_error)?;
         let mut chunks = Vec::new();
-        for row in rows {
-            let (seq, stream, offset, bytes, created_at) = row.map_err(storage_error)?;
+        let mut has_more = false;
+        while let Some(row) = rows.next().map_err(storage_error)? {
+            // The extra row proves another page exists. Leave its bytes and
+            // sequence for the next read.
             if chunks.len() == limit {
+                has_more = true;
                 break;
             }
+            let bytes: Vec<u8> = row.get(3).map_err(storage_error)?;
             chunks.push(BackgroundJobOutput {
-                seq: u64::try_from(seq).map_err(|_| storage_error("invalid output sequence"))?,
-                stream,
-                offset: u64::try_from(offset)
-                    .map_err(|_| storage_error("invalid output offset"))?,
+                seq: row.get(0).map_err(storage_error)?,
+                stream: row.get(1).map_err(storage_error)?,
+                offset: row.get(2).map_err(storage_error)?,
                 data_base64: base64::Engine::encode(
                     &base64::engine::general_purpose::STANDARD,
-                    bytes,
+                    &bytes,
                 ),
-                created_at,
+                created_at: row.get(4).map_err(storage_error)?,
             });
+            observe_bytes(bytes);
         }
-        let has_more = self
-            .db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM background_job_output WHERE job_id=?1 AND seq>?2)",
-                params![
-                    id.to_string(),
-                    chunks
-                        .last()
-                        .map_or(after_seq, |chunk| chunk.seq)
-                        .to_string()
-                ],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(storage_error)?;
         let page = BackgroundJobOutputPage {
             session_id: session,
             job_id: id,
@@ -634,6 +899,7 @@ impl Storage {
         finished.status = status.into();
         finished.effect = effect.into();
         finished.reason = reason.map(str::to_owned);
+        finished.result = Some(result);
         finished.output_truncated = output_truncated;
         finished.finished_at = Some(now.clone());
         let notice = if notify {

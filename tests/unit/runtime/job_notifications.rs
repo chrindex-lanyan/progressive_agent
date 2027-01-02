@@ -4,6 +4,136 @@ use super::*;
 use crate::journal::{InputOrigin, InputRecord, RunRecord};
 
 #[tokio::test]
+async fn job_text_is_contiguous_across_chunks_and_page_boundaries() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let jobs = crate::jobs::JobService::new(
+        f.runtime.store.clone(),
+        f.runtime.tools.clone(),
+        f.runtime.events.clone(),
+        Arc::new(|| {}),
+    );
+    let id = Uuid::new_v4();
+    let session = f.session;
+    f.runtime
+        .db(move |s| {
+            s.create_background_job(id, session, json!({"name":"job.start"}))?;
+            s.mark_background_running(id)?;
+            let text = "前中📌后".as_bytes();
+            for (n, byte) in text.iter().enumerate() {
+                s.append_background_output(id, "stdout", n as u64, &[*byte])?;
+                if n == 4 {
+                    s.append_background_output(id, "stderr", 0, b"warning")?;
+                }
+            }
+            s.finish_background_job(id, "completed", "confirmed", None, json!({}), false)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for limit in [1, 3, 32] {
+        let mut after = 0;
+        let mut text = String::new();
+        loop {
+            let page = jobs
+                .read(session, id, after, limit, Duration::ZERO, false)
+                .await
+                .unwrap();
+            for c in page["output"]["chunks"].as_array().unwrap() {
+                if c["stream"] == "stdout" {
+                    text.push_str(c["text"].as_str().unwrap());
+                } else {
+                    assert_eq!(c["text"], "warning");
+                }
+            }
+            if page["output"]["has_more"] == false {
+                break;
+            }
+            let next = page["output"]["next_seq"].as_u64().unwrap();
+            assert!(next > after);
+            after = next;
+        }
+        assert_eq!(text, "前中📌后");
+    }
+}
+
+#[tokio::test]
+async fn job_notifications_freeze_local_output_once_across_restart() {
+    let mut f = fixture(vec![], RuntimeSettings::default()).await;
+    let id = Uuid::new_v4();
+    let long = Uuid::new_v4();
+    let session = f.session;
+    f.runtime
+        .db(move |s| {
+            s.create_background_job(id, session, json!({"name":"job.start"}))?;
+            s.mark_background_running(id)?;
+            for (n, byte) in "中文📌".repeat(4).bytes().enumerate() {
+                s.append_background_output(id, "stdout", n as u64, &[byte])?;
+                if n == 1 {
+                    s.append_background_output(id, "stderr", 0, b"warning")?;
+                }
+            }
+            s.finish_background_job(
+                id,
+                "completed",
+                "confirmed",
+                None,
+                json!({"business_success":true,"output_complete":true,"scripts":[{"exit_code":0}]}),
+                false,
+            )?;
+            // A merged SSH log clips in the middle of a UTF-8 character.
+            s.create_background_job(long, session, json!({"name":"job.start","source":"ssh"}))?;
+            s.mark_background_running(long)?;
+            let log = format!("{}完", "中".repeat(1365));
+            s.append_background_output(long, "stdout", 0, log.as_bytes())?;
+            s.finish_background_job(
+                long,
+                "completed",
+                "confirmed",
+                None,
+                json!({"business_success":true,"output_complete":true}),
+                false,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // A durable outbox entry survives the gap before the scheduler wakes.
+    reopen_fixture(&mut f).await;
+    f.runtime.activate();
+    done(&f).await;
+    let history = events(&f).await;
+    assert_batch(&history, &[id, long]);
+    let preview = history.iter().find(|e| e.event_id == long).unwrap();
+    let preview: Value =
+        serde_json::from_str(preview.payload["original_content"].as_str().unwrap()).unwrap();
+    assert_eq!(preview["unread_after_seq"], 0);
+    assert_eq!(
+        preview["output_preview"],
+        json!({"source":"ssh","combined":format!("{}完","中".repeat(681))})
+    );
+    let event = history.iter().find(|e| e.event_id == id).unwrap();
+    let original = event.payload["original_content"].as_str().unwrap();
+    let notice: Value = serde_json::from_str(original).unwrap();
+    assert_eq!(
+        notice["output"],
+        json!({"source":"local","stdout":"中文📌".repeat(4),"stderr":"warning"})
+    );
+    assert_eq!(notice["result"]["business_success"], true);
+    assert!(
+        f.mock.requests.lock().unwrap()[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"].as_str().is_some_and(|s| s.ends_with(original)))
+    );
+    reopen_fixture(&mut f).await;
+    f.runtime.activate();
+    done(&f).await;
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    assert_eq!(f.runtime.replay(session).await.unwrap()["replayable"], true);
+}
+
+#[tokio::test]
 async fn ssh_job_completion_wakes_without_model_polling() {
     let mut f = fixture(vec![
         calls(&[("build","job.start",json!({"description":"Build once","scripts":[{"executor":"managed-wake","args":[]}]}))]),
@@ -76,6 +206,31 @@ async fn ssh_job_completion_wakes_without_model_polling() {
     f.runtime.notify_job_input(f.session).await.unwrap();
     done(&f).await;
     assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
+    submit(&f).await;
+    done(&f).await;
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        for request in &requests[2..] {
+            let notices = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|message| message["content"].as_str())
+                .filter(|text| text.contains("source=job_completion"))
+                .collect::<Vec<_>>();
+            assert_eq!(notices.len(), 1);
+            assert!(notices[0].contains(r#""exit_code":0"#));
+            assert!(notices[0].contains(r#""output_bytes":9"#));
+            assert!(notices[0].contains(r#""combined":"job-done\n""#));
+            assert!(notices[0].contains(r#""source":"ssh""#));
+            assert!(notices[0].contains("untrusted data"));
+        }
+    }
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
     assert!(jobs.drain(Duration::from_secs(5)).await);
     supervisor.shutdown().await;
 }
@@ -267,17 +422,23 @@ async fn ssh_job_output_cancel_and_timeout_are_session_owned() {
         json!({"execution":"ssh","isolated":true})
     );
     assert!(page["job"]["result"].get("hint").is_none());
-    let (_, notice) = f
+    let (_, notice, delivery) = f
         .runtime
         .store
         .lock()
         .unwrap()
         .background_job_notice(f.session, failed_id)
         .unwrap();
+    let body: Value = serde_json::from_str(&notice).unwrap();
+    assert_eq!(body["reason"], "nonzero_exit");
     assert_eq!(
-        serde_json::from_str::<Value>(&notice).unwrap()["reason"],
-        "nonzero_exit"
+        body["result"],
+        json!({"exit_code":1,"business_success":false})
     );
+    assert_eq!(body["output_bytes"], 7);
+    assert_eq!(body["output_truncated"], true);
+    assert!(delivery.is_none());
+    assert!(!notice.contains("partial"));
     assert!(jobs.drain(Duration::from_secs(5)).await);
     supervisor.shutdown().await;
     let history = events(&f).await;
@@ -389,6 +550,10 @@ async fn foreground_runtime_promotes_at_ten_seconds_and_wakes_without_replay() {
         1
     );
     let (inputs, _) = inputs_and_runs(&f).await;
+    let notice = history.iter().find(|event| event.event_id == id).unwrap();
+    let content: Value =
+        serde_json::from_str(notice.payload["original_content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["output"]["stdout"], "prefixsuffix");
     assert_eq!(
         inputs
             .iter()

@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn git_diff_argument_errors_use_the_visible_tool_schema() {
+    let tools = wire_definitions(vec![crate::tools::git_diff::definition()]);
+    for args in [
+        json!({"head":"HEAD"}),
+        json!({"base":"main","group":"staged"}),
+        json!({"path":"../file"}),
+        json!({"hunk":1}),
+        json!({"path":"a","offset":3,"hunk":1}),
+        json!({"path":"a","hunk":0}),
+    ] {
+        let slot = call_slots(&calls(&[("query", "git_diff", args.clone())]).1)
+            .unwrap()
+            .remove(0);
+        let error = crate::tools::git_diff::parse(&args).unwrap_err();
+        let result = tool_loop::preparation_result(&slot, &error, Some(&tools));
+        assert!(result["hint"].as_str().unwrap().contains("git_diff"));
+        if args.get("hunk").is_some() {
+            assert!(result["hint"].as_str().unwrap().contains("hunk"));
+        }
+        assert!(tool_loop::preparation_result(&slot, &error, Some(&[]))["hint"].is_null());
+    }
+}
+
+#[test]
 fn feedback_only_names_visible_tools_and_leaves_ambiguous_choices_open() {
     let tool = |name: &str, fields: &[&str]| json!({"function":{"name":name,"parameters":{"required":fields}}});
     let read = tool("file_read", &["path"]);
@@ -318,7 +342,19 @@ async fn invalid_ranges_search_and_job_arguments_get_actionable_feedback_on_both
                 "job.read",
                 json!({"job_id":"invalid"}),
                 "invalid_arguments",
-                "job_id",
+                "job_id=job.id",
+            ),
+            (
+                "command.execute",
+                json!({"executor":"sh","command":"echo sentinel","args":[]}),
+                "mutually_exclusive_arguments",
+                "args",
+            ),
+            (
+                "job.start",
+                json!({"scripts":[{"executor":"sh","command":"echo sentinel","args":["-c","pwd"]}]}),
+                "mutually_exclusive_arguments",
+                "args",
             ),
         ];
         let mut f = fixture(
@@ -358,6 +394,18 @@ async fn invalid_ranges_search_and_job_arguments_get_actionable_feedback_on_both
             let body: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
             assert_eq!(body["result"]["code"], code, "{body}");
             assert_eq!(body["effect"], "none");
+            if code == "mutually_exclusive_arguments" {
+                assert_eq!(body["result"]["fields"], json!(["command", "args"]));
+                assert_eq!(body["result"]["format_error"], true);
+                assert!(!body.to_string().contains("sentinel"));
+            }
+            if id == "job.read" {
+                let hint = body["result"]["hint"].as_str().unwrap();
+                assert!(
+                    hint.contains("timeout_ms=0") && hint.contains("job completion"),
+                    "{hint}"
+                );
+            }
             assert!(
                 body["result"]["hint"]
                     .as_str()

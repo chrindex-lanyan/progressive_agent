@@ -106,18 +106,16 @@ impl PrefixLayout {
             // Keep additive defaults (including their help entries) out of
             // an existing protected prefix. A newly configured provider or a
             // revoked tool still changes visibility and must be revalidated.
-            let clock = crate::tools::SYSTEM_TIME_TOOL;
-            let defer_clock = !frozen_names.contains(clock) && current_names.remove(clock);
-            let auto_continue = auto_continue_tools::WIRE_NAME;
-            let defer_auto =
-                !frozen_names.contains(auto_continue) && current_names.remove(auto_continue);
-            let defer_extract = frozen_names.contains("web_search")
-                && !frozen_names.contains("web_extract")
-                && current_names.remove("web_extract");
-            let additions = [defer_clock, defer_auto, defer_extract]
-                .into_iter()
-                .filter(|deferred| *deferred)
-                .count();
+            let additions = [
+                crate::tools::SYSTEM_TIME_TOOL,
+                crate::tools::GIT_DIFF_TOOL,
+                auto_continue_tools::WIRE_NAME,
+                "web_extract",
+            ]
+            .into_iter()
+            .filter(|&name| name != "web_extract" || frozen_names.contains("web_search"))
+            .filter(|&name| !frozen_names.contains(name) && current_names.remove(name))
+            .count();
             if frozen.len() + additions == current.len() && frozen_names == current_names {
                 return frozen.clone();
             }
@@ -191,7 +189,8 @@ pub(super) struct PendingCompaction {
 }
 
 /// One planning boundary shared by cache reuse, expansion and capacity retry.
-/// The source IDs and recent window stay fixed even if the preview set changes.
+/// Retries share the same sources. Only the first pass extends the normal
+/// recent window to include the entire pending batch.
 struct SummaryContext<'a> {
     session: Uuid,
     run: Uuid,
@@ -216,12 +215,21 @@ struct L2Input {
 }
 
 /// One validated, persisted summary candidate produced during this L2 attempt.
+#[derive(Clone)]
 struct L2SummaryRequest {
     excerpted: bool,
     summary: String,
     candidate_id: Uuid,
     snapshot_id: Uuid,
     completion_audit: Option<(String, Option<Value>)>,
+}
+
+/// L1 retries share one immutable history. Keep its newly issued summaries
+/// (at most two) with their original usage until this step chooses a plan.
+#[derive(Default)]
+struct L2Attempts {
+    generated: HashMap<(String, Option<crate::compaction::L2Extension>), L2SummaryRequest>,
+    failure: Option<DeferredL2Failure>,
 }
 
 /// A non-fatal summary request failure. The first attempt reports it through the
@@ -783,7 +791,7 @@ impl RuntimeService {
                             let event = retained
                                 .find(|e| e.event_id == *id)
                                 .ok_or_else(|| problem("missing retained history"))?;
-                            message_from(s, event)?
+                            model_message_from(s, event)?
                         },
                     );
                 }
@@ -796,7 +804,7 @@ impl RuntimeService {
                         }))
             }) {
                 ids.push(event.event_id);
-                messages.push(message_from(s, event)?);
+                messages.push(model_message_from(s, event)?);
             }
             if let Some(config) = projection_config {
                 flags.pre_stripped_continuation =
@@ -926,7 +934,7 @@ impl RuntimeService {
     /// Hydrate at most the latest 2 valid PNG/JPEG tool artifacts into transient
     /// request messages for vision-capable models without altering journal events
     /// or blocking L1/L2 compaction. Uses the exact same selection/hydration logic
-    /// as `projection::project_snapshot_inner` so recall and replay stay byte-identical.
+    /// as `projection::project_with_checkpoint` so recall and replay stay byte-identical.
     async fn hydrate_tool_images<'a>(
         &self,
         config: &ProviderConfig,
@@ -1690,16 +1698,46 @@ impl RuntimeService {
             }
             return Ok(None);
         }
-        // The configured value is an upper bound, not a promise to keep that
-        // many messages. Freeze one effective window at this planning boundary
-        // and feed the same number to L1 and L2.
-        let keep_recent_messages = crate::compaction::effective_keep_recent_messages(
+        // Try older history first even when the uncompressed view is too big.
+        // A provider overflow retry must still be able to shrink the batch.
+        // A new user turn after a stopped run can still end in an old tool
+        // group. Only the active run is waiting for its first delivery.
+        let mut recent = history.iter().rev();
+        let pending_tail = if !overflow_recovery
+            && !manual
+            && (gate.is_none() || settings.l1_enabled)
+            && let Some(response) =
+                recent.find(|e| e.kind == "model.response" && e.payload["purpose"] == "main")
+            && response.payload["run_id"] == json!(run)
+        {
+            // An overflow retry reuses the step's inputs without consuming them
+            // again. A goal round has one prompt but no queued input IDs.
+            let inputs = recent
+                .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+                .take_while(|e| e.payload["step_id"] == response.payload["step_id"])
+                .filter_map(|e| e.payload["input_ids"].as_array())
+                .find(|ids| !ids.is_empty())
+                .map_or(1, Vec::len);
+            crate::compaction::pending_tool_tail(&view, inputs)
+        } else {
+            0
+        };
+        let normal_keep = crate::compaction::effective_keep_recent_messages(
             &view,
             settings.l1_keep_recent_messages,
             budget.recent_keep_budget(),
         );
-        let (sources, verified) = self.build_l1_inputs(session, &ids, &history).await?;
-        let summary = SummaryContext {
+        let keep_recent_messages = normal_keep.max(pending_tail);
+        let recall = prefix.tools.iter().any(|t| {
+            t["function"]["name"] == "context_event_get"
+                && t["function"]["parameters"]["properties"]
+                    .get("call_id")
+                    .is_some()
+        });
+        let (sources, verified) = self
+            .build_l1_inputs(session, &ids, &history, recall)
+            .await?;
+        let mut summary = SummaryContext {
             session,
             run,
             step,
@@ -1728,7 +1766,7 @@ impl RuntimeService {
                     reuse_only,
                     overflow_recovery,
                     if reuse_only { 0 } else { call_limit },
-                    Some(&mut None),
+                    &mut L2Attempts::default(),
                 )
                 .await;
         }
@@ -1795,7 +1833,7 @@ impl RuntimeService {
                         true,
                         false,
                         0,
-                        Some(&mut None),
+                        &mut L2Attempts::default(),
                     )
                     .await?
                 {
@@ -1889,7 +1927,7 @@ impl RuntimeService {
             pins
         };
         let mut use_l1_pins = true;
-        let mut prior_l2_failure: Option<DeferredL2Failure> = None;
+        let mut attempts = L2Attempts::default();
         let mut history = history;
         let mut pass_view = view;
         loop {
@@ -1919,16 +1957,37 @@ impl RuntimeService {
             // outcome only when this pass can actually be retried.
             let keep_cached_prefix =
                 raw_below_trigger && !manual && !overflow_recovery && pinned_from_l2;
+            // A single file or log page may itself exceed the send limit.
+            // Only as a last resort, allow L1 previews of recent results the
+            // model can recover. Pairing, unknown effects and L2 stay protected.
+            let next_keep = if gate.is_none() || pending_tail == 0 {
+                None
+            } else if limits.keep_recent_messages > normal_keep {
+                Some(normal_keep)
+            } else if limits.keep_recent_messages > 0
+                && pending_tail >= normal_keep
+                && crate::compaction::recent_results_pageable(
+                    &pass_view,
+                    &sources,
+                    normal_keep,
+                    limits.candidate_threshold(),
+                )
+            {
+                Some(0)
+            } else {
+                None
+            };
             let can_retry_unpinned =
                 use_l1_pins && pinned_evicted && !(manual && non_blocking) && !keep_cached_prefix;
+            let can_retry = next_keep.is_some() || can_retry_unpinned;
             // Only the view is edited in place. A retry needs the same
             // journal, while the final pass can release it before inference.
-            let (pass_history, saved_for_unpinned) = if can_retry_unpinned {
+            let (pass_history, saved_for_retry) = if can_retry {
                 (Cow::Borrowed(history.as_slice()), Some(pass_view.clone()))
             } else {
                 (Cow::Owned(std::mem::take(&mut history)), None)
             };
-            let pass_non_blocking = non_blocking || can_retry_unpinned;
+            let pass_non_blocking = non_blocking || can_retry;
             let spent = self
                 .lock()
                 .sessions
@@ -2005,7 +2064,11 @@ impl RuntimeService {
                                     )
                                     .await;
                             }
-                        } else {
+                        } else if next_keep.is_none()
+                            || self
+                                .batch_fits_after_summary(&summary, &transformed, pending_tail)
+                                .await
+                        {
                             pass_pending = self
                                 .prepare_l2(
                                     &summary,
@@ -2016,10 +2079,10 @@ impl RuntimeService {
                                     failure,
                                     manual,
                                     non_blocking,
-                                    can_retry_unpinned,
+                                    can_retry,
                                     overflow_recovery,
                                     max_new_summaries,
-                                    Some(&mut prior_l2_failure),
+                                    &mut attempts,
                                 )
                                 .await?;
                         }
@@ -2045,11 +2108,10 @@ impl RuntimeService {
                                     manual,
                                     // L1 fits even if raw cannot be sent.
                                     true,
-                                    can_retry_unpinned
-                                        && !meets_recovery_target(after_bytes as u64),
+                                    can_retry && !meets_recovery_target(after_bytes as u64),
                                     overflow_recovery,
                                     max_new_summaries,
-                                    Some(&mut prior_l2_failure),
+                                    &mut attempts,
                                 )
                                 .await?;
                             let accepted = pending.as_ref().is_some_and(|p| {
@@ -2097,7 +2159,7 @@ impl RuntimeService {
                 }
                 return Ok(Some(pending));
             }
-            let Some(next_view) = saved_for_unpinned else {
+            let Some(next_view) = saved_for_retry else {
                 if !manual && !settings.l2_enabled && under_pressure && gate.is_none() {
                     self.automatic_compact_skipped(session, json!(step.id), "l2_disabled")
                         .await?;
@@ -2111,11 +2173,49 @@ impl RuntimeService {
                 .and_then(|state| state.owner.as_ref())
                 .map_or(0, |owner| owner.requests.saturating_sub(requests_before));
             if spent_pass1 == 0 {
-                prior_l2_failure = None;
+                attempts.failure = None;
             }
             pass_view = next_view;
-            use_l1_pins = false;
+            if let Some(keep) = next_keep {
+                limits.keep_recent_messages = keep;
+                summary.keep = normal_keep;
+            } else {
+                use_l1_pins = false;
+            }
         }
+    }
+
+    // Only needed after an over-limit request still fails with older L1
+    // previews. If even an empty summary cannot admit the new batch, relax
+    // the tail before spending a summary request on that same prefix.
+    async fn batch_fits_after_summary(
+        &self,
+        context: &SummaryContext<'_>,
+        messages: &[Value],
+        pending: usize,
+    ) -> bool {
+        let older = messages.len() - 1 - pending;
+        if older == 0 {
+            return false;
+        }
+        let step = context.step;
+        let config = &step.model.config;
+        let mut view =
+            crate::compaction::view_with_l2_summary(messages, 0..older, "", None, config);
+        let checkpoint = chat::semantic_v2::checkpoint_prefix(&view, config);
+        self.measure_main_body(
+            step,
+            &mut view,
+            &context.prefix.tools,
+            context.auxiliary,
+            checkpoint,
+            false,
+        )
+        .await
+        .is_ok_and(|(bytes, estimate)| {
+            Self::gate_failure(step, bytes, Self::body_input_tokens(config, estimate), None)
+                .is_none()
+        })
     }
 
     fn l2_input(
@@ -2665,7 +2765,7 @@ impl RuntimeService {
         defer_block: bool,
         overflow_recovery: bool,
         max_new_summaries: u8,
-        mut deferred_failure: Option<&mut Option<DeferredL2Failure>>,
+        attempts: &mut L2Attempts,
     ) -> Result<Option<PendingCompaction>, RpcError> {
         let SummaryContext {
             session,
@@ -2842,7 +2942,7 @@ impl RuntimeService {
                             base_detail,
                             fail_non_blocking,
                             fail_manual,
-                            deferred_failure.filter(|_| defer_block),
+                            defer_block.then_some(&mut attempts.failure),
                         )
                         .await;
                 }
@@ -2889,7 +2989,7 @@ impl RuntimeService {
                         base_detail,
                         fail_non_blocking,
                         fail_manual,
-                        deferred_failure.filter(|_| defer_block),
+                        defer_block.then_some(&mut attempts.failure),
                     )
                     .await;
             }
@@ -2943,10 +3043,12 @@ impl RuntimeService {
                 return Ok(None);
             }
             let candidate = candidate.map(|(id, candidate, _)| (id, candidate));
-            if candidate.is_none() && remaining == 0 {
-                if !defer_block
-                    && let Some(prior) = deferred_failure.as_deref_mut().and_then(Option::take)
-                {
+            // The same input may have succeeded via a smaller excerpt. Its
+            // own snapshot and audit still describe the actual wire request.
+            let key = (request_sha256.clone(), extension);
+            let generated = attempts.generated.get(&key);
+            if generated.is_none() && candidate.is_none() && remaining == 0 {
+                if !defer_block && let Some(prior) = attempts.failure.take() {
                     return self
                         .l2_failure(
                             session,
@@ -2969,11 +3071,13 @@ impl RuntimeService {
                         detail,
                         fail_non_blocking,
                         fail_manual,
-                        deferred_failure.filter(|_| defer_block),
+                        defer_block.then_some(&mut attempts.failure),
                     )
                     .await;
             }
-            let result = if let Some((candidate_id, candidate)) = candidate {
+            let result = if let Some(generated) = generated {
+                generated.clone()
+            } else if let Some((candidate_id, candidate)) = candidate {
                 let summary = self
                     .db(move |store| {
                         let bytes = store.read_asset(&candidate.output_asset)?;
@@ -3060,7 +3164,12 @@ impl RuntimeService {
                     send(summary_user).await?
                 };
                 match result {
-                    Ok(created) => created,
+                    Ok(created) => {
+                        if defer_block {
+                            attempts.generated.insert(key, created.clone());
+                        }
+                        created
+                    }
                     Err(failed) => {
                         let mut detail = base_detail.clone();
                         detail["l2"] = failed.detail(step);
@@ -3079,7 +3188,7 @@ impl RuntimeService {
                                 detail,
                                 fail_non_blocking,
                                 fail_manual,
-                                deferred_failure.filter(|_| defer_block),
+                                defer_block.then_some(&mut attempts.failure),
                             )
                             .await;
                     }
@@ -3111,7 +3220,7 @@ impl RuntimeService {
                             detail,
                             fail_non_blocking,
                             fail_manual,
-                            deferred_failure.filter(|_| defer_block),
+                            defer_block.then_some(&mut attempts.failure),
                         )
                         .await;
                 }
@@ -3148,7 +3257,7 @@ impl RuntimeService {
         // A freshly generated summary still needs hard pressure for a second
         // automatic request.
         let mut extension_retry: Option<Value> = None;
-        let try_extension = remaining > 0
+        let try_extension = (remaining > 0 || !attempts.generated.is_empty())
             && if first_was_new {
                 needs_extension || (manual && pressure)
             } else {
@@ -3220,7 +3329,10 @@ impl RuntimeService {
                     next = Some(wider);
                 }
             }
-            if let Some(next) = next {
+            if let Some(next) = next
+                && let key = (next.request_sha256.clone(), next.extension)
+                && (remaining > 0 || attempts.generated.contains_key(&key))
+            {
                 let L2Input {
                     input_form: next_form,
                     coverage: next_coverage,
@@ -3230,8 +3342,10 @@ impl RuntimeService {
                 } = next;
                 // A non-fatal second failure retains the first candidate;
                 // storage, stop and poisoned errors still propagate.
-                match self
-                    .request_l2_summary(
+                let response = if let Some(previous) = attempts.generated.get(&key) {
+                    Ok(previous.clone())
+                } else {
+                    self.request_l2_summary(
                         session,
                         run,
                         step,
@@ -3242,8 +3356,12 @@ impl RuntimeService {
                         transport_instance_id,
                     )
                     .await?
-                {
+                };
+                match response {
                     Ok(second) => {
+                        if defer_block {
+                            attempts.generated.insert(key, second.clone());
+                        }
                         let mut second_view = apply(start..start + next_coverage.len(), &second);
                         let reset =
                             chat::semantic_v2::checkpoint_prefix(&second_view, &step.model.config);
@@ -3363,7 +3481,7 @@ impl RuntimeService {
                     detail,
                     fail_non_blocking,
                     fail_manual,
-                    deferred_failure.filter(|_| defer_block),
+                    defer_block.then_some(&mut attempts.failure),
                 )
                 .await;
         }
@@ -3454,8 +3572,10 @@ impl RuntimeService {
                     messages: coverage.covered.clone(),
                 },
                 insertion_index: coverage.insertion_index,
-                keep_recent_messages: keep as u32,
-                l1_keep_recent_messages: keep as u32,
+                // Legacy plans cap the window fields at 64. The protected
+                // IDs above record the full batch, including its prompt.
+                keep_recent_messages: keep.min(64) as u32,
+                l1_keep_recent_messages: keep.min(64) as u32,
                 protected_event_ids: protected.into_iter().collect(),
                 before_body_bytes: gate.before_body_bytes,
                 after_body_bytes: gate.after_body_bytes,
@@ -3482,7 +3602,7 @@ impl RuntimeService {
                         detail,
                         fail_non_blocking,
                         fail_manual,
-                        deferred_failure.filter(|_| defer_block),
+                        defer_block.then_some(&mut attempts.failure),
                     )
                     .await;
             }
@@ -3700,6 +3820,7 @@ impl RuntimeService {
         session: Uuid,
         ids: &[Uuid],
         history: &[JournalEvent],
+        recall: bool,
     ) -> Result<
         (
             Vec<crate::compaction::MessageSource>,
@@ -3713,6 +3834,21 @@ impl RuntimeService {
             .collect();
         let mut sources = Vec::with_capacity(ids.len());
         let observed = crate::projection::observed_unknown_results(history);
+        // Forked results have no local intent. Recall tools also exclude their
+        // own replies, so neither should advertise a direct read.
+        let readable: HashSet<&str> = history
+            .iter()
+            .filter_map(|e| {
+                if !recall || e.kind != "tool.intent" {
+                    return None;
+                }
+                let name = e.payload["plan"]["name"].as_str()?;
+                if crate::recall::NAMES.contains(&name) {
+                    return None;
+                }
+                e.payload["call_id"].as_str()
+            })
+            .collect();
         for id in ids {
             let event = events
                 .get(id)
@@ -3735,6 +3871,9 @@ impl RuntimeService {
                     effect,
                     verified: false,
                     observed: observed.contains(id),
+                    direct_read: event.payload["call_id"]
+                        .as_str()
+                        .is_some_and(|c| readable.contains(c)),
                 })
             } else {
                 None
@@ -4546,6 +4685,13 @@ impl RuntimeService {
         }
         versions.required_descriptions =
             tool_description::required_descriptions(prefix.title_version, &prefix.tools);
+        // A protected continuation can still carry the old long-reference schema.
+        versions.recall_refs = prefix.tools.iter().any(|tool| {
+            tool["function"]["name"] == "context_event_get"
+                && tool["function"]["parameters"]["properties"]
+                    .get("ref")
+                    .is_some()
+        });
         Ok(((id, body), versions))
     }
 
@@ -4966,6 +5112,7 @@ pub(super) mod legacy_prefix_fixture {
         if matches!(version, Some(Version::BeforeSystemClock)) {
             let added_later = [
                 crate::tools::SYSTEM_TIME_TOOL,
+                crate::tools::GIT_DIFF_TOOL,
                 super::wire_tool_name(super::auto_continue_tools::TOOL_NAME),
             ];
             let prior = |name: &serde_json::Value| {
@@ -5081,9 +5228,11 @@ mod tests {
     }
 
     #[test]
-    fn protected_wire_tools_defer_only_the_additive_host_clock() {
+    fn protected_wire_tools_defer_additive_clock_and_git_diff() {
         let name = crate::tools::SYSTEM_TIME_TOOL;
         let clock = json!({"type":"function","function":{"name":name,"parameters":{"type":"object","additionalProperties":false,"properties":{}}}});
+        let diff = crate::tools::GIT_DIFF_TOOL;
+        let git = json!({"type":"function","function":{"name":diff,"parameters":{"type":"object","properties":{}}}});
         let read = json!({"type":"function","function":{"name":"file.read","parameters":{"type":"object","properties":{}}}});
         let write = json!({"type":"function","function":{"name":"file.write","parameters":{"type":"object","properties":{}}}});
         let help = |names| json!({"type":"function","function":{"name":"help","parameters":{"type":"object","properties":{"names":{"items":{"enum":names}}}}}});
@@ -5096,7 +5245,8 @@ mod tests {
             let current = vec![
                 clock.clone(),
                 read.clone(),
-                help(json!([name, "file.read"])),
+                git.clone(),
+                help(json!([name, "file.read", diff])),
             ];
             let current_wire = layout.wire_tools(current.clone());
             assert_eq!(
@@ -5107,18 +5257,26 @@ mod tests {
             let frozen = layout.wire_tools(vec![read.clone(), help(json!(["file.read"]))]);
             layout.frozen_tools = Some(frozen.clone());
             assert_eq!(layout.wire_tools(current.clone()), frozen);
+            let with_clock = vec![
+                clock.clone(),
+                read.clone(),
+                help(json!([name, "file.read"])),
+            ];
+            let frozen = wire_definitions_with_version(with_clock, version);
+            layout.frozen_tools = Some(frozen.clone());
+            assert_eq!(layout.wire_tools(current.clone()), frozen);
             let revoked = vec![clock.clone(), help(json!([name]))];
             assert_eq!(
                 layout.wire_tools(revoked.clone()),
                 wire_definitions_with_version(revoked, version),
-                "the clock addition cannot mask a revocation"
+                "deferred additions cannot mask a revocation"
             );
             let mut granted = current;
             granted.push(write.clone());
             assert_eq!(
                 layout.wire_tools(granted.clone()),
                 wire_definitions_with_version(granted, version),
-                "the clock addition cannot mask another grant"
+                "deferred additions cannot mask another grant"
             );
         }
     }

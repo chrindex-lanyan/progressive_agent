@@ -369,6 +369,9 @@ impl Inner {
             } else {
                 let mut command = Command::new(&script.spec.program);
                 command.env_clear().envs(&script.env);
+                if let Some(scratch) = &script.scratch {
+                    command.env("PA_SCRATCH", scratch.path()?);
+                }
                 command
             };
             command.args(&script.args);
@@ -416,6 +419,7 @@ impl Inner {
         let mut artifacts = Vec::new();
         let mut remaining = self.settings.max_output_bytes;
         let total = scripts.len();
+        let mut failure_isolation = None;
         let host_once = scripts.first().is_some_and(|s| s.host_once_uid.is_some());
         for (ordinal, script) in scripts.into_iter().enumerate() {
             if let Err(e) = check_command_start(&cancel, deadline, revoked.as_deref()) {
@@ -500,19 +504,25 @@ impl Inner {
                 };
             }
             if !p.business_success {
+                if ordinal + 1 < total && continue_after_exit(script.continue_on_error, p.exit_code)
+                {
+                    failure_isolation =
+                        Some(script.sandbox_scope.is_some() && !script.allow_network);
+                    continue;
+                }
                 return ToolOutcome {
                     status: "completed".into(),
                     effect: "confirmed".into(),
                     artifacts,
-                    result: json!({"business_success":false,"scripts":results,
+                    result: json!({"business_success":false,"exit_code":p.exit_code,"scripts":results,
                         "network":{"execution":"local","isolated":script.sandbox_scope.is_some() && !script.allow_network},
                         "not_started":not_started_rows(ordinal+1,total,"previous_business_failure"),"output_complete":scripts_output_complete(&results)}),
                 };
             }
         }
-        let mut result = json!({"business_success":true,"scripts":results,"output_complete":scripts_output_complete(&results)});
-        if host_once {
-            result["network"] = json!({"execution":"local","isolated":false});
+        let mut result = completed_batch(results);
+        if let Some(isolated) = failure_isolation.or(host_once.then_some(false)) {
+            result["network"] = json!({"execution":"local","isolated":isolated});
         }
         ToolOutcome {
             status: "completed".into(),

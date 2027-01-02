@@ -22,6 +22,7 @@ use pa_plugin_protocol::{
         FsRemoveResult, FsRenameParams, FsRenameResult, FsStatParams, FsStatResult, FsTextParams,
         FsTextResult, FsTextSelection, FsTextSlice, FsWriteEncoding, FsWriteParams, FsWriteResult,
         MAX_EDIT_FILE_BYTES, MAX_TEXT_FILE_BYTES, MAX_TEXT_SLICE_BYTES, RemoteEffect,
+        text_line_page,
     },
 };
 use serde_json::json;
@@ -153,6 +154,55 @@ pub fn resolve_existing_confined(root_canon: &Path, rel: &Path) -> Result<PathBu
     Ok(canon)
 }
 
+fn sensitive(path: &Path) -> bool {
+    path.iter().any(|part| {
+        part.to_str()
+            .is_none_or(pa_linux_sandbox::workspace::secret_component)
+    })
+}
+
+fn nearby_files(root: &Path, rel: &Path) -> Option<Vec<String>> {
+    use pa_plugin_protocol::workspace::{SUGGESTION_SCAN_LIMIT, similar_file_names};
+    use std::os::unix::fs::MetadataExt;
+
+    let name = rel.file_name()?.to_str()?;
+    if name.starts_with('.') || sensitive(rel) {
+        return None;
+    }
+    let parent = resolve_existing_confined(root, rel.parent()?).ok()?;
+    if sensitive(parent.strip_prefix(root).ok()?) {
+        return None;
+    }
+    // fs.list would sort the entire directory, even for a one-entry page.
+    let mut files = Vec::new();
+    for entry in fs::read_dir(parent).ok()?.take(SUGGESTION_SCAN_LIMIT) {
+        let Ok(entry) = entry else { continue };
+        let Ok(file) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !file.starts_with('.')
+            && !pa_linux_sandbox::workspace::secret_component(&file)
+            && let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && meta.nlink() == 1
+        {
+            files.push(file);
+        }
+    }
+    Some(similar_file_names(name, files.into_iter()))
+}
+
+pub(crate) fn file_error(root: &Path, rel: &Path, mut error: RpcError) -> RpcError {
+    if error.code == NOT_FOUND
+        && let Some(data) = &mut error.data
+        && let Some(names) = nearby_files(root, rel)
+        && !names.is_empty()
+    {
+        data["same_directory_candidates"] = json!(names);
+    }
+    error
+}
+
 /// A tool can observe a file, a directory, or a path about to be created.
 /// Resolve the deepest existing directory without probing outside this workspace.
 fn instruction_directory(root: &Path, raw: &str) -> Result<Option<String>, RpcError> {
@@ -161,12 +211,6 @@ fn instruction_directory(root: &Path, raw: &str) -> Result<Option<String>, RpcEr
         return Ok(None);
     }
     let (rel, _) = normalize_rel_path(raw, true)?;
-    let sensitive = |path: &Path| {
-        path.iter().any(|part| {
-            part.to_str()
-                .is_none_or(pa_linux_sandbox::workspace::secret_component)
-        })
-    };
     if sensitive(&rel) {
         return Ok(None);
     }
@@ -577,7 +621,8 @@ pub fn stat(root_canon: &Path, params: FsStatParams) -> Result<FsStatResult, Rpc
 /// selected text should cross SSH. Bound a growing file as well as its stat.
 pub fn read_text(root_canon: &Path, params: FsTextParams) -> Result<FsTextResult, RpcError> {
     let (rel, _) = normalize_rel_path(&params.path, false)?;
-    let path = resolve_existing_confined(root_canon, &rel)?;
+    let path =
+        resolve_existing_confined(root_canon, &rel).map_err(|e| file_error(root_canon, &rel, e))?;
     let limit = if matches!(params.selection, FsTextSelection::Edit) {
         MAX_EDIT_FILE_BYTES
     } else {
@@ -613,62 +658,61 @@ pub fn read_text(root_canon: &Path, params: FsTextParams) -> Result<FsTextResult
         .ok()
         .filter(|s| !s.contains('\0'))
         .ok_or_else(|| read_error("binary_file", "file is binary or not UTF-8"))?;
+    let mut lines = None;
     let slice = match params.selection {
         FsTextSelection::Metadata => FsTextSlice::Metadata,
         FsTextSelection::Edit => FsTextSlice::Edit {
             base64: BASE64.encode(&buf),
         },
         FsTextSelection::Bytes { offset, limit } => {
-            let offset = offset.min(text.len());
+            if offset > text.len() {
+                return Err(read_error(
+                    "invalid_range",
+                    "offset is past the end of the file",
+                ));
+            }
             if !text.is_char_boundary(offset) {
                 return Err(read_error(
                     "invalid_utf8_boundary",
                     "offset splits a character",
                 ));
             }
-            let end = text
-                .floor_char_boundary((offset + limit.min(MAX_TEXT_SLICE_BYTES)).min(text.len()));
+            // The requested range and a transport page have separate ends.
+            // Finishing a range mid-file must not invite a read past it.
+            let end = offset + text[offset..].floor_char_boundary(limit);
+            if end == offset && offset < text.len() {
+                return Err(read_error(
+                    "limit_too_small_for_utf8",
+                    "increase limit to fit the next UTF-8 character",
+                ));
+            }
+            let next_offset = text.floor_char_boundary(end.min(offset + MAX_TEXT_SLICE_BYTES));
             FsTextSlice::Bytes {
                 offset,
-                next_offset: end,
-                truncated: end < text.len(),
-                content: text[offset..end].to_owned(),
+                end,
+                next_offset,
+                truncated: next_offset < end,
+                content: text[offset..next_offset].to_owned(),
             }
         }
         FsTextSelection::Lines { start, end } => {
-            if start == 0 || end < start {
-                return Err(RpcError::invalid_params("invalid line range"));
-            }
-            let mut content = String::new();
-            let mut end_line = start - 1;
-            let mut truncated = false;
-            for line in text
-                .split_inclusive('\n')
-                .skip(start - 1)
-                .take(end - start + 1)
-            {
-                if content.len() + line.len() > MAX_TEXT_SLICE_BYTES {
-                    if content.is_empty() {
-                        content.push_str(&line[..line.floor_char_boundary(MAX_TEXT_SLICE_BYTES)]);
-                        end_line += 1;
-                    }
-                    truncated = true;
-                    break;
-                }
-                content.push_str(line);
-                end_line += 1;
-            }
+            let page = text_line_page(text, start, end, MAX_TEXT_SLICE_BYTES)
+                .ok_or_else(|| read_error("invalid_range", "invalid line range"))?;
+            lines = Some(page.lines);
+            let truncated = page.visible.len() < page.selected.len();
             FsTextSlice::Lines {
                 start_line: start,
-                end_line,
+                end_line: page.end_line,
+                end: page.offset + page.selected.len(),
                 truncated,
-                content,
+                next_offset: truncated.then_some(page.offset + page.visible.len()),
+                content: page.visible.to_owned(),
             }
         }
     };
     Ok(FsTextResult {
         bytes: buf.len(),
-        lines: text.lines().count(),
+        lines: lines.unwrap_or_else(|| text.lines().count()),
         sha256: sha256_hex(&buf),
         slice,
     })
@@ -900,11 +944,8 @@ pub fn write(root_canon: &Path, params: FsWriteParams) -> Result<FsWriteResult, 
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if !params.create {
-                return Err(coded_error(
-                    NOT_FOUND,
-                    "not_found",
-                    "file not found in workspace",
-                ));
+                let error = coded_error(NOT_FOUND, "not_found", "file not found in workspace");
+                return Err(file_error(root_canon, &rel, error));
             }
             None
         }
@@ -1247,6 +1288,58 @@ mod tests {
     }
 
     #[test]
+    fn missing_file_suggestions_keep_matches_at_the_scan_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for i in 0..=pa_plugin_protocol::workspace::SUGGESTION_SCAN_LIMIT {
+            fs::write(root.join(format!("module_{i:03}.rs")), "").unwrap();
+        }
+        let names = nearby_files(&root, Path::new("module_xyz.rs")).unwrap();
+        assert_eq!(names.len(), 3);
+    }
+
+    #[test]
+    fn missing_file_suggestions_stay_in_the_ordinary_parent_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/test_ipc_peer.cpp"), "private content").unwrap();
+        fs::write(root.join("src/test_ipc_rpc_peer.key"), "secret").unwrap();
+        std::os::unix::fs::symlink("test_ipc_peer.cpp", root.join("src/test_ipc_rpc_peek.cpp"))
+            .unwrap();
+        let path = "src/test_ipc_rpc_peer.cpp";
+        let error = read_text(
+            &root,
+            FsTextParams {
+                path: path.into(),
+                selection: FsTextSelection::Edit,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.data.as_ref().unwrap()["same_directory_candidates"],
+            json!(["test_ipc_peer.cpp"])
+        );
+        let write_error = write(
+            &root,
+            FsWriteParams {
+                path: path.into(),
+                content: "update".into(),
+                encoding: FsWriteEncoding::Utf8,
+                expected_sha256: Some("a".repeat(64)),
+                create: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(write_error.data, error.data);
+        assert!(!root.join(path).exists());
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(root.join(".git/test_ipc_peer.cpp"), "protected").unwrap();
+        std::os::unix::fs::symlink(".git", root.join("alias")).unwrap();
+        assert!(nearby_files(&root, Path::new("alias/test_ipc_rpc_peer.cpp")).is_none());
+    }
+
+    #[test]
     fn selected_text_uses_one_file_digest_and_obeys_utf8_and_size_limits() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
@@ -1272,10 +1365,17 @@ mod tests {
         assert!(
             matches!(lines.slice,FsTextSlice::Lines {content,truncated:false,end_line:2,..} if content=="ab\r\n第2行\n")
         );
+        let first = select(FsTextSelection::Lines { start: 2, end: 3 }).unwrap();
+        let offset = "ab\r\n第2行\n".len();
+        assert!(matches!(first.slice,
+            FsTextSlice::Lines { content, truncated: true, end_line: 2, next_offset: Some(n), end, .. }
+            if n == offset && end == data.len() && content == "第2行\n"
+        ));
         let long = select(FsTextSelection::Lines { start: 3, end: 3 }).unwrap();
-        assert!(
-            matches!(long.slice,FsTextSlice::Lines{content,truncated:true,..} if content.len()==MAX_TEXT_SLICE_BYTES)
-        );
+        assert!(matches!(long.slice,
+            FsTextSlice::Lines { content, truncated: true, end_line: 2, next_offset: Some(n), .. }
+            if content.len() == MAX_TEXT_SLICE_BYTES && n == offset + content.len()
+        ));
         let bytes = select(FsTextSelection::Bytes {
             offset: 0,
             limit: 5,
@@ -1284,10 +1384,20 @@ mod tests {
         assert!(matches!(
             bytes.slice,
             FsTextSlice::Bytes {
+                end: 4,
                 next_offset: 4,
-                truncated: true,
+                truncated: false,
                 ..
             }
+        ));
+        let large = select(FsTextSelection::Bytes {
+            offset,
+            limit: MAX_TEXT_SLICE_BYTES + 7,
+        })
+        .unwrap();
+        assert!(matches!(large.slice,
+            FsTextSlice::Bytes { end, next_offset, truncated: true, .. }
+            if next_offset == offset + MAX_TEXT_SLICE_BYTES && end == next_offset + 7
         ));
         assert_eq!(
             select(FsTextSelection::Bytes {
@@ -1298,6 +1408,35 @@ mod tests {
             .data
             .unwrap()["code"],
             "invalid_utf8_boundary"
+        );
+        assert_eq!(
+            select(FsTextSelection::Bytes {
+                offset: 4,
+                limit: 2
+            })
+            .unwrap_err()
+            .data
+            .unwrap()["code"],
+            "limit_too_small_for_utf8"
+        );
+        let eof = select(FsTextSelection::Bytes {
+            offset: data.len(),
+            limit: 1,
+        })
+        .unwrap();
+        assert!(matches!(eof.slice,
+            FsTextSlice::Bytes { next_offset, truncated: false, content, .. }
+            if next_offset == data.len() && content.is_empty()
+        ));
+        assert_eq!(
+            select(FsTextSelection::Bytes {
+                offset: data.len() + 1,
+                limit: 1,
+            })
+            .unwrap_err()
+            .data
+            .unwrap()["code"],
+            "invalid_range"
         );
         assert_eq!(
             select(FsTextSelection::Edit).unwrap_err().data.unwrap()["code"],

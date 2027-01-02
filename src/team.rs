@@ -129,8 +129,14 @@ pub const MEMBER_ROLE_LEADER: &str = "leader";
 pub const MEMBER_ROLE_MEMBER: &str = "member";
 /// Tools whose durable `started` evidence has no external side effect.
 /// Shared by the member tool loop and storage terminal/recovery paths.
-pub(crate) const MEMBER_READ_ONLY_TOOL_NAMES: [&str; 5] =
-    ["file.read", "file.list", "file.glob", "file.search", "help"];
+pub(crate) const MEMBER_READ_ONLY_TOOL_NAMES: [&str; 6] = [
+    "file.read",
+    "file.list",
+    "file.glob",
+    "file.search",
+    crate::tools::GIT_DIFF_TOOL,
+    "help",
+];
 /// Member tools that may mutate the shared workspace or execute commands.
 /// Their started evidence remains `unknown` until a completed result confirms
 /// the effect; they are never treated as read-only by recovery settlement.
@@ -277,6 +283,9 @@ pub struct TeamMember {
     pub model_selection: Option<ModelSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
+    /// A lifetime restriction on this member. Otherwise follow the session.
+    #[serde(default)]
+    pub read_only: bool,
     pub status: String,
     pub context: String,
     pub revision: u64,
@@ -703,7 +712,11 @@ pub fn encode_member_message_completion_notice(
         obj.insert("member_id".into(), serde_json::json!(member_id));
         obj.insert("status".into(), serde_json::json!(status));
         obj.insert("error_code".into(), serde_json::json!(error_code));
-        obj.insert("untrusted_summary".into(), serde_json::json!(summary));
+        // The automatic summary is the first 1024 characters of the answer.
+        // Only omit it when those exact bytes are already in the delivered report.
+        if report_text.is_none_or(|text| !text.starts_with(summary)) {
+            obj.insert("untrusted_summary".into(), serde_json::json!(summary));
+        }
         if let Some(text) = report_text {
             obj.insert("untrusted_report".into(), serde_json::json!(text));
             if truncated {

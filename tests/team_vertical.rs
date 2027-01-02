@@ -379,7 +379,17 @@ fn team_mode_is_session_local_durable_and_does_not_change_legacy_members() {
     assert!(storage.team(root).unwrap().is_none());
     assert_eq!(
         storage
-            .spawn_member_from_main(root, "blocked", None, None, "", "task", 8, Uuid::new_v4())
+            .spawn_member_from_main(
+                root,
+                "blocked",
+                None,
+                None,
+                "",
+                false,
+                "task",
+                8,
+                Uuid::new_v4()
+            )
             .unwrap_err()
             .code,
         wire::CONFLICT
@@ -392,7 +402,17 @@ fn team_mode_is_session_local_durable_and_does_not_change_legacy_members() {
     let mut storage = fixture.open();
     assert!(storage.team_view(root).unwrap().enabled);
     let created = storage
-        .spawn_member_from_main(root, "reviewer", None, None, "", "task", 8, Uuid::new_v4())
+        .spawn_member_from_main(
+            root,
+            "reviewer",
+            None,
+            None,
+            "",
+            false,
+            "task",
+            8,
+            Uuid::new_v4(),
+        )
         .unwrap()
         .0;
     assert!(!storage.set_team_mode(root, false).unwrap());
@@ -403,7 +423,17 @@ fn team_mode_is_session_local_durable_and_does_not_change_legacy_members() {
     assert!(storage.team(other).unwrap().is_none());
     assert_eq!(
         storage
-            .spawn_member_from_main(root, "revoked", None, None, "", "task", 8, Uuid::new_v4())
+            .spawn_member_from_main(
+                root,
+                "revoked",
+                None,
+                None,
+                "",
+                false,
+                "task",
+                8,
+                Uuid::new_v4()
+            )
             .unwrap_err()
             .code,
         wire::CONFLICT

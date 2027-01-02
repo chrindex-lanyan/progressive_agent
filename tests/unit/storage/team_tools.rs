@@ -330,6 +330,11 @@ fn taskless_completion_and_wait_preserve_200k_report_and_bound_multi_member_snap
         .find(|c| c.run_id == run.id)
         .expect("completion row");
     assert!(completion.has_full_report);
+    assert_eq!(completion.summary, "r".repeat(1024));
+    let notice = storage.team_message_source(session, completion.id).unwrap();
+    let body: Value = serde_json::from_str(&notice.content).unwrap();
+    assert!(body.get("untrusted_summary").is_none());
+    assert_eq!(body["untrusted_report"], large_report);
     assert_eq!(
         storage.completion_report(session, completion.id).unwrap(),
         Some((large_report.clone(), false))
@@ -344,6 +349,81 @@ fn taskless_completion_and_wait_preserve_200k_report_and_bound_multi_member_snap
             .get("untrusted_text_truncated")
             .is_none()
     );
+}
+
+#[test]
+fn legacy_members_inherit_and_read_only_delivery_survives_restart() {
+    let (root, storage, session, original) = fixture();
+    legacy_schema::demote_schema_to(&storage.db, 39, "PRAGMA user_version=39;").unwrap();
+    drop(storage);
+    let reopen =
+        || Storage::open(&root.path().join("data"), &root.path().join("workspace")).unwrap();
+    let mut storage = reopen();
+    assert_eq!(storage.member(session, original.id).unwrap(), original);
+    assert!(!original.read_only);
+    storage.set_team_mode(session, true).unwrap();
+    let (reviewer, message, _) = storage
+        .spawn_member_from_main(
+            session,
+            "reviewer",
+            None,
+            None,
+            "",
+            true,
+            "Review only",
+            2,
+            Uuid::new_v4(),
+        )
+        .unwrap();
+    drop(storage);
+
+    let mut storage = reopen();
+    storage.recover_team_dispatches("restarted").unwrap();
+    let (pending, trigger) = storage
+        .pending_member_delivery(session, &BTreeSet::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.id, reviewer.id);
+    assert!(pending.read_only);
+    assert_eq!(trigger, message.id);
+    let roster = storage
+        .team_wait_snapshot(session, Some(&[pending.id]), 2)
+        .unwrap();
+    assert_eq!(roster["members"][0]["read_only"], true);
+}
+
+#[test]
+fn team_wait_lists_idle_workers_and_keeps_stopped_and_archived_workers_addressable() {
+    let (_temp, mut storage, session, first) = fixture();
+    let second = storage.create_member(session, "beta", None, "").unwrap();
+    let both = storage.team_wait_snapshot(session, None, 2).unwrap();
+    assert_eq!(both["members"].as_array().unwrap().len(), 2);
+    assert_eq!(both["members"][0]["status"], "idle");
+    assert_eq!(
+        both["quota"],
+        storage.team_member_quota(first.team_id, 2).unwrap()
+    );
+
+    storage.stop_member(session, first.id).unwrap();
+    let remaining = storage.team_wait_snapshot(session, None, 2).unwrap();
+    assert_eq!(remaining["members"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["members"][0]["member_id"], json!(second.id));
+    assert_eq!(remaining["quota"], json!({"active":1,"max":2}));
+    storage.archive_idle_member(session, second.id).unwrap();
+    let empty = storage.team_wait_snapshot(session, None, 2).unwrap();
+    assert_eq!(empty["members"], json!([]));
+    assert_eq!(
+        empty["quota"],
+        storage.team_member_quota(first.team_id, 2).unwrap()
+    );
+    let selected = storage
+        .team_wait_snapshot(session, Some(&[first.id, second.id]), 2)
+        .unwrap();
+    assert_eq!(selected["quota"], json!({"active":0,"max":2}));
+    for (index, id) in [first.id, second.id].iter().enumerate() {
+        assert_eq!(selected["members"][index]["member_id"], json!(id));
+        assert_eq!(selected["members"][index]["member_status"], "stopped");
+    }
 }
 
 #[test]
@@ -396,7 +476,7 @@ fn stopping_a_member_cancels_queued_work_without_blocking_later_archive() {
 fn stopped_member_releases_active_quota() {
     let (_temp, mut storage, session, member) = fixture();
     let error = storage
-        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", 1)
+        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", false, 1)
         .unwrap_err();
     assert_eq!(
         error.data.as_ref().and_then(|data| data["code"].as_str()),
@@ -405,7 +485,7 @@ fn stopped_member_releases_active_quota() {
 
     storage.stop_member(session, member.id).unwrap();
     let new_member = storage
-        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", 1)
+        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", false, 1)
         .unwrap();
     assert_eq!(new_member.status, MEMBER_STATUS_ACTIVE);
 }
@@ -416,7 +496,7 @@ fn stopped_member_wake_respects_active_quota() {
     let leader = storage.team(session).unwrap().unwrap().leader_member_id;
     storage.stop_member(session, alpha.id).unwrap();
     storage
-        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", 1)
+        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", false, 1)
         .unwrap();
     let message = storage
         .send_message(session, Some(leader), Some(alpha.id), "wake")
@@ -444,7 +524,15 @@ fn stopped_member_wake_rejects_active_duplicate_name_without_poisoning() {
     let leader = storage.team(session).unwrap().unwrap().leader_member_id;
     storage.stop_member(session, alpha.id).unwrap();
     storage
-        .create_member_with_options(session, "alpha", Some(&selection()), None, "replacement", 8)
+        .create_member_with_options(
+            session,
+            "alpha",
+            Some(&selection()),
+            None,
+            "replacement",
+            false,
+            8,
+        )
         .unwrap();
     let message = storage
         .send_message(session, Some(leader), Some(alpha.id), "wake")
@@ -1182,7 +1270,7 @@ fn recovery_settles_open_tools_idempotently() {
         )
         .unwrap();
     let ids: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
-    let names = ["file.read", "file.read", "file.read", "team.message"];
+    let names = ["file.read", "file.read", "git_diff", "team.message"];
     for (index, id) in ids.iter().enumerate() {
         storage
             .record_member_tool_intent(

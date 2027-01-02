@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {renderToolPretty} from '../../static/renderers/tool-pretty.mjs';
+import {commandOutcome,renderToolPretty} from '../../static/renderers/tool-pretty.mjs';
 
 function makeDoc() {
   function makeNode(tag) {
@@ -129,6 +129,29 @@ test('command deadlines distinguish total, shorter steps, old requests and job w
   assert.doesNotMatch(ended,/总限时|请求限时/);
 });
 
+test('batch shows script labels, continuation policy and skipped items',()=>{
+  const text=allText(renderToolPretty(makeDoc(),{
+    call:{function:{name:'command_execute'}},hasResult:true,
+    args:{scripts:[{executor:'sh',id:'inspect',continue_on_error:true},{executor:'sh',id:'test'},{executor:'sh',id:'finish'}]},
+    resultValue:{status:'completed',result:{business_success:false,scripts:[
+      {ordinal:0,id:'inspect',exit_code:7},{ordinal:1,id:'test',exit_code:1}
+    ],not_started:[{ordinal:2,id:'finish'}]}},
+  }));
+  assert.match(text,/步骤 #1 · inspect.*非零退出时继续.*exit 7.*步骤 #2 · test.*exit 1.*步骤 #3 · finish.*未执行/s);
+});
+
+test('job read does not present an earlier successful exit as the result of a failed batch',()=>{
+  const call={function:{name:'job_read'}};
+  const resultValue={status:'completed',result:{job:{id:'j',status:'failed',reason:'spawn_failed',result:{
+    business_success:false,scripts:[{exit_code:0,business_success:true}],not_started:[{ordinal:1}]
+  }}}};
+  const text=allText(renderToolPretty(makeDoc(),{
+    call,args:{job_id:'j'},hasResult:true,resultValue,callLazy:false,resultLazy:false,
+  }));
+  assert.equal(commandOutcome(call,resultValue,'confirmed')?.label,'执行失败');
+  assert.doesNotMatch(text,/exit 0/);
+});
+
 test('SSH timeout distinguishes a terminated script from an expired batch', () => {
   const render=(status,scripts)=>allText(renderToolPretty(makeDoc(),{
     call:{function:{name:'command_execute'}},args:{scripts:[{executor:'first'},{executor:'second'}]},hasResult:true,
@@ -233,6 +256,62 @@ test('renderToolPretty renders Core file.read preview, line_count, size, and pre
   assert.match(text, /128 B/);
   assert.match(text, /已截断/);
   assert.match(text, /fn main\(\) \{\}/);
+});
+
+test('file.read distinguishes partial long lines, byte offsets and legacy ranges', () => {
+  const read = (args, result) => allText(renderToolPretty(makeDoc(), {
+    call: {function: {name: 'file.read'}}, args, hasResult: true, callLazy: false, resultLazy: false,
+    resultValue: {status: 'completed', result},
+  }));
+  const range = {start_line: 3, end_line: 900};
+  const partial = read(range, {start_line: 3, end_line: null, lines: 912, truncated: true, content: 'x'});
+  assert.match(partial, /L3（部分）.*共 912 行/);
+  assert.doesNotMatch(partial, /900/);
+  const next = read({offset: 131072, limit: 1024}, {offset: 131072, content: 'y'});
+  assert.match(next, /字节偏移 131072/);
+  assert.doesNotMatch(next, /L131072/);
+  assert.match(read(range, {preview: 'legacy'}), /L3–L900/);
+  assert.doesNotMatch(read(range, {preview: 'clipped', preview_truncated: true}), /L3|900/);
+  const empty = read({start_line: 1}, {start_line: 1, end_line: 0, lines: 0, content: ''});
+  assert.match(empty, /共 0 行.*空文件/);
+  assert.doesNotMatch(empty, /L1/);
+  for (const page of [
+    {offset: 1, bytes: 1, lines: 1, next_offset: 1, truncated: false, content: ''},
+    {offset: 1, size: 1, end: 1, preview_truncated: false, preview: ''},
+  ]) {
+    const eof = read({offset: 1}, page);
+    assert.match(eof, /字节偏移 1.*本页无内容/);
+    assert.doesNotMatch(eof, /空文件/);
+  }
+});
+
+test('file.read does not present the request as a returned range without a readable result', () => {
+  for (const resultValue of [undefined, '{"result":{"content":"clipped', {status:'failed',result:{code:'invalid_range'}}]) {
+    const text = allText(renderToolPretty(makeDoc(), {
+      call: {function: {name: 'file_read'}}, args: {path:'f.txt',start_line:2,end_line:99},
+      hasResult: resultValue!==undefined, resultValue, callLazy: false, resultLazy: false,
+    }));
+    assert.match(text, /f\.txt/);
+    assert.doesNotMatch(text, /L2|L99/);
+  }
+});
+
+test('git_diff distinguishes workspace groups, rename stats and partial patch pages', () => {
+  const view=(args,result)=>allText(renderToolPretty(makeDoc(),{
+    call:{function:{name:'git_diff'}},args,hasResult:true,resultValue:{status:'completed',result},
+  }));
+  const list=view({}, {files:[
+    {group:'staged',status:'R',path:'new.rs',old_path:'old.rs',lines:{added:5,removed:3}},
+    {group:'unstaged',status:'M',path:'new.rs'},
+  ],next_offset:2});
+  assert.match(list,/已暂存 +重命名 +old\.rs → new\.rs +\+5 −3/);
+  assert.match(list,/未暂存 +修改 +new\.rs/);
+  assert.match(list,/还有下一页/);
+  const page=view({base:'v1',path:'new.rs',offset:120},{head:'123abc',patch:'+<div>kept</div>\n-last\n'});
+  assert.match(page,/v1 → 123abc/);
+  assert.match(page,/\+<div>kept<\/div>\n-last/);
+  assert.doesNotMatch(page,/还有下一页/);
+  assert.match(view({path:'asset.png'},{binary:true,patch:''}),/二进制文件/);
 });
 
 test('renderToolPretty renders Core file.edit old/new diffs, change_count, and directory/search count listings', () => {

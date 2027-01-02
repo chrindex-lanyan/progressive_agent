@@ -162,6 +162,8 @@ function appendApprovalOperation(document, body, a, state, history) {
   // The server caps the cumulative encoded DTO. Do not truncate command bytes
   // here: the operator must see precisely what Allow would authorize.
   for (const command of Array.isArray(display.commands)?display.commands:[]) {
+    if(typeof command.id==='string'&&command.id)fact('脚本',command.id);
+    if(command.continue_on_error===true)fact('非零退出','继续执行后续脚本');
     const boundary=command.execution_boundary, boundaryLabel=executionBoundaryLabels.get(boundary);
     const host=boundary==='host_no_os_sandbox';
     const maskedHost=boundary==='bubblewrap_masked_host';

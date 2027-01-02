@@ -1174,7 +1174,8 @@ async fn worker_cold_copy_keeps_completed_member_notice_pending_until_resume() {
     let content: Value = serde_json::from_str(baseline["input_content"].as_str().unwrap()).unwrap();
     assert_eq!(content["kind"], "member_message_completion");
     assert_eq!(content["run_id"], completion["run_id"]);
-    assert_eq!(content["untrusted_summary"], MEMBER_OUTPUT);
+    assert_eq!(content["untrusted_report"], MEMBER_OUTPUT);
+    assert!(content.get("untrusted_summary").is_none());
     assert_eq!(baseline["origin"], "team_message");
     assert!(baseline["consumed_by"].is_null());
     for key in [

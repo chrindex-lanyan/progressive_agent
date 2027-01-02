@@ -432,6 +432,9 @@ impl ToolError {
 
     pub(crate) fn rejection_result(&self) -> Value {
         let mut result = json!({"code":self.code,"format_error":self.format_error});
+        if self.code == "mutually_exclusive_arguments" {
+            result["fields"] = json!(["command", "args"]);
+        }
         if let Some((ordinal, hint)) = self.command_preflight {
             result["preflight"] = json!({"ordinal":ordinal,"hint":hint});
         }
@@ -472,6 +475,49 @@ pub struct ToolOutcome {
     pub result: Value,
     pub effect: String,
     pub artifacts: Vec<Artifact>,
+}
+
+impl ToolOutcome {
+    /// Keep labels out of the process protocol. The approved order identifies
+    /// both finished scripts and those skipped after an earlier failure.
+    pub(crate) fn with_script_ids(mut self, arguments: &Value) -> Self {
+        let scripts = &arguments["scripts"];
+        for key in ["scripts", "not_started"] {
+            if let Some(rows) = self.result.get_mut(key).and_then(Value::as_array_mut) {
+                for row in rows {
+                    if let Some(index) = row["ordinal"].as_u64()
+                        && let Some(id) = scripts[index as usize].get("id")
+                    {
+                        row["id"] = id.clone();
+                    }
+                }
+            }
+        }
+        self
+    }
+}
+
+/// Called only after the supervisor has confirmed a normal process outcome.
+pub(crate) fn continue_after_exit(enabled: bool, exit_code: Option<i32>) -> bool {
+    enabled && exit_code.is_some_and(|code| code != 0)
+}
+
+/// Reaching the end of a batch does not mean that every script succeeded.
+/// Keep the last nonzero exit even if later scripts completed successfully.
+pub(crate) fn completed_batch(scripts: Vec<Value>) -> Value {
+    let failed = scripts
+        .iter()
+        .rev()
+        .find_map(|row| row["exit_code"].as_i64().filter(|code| *code != 0));
+    let mut result = json!({
+        "business_success": failed.is_none(),
+        "output_complete": scripts_output_complete(&scripts),
+    });
+    if let Some(code) = failed {
+        result["exit_code"] = json!(code);
+    }
+    result["scripts"] = Value::Array(scripts);
+    result
 }
 
 // Command receipts may exceed storage limits after JSON escaping, even
@@ -794,8 +840,9 @@ fn cancelled(effect: &str) -> ToolOutcome {
 }
 
 pub(crate) const SYSTEM_TIME_TOOL: &str = "get_system_time";
+pub(crate) const GIT_DIFF_TOOL: &str = "git_diff";
 
-const NAMES: [&str; 11] = [
+const NAMES: [&str; 12] = [
     SYSTEM_TIME_TOOL,
     "file.read",
     "file.write",
@@ -803,6 +850,7 @@ const NAMES: [&str; 11] = [
     "file.glob",
     "file.search",
     "file.edit",
+    GIT_DIFF_TOOL,
     "command.execute",
     "job.start",
     "job.read",
@@ -828,6 +876,7 @@ pub(crate) const MAX_ENV: usize = 64;
 pub(crate) const MAX_ENV_BYTES: usize = 32_768;
 pub(crate) const MAX_PATH: usize = 4096;
 pub(crate) const MAX_SCRIPTS: usize = pa_plugin_protocol::workspace::MAX_PROC_BATCH;
+const MAX_SCRIPT_ID_CHARS: usize = 64;
 pub(crate) const MAX_ARGS: usize = 128;
 pub(crate) const MAX_ARG: usize = 16_384;
 pub(crate) const MAX_ARG_BYTES: usize = 131_072;
@@ -878,7 +927,86 @@ impl ReadArgs {
     fn line_mode(&self) -> bool {
         self.start_line.is_some() || self.end_line.is_some()
     }
+
+    /// Local backends supply the same verified bytes after their OS-specific checks.
+    #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
+    fn text_result(&self, bytes: &[u8], preview_bytes: usize) -> Result<ToolOutcome, ToolError> {
+        let text = std::str::from_utf8(bytes).map_err(|_| err("not_utf8"))?;
+        let mut result = json!({"sha256":hash(bytes),"size":bytes.len(),"encoding":"utf-8"});
+        let mut artifacts = Vec::new();
+        if self.metadata_only {
+            result["line_count"] = json!(text.lines().count());
+        } else {
+            let (offset, selected, preview) = if self.line_mode() {
+                let first = self.start_line.unwrap_or(1);
+                let page = pa_plugin_protocol::workspace::text_line_page(
+                    text,
+                    first,
+                    self.end_line.unwrap_or(usize::MAX),
+                    preview_bytes,
+                )
+                .ok_or_else(|| format_err("invalid_range"))?;
+                result["line_count"] = json!(page.lines);
+                set_visible_lines(
+                    &mut result,
+                    first,
+                    page.end_line,
+                    page.visible.len() < page.selected.len(),
+                );
+                (page.offset, page.selected, page.visible)
+            } else {
+                let offset = self.offset.unwrap_or(0);
+                let rest = text
+                    .get(offset..)
+                    .ok_or_else(|| format_err("invalid_range"))?;
+                let selected = &rest[..rest.floor_char_boundary(self.limit.unwrap_or(rest.len()))];
+                if selected.is_empty() && !rest.is_empty() {
+                    return Err(format_err("limit_too_small_for_utf8"));
+                }
+                (
+                    offset,
+                    selected,
+                    &selected[..selected.floor_char_boundary(preview_bytes)],
+                )
+            };
+            // The byte span and attachment describe the original selection.
+            // Cursors always follow what was actually visible to the model.
+            result["offset"] = json!(offset);
+            result["end"] = json!(offset + selected.len());
+            result["selected_bytes"] = json!(selected.len());
+            result["preview"] = json!(preview);
+            result["preview_truncated"] = json!(preview.len() < selected.len());
+            if preview.len() < selected.len() {
+                if !preview.is_empty() {
+                    result["next_offset"] = json!(offset + preview.len());
+                }
+                let asset = Artifact {
+                    sha256: hash(selected.as_bytes()),
+                    bytes: selected.as_bytes().to_vec(),
+                    media_type: "text/plain; charset=utf-8".into(),
+                };
+                result["artifact"] = json!({"sha256":asset.sha256,"bytes":asset.bytes.len(),"media_type":asset.media_type});
+                artifacts.push(asset);
+            }
+        }
+        Ok(ToolOutcome {
+            status: "completed".into(),
+            result,
+            effect: "none".into(),
+            artifacts,
+        })
+    }
 }
+
+pub(crate) fn set_visible_lines(result: &mut Value, first: usize, last: usize, truncated: bool) {
+    result["start_line"] = json!(first);
+    // A fragment of an oversized first line can only be resumed by byte offset.
+    result["end_line"] = json!((!truncated || last >= first).then_some(last));
+    if truncated && last >= first {
+        result["next_line"] = json!(last + 1);
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WriteArgs {
@@ -892,6 +1020,10 @@ pub(crate) struct WriteArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ScriptArgs {
+    #[serde(default, deserialize_with = "present")]
+    pub(crate) id: Option<String>,
+    #[serde(default)]
+    pub(crate) continue_on_error: bool,
     pub(crate) executor: String,
     pub(crate) args: Vec<String>,
     #[serde(default, deserialize_with = "present")]
@@ -910,7 +1042,45 @@ pub(crate) struct ListArgs {
     pub(crate) offset: Option<usize>,
     #[serde(default, deserialize_with = "present")]
     pub(crate) limit: Option<usize>,
+    // A failed workspace read may use the admitted listing path for names only.
+    #[serde(skip)]
+    missing: Option<String>,
 }
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "uclibc"))))]
+impl ListArgs {
+    fn for_missing_file(arguments: &Value) -> Option<Self> {
+        let path = Path::new(arguments["path"].as_str()?);
+        let name = path.file_name()?.to_str()?;
+        if path.is_absolute() || name.starts_with('.') {
+            return None;
+        }
+        Some(Self {
+            path: path
+                .parent()?
+                .to_str()
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned),
+            offset: None,
+            limit: None,
+            missing: Some(name.into()),
+        })
+    }
+}
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "uclibc"))))]
+fn missing_file_result(name: &str, entries: Vec<(String, &str, u64)>) -> ToolOutcome {
+    let files = entries
+        .into_iter()
+        .filter_map(|(file, kind, _)| (kind == "file").then_some(file));
+    let names = pa_plugin_protocol::workspace::similar_file_names(name, files);
+    let mut outcome = failure(err("not_found"), "none");
+    if !names.is_empty() {
+        outcome.result["same_directory_candidates"] = json!(names);
+    }
+    outcome
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CaseMode {
@@ -1110,6 +1280,21 @@ pub(crate) struct CommandArgs {
 }
 
 impl CommandArgs {
+    pub(crate) fn parse(arguments: &mut Value) -> Result<Self, ToolError> {
+        // Normalization moves top-level argv into scripts. Check the original
+        // objects first so mixed forms cannot be confused with a valid batch.
+        let mixed = |item: &Value| item.get("command").is_some() && item.get("args").is_some();
+        if mixed(arguments)
+            || arguments["scripts"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(mixed))
+        {
+            return Err(format_err("mutually_exclusive_arguments"));
+        }
+        normalize_command_args(arguments);
+        decode(arguments)
+    }
+
     /// A sole foreground script can specify its deadline at either level.
     /// Keep the original arguments intact for approval and history.
     pub(crate) fn batch_timeout_ms(
@@ -1125,6 +1310,15 @@ impl CommandArgs {
         let batch = self.timeout_ms.unwrap_or(default_ms);
         if !(1..=MAX_SCRIPTS).contains(&self.scripts.len()) || !(1..=limit).contains(&batch) {
             return Err(format_err("invalid_batch"));
+        }
+        if self.scripts.iter().any(|script| {
+            script.id.as_ref().is_some_and(|id| {
+                id.trim().is_empty()
+                    || id.chars().count() > MAX_SCRIPT_ID_CHARS
+                    || id.chars().any(char::is_control)
+            })
+        }) {
+            return Err(format_err("invalid_script_id"));
         }
         if self
             .scripts
@@ -1221,15 +1415,16 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, Too
     serde_json::from_value(v.clone()).map_err(|_| format_err("invalid_arguments"))
 }
 const SINGLE_COMMAND_FIELDS: [&str; 4] = ["executor", "args", "cwd", "env"];
+const COMMAND_SHELLS: [&str; 3] = ["bash", "sh", "zsh"];
 
 /// Only explicit shell text becomes "-c". Literal argv (including script paths)
 /// is never reinterpreted. Mixed forms remain invalid for the strict decoder.
 fn normalize_shell_text(args: &mut serde_json::Map<String, Value>) {
     if !args.contains_key("args")
-        && matches!(
-            args.get("executor").and_then(Value::as_str),
-            Some("bash" | "sh" | "zsh")
-        )
+        && args
+            .get("executor")
+            .and_then(Value::as_str)
+            .is_some_and(|name| COMMAND_SHELLS.contains(&name))
         && args
             .get("command")
             .and_then(Value::as_str)
@@ -1270,23 +1465,42 @@ pub(crate) fn add_single_command_fields(command: &mut Value) {
     let parameters = &mut command["function"]["parameters"];
     parameters["required"] = json!(["description"]);
     let props = &mut parameters["properties"];
+    if foreground {
+        props["scripts"]["description"] = json!(
+            "A shell can mask earlier failures. Use scripts for separate exit codes. Stops on failure by default."
+        );
+    }
+    if props["scripts"]["maxItems"] != 1 {
+        let fields = &mut props["scripts"]["items"]["properties"];
+        fields["id"] = json!({"type":"string","minLength":1,"maxLength":MAX_SCRIPT_ID_CHARS});
+        fields["continue_on_error"] = json!({"type":"boolean","description":"Nonzero exit only."});
+    }
     props["scripts"]["items"]["properties"]["timeout_ms"]["description"] = json!(if foreground {
         "Per script. Sets the total only for one script with no top-level timeout_ms."
     } else {
-        "May shorten job limit."
+        "May shorten job."
     });
-    let shell = |name: &Value| matches!(name.as_str(), Some("bash" | "sh" | "zsh"));
-    if props["scripts"]["items"]["properties"]["executor"]["enum"]
-        .as_array()
-        .is_none_or(|names| names.iter().any(shell))
-    {
+    let executors = props["scripts"]["items"]["properties"]["executor"]["enum"].as_array();
+    let shells = COMMAND_SHELLS
+        .into_iter()
+        .filter(|name| executors.is_none_or(|names| names.iter().any(|v| v == name)))
+        .collect::<Vec<_>>();
+    if !shells.is_empty() {
         let script = &mut props["scripts"]["items"];
         script["required"] = json!(["executor"]);
         script["properties"]["command"] =
             json!({"type":"string","minLength":1,"maxLength":MAX_ARG});
         script["properties"]["args"]["description"] = json!("Literal argv. Omit command.");
         props["command"] = script["properties"]["command"].clone();
-        props["command"]["description"] = json!("bash/sh/zsh code. Adds -c. Omit args.");
+        let posix = if shells.contains(&"sh") {
+            " Assume POSIX sh."
+        } else {
+            ""
+        };
+        props["command"]["description"] = json!(format!(
+            "{} code. Adds -c.{posix} Omit args.",
+            shells.join("/")
+        ));
     }
     for field in SINGLE_COMMAND_FIELDS {
         let mut schema = props["scripts"]["items"]["properties"][field].clone();
@@ -1295,6 +1509,9 @@ pub(crate) fn add_single_command_fields(command: &mut Value) {
         }
         props[field] = schema;
     }
+    props["args"]["description"] = json!(format!(
+        "Literal argv, no NUL. Batch max {MAX_ARG_BYTES} bytes incl. executors."
+    ));
 }
 
 #[derive(Deserialize)]
@@ -1331,12 +1548,11 @@ pub(crate) fn cap_read_args(name: &str, args: &mut Value) -> Value {
             };
             cap(args, "context_lines", context);
         }
-        "context.search" => {
-            cap(args, "limit", 8);
-            cap(args, "snippet_bytes", 2048);
-            cap(args, "neighbor_events", 1);
+        "context.search" | "context.event.get" => {
+            for &(key, max) in crate::recall::argument_limits(name) {
+                cap(args, key, max);
+            }
         }
-        "context.event.get" => cap(args, "max_bytes", 16384),
         "file.list" => cap(args, "limit", MAX_LIST_ENTRIES),
         "file.glob" => cap(args, "limit", MAX_GLOB_ENTRIES),
         "job.read" => {
@@ -1365,10 +1581,10 @@ pub(crate) fn job_read_definition(remote: bool) -> Value {
     let inspection = if remote {
         "Unavailable over SSH. Leave false."
     } else {
-        "Check local process leaders only."
+        "Local process leaders only."
     };
     json!({"type":"function","function":{"name":"job.read",
-    "description":"Use job.id as job_id, output.next_seq as after_seq. Wait 0-30000 ms for output. This does not stop the job.",
+    "description":"job_id=job.id. after_seq=output.next_seq. timeout_ms waits for exit, 0 reads now.",
     "parameters":{"type":"object","additionalProperties":false,"required":["job_id"],"properties":{
         "job_id":{"type":"string","format":"uuid"},
         "inspect_process":{"type":"boolean","default":false,"description":inspection},
@@ -1396,10 +1612,10 @@ pub(crate) fn file_definitions(read_max: usize, write_max: usize) -> [Value; 6] 
     directory_path["default"] = json!(".");
     [
         json!({"type":"function","function":{"name":"file.read",
-            "description":"Read UTF-8 workspace text. Choose a byte range, inclusive 1-based lines, or metadata_only.",
+            "description":"Read UTF-8 by bytes, inclusive 1-based lines or metadata_only. If truncated, use start_line=next_line with the requested end_line or offset=next_offset with limit=end-next_offset if end is given.",
             "parameters":{"type":"object","additionalProperties":false,"required":["path"],"properties":{
-                "path":path,"offset":{"type":"integer","minimum":0,"maximum":read_max,"description":"Byte offset at a UTF-8 boundary; default 0. Do not combine with line ranges."},
-                "limit":{"type":"integer","minimum":1,"maximum":read_max,"description":"Byte count. Omit for the default window."},
+                "path":path,"offset":{"type":"integer","minimum":0,"maximum":read_max,"description":"UTF-8 byte boundary, default 0. Omit line ranges."},
+                "limit":{"type":"integer","minimum":1,"maximum":read_max,"description":"Maximum bytes. Must fit the first character."},
                 "start_line":{"type":"integer","minimum":1,"maximum":read_max,"description":"First line, default 1."},
                 "end_line":{"type":"integer","minimum":1,"maximum":read_max,"description":"Last line, default EOF."},
                 "metadata_only":{"type":"boolean","description":"Return only size, line count, encoding and SHA-256. Do not combine with a range."}}}}}),
@@ -1447,20 +1663,47 @@ pub(crate) fn file_definitions(read_max: usize, write_max: usize) -> [Value; 6] 
 
 pub(crate) const WINDOWS_EXECUTOR_DESCRIPTION: &str = "Windows host executable.";
 
-pub(crate) const LOCAL_COMMAND_DESCRIPTION: &str = if cfg!(windows) {
-    "Run a single program or a scripts batch. Never mix forms. Windows host, no OS sandbox. A Job Object supervises the process tree. Use a workspace-relative cwd and paths relative to it. Batches stop on failure. A timeout may leave side effects."
+const LOCAL_COMMAND_DESCRIPTION: &str = if cfg!(windows) {
+    "Local Windows host, Job Object, no OS sandbox. Use PA_SCRATCH for temporary files across commands. Use one executor or a scripts batch. Never mix forms. Use a workspace-relative cwd and paths relative to it. A timeout may leave side effects."
 } else {
-    "Use executor with command or args, or scripts for a batch. Never mix forms. Workspace sandboxes get a fresh /tmp per script. Keep shared files in a writable workspace. Bash (-c/-lc): read-only uses a filtered project view. Workspace-write provides a writable project mount. Use cwd=. for Git branches and commits. If root checks fail, a clean explicit child cwd may be mounted alone without the root .git. Sensitive files require approval. Unverified Bash fails without host fallback. Root or cwd is mounted at /workspace, offline by default. Batches stop on failure. Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths. Unknown shell shapes are not auto-approved by workspace rules. A timeout may leave side effects."
+    "Local Linux. Use one executor or a scripts batch. Never mix forms. Sandbox: fresh /tmp per script. Workspace-write: $PA_SCRATCH persists across commands. Bash (-c/-lc): read-only uses a filtered project view. Workspace-write provides a writable project mount. Use cwd=. for Git branches and commits. If root checks fail, a clean explicit child cwd may be mounted alone without the root .git. Sensitive files require approval. Unverified Bash fails without host fallback. Root or cwd is mounted at /workspace, offline by default. Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths. Unknown shell shapes are not auto-approved by workspace rules. A timeout may leave side effects."
 };
 
+pub(crate) const FOREGROUND_JOB_HINT: &str =
+    " After the 10-second foreground wait, job_accepted means the same command continues.";
+
+#[cfg(test)]
 pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
-    let command_description = format!(
-        "{LOCAL_COMMAND_DESCRIPTION} After the 10-second foreground wait, job_accepted means the same command continues."
-    );
-    let job_description = if cfg!(windows) {
-        "Windows host job supervised by a Job Object, command_execute policy, no OS sandbox or stdin. Use workspace-relative paths. For browser preview bind 127.0.0.1. Unread completion can wake the session."
+    definitions_with_sources(s, &BTreeMap::new())
+}
+
+fn definitions_with_sources(
+    s: &ToolSettings,
+    sources: &BTreeMap<String, &'static str>,
+) -> Vec<Value> {
+    // The startup probe covers only the built-in interpreter candidates. A
+    // configured path or a program inside a shell has no such evidence.
+    let detected: Vec<_> = sources
+        .iter()
+        .filter_map(|(name, source)| (*source == "detected").then_some(name.as_str()))
+        .collect();
+    let origin = if s.executors.is_empty() {
+        "No registered executors.".to_owned()
+    } else if detected.is_empty() {
+        "Configured executors only.".to_owned()
     } else {
-        "command_execute policy. Bash /workspace. Sandbox loopback is private. Workspace sandboxes get fresh /tmp. For browser preview bind 127.0.0.1 and request escalate=\"network\" with justification. Unread completion can wake the session."
+        let other = if detected.len() < s.executors.len() {
+            " Other executors are configured."
+        } else {
+            ""
+        };
+        format!("Detected {} at startup.{other}", detected.join(", "))
+    };
+    let command_description = format!("{origin} {LOCAL_COMMAND_DESCRIPTION}{FOREGROUND_JOB_HINT}");
+    let job_description = if cfg!(windows) {
+        "Local Windows host, Job Object, command_execute policy, no OS sandbox or stdin. Use workspace-relative paths or PA_SCRATCH for experiments. For browser preview bind 127.0.0.1. Unread completion can wake the session."
+    } else {
+        "Local Linux, command_execute policy. Bash /workspace. Sandbox loopback is private. For browser preview use 127.0.0.1, escalate=\"network\" + justification. Unread jobs can wake you."
     };
     let path = json!({"type":"string","minLength":1,"maxLength":MAX_PATH});
     let mut directory_path = path.clone();
@@ -1476,7 +1719,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
         "description":{"type":"string","minLength":1,"maxLength":80,"description":"Short user-facing title describing the purpose in the user's language, e.g. Find AAAA in source files. Do not copy the command or include secrets."},
         "scripts":{"type":"array","minItems":1,"maxItems":MAX_SCRIPTS,"items":{"type":"object","additionalProperties":false,"required":["executor","args"],"properties":{
             "executor":{"type":"string","enum":executors},
-            "args":{"type":"array","maxItems":MAX_ARGS,"items":{"type":"string","maxLength":MAX_ARG},"description":"Literal argv without NUL. Batch max 131072 bytes."},
+            "args":{"type":"array","maxItems":MAX_ARGS,"items":{"type":"string","maxLength":MAX_ARG}},
             "cwd":directory_path,
             "timeout_ms":{"type":"integer","minimum":1,"maximum":s.timeout_ms.max(MAX_TIMEOUT_MS)},
             "env":{"type":"object","default":{},"maxProperties":MAX_ENV,
@@ -1491,7 +1734,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
             json!({
                 "type": "string",
                 "enum": ["network", "host"],
-                "description": "network: sandbox networking. host: masked host access. Give justification."
+                "description": "Sandbox network or masked host."
             }),
         );
         props.insert(
@@ -1500,7 +1743,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": MAX_ESCALATION_JUSTIFICATION_CHARS,
-                "description": "Required with escalate; brief reason."
+                "description": "Required with escalate."
             }),
         );
     }
@@ -1514,6 +1757,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
             "parameters":{"type":"object","additionalProperties":false,"properties":{}}}}),
     ];
     definitions.extend(file_definitions(s.max_file_bytes, s.max_file_bytes));
+    definitions.push(git_diff::definition());
     let mut command = json!({"type":"function","function":{"name":"command.execute",
         "description":command_description,
         "parameters":{"type":"object","additionalProperties":false,"required":["description","scripts"],"properties":command_props}}});
@@ -1530,8 +1774,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
         "type": "integer",
         "minimum": 1,
         "maximum": job_max_timeout,
-        "default": s.timeout_ms,
-        "description": "Max 30m."
+        "default": s.timeout_ms
     });
     background["function"]["parameters"]["properties"]["scripts"]["items"]["properties"]["timeout_ms"]
         ["maximum"] = json!(job_max_timeout);
@@ -1540,10 +1783,9 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
     // batch form compact, including for providers without schema references.
     let nested =
         &mut background["function"]["parameters"]["properties"]["scripts"]["items"]["properties"];
-    nested["executor"] = json!({"type":"string","description":"Same executor names."});
+    nested["executor"] = json!({"type":"string"});
     nested["env"] = json!({"type":"object","additionalProperties":{"type":"string"}});
-    nested["args"] =
-        json!({"type":"array","items":{"type":"string"},"description":"Literal argv."});
+    nested["args"] = json!({"type":"array","items":{"type":"string"}});
     definitions.push(background);
     definitions.push(job_read_definition(false));
     append_help(&mut definitions);
@@ -1589,8 +1831,43 @@ pub(crate) fn help_index(definitions: &[Value]) -> Value {
     })
 }
 
+// A command and its background continuation retain the same directory until
+// the last user releases it. Allocation happens only on the execution path.
+#[derive(Default)]
+pub(crate) struct Scratch(std::sync::OnceLock<tempfile::TempDir>);
+
+#[cfg(all(
+    test,
+    any(windows, all(target_os = "linux", not(target_env = "uclibc")))
+))]
+#[path = "../tests/unit/tools/scratch.rs"]
+mod scratch_tests;
+
+#[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
+impl Scratch {
+    fn path(&self) -> Result<&Path, ToolError> {
+        if let Some(dir) = self.0.get() {
+            return Ok(dir.path());
+        }
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("pa-scratch-");
+        #[cfg(target_os = "linux")]
+        let dir = {
+            use std::os::unix::fs::PermissionsExt;
+            builder
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in("/tmp")
+        };
+        #[cfg(windows)]
+        let dir = builder.tempdir();
+        let dir = dir.map_err(|_| err("scratch_unavailable"))?;
+        Ok(self.0.get_or_init(|| dir).path())
+    }
+}
+
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 mod backend;
+pub(crate) mod git_diff;
 mod process_observation;
 #[cfg(windows)]
 mod windows_backend;
@@ -1697,6 +1974,8 @@ mod unsupported {
         }
     }
     impl PreparedTool {
+        pub(crate) fn bind_scratch(&mut self, _: std::sync::Arc<Scratch>) {}
+
         pub(crate) fn allows_full_access_host_command(&self) -> bool {
             false
         }
@@ -1909,6 +2188,13 @@ mod tests;
 
 #[cfg(all(
     test,
+    any(windows, all(target_os = "linux", not(target_env = "uclibc")))
+))]
+#[path = "../tests/unit/tools/batch.rs"]
+mod batch_tests;
+
+#[cfg(all(
+    test,
     any(all(target_os = "linux", not(target_env = "uclibc")), windows)
 ))]
 #[test]
@@ -1990,6 +2276,58 @@ pub(crate) fn preview_head_tail(text: &str, limit: usize) -> (String, bool) {
 mod preview_head_tail_tests {
     use super::preview_head_tail;
 
+    #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
+    #[test]
+    fn file_read_distinguishes_byte_limits_from_preview_budgets_and_eof() {
+        let bytes = "x界".as_bytes();
+        let read = |offset: usize, limit: usize, budget| {
+            super::decode::<super::ReadArgs>(
+                &serde_json::json!({"path":"f","offset":offset,"limit":limit}),
+            )
+            .unwrap()
+            .text_result(bytes, budget)
+        };
+        assert!(matches!(read(1, 2, 4), Err(error) if error.code == "limit_too_small_for_utf8"));
+        let page = read(1, 3, 1).unwrap();
+        assert_eq!(page.result["preview_truncated"], true);
+        assert!(page.result.get("next_offset").is_none());
+        assert_eq!(page.artifacts[0].bytes, &bytes[1..]);
+        let eof = read(bytes.len(), 1, 1).unwrap();
+        assert_eq!(eof.result["preview"], "");
+        assert_eq!(eof.result["preview_truncated"], false);
+        assert!(eof.artifacts.is_empty());
+    }
+
+    #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
+    #[test]
+    fn file_read_line_pages_keep_the_selection_and_resume_inside_long_lines() {
+        let bytes = "head\na\r\n界\nlast".as_bytes();
+        let page = |first, budget| {
+            super::decode::<super::ReadArgs>(&serde_json::json!({"path":"f", "start_line":first}))
+                .unwrap()
+                .text_result(bytes, budget)
+                .unwrap()
+        };
+        let first = page(2, 6);
+        assert_eq!(first.result["preview"], "a\r\n");
+        assert_eq!(first.result["end_line"], 2);
+        assert_eq!(first.result["next_line"], 3);
+        assert_eq!(first.result["end"], bytes.len());
+        assert_eq!(first.artifacts[0].bytes, &bytes[5..]);
+
+        let long = page(3, 3);
+        assert_eq!(long.result["preview"], "界");
+        assert!(long.result["end_line"].is_null());
+        assert!(long.result.get("next_line").is_none());
+        assert_eq!(long.result["next_offset"], 11);
+        assert_eq!(long.result["sha256"], first.result["sha256"]);
+        let rest = page(4, 4);
+        assert_eq!(rest.result["preview"], "last");
+        assert_eq!(rest.result["end_line"], 4);
+        assert!(rest.result.get("next_line").is_none());
+        assert!(rest.artifacts.is_empty());
+    }
+
     #[test]
     fn command_timeout_hint_uses_the_interrupted_scripts_actual_boundary() {
         use serde_json::json;
@@ -2042,6 +2380,73 @@ mod preview_head_tail_tests {
         ));
         let hint = lost["hint"].as_str().unwrap();
         assert!(hint.contains("may still be running") && !hint.contains("/tmp"));
+    }
+
+    #[test]
+    fn mixed_command_arguments_are_diagnosed_per_script_before_normalization() {
+        use serde_json::json;
+        for mut call in [
+            json!({"executor":"sh","command":"pwd","args":[]}),
+            json!({"command":"git status","args":["git","status"]}),
+            json!({"scripts":[{"executor":"sh","command":"pwd"},{"executor":"sh","command":"pwd","args":null}]}),
+        ] {
+            let original = call.clone();
+            let error = super::CommandArgs::parse(&mut call).err().unwrap();
+            assert_eq!(call, original);
+            assert_eq!(
+                error.rejection_result(),
+                json!({
+                    "code":"mutually_exclusive_arguments","format_error":true,"fields":["command","args"]
+                })
+            );
+        }
+        let mut batch = json!({"scripts":[
+            {"executor":"sh","command":"false; pwd"},
+            {"executor":"sh","args":["-c","pwd"]}
+        ]});
+        let parsed = super::CommandArgs::parse(&mut batch).unwrap();
+        assert_eq!(parsed.scripts[0].args, ["-c", "false; pwd"]);
+        assert_eq!(parsed.scripts[1].args, ["-c", "pwd"]);
+    }
+
+    #[test]
+    fn command_guidance_reflects_local_registered_shells() {
+        let mut settings = super::ToolSettings::default();
+        for name in ["python3", "bash", "sh"] {
+            settings.executors.insert(
+                name.into(),
+                super::ExecutorSpec {
+                    program: format!("/bin/{name}").into(),
+                    env_allowlist: Vec::new(),
+                },
+            );
+            for tool in super::definitions_for(&settings) {
+                let f = &tool["function"];
+                if !matches!(f["name"].as_str(), Some("command.execute" | "job.start")) {
+                    continue;
+                }
+                let host = if cfg!(windows) {
+                    "Local Windows"
+                } else {
+                    "Local Linux"
+                };
+                assert!(f["description"].as_str().unwrap().contains(host));
+                let props = &f["parameters"]["properties"];
+                let argv = props["args"]["description"].as_str().unwrap();
+                assert!(argv.contains("131072 bytes"));
+                let command = props["command"]["description"].as_str().unwrap_or_default();
+                assert_eq!(command.is_empty(), name == "python3");
+                assert_eq!(command.contains("Adds -c"), name != "python3");
+                assert_eq!(command.contains("POSIX sh"), name == "sh");
+                assert!(!command.contains("zsh"));
+                if f["name"] == "command.execute" {
+                    let batch = props["scripts"]["description"].as_str().unwrap();
+                    assert!(
+                        batch.contains("separate exit codes") && batch.contains("Stops on failure")
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2179,13 +2584,113 @@ mod preview_head_tail_tests {
                 out.result
             );
         }
-        assert!(
-            host.prepare(
+        let absent = host
+            .prepare(
                 uuid::Uuid::new_v4(),
                 "file.search",
-                json!({"path":"absent.md","query":"needle"})
+                json!({"path":"absent.md","query":"needle"}),
             )
-            .is_err()
+            .unwrap();
+        let outcome = host
+            .execute(
+                absent,
+                tokio_util::sync::CancellationToken::new(),
+                Box::new(|| Ok(())),
+            )
+            .await;
+        assert_eq!(outcome.result["code"], "not_found");
+        assert!(outcome.result.get("same_directory_candidates").is_none());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn missing_file_suggestions_keep_matches_at_the_scan_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        // Every entry is a close match, regardless of directory iteration order.
+        for i in 0..=pa_plugin_protocol::workspace::SUGGESTION_SCAN_LIMIT {
+            std::fs::write(dir.path().join(format!("module_{i:03}.rs")), "").unwrap();
+        }
+        let host = super::ToolHost::new(dir.path(), super::ToolSettings::default()).unwrap();
+        let plan = host
+            .prepare(
+                uuid::Uuid::new_v4(),
+                "file.read",
+                serde_json::json!({"path":"module_xyz.rs"}),
+            )
+            .unwrap();
+        let outcome = host
+            .execute(
+                plan,
+                tokio_util::sync::CancellationToken::new(),
+                Box::new(|| Ok(())),
+            )
+            .await;
+        assert_eq!(outcome.result["code"], "not_found");
+        assert_eq!(
+            outcome.result["same_directory_candidates"]
+                .as_array()
+                .map(Vec::len),
+            Some(3)
+        );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn missing_file_suggestions_require_admission_and_never_redirect_writes() {
+        use serde_json::json;
+        use tokio_util::sync::CancellationToken;
+        use uuid::Uuid;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/test_ipc_rpc_peers.cpp")).unwrap();
+        std::fs::write(root.join("src/test_ipc_peer.cpp"), "not for the receipt").unwrap();
+        std::fs::write(root.join("src/.test_ipc_rpc_peer.cpp"), "hidden").unwrap();
+        std::fs::write(root.join("test_ipc_rpc_peek.cpp"), "wrong directory").unwrap();
+        let path = "src/test_ipc_rpc_peer.cpp";
+        let host = super::ToolHost::new(root, super::ToolSettings::default()).unwrap();
+        for (name, args) in [
+            ("file.read", json!({"path":path})),
+            ("file.search", json!({"path":path,"query":"needle"})),
+        ] {
+            let plan = || host.prepare(Uuid::new_v4(), name, args.clone()).unwrap();
+            let blocked = host
+                .execute(
+                    plan(),
+                    CancellationToken::new(),
+                    Box::new(|| Err(super::ToolError::new("denied", false))),
+                )
+                .await;
+            assert_eq!(blocked.result["code"], "denied");
+            assert!(blocked.result.get("same_directory_candidates").is_none());
+            let out = host
+                .execute(plan(), CancellationToken::new(), Box::new(|| Ok(())))
+                .await;
+            assert_eq!(out.status, "failed");
+            assert_eq!(
+                out.result,
+                json!({"code":"not_found","format_error":false,
+                "same_directory_candidates":["test_ipc_peer.cpp"]})
+            );
+        }
+        for (name, args) in [
+            (
+                "file.write",
+                json!({"path":path,"expected_sha256":"a".repeat(64),"content":"new"}),
+            ),
+            (
+                "file.edit",
+                json!({"path":path,"expected_sha256":"a".repeat(64),"edits":[{"old":"x","new":"y"}]}),
+            ),
+        ] {
+            assert_eq!(
+                host.prepare(Uuid::new_v4(), name, args).err().unwrap().code,
+                "not_found"
+            );
+        }
+        assert!(!root.join(path).exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/test_ipc_peer.cpp")).unwrap(),
+            "not for the receipt"
         );
     }
 

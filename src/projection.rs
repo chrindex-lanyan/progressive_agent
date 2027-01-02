@@ -69,6 +69,29 @@ pub(crate) fn message_from_reader(
     message_and_original_from_reader(read, event).map(|(message, _)| message)
 }
 
+/// Live requests, snapshot replay and recall must use the same byte offsets.
+/// Older receipts have only the original message, as do UI and audit reads.
+pub(crate) fn model_message_from_reader(
+    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
+    event: &JournalEvent,
+) -> Result<Value, RpcError> {
+    let p = &event.payload;
+    if event.kind == "tool.result" {
+        let content = if let Some(text) = p.get("model_content").and_then(Value::as_str) {
+            text.to_owned()
+        } else if let Some(asset) = p.get("model_content_asset") {
+            String::from_utf8(verified_asset(read, &parse(asset.clone())?)?)
+                .map_err(|_| problem("invalid tool receipt text"))?
+        } else {
+            return message_from_reader(read, event);
+        };
+        let mut message = json!({"role":"tool","tool_call_id":p["provider_tool_id"]});
+        message["content"] = Value::String(content);
+        return Ok(message);
+    }
+    message_from_reader(read, event)
+}
+
 /// The original is returned only after the canonical frozen message and its
 /// associated source records have passed the same checks as replay.
 pub(crate) fn message_and_original_from_reader(
@@ -1276,13 +1299,38 @@ pub(crate) fn validate_skills(
     Ok(())
 }
 
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn project_snapshot(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     snapshot: &JournalEvent,
     history: &[JournalEvent],
 ) -> Result<Value, RpcError> {
     let checkpoint = context_checkpoint(read, history, snapshot)?;
-    project_snapshot_inner(read, snapshot, history, checkpoint.as_ref())
+    let projected = project_with_checkpoint(read, snapshot, history, checkpoint.as_ref(), None)?;
+    serde_json::from_slice(&projected.bytes).map_err(|_| problem("invalid projected request"))
+}
+
+pub(crate) fn read_context_plan(
+    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
+    snapshot: &JournalEvent,
+    version: u64,
+) -> Result<crate::compaction::Plan, RpcError> {
+    let p = &snapshot.payload;
+    let format = p["context_plan_format_version"].as_u64().unwrap_or(0);
+    if !crate::compaction::supports_plan_format(version, format) {
+        return Err(problem("invalid versioned context plan schema"));
+    }
+    let reference: AssetRef = parse(p["context_plan_asset"].clone())?;
+    if p["context_plan_sha256"] != reference.sha256 {
+        return Err(problem("context plan digest mismatch"));
+    }
+    let bytes = verified_asset(read, &reference)?;
+    let plan = crate::compaction::decode_plan_for_event(&bytes, &snapshot.kind)
+        .map_err(|_| problem("invalid frozen context plan"))?;
+    if u64::from(plan.version) != format {
+        return Err(problem("context plan format mismatch"));
+    }
+    Ok(plan)
 }
 
 fn checked_context_plan(
@@ -1291,25 +1339,7 @@ fn checked_context_plan(
     version: u64,
 ) -> Result<crate::compaction::Plan, RpcError> {
     let p = &snapshot.payload;
-    let format = p["context_plan_format_version"].as_u64().unwrap_or(0);
-    if !crate::compaction::supports_plan_format(version, format)
-        || p.get("context_plan_asset").is_none()
-        || p.get("context_plan_sha256").is_none()
-        || p.get("context_plan_summary").is_none()
-        || p.get("context_estimate_before_tokens").is_none()
-    {
-        return Err(problem("invalid versioned context plan schema"));
-    }
-    let reference: AssetRef = parse(p["context_plan_asset"].clone())?;
-    let bytes = verified_asset(read, &reference)?;
-    if p["context_plan_sha256"] != digest(&bytes) {
-        return Err(problem("context plan digest mismatch"));
-    }
-    let plan = crate::compaction::decode_plan_for_event(&bytes, &snapshot.kind)
-        .map_err(|_| problem("invalid frozen context plan"))?;
-    if u64::from(plan.version) != format {
-        return Err(problem("context plan format mismatch"));
-    }
+    let plan = read_context_plan(read, snapshot, version)?;
     if p["context_plan_summary"] != crate::compaction::plan_summary(&plan) {
         return Err(problem("context plan summary mismatch"));
     }
@@ -1326,20 +1356,40 @@ fn checked_context_plan(
 fn stored_parallel_tool_calls(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     p: &Value,
+    request_copy: Option<&[u8]>,
 ) -> Option<bool> {
-    let reference = p.get("request_body_asset")?;
-    let reference = serde_json::from_value::<AssetRef>(reference.clone()).ok()?;
-    let bytes = verified_asset(read, &reference).ok()?;
-    let stored = serde_json::from_slice::<Value>(&bytes).ok()?;
-    stored.get("parallel_tool_calls").and_then(Value::as_bool)
+    #[derive(serde::Deserialize)]
+    struct Flags {
+        parallel_tool_calls: bool,
+    }
+    let bytes;
+    let copy = if let Some(copy) = request_copy {
+        copy
+    } else {
+        let reference = parse(p.get("request_body_asset")?.clone()).ok()?;
+        bytes = verified_asset(read, &reference).ok()?;
+        &bytes
+    };
+    let flags: Flags = serde_json::from_slice(copy).ok()?;
+    Some(flags.parallel_tool_calls)
 }
 
-fn project_snapshot_inner(
+/// Share the evidence used to reconstruct this body with recall and checkpoint
+/// resolution. None of it needs a second read or a cache across requests.
+pub(crate) struct ProjectedSnapshot {
+    pub bytes: Vec<u8>,
+    pub ids: Vec<Uuid>,
+    pub plan: Option<crate::compaction::Plan>,
+    summary: Option<String>,
+}
+
+pub(crate) fn project_with_checkpoint(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     snapshot: &JournalEvent,
     history: &[JournalEvent],
     checkpoint: Option<&ContextCheckpoint>,
-) -> Result<Value, RpcError> {
+    request_copy: Option<&[u8]>,
+) -> Result<ProjectedSnapshot, RpcError> {
     let p = &snapshot.payload;
     let version = p["projection_version"]
         .as_u64()
@@ -1437,7 +1487,7 @@ fn project_snapshot_inner(
             return Err(problem("snapshot references future event"));
         }
         crate::recall::validate_frozen(read, event, history)?;
-        let message = message_from_reader(read, event)?;
+        let message = model_message_from_reader(read, event)?;
         crate::context_policy::validate_response(event, &message, history)?;
         messages.push(message);
         if version == 4 {
@@ -1458,6 +1508,7 @@ fn project_snapshot_inner(
             .map_err(|_| problem("invalid auxiliary asset"))?;
         messages.extend(auxiliary);
     }
+    let mut summary = None;
     let plan = if matches!(version, 3 | 4) {
         let plan = checked_context_plan(read, snapshot, version)?;
         if !plan.l1.transforms.is_empty()
@@ -1521,7 +1572,7 @@ fn project_snapshot_inner(
             if plan.gate.window_fallback.is_some() && source.is_none() {
                 return Err(problem("window fallback lacks its validated L2 candidate"));
             }
-            apply_l2_context(
+            summary = Some(apply_l2_context(
                 read,
                 l2,
                 &ids,
@@ -1529,7 +1580,7 @@ fn project_snapshot_inner(
                 &mut messages,
                 &config,
                 (source.as_deref(), checkpoint),
-            )?;
+            )?);
             checkpoint_history =
                 checkpoint::reset_prefix(p, ids.len() - l2.covered.messages.len() + 1)?;
         }
@@ -1541,7 +1592,7 @@ fn project_snapshot_inner(
         return Err(problem("legacy root image snapshot cannot be projected"));
     }
     let parallel_tool_calls = config.profile == chat::Profile::OpenAiResponses
-        && stored_parallel_tool_calls(read, p).unwrap_or(false);
+        && stored_parallel_tool_calls(read, p, request_copy).unwrap_or(false);
     let hydrated = hydrate_tool_images(&config, &messages, read)?;
     let project = |preserve_duplicate_ids| {
         chat::build_request_for_snapshot(
@@ -1563,19 +1614,22 @@ fn project_snapshot_inner(
         )
     };
     let mut body = project(false).map_err(|_| problem("frozen request projection failed"))?;
+    let mut bytes = encode(&body)?;
     // A rejected request may have been frozen before the cross-turn ID repair.
     // Only replay the old representation if its exact digest matches, even
     // when no request-body copy is available. Never send this fallback.
     if crate::providers::responses::continuation::enabled(&config)
         && let Some(expected) = p["request_sha256"].as_str()
-        && digest(&encode(&body)?) != expected
+        && digest(&bytes) != expected
         && let Ok(legacy) = project(true)
-        && digest(&encode(&legacy)?) == expected
     {
-        body = legacy;
+        let legacy_bytes = encode(&legacy)?;
+        if digest(&legacy_bytes) == expected {
+            body = legacy;
+            bytes = legacy_bytes;
+        }
     }
-    if let Some(plan) = plan {
-        let bytes = encode(&body)?;
+    if let Some(plan) = &plan {
         if plan.gate.estimator != crate::compaction::ESTIMATOR {
             return Err(problem("frozen context request does not match its plan"));
         }
@@ -1604,7 +1658,12 @@ fn project_snapshot_inner(
             return Err(problem("frozen context request does not match its plan"));
         }
     }
-    Ok(body)
+    Ok(ProjectedSnapshot {
+        bytes,
+        ids,
+        plan,
+        summary,
+    })
 }
 
 pub(crate) struct L2SummarySource {
@@ -1749,7 +1808,7 @@ fn apply_l2_context(
     messages: &mut Vec<Value>,
     config: &ProviderConfig,
     (source, checkpoint): (Option<&[L2SummarySource]>, Option<&ContextCheckpoint>),
-) -> Result<(), RpcError> {
+) -> Result<String, RpcError> {
     let covered = &l2.covered;
     let count = covered.messages.len();
     let start = l2.insertion_index as usize;
@@ -1877,7 +1936,7 @@ fn apply_l2_context(
             config,
         ),
     );
-    Ok(())
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -1909,8 +1968,10 @@ pub(crate) fn replay_events(
         let expected = snapshot.payload["request_sha256"]
             .as_str()
             .ok_or_else(|| problem("missing snapshot request digest"))?;
-        let rebuilt = project_snapshot(read, snapshot, &history[..=index])?;
-        let hash = digest(&encode(&rebuilt)?);
+        let prior = &history[..=index];
+        let checkpoint = context_checkpoint(read, prior, snapshot)?;
+        let rebuilt = project_with_checkpoint(read, snapshot, prior, checkpoint.as_ref(), None)?;
+        let hash = digest(&rebuilt.bytes);
         versions.insert(version);
         results.push(json!({
             "snapshot_event_id": snapshot.event_id,

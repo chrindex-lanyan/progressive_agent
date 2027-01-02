@@ -26,12 +26,12 @@ use pa_plugin_protocol::{
         HelperHandshakeParams, HelperHandshakeResult, JobCancelParams, JobReadParams,
         JobStartParams, METHOD_FS_GLOB, METHOD_FS_INSTRUCTIONS, METHOD_FS_LIST, METHOD_FS_MKDIR,
         METHOD_FS_READ, METHOD_FS_READ_TEXT, METHOD_FS_REMOVE, METHOD_FS_RENAME, METHOD_FS_SEARCH,
-        METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_REVIEW, METHOD_GIT_STATUS,
-        METHOD_GIT_WRITE, METHOD_JOB_CANCEL, METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL,
-        METHOD_PROC_EXEC, METHOD_PROC_PREPARE, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT,
-        METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, ProcCancelParams,
-        ProcExecParams, ShellCloseParams, ShellInputParams, ShellOpenParams, ShellOutputParams,
-        ShellResizeParams, helper_protocol_version, normalize_linux_arch,
+        METHOD_FS_STAT, METHOD_FS_WRITE, METHOD_GIT_DIFF, METHOD_GIT_QUERY_DIFF, METHOD_GIT_REVIEW,
+        METHOD_GIT_STATUS, METHOD_GIT_WRITE, METHOD_JOB_CANCEL, METHOD_JOB_READ, METHOD_JOB_START,
+        METHOD_PROC_CANCEL, METHOD_PROC_EXEC, METHOD_PROC_PREPARE, METHOD_SHELL_CLOSE,
+        METHOD_SHELL_INPUT, METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE,
+        ProcCancelParams, ProcExecParams, ShellCloseParams, ShellInputParams, ShellOpenParams,
+        ShellOutputParams, ShellResizeParams, helper_protocol_version, normalize_linux_arch,
     },
 };
 use serde_json::{Value, json};
@@ -223,6 +223,16 @@ impl HelperState {
                         .map_err(pa_plugin_protocol::workspace::git_error)
                 },
             ),
+            METHOD_GIT_QUERY_DIFF => {
+                dispatch_typed(id, params, |p: pa_plugin_protocol::git_read::DiffQuery| {
+                    pa_plugin_protocol::git_read::query_diff(&self.canonical_root, &p, |path| {
+                        !path
+                            .split('/')
+                            .any(pa_linux_sandbox::workspace::secret_component)
+                    })
+                    .map_err(pa_plugin_protocol::workspace::git_error)
+                })
+            }
             METHOD_GIT_DIFF => {
                 dispatch_typed(id, params, |p: pa_plugin_protocol::git_read::DiffParams| {
                     pa_plugin_protocol::git_read::diff(&self.canonical_root, &p.path, &p.group)
@@ -422,6 +432,7 @@ fn is_blocking_worker_request(line: &str) -> bool {
                         | METHOD_FS_GLOB
                         | METHOD_GIT_STATUS
                         | METHOD_GIT_DIFF
+                        | METHOD_GIT_QUERY_DIFF
                         | METHOD_GIT_REVIEW
                         | METHOD_GIT_WRITE
                 )

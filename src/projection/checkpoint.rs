@@ -275,6 +275,12 @@ fn stored_summary(
     let Some(reference) = p.get("request_body_asset") else {
         return Ok(None);
     };
+    // Only the native DeepSeek wire message retains the summary's exact
+    // reasoning_content. Select by the frozen route, even after a model switch.
+    let config: ProviderConfig = parse(p["provider_config"].clone())?;
+    if config.deepseek_projection().is_none() || config.provider_v2.is_some() {
+        return Ok(None);
+    }
     let body: AssetRef = parse(reference.clone())?;
     if p["request_sha256"] != body.sha256 {
         return Ok(None);
@@ -282,13 +288,10 @@ fn stored_summary(
     let wire: Value = serde_json::from_slice(&verified_asset(read, &body)?)
         .map_err(|_| problem("invalid checkpoint request body"))?;
     let summary = checkpoint_text(read, p)?;
-    let config = parse(p["provider_config"].clone())?;
     let plan = checked_context_plan(read, snapshot, 4)?;
     let Some(l2) = plan.l2 else {
         return Ok(None);
     };
-    // Only this known wire layout demonstrates the exact assistant summary.
-    // Other provider layouts and projection-only receipts retain their original reader.
     let message = crate::compaction::l2_summary_message_with_hint(
         &summary,
         l2.blackboard_hint.as_deref(),
@@ -365,12 +368,23 @@ pub(super) fn resolve(
         } else {
             None
         };
-        if saved.is_none() {
-            let body = project_snapshot_inner(read, row, &history[..=index], checkpoint.as_ref())?;
-            if p["request_sha256"] != digest(&encode(&body)?) {
+        let (text, note) = if let Some(saved) = saved {
+            saved
+        } else {
+            let projected =
+                project_with_checkpoint(read, row, &history[..=index], checkpoint.as_ref(), None)?;
+            if p["request_sha256"] != digest(&projected.bytes) {
                 return Err(problem("context checkpoint request digest mismatch"));
             }
-        }
+            let text = projected
+                .summary
+                .ok_or_else(|| problem("missing checkpoint summary"))?;
+            let note = projected
+                .plan
+                .and_then(|plan| plan.l2)
+                .and_then(|l2| l2.blackboard_hint);
+            (text, note)
+        };
         let summary = &p["context_plan_summary"]["l2"];
         let last: Uuid = parse(summary["covered"]["last_event_id"].clone())?;
         let last_pos = history[after..index]
@@ -402,19 +416,7 @@ pub(super) fn resolve(
         // The note belongs to the same historical interval as the summary.
         // Old receipts still use one-shot delivery.
         let retain_note = p[RETAIN_NOTE_FIELD] == true;
-        let (text, mut note) = match saved {
-            Some((text, note)) => (text, note.filter(|_| retain_note)),
-            None => {
-                let note = if retain_note {
-                    checked_context_plan(read, row, 4)?
-                        .l2
-                        .and_then(|l2| l2.blackboard_hint)
-                } else {
-                    None
-                };
-                (checkpoint_text(read, p)?, note)
-            }
-        };
+        let mut note = note.filter(|_| retain_note);
         // A direct reuse can be promoted while the board is disabled. Its
         // plan then has no visible hint. Recover the exact frozen wording.
         if retain_note

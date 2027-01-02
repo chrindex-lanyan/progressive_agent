@@ -26,7 +26,10 @@ export function selectVisibleJobs(jobs,openJobs,expanded=false,limit=JOBS_INITIA
 export function jobActive(job) {return ACTIVE.has(job?.status);}
 export function jobExitCode(job) {
   const result=job?.result??job;
-  const exit=result?.exit_code??(Array.isArray(result?.scripts)?result.scripts.at(-1)?.exit_code:null);
+  const last=Array.isArray(result?.scripts)?result.scripts.at(-1):null;
+  // A failed launch can leave only the previous successful step in scripts.
+  const prior=job?.status&&job.status!=='completed'&&last?.business_success===true;
+  const exit=result?.exit_code??(prior?null:last?.exit_code);
   return Number.isSafeInteger(exit)?exit:null;
 }
 // A successful read can report a failed job. Legacy SSH receipts have a
@@ -44,7 +47,8 @@ export function jobOutcome(job) {
     return {label:'执行结果未知',tone:'is-warn'};
   }
   if(state==='interrupted')return {label:'已中断',tone:'is-warn'};
-  if(state==='failed'||result?.business_success===false||jobExitCode(job)||result?.signal){
+  if(state==='failed'||result?.business_success===false||jobExitCode(job)||result?.signal||
+    ['nonzero_exit','command_failed','terminated_by_signal'].includes(reason)){
     return {label:'执行失败',tone:'is-error'};
   }
   if(state==='completed'||state==='exited')return {label:'已完成',tone:'is-ok'};

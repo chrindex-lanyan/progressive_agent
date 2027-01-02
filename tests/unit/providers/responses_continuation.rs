@@ -87,6 +87,7 @@ fn checkpoint_cut_requires_compatible_responses_output_and_known_parallel_result
                 effect: "read".into(),
                 verified: false,
                 observed: false,
+                direct_read: false,
             }),
         });
     };

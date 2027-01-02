@@ -19,10 +19,10 @@ use pa_plugin_protocol::{
         FsWriteEncoding, FsWriteParams, FsWriteResult, HandshakeResult, JobCancelParams,
         JobReadParams, JobReadResult, JobStartParams, JobStartResult, MAX_JOB_TIMEOUT_MS,
         MAX_TEXT_FILE_BYTES as MAX_REMOTE_READ_BYTES, MAX_TEXT_SLICE_BYTES, METHOD_FS_GLOB,
-        METHOD_FS_LIST, METHOD_FS_READ_TEXT, METHOD_FS_SEARCH, METHOD_FS_WRITE, METHOD_JOB_CANCEL,
-        METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL, METHOD_PROC_EXEC,
-        METHOD_PROC_PREPARE, ProcCancelParams, ProcExecParams, ProcExecResult, ProcMount,
-        ProcPrepareParams, ProcScope, RemoteEffect,
+        METHOD_FS_LIST, METHOD_FS_READ_TEXT, METHOD_FS_SEARCH, METHOD_FS_WRITE,
+        METHOD_GIT_QUERY_DIFF, METHOD_JOB_CANCEL, METHOD_JOB_READ, METHOD_JOB_START,
+        METHOD_PROC_CANCEL, METHOD_PROC_EXEC, METHOD_PROC_PREPARE, ProcCancelParams,
+        ProcExecParams, ProcExecResult, ProcMount, ProcPrepareParams, ProcScope, RemoteEffect,
     },
 };
 use serde_json::{Value, json};
@@ -33,8 +33,9 @@ use uuid::Uuid;
 use crate::{
     permission::PermissionMode,
     tools::{
-        GlobKind, InstructionScope, InstructionScopeKind, OutputFn, Risk, SYSTEM_TIME_TOOL,
-        SearchOutput, StartFn, ToolError, ToolOutcome, not_started_rows, scripts_output_complete,
+        GIT_DIFF_TOOL, GlobKind, InstructionScope, InstructionScopeKind, OutputFn, Risk,
+        SYSTEM_TIME_TOOL, SearchOutput, StartFn, ToolError, ToolOutcome, git_diff,
+        not_started_rows, scripts_output_complete,
     },
     workspace_backend::{PluginWorkspaceBackend, WorkspaceLocation},
 };
@@ -148,6 +149,8 @@ fn valid_remote_env_name(name: &str) -> bool {
 
 #[derive(Clone)]
 struct PreparedScript {
+    scratch_id: Option<Uuid>,
+    continue_on_error: bool,
     mount: Option<ProcMount>,
     program: String,
     args: Vec<String>,
@@ -159,6 +162,7 @@ struct PreparedScript {
 impl PreparedScript {
     fn job_request(self, read_only: bool, allow_network: bool) -> JobStartParams {
         JobStartParams {
+            scratch_id: self.scratch_id,
             mount: self.mount,
             program: self.program,
             args: self.args,
@@ -174,6 +178,7 @@ impl PreparedScript {
 #[derive(Clone)]
 enum RemoteAction {
     SystemTime,
+    GitDiff(git_diff::DiffQuery),
     FileList {
         path: Option<String>,
         offset: usize,
@@ -252,6 +257,29 @@ pub struct RemoteToolPlan {
 }
 
 impl RemoteToolPlan {
+    // The command owner is fixed by Core. No client-specified host path
+    // crosses the SSH boundary.
+    pub(crate) fn bind_scratch(&mut self, owner: Uuid) {
+        let scripts = match &mut self.action {
+            RemoteAction::CommandExecute {
+                scripts,
+                read_only: false,
+                ..
+            } => scripts.as_mut_slice(),
+            RemoteAction::JobStart {
+                script,
+                read_only: false,
+                ..
+            } => std::slice::from_mut(script),
+            _ => return,
+        };
+        for script in scripts {
+            if !script.mount.is_some_and(|m| m.scope == ProcScope::HostOnce) {
+                script.scratch_id = Some(owner);
+            }
+        }
+    }
+
     pub(crate) fn host_once_account(&self) -> Option<(u32, u64)> {
         let RemoteAction::CommandExecute {
             scripts,
@@ -486,6 +514,7 @@ pub fn remote_tool_definitions(
             MAX_REMOTE_READ_BYTES,
             MAX_REMOTE_EDIT_BYTES,
         ));
+        defs.push(git_diff::definition());
     }
 
     if handshake.has_capability("exec") {
@@ -511,7 +540,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "command.execute",
-                "description": "Use executor with command or args, or scripts for a batch. Relative cwd (. for root). Bubblewrap mounts the project or child at /workspace with a fresh /tmp per script, offline by default. Keep shared files in a writable workspace.",
+                "description": "Linux SSH host. Use a remote executor or scripts, never both. Check tools with command -v in sh. Relative cwd (. for root). Bubblewrap at /workspace, offline by default. A fresh /tmp per script. Reuse $PA_SCRATCH in workspace-write.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -539,7 +568,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "job.start",
-                "description": "One Bubblewrap job with fresh /tmp. Relative cwd (. for root). Unread completion can wake the session. For browser preview outside private loopback bind 127.0.0.1 and request escalate=\"network\" with justification.",
+                "description": "SSH host. One Bubblewrap job. Relative cwd (. for root). Fresh /tmp, $PA_SCRATCH in workspace-write. Unread jobs can wake you. For browser preview outside private loopback use 127.0.0.1, escalate=\"network\" + justification.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -649,6 +678,8 @@ fn prepare_scripts(
             return Err(format_err("invalid_environment"));
         }
         prepared.push(PreparedScript {
+            scratch_id: None,
+            continue_on_error: script.continue_on_error,
             mount: None,
             program: script.executor,
             args: script.args,
@@ -697,6 +728,17 @@ pub fn prepare_remote_tool(
                 false,
                 false,
                 "Read host system time".to_string(),
+                Vec::new(),
+            )
+        }
+        GIT_DIFF_TOOL => {
+            require_fs()?;
+            (
+                RemoteAction::GitDiff(git_diff::parse(&arguments)?),
+                Risk::Allow,
+                false,
+                false,
+                "Read remote Git changes".into(),
                 Vec::new(),
             )
         }
@@ -954,14 +996,13 @@ pub fn prepare_remote_tool(
         }
         "command.execute" => {
             require_exec()?;
-            crate::tools::normalize_command_args(&mut arguments);
-            let a: CommandArgs = decode(&arguments)?;
+            let a = CommandArgs::parse(&mut arguments)?;
             a.validate_host_once(name, Some(mode))?;
             let host_once = a.escalate == Some(CommandEscalation::HostOnce);
             let (scripts, batch_timeout_ms, escalation) = prepare_scripts(a, None)?;
             let read_only = mode == PermissionMode::ReadOnly;
             let allow_network = escalation.is_some();
-            let summary = if host_once {
+            let mut summary = if host_once {
                 "Execute one unsandboxed command on the SSH host as the connected account"
                     .to_owned()
             } else if allow_network {
@@ -977,6 +1018,9 @@ pub fn prepare_remote_tool(
                     if read_only { "read-only" } else { "writable" }
                 )
             };
+            if scripts.windows(2).any(|pair| pair[0].continue_on_error) {
+                summary.push_str(". Marked scripts can continue after nonzero exit");
+            }
             let (risk, confined, risk_reasons) = match &escalation {
                 Some(esc) => (
                     Risk::Manual,
@@ -1006,8 +1050,7 @@ pub fn prepare_remote_tool(
         }
         "job.start" => {
             require_exec()?;
-            crate::tools::normalize_command_args(&mut arguments);
-            let a: CommandArgs = decode(&arguments)?;
+            let a = CommandArgs::parse(&mut arguments)?;
             a.validate_host_once(name, Some(mode))?;
             let (mut scripts, batch_timeout_ms, escalation) =
                 prepare_scripts(a, Some(job_default_timeout_ms))?;
@@ -1112,6 +1155,7 @@ pub fn prepare_remote_tool(
         file.rsplit_once('/').map_or(".", |(dir, _)| dir)
     }
     let instruction_scopes = match &action {
+        RemoteAction::GitDiff(query) => git_diff::scopes(query),
         RemoteAction::FileRead { path, .. } => {
             vec![scope(InstructionScopeKind::Read, parent(path))]
         }
@@ -1209,8 +1253,15 @@ fn outcome_from_rpc_error(err: RpcError, default_effect: &str) -> ToolOutcome {
     let code = rpc_error_code(&err);
     let effect = rpc_error_effect(&err, default_effect);
     let message = super::remote_recovery_hint(&code).unwrap_or(&err.message);
-    let mut result =
-        json!({"code":code,"message":message,"format_error":code=="invalid_utf8_boundary"});
+    let format_error = matches!(
+        code.as_str(),
+        "invalid_range" | "invalid_utf8_boundary" | "limit_too_small_for_utf8"
+    );
+    let mut result = json!({"code":code,"format_error":format_error});
+    // A repeated code would hide the actionable tool hint in the detail view.
+    if message != code {
+        result["message"] = json!(message);
+    }
     if effect == "none"
         && matches!(
             code.as_str(),
@@ -1218,6 +1269,14 @@ fn outcome_from_rpc_error(err: RpcError, default_effect: &str) -> ToolOutcome {
         )
     {
         result["hint"] = json!(crate::tools::FILE_CONFLICT_HINT);
+    }
+    if code == "not_found"
+        && let Some(names) = err
+            .data
+            .as_ref()
+            .and_then(|data| data.get("same_directory_candidates"))
+    {
+        result["same_directory_candidates"] = names.clone();
     }
     if code == "file_too_large"
         && let Some(bytes) = err.data.as_ref().and_then(|d| d["bytes"].as_u64())
@@ -1551,7 +1610,7 @@ pub(super) async fn execute_remote_job(
 
 pub async fn execute_remote_tool(
     backend: &PluginWorkspaceBackend,
-    plan: RemoteToolPlan,
+    mut plan: RemoteToolPlan,
     cancel: CancellationToken,
     start: StartFn,
     not_after: Instant,
@@ -1578,7 +1637,36 @@ pub async fn execute_remote_tool(
         };
     }
 
+    let arguments = plan.arguments.take();
+    let outcome = execute_admitted(backend, plan, cancel, not_after).await;
+    if arguments.get("scripts").is_some() {
+        outcome.with_script_ids(&arguments)
+    } else {
+        outcome
+    }
+}
+
+async fn execute_admitted(
+    backend: &PluginWorkspaceBackend,
+    plan: RemoteToolPlan,
+    cancel: CancellationToken,
+    not_after: Instant,
+) -> ToolOutcome {
     match plan.action {
+        RemoteAction::GitDiff(query) => match await_remote_rpc(
+            backend,
+            METHOD_GIT_QUERY_DIFF,
+            json!(query),
+            REMOTE_FS_RPC_TIMEOUT,
+            &cancel,
+            not_after,
+            false,
+        )
+        .await
+        {
+            Ok(result) => git_diff::success(result),
+            Err(error) => git_diff::feedback(error),
+        },
         RemoteAction::SystemTime => {
             let utc = chrono::Utc::now();
             let local = utc.with_timezone(&chrono::Local);
@@ -1656,7 +1744,7 @@ pub async fn execute_remote_tool(
             } else {
                 FsTextSelection::Bytes {
                     offset: offset.unwrap_or(0),
-                    limit: limit.unwrap_or(MAX_TEXT_SLICE_BYTES),
+                    limit: limit.unwrap_or(MAX_REMOTE_READ_BYTES),
                 }
             };
             let FsTextResult {
@@ -1675,20 +1763,30 @@ pub async fn execute_remote_tool(
                 FsTextSlice::Lines {
                     start_line,
                     end_line,
+                    end,
                     truncated,
+                    next_offset,
                     content,
-                } => json!({
-                    "path":path,"bytes":bytes,"lines":lines,"sha256":sha256,
-                    "start_line":start_line,"end_line":end_line,"truncated":truncated,"content":content
-                }),
+                } => {
+                    let mut result = json!({
+                        "path":path,"bytes":bytes,"lines":lines,"sha256":sha256,
+                        "end":end,"truncated":truncated,"content":content
+                    });
+                    crate::tools::set_visible_lines(&mut result, start_line, end_line, truncated);
+                    if let Some(offset) = next_offset {
+                        result["next_offset"] = json!(offset);
+                    }
+                    result
+                }
                 FsTextSlice::Bytes {
                     offset,
+                    end,
                     next_offset,
                     truncated,
                     content,
                 } => json!({
                     "path":path,"bytes":bytes,"lines":lines,"sha256":sha256,
-                    "offset":offset,"next_offset":next_offset,"truncated":truncated,"content":content
+                    "offset":offset,"end":end,"next_offset":next_offset,"truncated":truncated,"content":content
                 }),
                 FsTextSlice::Edit { .. } => return malformed_read(),
             };
@@ -2080,6 +2178,7 @@ pub async fn execute_remote_tool(
                 let effective_timeout_ms = script.timeout_ms.min(remaining_ms);
                 let exec_id = Uuid::new_v4().to_string();
                 let params = ProcExecParams {
+                    scratch_id: script.scratch_id,
                     mount: script.mount,
                     exec_id: Some(exec_id.clone()),
                     program: script.program.clone(),
@@ -2250,6 +2349,15 @@ pub async fn execute_remote_tool(
                             };
                         }
                         if business_failed {
+                            if ordinal + 1 < total
+                                && crate::tools::continue_after_exit(
+                                    script.continue_on_error,
+                                    parsed.exit_code,
+                                )
+                            {
+                                completed_effect = if read_only { "read" } else { "confirmed" };
+                                continue;
+                            }
                             return ToolOutcome {
                                 status: "completed".into(),
                                 effect: eff,
@@ -2294,13 +2402,9 @@ pub async fn execute_remote_tool(
                 }
             }
 
-            let mut result = json!({
-                "business_success": true,
-                "scripts": results,
-                "output_complete": scripts_output_complete(&results),
-            });
-            if host_once {
-                result["network"] = json!({"execution":"ssh","isolated":false});
+            let mut result = crate::tools::completed_batch(results);
+            if host_once || result["business_success"] == false {
+                result["network"] = json!({"execution":"ssh","isolated":!allow_network});
             }
             ToolOutcome {
                 status: "completed".into(),
@@ -2333,6 +2437,20 @@ pub(crate) mod tests {
     #[cfg(unix)]
     use std::sync::Arc;
 
+    #[test]
+    fn missing_file_feedback_preserves_the_helpers_suggestions() {
+        let outcome = outcome_from_rpc_error(
+            RpcError::new(crate::wire::NOT_FOUND, "path not found in workspace")
+                .with_data(json!({"code":"not_found","effect":"none","same_directory_candidates":["peer.cpp"]})),
+            "none",
+        );
+        assert_eq!(outcome.result["code"], "not_found");
+        assert_eq!(
+            outcome.result["same_directory_candidates"],
+            json!(["peer.cpp"])
+        );
+    }
+
     fn handshake(caps: &[&str]) -> HandshakeResult {
         HandshakeResult {
             backend_id: "ssh".into(),
@@ -2340,6 +2458,15 @@ pub(crate) mod tests {
             protocol: pa_plugin_protocol::ProtocolVersion { major: 1, minor: 0 },
             capabilities: caps.iter().map(|s| (*s).to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn remote_git_error_keeps_the_group_hint_visible() {
+        let error = pa_plugin_protocol::workspace::git_error("git_group_required");
+        let outcome = git_diff::feedback(outcome_from_rpc_error(error, "none"));
+        assert_eq!(outcome.result["code"], "git_group_required");
+        assert!(outcome.result.get("message").is_none());
+        assert!(outcome.result["hint"].as_str().unwrap().contains("group"));
     }
 
     #[test]
@@ -2360,6 +2487,7 @@ pub(crate) mod tests {
             "file.glob",
             "file.search",
             "file.edit",
+            GIT_DIFF_TOOL,
             "command.execute",
             "job.start",
             "job.read",
@@ -2374,6 +2502,33 @@ pub(crate) mod tests {
             );
         }
 
+        for name in ["command.execute", "job.start"] {
+            let f = &full.iter().find(|d| d["function"]["name"] == name).unwrap()["function"];
+            assert!(f["description"].as_str().unwrap().contains("SSH host"));
+            if name == "command.execute" {
+                let description = f["description"].as_str().unwrap();
+                assert!(description.contains("Linux SSH host"));
+                assert!(description.contains("command -v in sh"));
+                assert!(!description.contains("at startup"));
+                assert!(
+                    f["parameters"]["properties"]["executor"]
+                        .get("enum")
+                        .is_none()
+                );
+            }
+            let props = &f["parameters"]["properties"];
+            assert!(
+                props["command"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("POSIX sh")
+            );
+            if name == "job.start" {
+                assert_eq!(props["scripts"]["maxItems"], 1);
+                assert!(props["scripts"].get("description").is_none());
+            }
+        }
+
         let fs_only =
             remote_tool_definitions(&handshake(&["fs", "search"]), DEFAULT_JOB_TIMEOUT_MS);
         let fs_names: Vec<&str> = fs_only
@@ -2381,6 +2536,7 @@ pub(crate) mod tests {
             .filter_map(|d| d["function"]["name"].as_str())
             .collect();
         assert!(fs_names.contains(&"file.read"));
+        assert!(fs_names.contains(&GIT_DIFF_TOOL));
         assert!(!fs_names.contains(&"command.execute"));
         assert!(!fs_names.contains(&"job.start"));
         assert!(fs_names.contains(&"job.read"));
@@ -2513,6 +2669,11 @@ pub(crate) mod tests {
             dir: dir.to_owned(),
         };
         for (name, args, expected) in [
+            (
+                GIT_DIFF_TOOL,
+                json!({"path":"src/core/lib.rs","base":"release"}),
+                scope(Read, "src/core"),
+            ),
             (
                 "file.read",
                 json!({"path":"src/core/lib.rs"}),
@@ -2650,6 +2811,18 @@ pub(crate) mod tests {
         let plan = prepare(direct).unwrap();
         let batch = json!({"scripts":[single],"timeout_ms":12000,"escalate":"network","justification":"Fetch dependencies"});
         let previous = prepare(batch.clone()).unwrap();
+        for first_continues in [true, false] {
+            let options = json!({"scripts":[
+                {"executor":"sh","args":["-c","false"],"continue_on_error":first_continues},
+                {"executor":"sh","args":["-c","true"],"continue_on_error":true}
+            ]});
+            let prepared = prepare(options.clone()).unwrap();
+            assert_eq!(prepared.arguments, options);
+            assert_eq!(
+                prepared.summary.contains("continue after nonzero exit"),
+                first_continues
+            );
+        }
         assert_eq!(plan.arguments, batch);
         assert_eq!(plan.digest, previous.digest);
         assert_eq!(plan.command_cwds, ["/srv/app/src"]);
@@ -2993,6 +3166,14 @@ for raw in sys.stdin:
             "protocol": {"major": 1, "minor": 0},
             "capabilities": ["fs", "search", "exec", "job", "sandbox", "shell"],
         })
+    elif method == "git.query_diff":
+        assert p["path"] == "hello.txt" and p["base"] == "v1"
+        if p.get("hunk"):
+            assert p["hunk"] == 2 and p["offset"] == 0
+            reply(rid, {"path":"hello.txt","hunk":2,"next_hunk":3,"patch":"@@ -9 +9 @@\n-x\n+y\n","truncated":True,"binary":False})
+        else:
+            assert p["offset"] == 64
+            reply(rid, {"path":"hello.txt","patch":"+remote\n","truncated":False,"binary":False})
     elif method == "fs.instructions":
         scopes = p["scope_dirs"]
         rules = []
@@ -3025,11 +3206,13 @@ for raw in sys.stdin:
         lines = data.splitlines(True)
         if s["kind"] == "lines":
             part.update(start_line=s["start"],end_line=min(len(lines),s["end"]),truncated=False,
+                        end=sum(map(len, lines[:s["end"]])),
                         content=b"".join(lines[s["start"]-1:s["end"]]).decode())
         elif s["kind"] == "bytes":
             off = s["offset"]
             end = min(off+s["limit"],len(data))
-            part.update(offset=off,next_offset=end,truncated=end<len(data),content=data[off:end].decode())
+            next_off = min(off+128*1024,end)
+            part.update(offset=off,end=end,next_offset=next_off,truncated=next_off<end,content=data[off:next_off].decode())
         elif s["kind"] == "edit":
             part.update(base64=base64.b64encode(data).decode())
         reply(rid, {"bytes":len(data),"lines":len(lines),"sha256":sha(data),"slice":part})
@@ -3454,6 +3637,24 @@ for raw in sys.stdin:
             }
         };
 
+        let page = run_tool(
+            GIT_DIFF_TOOL,
+            json!({"path":"hello.txt","base":"v1","offset":64}),
+            PermissionMode::ReadOnly,
+        )
+        .await;
+        assert_eq!(page.effect, "read");
+        assert_eq!(page.result["patch"], "+remote\n");
+        let hunk = run_tool(
+            GIT_DIFF_TOOL,
+            json!({"path":"hello.txt","base":"v1","hunk":2}),
+            PermissionMode::ReadOnly,
+        )
+        .await;
+        assert_eq!(hunk.effect, "read");
+        assert_eq!(hunk.result["next_hunk"], 3);
+        assert_eq!(hunk.result["patch"], "@@ -9 +9 @@\n-x\n+y\n");
+
         // Inspect the budget at proc.exec, without sleeping for the default 30 seconds.
         let sent = run_tool(
             "command.execute",
@@ -3488,6 +3689,7 @@ for raw in sys.stdin:
         )
         .await;
         assert_eq!(lines.result["content"], "beta\n");
+        assert_eq!(lines.result["end"], "alpha\nbeta\n".len());
         assert_eq!(lines.result["sha256"], sha);
         let bytes = run_tool(
             "file.read",
@@ -3497,6 +3699,8 @@ for raw in sys.stdin:
         .await;
         assert_eq!(bytes.result["content"], "beta");
         assert_eq!(bytes.result["next_offset"], 10);
+        assert_eq!(bytes.result["truncated"], false);
+        assert_eq!(bytes.result["end"], 10);
         assert_eq!(bytes.result["sha256"], sha);
 
         // A prior edit can introduce overlapping matches. Never publish a partial batch.
@@ -3687,6 +3891,26 @@ for raw in sys.stdin:
         assert_eq!(line_page["next_offset"], 251);
         assert_eq!(line_page["truncated"], false);
 
+        // Omitting the range requests the whole file, even when the helper
+        // can return only the first page.
+        let size = MAX_TEXT_SLICE_BYTES + 5;
+        let written = run_tool(
+            "file.write",
+            json!({"path":"large.txt", "content":"a".repeat(size), "create_new":true}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(written.status, "completed");
+        let first = run_tool(
+            "file.read",
+            json!({"path":"large.txt"}),
+            PermissionMode::ReadOnly,
+        )
+        .await;
+        assert_eq!(first.result["next_offset"], MAX_TEXT_SLICE_BYTES);
+        assert_eq!(first.result["truncated"], true);
+        assert_eq!(first.result["end"], size);
+
         // 4b. F7-2 approval inspection plan fields + F7-4 non-zero exit status=completed
         let cmd_plan = backend
             .prepare_remote_tool(
@@ -3717,6 +3941,29 @@ for raw in sys.stdin:
             json!({"execution":"ssh","isolated":true})
         );
         assert_eq!(nz.result["output_complete"], true);
+
+        for (first, should_continue) in [("exit-nonzero", true), ("lost-reply", false)] {
+            let out = run_tool(
+                "command.execute",
+                json!({"scripts":[
+                    {"executor":first, "id":"first", "args":[], "continue_on_error":true},
+                    {"executor":"echo","id":"second","args":[]}
+                ]}),
+                PermissionMode::WorkspaceWrite,
+            )
+            .await;
+            assert_eq!(out.result["business_success"], false);
+            if should_continue {
+                assert_eq!(out.result["scripts"][0]["id"], "first");
+                assert_eq!(out.result["scripts"][1]["id"], "second");
+                assert_eq!(out.result["scripts"][1]["exit_code"], 0);
+                assert_eq!(out.result["exit_code"], 7);
+                assert_eq!(out.result["network"]["isolated"], true);
+            } else {
+                assert_eq!(out.effect, "unknown");
+                assert_eq!(out.result["not_started"][0]["id"], "second");
+            }
+        }
         for (executor, success) in [("clipped-success", true), ("clipped-failure", false)] {
             let out = run_tool(
                 "command.execute",

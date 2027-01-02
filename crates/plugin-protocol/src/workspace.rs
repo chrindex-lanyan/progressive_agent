@@ -14,12 +14,14 @@ use crate::ProtocolVersion;
 
 mod output;
 pub use output::BoundedOutput;
+mod suggestions;
+pub use suggestions::{SUGGESTION_SCAN_LIMIT, similar_file_names};
 
 pub const WORKSPACE_PROTOCOL_MAJOR: u16 = 1;
 pub const WORKSPACE_PROTOCOL_MINOR: u16 = 0;
 
 pub const HELPER_PROTOCOL_MAJOR: u16 = 1;
-pub const HELPER_PROTOCOL_MINOR: u16 = 6;
+pub const HELPER_PROTOCOL_MINOR: u16 = 7;
 
 pub const MAX_PROC_BATCH: usize = 16;
 pub const DEFAULT_JOB_TIMEOUT_MS: u64 = 30_000;
@@ -107,6 +109,7 @@ pub const METHOD_FS_SEARCH: &str = "fs.search";
 
 pub const METHOD_GIT_STATUS: &str = "git.status";
 pub const METHOD_GIT_DIFF: &str = "git.diff";
+pub const METHOD_GIT_QUERY_DIFF: &str = "git.query_diff";
 pub const METHOD_GIT_REVIEW: &str = "git.review";
 pub const METHOD_GIT_WRITE: &str = "git.write";
 
@@ -118,6 +121,8 @@ pub struct GitStatusParams {}
 pub fn git_error(reason: &'static str) -> crate::RpcError {
     let code = match reason {
         "git_invalid_group"
+        | "git_group_required"
+        | "invalid_range"
         | "git_invalid_path"
         | "git_invalid_revision"
         | "git_invalid_message" => -32602,
@@ -646,7 +651,7 @@ impl HelperHandshakeResult {
         if self.protocol.major != HELPER_PROTOCOL_MAJOR {
             return Err("unsupported_helper_protocol");
         }
-        // Same-version development helpers before 1.6 lack fs.instructions.
+        // Same-version development helpers must also support the current wire format.
         if self.helper_version != expected_version || self.protocol.minor < HELPER_PROTOCOL_MINOR {
             return Err("helper_version_mismatch");
         }
@@ -800,6 +805,60 @@ pub enum FsTextSelection {
     Edit,
 }
 
+/// A line request can select more than one page. Only local file tools retain
+/// the whole selection as an artifact. SSH sends the visible prefix alone.
+pub struct TextLinePage<'a> {
+    pub lines: usize,
+    pub offset: usize,
+    pub selected: &'a str,
+    pub visible: &'a str,
+    /// Last complete line. With no complete lines, this is `start - 1`.
+    pub end_line: usize,
+}
+
+/// Keep complete lines together unless even the first one exceeds the budget.
+pub fn text_line_page(
+    text: &str,
+    start: usize,
+    end: usize,
+    limit: usize,
+) -> Option<TextLinePage<'_>> {
+    if start == 0 || end < start {
+        return None;
+    }
+    let mut lines = 0;
+    let mut offset = 0;
+    let mut selected_len = 0;
+    let mut visible_len = 0;
+    let mut end_line = start - 1;
+    for line in text.split_inclusive('\n') {
+        lines += 1;
+        if lines < start {
+            offset += line.len();
+        } else if lines <= end {
+            selected_len += line.len();
+            if selected_len <= limit {
+                visible_len = selected_len;
+                end_line = lines;
+            }
+        }
+    }
+    if start > lines && !(lines == 0 && start == 1) {
+        return None;
+    }
+    let selected = &text[offset..offset + selected_len];
+    if visible_len == 0 {
+        visible_len = selected.floor_char_boundary(limit);
+    }
+    Some(TextLinePage {
+        lines,
+        offset,
+        selected,
+        visible: &selected[..visible_len],
+        end_line,
+    })
+}
+
 /// The digest and the selected bytes always describe the same buffer.
 /// Line numbers are 1-based inclusive, byte offsets are half-open.
 #[derive(Debug, Serialize, Deserialize)]
@@ -817,6 +876,8 @@ pub enum FsTextSlice {
     Metadata,
     Bytes {
         offset: usize,
+        /// Exclusive byte end of the selection, rounded to a UTF-8 boundary.
+        end: usize,
         next_offset: usize,
         truncated: bool,
         content: String,
@@ -824,7 +885,11 @@ pub enum FsTextSlice {
     Lines {
         start_line: usize,
         end_line: usize,
+        /// Exclusive byte end of the requested lines, even on a partial page.
+        end: usize,
         truncated: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_offset: Option<usize>,
         content: String,
     },
     // Base64 keeps even a 512 KiB file of control characters within a 1 MiB frame.
@@ -1131,6 +1196,9 @@ pub struct ProcMount {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ProcExecParams {
+    /// Core-owned session or member identity, never a path on the SSH host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_id: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount: Option<ProcMount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1187,6 +1255,9 @@ pub struct ProcCancelResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct JobStartParams {
+    /// Shares the issuing session's scratch directory with foreground commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_id: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount: Option<ProcMount>,
     pub program: String,
@@ -1367,6 +1438,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn line_pages_stop_at_whole_lines_or_a_utf8_boundary() {
+        let text = "ab\r\nxx界\n末";
+        let first = text_line_page(text, 1, 3, 6).unwrap();
+        assert_eq!(first.visible, "ab\r\n");
+        assert_eq!(first.selected, text);
+        assert_eq!(first.end_line, 1);
+        let long = text_line_page(text, 2, 2, 4).unwrap();
+        assert_eq!(long.visible, "xx");
+        assert_eq!(long.selected, "xx界\n");
+        assert_eq!(&text[long.offset + long.visible.len()..], "界\n末");
+        assert_eq!(long.end_line, 1);
+        assert_eq!(long.lines, 3);
+        assert_eq!(text_line_page(text, 3, 5, 3).unwrap().end_line, 3);
+        assert!(text_line_page(text, 4, 5, 3).is_none());
+        assert_eq!(text_line_page("", 1, 1, 3).unwrap().end_line, 0);
+    }
+
+    #[test]
     fn handshake_validation_checks_protocol_backend_and_capabilities() {
         let valid = HandshakeResult {
             protocol: protocol_version(),
@@ -1509,6 +1598,7 @@ mod tests {
     #[test]
     fn proc_and_job_types_roundtrip_and_deny_unknown() {
         let p = ProcExecParams {
+            scratch_id: Some(uuid::Uuid::from_u128(1)),
             mount: None,
             exec_id: Some("e1".into()),
             program: "/bin/sh".into(),

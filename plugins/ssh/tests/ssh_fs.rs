@@ -28,9 +28,10 @@ use pa_plugin_protocol::workspace::{
     FsRenameParams, FsSearchParams, FsStatParams, FsWriteEncoding, FsWriteParams, METHOD_FS_GLOB,
     METHOD_FS_INSTRUCTIONS, METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_READ_TEXT,
     METHOD_FS_REMOVE, METHOD_FS_RENAME, METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE,
-    METHOD_GIT_DIFF, METHOD_GIT_REVIEW, METHOD_GIT_STATUS, METHOD_GIT_WRITE, METHOD_SSH_CLOSE,
-    METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN, RemoteEffect, RemoteWorkspaceState, SshAuthRef,
-    SshCloseParams, SshInstallHelperParams, SshOpenParams, SshTarget, WorkspaceCallEnvelope,
+    METHOD_GIT_DIFF, METHOD_GIT_QUERY_DIFF, METHOD_GIT_REVIEW, METHOD_GIT_STATUS, METHOD_GIT_WRITE,
+    METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN, RemoteEffect,
+    RemoteWorkspaceState, SshAuthRef, SshCloseParams, SshInstallHelperParams, SshOpenParams,
+    SshTarget, WorkspaceCallEnvelope,
 };
 use pa_workspace_ssh::PluginRuntime;
 use russh::{
@@ -379,6 +380,10 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
     assert_eq!(wr1["result"]["created"], true);
     let sha1 = wr1["result"]["sha256"].as_str().unwrap().to_string();
 
+    let source = format!(
+        "pub fn remote_hello() -> &'static str {{ \"phase4\" }}\n{}// end\n",
+        "// context\n".repeat(12)
+    );
     let wr2 = rpc(
         &rt,
         6,
@@ -388,7 +393,7 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
             &workspace,
             FsWriteParams {
                 path: "src/app.rs".into(),
-                content: "pub fn remote_hello() -> &'static str { \"phase4\" }\n".into(),
+                content: source.clone(),
                 encoding: FsWriteEncoding::Utf8,
                 expected_sha256: Some(sha1.clone()),
                 create: false,
@@ -487,6 +492,87 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
     .await;
     assert_eq!(selected["result"]["slice"]["content"], "fn");
     assert_eq!(selected["result"]["sha256"], sha2);
+
+    let missing = rpc(
+        &rt,
+        208,
+        METHOD_FS_READ_TEXT,
+        env_params(
+            "fs-box",
+            &workspace,
+            json!({"path":"src/appp.rs","selection":{"kind":"bytes","offset":0,"limit":2}}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        missing["error"]["data"]["same_directory_candidates"],
+        json!(["app.rs"]),
+        "{missing}"
+    );
+    assert!(!workspace.join("src/appp.rs").exists());
+
+    // Resume a line that is wider than the helper page, including a UTF-8
+    // character straddling the limit. Neither page should include the next line.
+    let limit = pa_plugin_protocol::workspace::MAX_TEXT_SLICE_BYTES;
+    let text = format!("first\r\n{}中\nTAIL\n", "a".repeat(limit - 1));
+    let long = workspace.join("large-line.txt");
+    fs::write(&long, &text).unwrap();
+    let read_page = |selection: Value| {
+        env_params(
+            "fs-box",
+            &workspace,
+            json!({"path":"large-line.txt","selection":selection}),
+        )
+    };
+    let page = rpc(
+        &rt,
+        201,
+        METHOD_FS_READ_TEXT,
+        read_page(json!({"kind":"lines","start":2,"end":2})),
+    )
+    .await;
+    let first = &page["result"]["slice"];
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["end_line"], 1);
+    let offset = first["next_offset"].as_u64().unwrap() as usize;
+    let end = first["end"].as_u64().unwrap() as usize;
+    assert_eq!(offset, "first\r\n".len() + limit - 1);
+    assert_eq!(end, text.len() - "TAIL\n".len());
+    assert_eq!(first["content"], &text["first\r\n".len()..offset]);
+    let rest = rpc(
+        &rt,
+        202,
+        METHOD_FS_READ_TEXT,
+        read_page(json!({"kind":"bytes","offset":offset,"limit":end-offset})),
+    )
+    .await;
+    assert_eq!(rest["result"]["sha256"], page["result"]["sha256"]);
+    assert_eq!(rest["result"]["slice"]["content"], "中\n");
+    assert_eq!(rest["result"]["slice"]["next_offset"], end);
+    assert_eq!(rest["result"]["slice"]["end"], end);
+    assert_eq!(rest["result"]["slice"]["truncated"], false);
+    assert!(rest["result"]["bytes"].as_u64().unwrap() as usize > end);
+    let tail = rpc(
+        &rt,
+        203,
+        METHOD_FS_READ_TEXT,
+        read_page(json!({"kind":"bytes","offset":end,"limit":limit})),
+    )
+    .await;
+    assert_eq!(tail["result"]["slice"]["content"], "TAIL\n");
+    assert_eq!(tail["result"]["slice"]["next_offset"], text.len());
+    assert_eq!(tail["result"]["slice"]["truncated"], false);
+    fs::write(&long, "short").unwrap();
+    let stale = rpc(
+        &rt,
+        204,
+        METHOD_FS_READ_TEXT,
+        read_page(json!({"kind":"bytes","offset":end,"limit":limit})),
+    )
+    .await;
+    assert_eq!(stale["error"]["data"]["code"], "invalid_range");
+    fs::remove_file(long).unwrap();
+
     let escaped = rpc(
         &rt,
         102,
@@ -733,6 +819,21 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
         );
         let denied = rpc(&rt, 34, METHOD_GIT_DIFF, diff("escape.txt")).await;
         assert_eq!(denied["error"]["data"]["code"], "git_invalid_path");
+        fs::write(workspace.join(".env"), "hidden").unwrap();
+        let model = rpc(
+            &rt,
+            205,
+            METHOD_GIT_QUERY_DIFF,
+            env_params("fs-box", &workspace, json!({})),
+        )
+        .await;
+        let rows = model["result"]["files"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["path"] == "src/app.rs"));
+        assert!(!rows.iter().any(|r| r["path"] == ".env"));
+        let denied = rpc(&rt, 206, METHOD_GIT_QUERY_DIFF, diff(".env")).await;
+        assert_eq!(denied["error"]["data"]["code"], "git_invalid_path");
+        let page = rpc(&rt, 207, METHOD_GIT_QUERY_DIFF, diff("src/app.rs")).await;
+        assert_eq!(page["result"]["patch"], patch["result"]["patch"]);
         assert!(!workspace.join(".git/index").exists());
         for args in [
             ["config", "user.name", "Test"],
@@ -855,6 +956,41 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
                 .unwrap()
                 .contains("+pub fn remote_hello")
         );
+
+        // The staged rename and two unstaged hunks share a path. Read only
+        // the requested group and compare both pages with Git's full patch.
+        fs::write(
+            workspace.join("src/renamed.rs"),
+            source
+                .replace("phase4", "新版本")
+                .replace("// end", "// tail"),
+        )
+        .unwrap();
+        let params = |n| {
+            env_params(
+                "fs-box",
+                &workspace,
+                json!({"path":"src/renamed.rs","group":"unstaged","hunk":n}),
+            )
+        };
+        let all = rpc(
+            &rt,
+            209,
+            METHOD_GIT_DIFF,
+            env_params(
+                "fs-box",
+                &workspace,
+                json!({"path":"src/renamed.rs","group":"unstaged"}),
+            ),
+        )
+        .await;
+        let first = rpc(&rt, 210, METHOD_GIT_QUERY_DIFF, params(1)).await;
+        assert_eq!(first["result"]["next_hunk"], 2, "{first}");
+        let last = rpc(&rt, 211, METHOD_GIT_QUERY_DIFF, params(2)).await;
+        assert_eq!(last["result"]["truncated"], false, "{last}");
+        let patch = first["result"]["patch"].as_str().unwrap().to_owned()
+            + last["result"]["patch"].as_str().unwrap();
+        assert_eq!(all["result"]["patch"], patch);
     }
 
     // Both observations must select the same canonical directory without leaking the host root.

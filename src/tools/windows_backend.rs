@@ -243,14 +243,6 @@ fn clipped(text: &str, limit: usize) -> (String, bool) {
     (preview.to_owned(), preview.len() != text.len())
 }
 
-fn artifact(bytes: Vec<u8>, media_type: &str) -> Artifact {
-    Artifact {
-        sha256: hash(&bytes),
-        bytes,
-        media_type: media_type.into(),
-    }
-}
-
 fn display_slash(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
     if raw.is_empty() { ".".to_owned() } else { raw }
@@ -1062,6 +1054,8 @@ struct DirectoryTarget {
 }
 
 struct Script {
+    scratch: Option<Arc<Scratch>>,
+    continue_on_error: bool,
     spec: ExecutorSpec,
     args: Vec<String>,
     program_path: PathBuf,
@@ -1085,6 +1079,7 @@ enum SearchTarget {
 
 enum Plan {
     GetSystemTime,
+    GitDiff(git_diff::DiffQuery),
     List {
         args: ListArgs,
         target: DirectoryTarget,
@@ -1165,6 +1160,19 @@ impl fmt::Debug for PreparedTool {
 }
 
 impl PreparedTool {
+    pub(crate) fn bind_scratch(&mut self, scratch: Arc<Scratch>) {
+        if let Plan::Command {
+            scripts,
+            mode: Some(PermissionMode::WorkspaceWrite | PermissionMode::DangerFullAccess),
+            ..
+        } = &mut self.plan
+        {
+            for script in scripts {
+                script.scratch = Some(scratch.clone());
+            }
+        }
+    }
+
     pub(crate) fn allows_full_access_host_command(&self) -> bool {
         let Plan::Command {
             scripts,
@@ -1271,19 +1279,23 @@ fn plan_binding(plan: &Plan) -> Value {
         } => json!({
             "timeout_ms": timeout_ms,
             "permission_mode": mode,
-            "scripts": scripts.iter().map(|script| json!({
-                "spec": script.spec,
-                "program_path": script.program_path,
-                "args": script.args,
-                "cwd": directory_binding(&script.cwd),
-                "timeout_ms": script.timeout_ms,
-                "env": script.env,
-                "risk_reasons": script.risk_reasons,
-                "workspace_sandbox": false,
-                "execution_boundary": script.execution_boundary(),
-            })).collect::<Vec<_>>(),
+            "scripts": scripts.iter().map(|script| {
+                let mut binding = json!({
+                    "spec": script.spec,
+                    "program_path": script.program_path,
+                    "args": script.args,
+                    "cwd": directory_binding(&script.cwd),
+                    "timeout_ms": script.timeout_ms,
+                    "env": script.env,
+                    "risk_reasons": script.risk_reasons,
+                    "workspace_sandbox": false,
+                    "execution_boundary": script.execution_boundary(),
+                });
+                if script.continue_on_error { binding["continue_on_error"] = json!(true); }
+                binding
+            }).collect::<Vec<_>>(),
         }),
-        Plan::GetSystemTime | Plan::Help { .. } => json!({}),
+        Plan::GetSystemTime | Plan::GitDiff(_) | Plan::Help { .. } => json!({}),
     }
 }
 
@@ -1294,6 +1306,7 @@ fn instruction_scopes(plan: &Plan) -> Vec<InstructionScope> {
         dir: display_slash(path),
     };
     match plan {
+        Plan::GitDiff(query) => return git_diff::scopes(query),
         Plan::Read { target, .. }
         | Plan::Search {
             target: SearchTarget::File(target),
@@ -1947,6 +1960,9 @@ fn command_summary(name: &str, scripts: &[Script], mode: Option<PermissionMode>)
     } else {
         summary.push_str(" and require human approval");
     }
+    if scripts.windows(2).any(|pair| pair[0].continue_on_error) {
+        summary.push_str(". Marked scripts can continue after nonzero exit");
+    }
     summary
 }
 
@@ -2363,6 +2379,11 @@ impl Inner {
                 .enumerate()
             {
                 check_start(cancel, not_after)?;
+                if args.missing.is_some()
+                    && index >= pa_plugin_protocol::workspace::SUGGESTION_SCAN_LIMIT
+                {
+                    break;
+                }
                 if index >= MAX_LIST_SCAN {
                     return Err(err("directory_too_large"));
                 }
@@ -2406,6 +2427,9 @@ impl Inner {
                 entries.push((name.to_owned(), kind, metadata.len()));
             }
             self.verify_directory(&target)?;
+            if let Some(name) = &args.missing {
+                return Ok(missing_file_result(name, entries));
+            }
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             let offset = args.offset.unwrap_or(0);
             let limit = args.limit.unwrap_or(100);
@@ -2836,80 +2860,7 @@ impl Inner {
             let bytes =
                 read_bounded_file(&mut file, self.settings.max_file_bytes, cancel, not_after)?;
             self.verify(&target, false)?;
-            let text = std::str::from_utf8(&bytes).map_err(|_| err("not_utf8"))?;
-            let mut result =
-                json!({"sha256": hash(&bytes), "size": bytes.len(), "encoding": "utf-8"});
-            if args.metadata_only {
-                result["line_count"] = json!(text.lines().count());
-                return Ok(ToolOutcome {
-                    status: "completed".into(),
-                    result,
-                    effect: "none".into(),
-                    artifacts: Vec::new(),
-                });
-            }
-            let (offset, end) = if args.line_mode() {
-                let first = args.start_line.unwrap_or(1);
-                let last = args.end_line.unwrap_or(usize::MAX);
-                let mut offset = 0;
-                let mut end = 0;
-                let mut line_count = 0;
-                for (index, line) in text.split_inclusive('\n').enumerate() {
-                    let number = index + 1;
-                    line_count = number;
-                    if number < first {
-                        offset += line.len();
-                    }
-                    if number <= last {
-                        end += line.len();
-                    }
-                }
-                if first > line_count && !(line_count == 0 && first == 1) {
-                    return Err(format_err("invalid_range"));
-                }
-                result["line_count"] = json!(line_count);
-                result["start_line"] = json!(first);
-                result["end_line"] = json!(last.min(line_count));
-                (offset, end)
-            } else {
-                let offset = args.offset.unwrap_or(0);
-                if offset > bytes.len() || !text.is_char_boundary(offset) {
-                    return Err(format_err("invalid_range"));
-                }
-                let mut end = offset
-                    .saturating_add(args.limit.unwrap_or(self.settings.max_file_bytes))
-                    .min(bytes.len());
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                (offset, end)
-            };
-            let selected = &text[offset..end];
-            let preview = preview_text(selected, self.settings.preview_bytes);
-            let mut artifacts = Vec::new();
-            result["offset"] = json!(offset);
-            result["end"] = json!(end);
-            result["selected_bytes"] = json!(end - offset);
-            result["preview"] = json!(preview);
-            result["preview_truncated"] = json!(preview.len() != selected.len());
-            if preview.len() != selected.len() {
-                if !preview.is_empty() {
-                    result["next_offset"] = json!(offset + preview.len());
-                }
-                let asset = artifact(selected.as_bytes().to_vec(), "text/plain; charset=utf-8");
-                result["artifact"] = json!({
-                    "sha256": asset.sha256,
-                    "bytes": asset.bytes.len(),
-                    "media_type": asset.media_type,
-                });
-                artifacts.push(asset);
-            }
-            Ok(ToolOutcome {
-                status: "completed".into(),
-                result,
-                effect: "none".into(),
-                artifacts,
-            })
+            args.text_result(&bytes, self.settings.preview_bytes)
         })();
         match result {
             Ok(outcome) => outcome,
@@ -3228,12 +3179,18 @@ impl Inner {
                 };
             }
             if !process.business_success {
+                if ordinal + 1 < total
+                    && continue_after_exit(script.continue_on_error, process.exit_code)
+                {
+                    continue;
+                }
                 return ToolOutcome {
                     status: "completed".into(),
                     effect: "confirmed".into(),
                     artifacts,
                     result: json!({
                         "business_success": false,
+                        "exit_code": process.exit_code,
                         "scripts": results,
                         "network": {"execution":"local","isolated":false},
                         "not_started": not_started_rows(ordinal + 1, total, "previous_business_failure"),
@@ -3242,15 +3199,15 @@ impl Inner {
                 };
             }
         }
+        let mut result = completed_batch(results);
+        if result["business_success"] == false {
+            result["network"] = json!({"execution":"local","isolated":false});
+        }
         ToolOutcome {
             status: "completed".into(),
             effect: "confirmed".into(),
             artifacts,
-            result: json!({
-                "business_success": true,
-                "scripts": results,
-                "output_complete": scripts_output_complete(&results),
-            }),
+            result,
         }
     }
 }
@@ -3404,6 +3361,12 @@ async fn run_windows_process(
         .kill_on_drop(false);
     inherit_windows_baseline_env_tokio(&mut command);
     command.envs(&script.env);
+    if let Some(scratch) = &script.scratch {
+        command.env(
+            "PA_SCRATCH",
+            scratch.path().map_err(ProcessFailure::BeforeSpawn)?,
+        );
+    }
     configure_no_window_tokio(&mut command);
 
     let child = command
@@ -3862,7 +3825,7 @@ impl ToolHost {
     }
 
     pub fn definitions(&self) -> Vec<Value> {
-        definitions_for(&self.inner.settings)
+        definitions_with_sources(&self.inner.settings, &self.inner.executor_sources)
     }
 
     pub fn executor_info(&self) -> Vec<Value> {
@@ -3976,6 +3939,31 @@ impl ToolHost {
         {
             return Err(err("outside_workspace"));
         }
+        // Name suggestions run through the same read admission and filtering
+        // as file.list. Never broaden a selected file, note or external scope.
+        let missing_read = |error: ToolError, arguments: Value| {
+            if error.code != "not_found"
+                || self.inner.selected_read_file.is_some()
+                || self.inner.read_only_external_dir
+                || self.inner.note_file.is_some()
+            {
+                return Err(error);
+            }
+            let Some(args) = ListArgs::for_missing_file(&arguments) else {
+                return Err(error);
+            };
+            let target = self
+                .inner
+                .directory(args.path.as_deref().unwrap_or("."))
+                .map_err(|_| error)?;
+            Ok(self.seal_prepared(
+                call_id,
+                name,
+                arguments,
+                Plan::List { args, target },
+                "Suggest similar filenames in the same directory".into(),
+            ))
+        };
         let s = &self.inner.settings;
         let (plan, summary) = match name {
             SYSTEM_TIME_TOOL => {
@@ -3984,10 +3972,17 @@ impl ToolHost {
                 }
                 (Plan::GetSystemTime, "Read host system time".to_owned())
             }
+            GIT_DIFF_TOOL => (
+                Plan::GitDiff(git_diff::parse(&arguments)?),
+                "Read Git changes".into(),
+            ),
             "file.read" => {
                 let a: ReadArgs = decode(&arguments)?;
                 a.validate_range(s.max_file_bytes)?;
-                let target = self.inner.resolve(self.inner.relative(&a.path)?, false)?;
+                let target = match self.inner.resolve(self.inner.relative(&a.path)?, false) {
+                    Ok(target) => target,
+                    Err(error) => return missing_read(error, arguments),
+                };
                 (
                     Plan::Read { args: a, target },
                     "Read a workspace UTF-8 file".to_owned(),
@@ -4065,7 +4060,7 @@ impl ToolHost {
                         check_search_start_path(&file.resolved)?;
                         SearchTarget::File(file)
                     }
-                    Err(e) => return Err(e),
+                    Err(error) => return missing_read(error, arguments),
                 };
                 (
                     Plan::Search {
@@ -4129,8 +4124,7 @@ impl ToolHost {
                 (Plan::Write { args: a, target }, summary)
             }
             "command.execute" | "job.start" => {
-                crate::tools::normalize_command_args(&mut arguments);
-                let a: CommandArgs = decode(&arguments)?;
+                let a = CommandArgs::parse(&mut arguments)?;
                 if a.description.as_ref().is_some_and(|title| {
                     title.trim().is_empty()
                         || title.chars().count() > 80
@@ -4200,6 +4194,8 @@ impl ToolHost {
                     risk_reasons.sort();
                     risk_reasons.dedup();
                     scripts.push(Script {
+                        scratch: None,
+                        continue_on_error: script.continue_on_error,
                         spec: spec.clone(),
                         args: script.args,
                         program_path,
@@ -4402,7 +4398,8 @@ impl ToolHost {
     ) -> ToolOutcome {
         if let Err(error) = check_start(&cancel, not_after) {
             if let Plan::Command { scripts, .. } = &prepared.plan {
-                return command_not_started(error, vec![], vec![], 0, scripts.len());
+                return command_not_started(error, vec![], vec![], 0, scripts.len())
+                    .with_script_ids(&prepared.arguments);
             }
             return before_start_failure(error);
         }
@@ -4410,6 +4407,16 @@ impl ToolHost {
             return failure(err("prepared_plan_changed"), "none");
         }
         match prepared.plan {
+            Plan::GitDiff(query) => {
+                let host = Self {
+                    inner: self.inner.clone(),
+                };
+                git_diff::execute(host, query, move || {
+                    check_start(&cancel, not_after)?;
+                    start()
+                })
+                .await
+            }
             Plan::GetSystemTime => {
                 if let Err(error) = start() {
                     return failure(error, "none");
@@ -4460,14 +4467,14 @@ impl ToolHost {
                 scripts,
                 timeout_ms,
                 ..
-            } => {
-                self.inner
-                    .clone()
-                    .commands(
-                        scripts, timeout_ms, cancel, start, not_after, revoked, background,
-                    )
-                    .await
-            }
+            } => self
+                .inner
+                .clone()
+                .commands(
+                    scripts, timeout_ms, cancel, start, not_after, revoked, background,
+                )
+                .await
+                .with_script_ids(&prepared.arguments),
             Plan::List { args, target } => {
                 let inner = self.inner.clone();
                 match tokio::task::spawn_blocking(move || {
@@ -5460,6 +5467,14 @@ mod tests {
             .unwrap();
 
         let rt = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(
+            reader
+                .prepare(Uuid::new_v4(), "file.read", json!({"path":"safe/ok1.txt"}))
+                .err()
+                .unwrap()
+                .code,
+            "not_found"
+        );
         let list_plan = reader
             .prepare(Uuid::new_v4(), "file.list", json!({"path": "."}))
             .unwrap();

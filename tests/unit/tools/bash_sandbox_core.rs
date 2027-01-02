@@ -888,6 +888,49 @@ async fn member_cannot_create_pa_notes_in_the_project_tree() {
 }
 
 #[tokio::test]
+async fn member_can_share_evidence_from_an_inherited_read_only_ssh_command() {
+    let mut f = fixture(vec![text("ready")], RuntimeSettings::default()).await;
+    let (backend, supervisor) = crate::workspace_backend::mock_remote_backend(&f._temp).await;
+    Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
+    set_fixture_read_only(&f).await;
+    f.runtime
+        .set_session_team_mode(f.session, true)
+        .await
+        .unwrap();
+    submit(&f).await;
+    done(&f).await;
+    let (_, step) = admission_owner(&f).await;
+    let (run, member, results) = member_command_batch(
+        &f,
+        step,
+        &[(
+            "check",
+            "command.execute",
+            json!({"executor":"echo","args":["ok"]}),
+        )],
+    )
+    .await;
+    let outcome = &results[0];
+    assert_eq!(outcome["status"], "completed", "{outcome}");
+    assert_eq!(outcome["effect"], "read");
+    assert_eq!(outcome["result"]["scripts"][0]["stdout"], "ran:echo ro\n");
+    let reference = outcome["evidence_ref"].as_str().unwrap().to_owned();
+    let session = f.session;
+    let call = f
+        .runtime
+        .db(move |store| {
+            let calls = store.member_tool_calls(session, run, member)?;
+            Ok(calls[0].clone())
+        })
+        .await
+        .unwrap();
+    assert_eq!(call.status, "result");
+    assert_eq!(call.effect.as_deref(), Some("read"));
+    assert_eq!(reference, crate::team::evidence::reference(call.id));
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
 async fn member_runs_commands_in_the_leaders_read_only_sandbox() {
     let mut f = fixture(vec![text("ready")], RuntimeSettings::default()).await;
     if f.runtime.tools.context_info()["local_command_os_sandbox_available"] != true

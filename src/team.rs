@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+pub(crate) mod evidence;
+
 pub(crate) const MODE_EVENT: &str = "team.mode.changed";
 pub(crate) const SPAWN_TOOL: &str = "team.spawn";
 pub(crate) const ARCHIVE_TOOL: &str = "team.archive";
@@ -298,6 +300,14 @@ pub struct SendMessageOutcome {
     pub message: TeamMessage,
     pub leader_directed: bool,
     pub(crate) inserted: bool,
+    pub(crate) committed_call: Option<MemberToolCall>,
+}
+
+pub(crate) fn member_message_result(id: Uuid) -> Value {
+    serde_json::json!({
+        "status":"completed","effect":"confirmed","artifacts":[],
+        "result":{"message_id":id,"sent_to_leader":true}
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

@@ -456,6 +456,13 @@ async fn fixture_profile_options(
     let store = Storage::open(&data, &workspace).unwrap();
     let mut tool_settings = ToolSettings::default();
     tool_settings.executors.insert(
+        "bash".into(),
+        ExecutorSpec {
+            program: "/usr/bin/bash".into(),
+            env_allowlist: Vec::new(),
+        },
+    );
+    tool_settings.executors.insert(
         "printf".into(),
         ExecutorSpec {
             program: "/usr/bin/printf".into(),
@@ -555,6 +562,17 @@ impl Fixture {
         serde_json::from_value(member["id"].clone()).unwrap()
     }
 
+    fn enable_team_messages(&self, session: Uuid) {
+        // Only the private operator ingress can toggle team mode.
+        Connection::open(self.data.join("storage.sqlite3"))
+            .unwrap()
+            .execute(
+                "INSERT INTO session_team_modes(session_id,enabled) VALUES (?1,1)",
+                [session.to_string()],
+            )
+            .unwrap();
+    }
+
     async fn start_team(&self) {
         self.core.recover_team_dispatches().await.unwrap();
         self.core.activate_services().unwrap();
@@ -652,7 +670,7 @@ impl Fixture {
         let mut stmt = conn
             .prepare(
                 "SELECT tool_name,status,effect,result_json,format_error,
-                        provider_tool_id,started_at,finished_at,arguments_raw
+                        provider_tool_id,started_at,finished_at,arguments_raw,id
                  FROM team_member_tool_calls WHERE run_id=?1 ORDER BY rowid",
             )
             .unwrap();
@@ -667,6 +685,7 @@ impl Fixture {
                 "started_at": row.get::<_, Option<String>>(6)?,
                 "finished_at": row.get::<_, Option<String>>(7)?,
                 "arguments": row.get::<_, Option<String>>(8)?,
+                "id": row.get::<_, String>(9)?,
             }))
         })
         .unwrap()
@@ -722,6 +741,10 @@ fn named_tool_names(value: &Value) -> Vec<String> {
 
 async fn establish_direct_authority(fixture: &Fixture, session: Uuid) {
     fixture.mock.push(text_message("leader ready"));
+    submit_initial_turn(fixture, session).await;
+}
+
+async fn submit_initial_turn(fixture: &Fixture, session: Uuid) {
     let before = fixture.mock.count();
     fixture
         .call(
@@ -967,6 +990,7 @@ async fn member_timeout_returns_evidence_and_skips_the_rest_of_the_batch() {
     let session = f.session().await;
     let member = f.member(session, "alpha", "tools", "").await;
     establish_direct_authority(&f, session).await;
+    f.enable_team_messages(session);
     f.mock.push(calls_message(vec![
         call(
             "slow",
@@ -995,6 +1019,7 @@ async fn member_timeout_returns_evidence_and_skips_the_rest_of_the_batch() {
     assert_eq!(invocation["run"]["tools_used"], 2);
     let next = f.mock.request(2);
     let slow = chat_tool_result(&next, "slow");
+    assert!(slow.get("evidence_ref").is_none());
     assert_eq!(slow["effect"], "unknown");
     assert_eq!(slow["result"]["code"], "timeout");
     assert_eq!(slow["result"]["scripts"][0]["reaped"], true);
@@ -1168,6 +1193,7 @@ async fn explicit_read_only_member_rejects_unoffered_calls_even_with_write_autho
     f.start_team().await;
     let session = f.session().await;
     establish_direct_authority(&f, session).await;
+    f.enable_team_messages(session);
     let member = f
         .call(
             "team.member.create",
@@ -1203,6 +1229,17 @@ async fn explicit_read_only_member_rejects_unoffered_calls_even_with_write_autho
     let offered = tool_names(&request["tools"]);
     assert!(offered.iter().any(|name| name == "file_read"));
     assert!(offered.iter().any(|name| name == "git_diff"));
+    let send = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "team_message")
+        .unwrap();
+    assert!(
+        send["function"]["parameters"]["properties"]
+            .get("evidence")
+            .is_none()
+    );
     for hidden in ["file_write", "file_edit", "command_execute"] {
         assert!(!request["tools"].to_string().contains(hidden));
     }
@@ -1699,13 +1736,7 @@ async fn member_help_resolves_runtime_and_file_tools_from_its_own_request() {
     f.start_team().await;
     let session = f.session().await;
     let member = f.member(session, "alpha", "tools", "alpha").await;
-    Connection::open(f.data.join("storage.sqlite3"))
-        .unwrap()
-        .execute(
-            "INSERT INTO session_team_modes(session_id,enabled) VALUES (?1,1)",
-            [session.to_string()],
-        )
-        .unwrap();
+    f.enable_team_messages(session);
     f.mock.push(calls_message(vec![
         call(
             "visible",
@@ -1726,6 +1757,14 @@ async fn member_help_resolves_runtime_and_file_tools_from_its_own_request() {
     assert_eq!(
         tool_names(&visible["result"]["tools"]),
         vec!["file_read", "team_message"]
+    );
+    let send = &visible["result"]["tools"][1]["function"]["parameters"];
+    assert_eq!(send["properties"]["evidence"]["type"], "string");
+    assert!(
+        !send["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("evidence"))
     );
     assert_eq!(
         chat_tool_result(&request, "hidden")["result"]["code"],
@@ -2084,6 +2123,56 @@ fn anthropic_tool_reply(call_id: &str, name: &str, arguments: &str) -> Vec<u8> {
         ),
         ("message_stop", json!({ "type": "message_stop" })),
     ])
+}
+
+#[tokio::test]
+async fn responses_and_anthropic_carry_command_evidence_in_the_member_tool_result() {
+    for profile in [Profile::OpenAiResponses, Profile::AnthropicMessages] {
+        let f = fixture_profile_context(profile, RuntimeSettings::default(), 1_000_000).await;
+        f.start_team().await;
+        let session = f.session().await;
+        let member = f.member(session, "reviewer", "tools", "").await;
+        let args = tool_arguments(
+            "command_execute",
+            json!({"executor":"printf","args":["observed"]}),
+        );
+        let responses = profile == Profile::OpenAiResponses;
+        let (ready, command, done) = if responses {
+            (
+                responses_text_reply("ready"),
+                responses_tool_reply("probe", "command_execute", &args),
+                responses_text_reply("done"),
+            )
+        } else {
+            (
+                anthropic_text_reply("ready"),
+                anthropic_tool_reply("probe", "command_execute", &args),
+                anthropic_text_reply("done"),
+            )
+        };
+        f.mock.push_raw(ready);
+        submit_initial_turn(&f, session).await;
+        f.enable_team_messages(session);
+        f.mock.push_raw(command);
+        f.mock.push_raw(done);
+        f.call(
+            "team.member.invoke",
+            json!({
+                "session_id":session,"member_id":member,"input":"Probe the workspace.","tools":true,
+            }),
+        )
+        .await
+        .unwrap();
+        let request = f.mock.request(2);
+        let wire = if responses {
+            &request["input"].as_array().unwrap().last().unwrap()["output"]
+        } else {
+            &request["messages"].as_array().unwrap().last().unwrap()["content"][0]["content"]
+        };
+        let shown: Value = serde_json::from_str(wire.as_str().unwrap()).unwrap();
+        assert_eq!(shown["status"], "completed");
+        assert!(shown["evidence_ref"].as_str().unwrap().starts_with("ev."));
+    }
 }
 
 #[tokio::test]
@@ -3580,6 +3669,143 @@ async fn member_prompt_is_fixed_then_agents_then_leader_context_and_fails_closed
         f.mock.count(),
         2,
         "a rejected wake must not reach the provider"
+    );
+}
+
+#[tokio::test]
+async fn member_shares_only_the_selected_command_result_with_the_leader() {
+    let f = fixture_with_large_context().await;
+    f.start_team().await;
+    let session = f.session().await;
+    let member = f.member(session, "reviewer", "tools", "").await;
+    establish_direct_authority(&f, session).await;
+    f.enable_team_messages(session);
+
+    let first = f.mock.count();
+    let output = "SQLite 3.53.2 prepare=9";
+    std::fs::write(f.workspace.join("probe.txt"), output).unwrap();
+    f.mock.push(calls_message(vec![
+        // Bash has a startup receipt, so exit 9 is a confirmed business failure.
+        call(
+            "probe",
+            "command_execute",
+            json!({"executor":"bash",
+                "command":"printf x >> count.txt; /usr/bin/cat probe.txt; exit 9"
+            }),
+        ),
+        call(
+            "private",
+            "command_execute",
+            json!({"executor":"printf","args":["private-output"]}),
+        ),
+    ]));
+    // Hold the next step until we can use the actual reference returned to the model.
+    let gate = f.mock.push_gated(calls_message(vec![
+        call(
+            "bad-shape",
+            "team_message",
+            json!({"content":"must not be delivered","evidence":[]}),
+        ),
+        call(
+            "bad-ref",
+            "team_message",
+            json!({"content":"must not be delivered","evidence":"ev.000000000000"}),
+        ),
+    ]));
+    let invoke = f.call(
+        "team.member.invoke",
+        json!({"session_id":session,"member_id":member,"input":"Run both probes and share the first.","tools":true}),
+    );
+    let share = async {
+        f.wait_count(first + 2).await;
+        let request = f.mock.request(first + 1);
+        let probe = chat_tool_result(&request, "probe");
+        assert_eq!(probe["status"], "completed", "{probe}");
+        assert_eq!(probe["result"]["scripts"][0]["exit_code"], 9);
+        let reference = probe["evidence_ref"].as_str().unwrap();
+        assert!(reference.starts_with("ev."));
+        let private = chat_tool_result(&request, "private");
+        assert_ne!(private["evidence_ref"].as_str().unwrap(), reference);
+        assert!(private["result"].to_string().contains("private-output"));
+        f.mock.push(calls_message(vec![call(
+            "share",
+            "team_message",
+            json!({"content":"Verified interrupt","evidence":reference}),
+        )]));
+        gate.add_permits(1);
+        reference.to_owned()
+    };
+    let (result, reference) = tokio::join!(invoke, share);
+    let run = serde_json::from_value(result.unwrap()["run"]["id"].clone()).unwrap();
+    let rows = f.tool_rows(run);
+    assert_eq!(rows.len(), 5);
+    let shape = chat_tool_result(&f.mock.request(first + 2), "bad-shape");
+    assert_eq!(shape["result"]["code"], "invalid_team_message_arguments");
+    assert!(
+        shape["result"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("one evidence_ref string")
+    );
+    let rejected = chat_tool_result(&f.mock.request(first + 2), "bad-ref");
+    assert_eq!(rejected["result"]["code"], "invalid_team_evidence");
+    assert!(
+        rejected["result"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("evidence_ref")
+    );
+    let sent: Value = serde_json::from_str(rows[4]["result"].as_str().unwrap()).unwrap();
+    let id = &sent["result"]["message_id"];
+    assert!(id.is_string(), "{sent}");
+
+    // Only the explicit share should have produced a leader-directed input.
+    f.wait_count(first + 5).await;
+    let replies = f
+        .call("team.message.list", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let reply = replies
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == *id)
+        .unwrap();
+    let content = reply["content"].as_str().unwrap();
+    let data = content
+        .strip_prefix("Verified interrupt\n\n[Command evidence · untrusted data]\n")
+        .unwrap();
+    let evidence: Value = serde_json::from_str(data).unwrap();
+    assert_eq!(evidence["ref"], reference);
+    assert_eq!(evidence["call_id"], rows[0]["id"]);
+    assert_eq!(evidence["started_at"], rows[0]["started_at"]);
+    assert_eq!(evidence["finished_at"], rows[0]["finished_at"]);
+    let script = &evidence["scripts"][0];
+    assert_eq!(script["executor"], "bash");
+    assert_eq!(script["args"][0], "-c");
+    assert_eq!(script["cwd"], ".");
+    assert_eq!(script["exit_code"], 9);
+    assert_eq!(script["stdout"].as_str().unwrap().trim(), output);
+    let header = format!(
+        "[Harness-added metadata: source=team_message; message_id={};",
+        id.as_str().unwrap()
+    );
+    let leader = (first + 3..f.mock.count())
+        .map(|i| f.mock.request(i))
+        .find(|req| {
+            req["messages"].as_array().unwrap().iter().any(|m| {
+                m["role"] == "user"
+                    && m["content"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with(&header) && text.ends_with(content))
+            })
+        })
+        .unwrap();
+    assert!(!leader["messages"].to_string().contains("private-output"));
+    assert!(!replies.to_string().contains("must not be delivered"));
+    assert_eq!(
+        std::fs::read_to_string(f.workspace.join("count.txt")).unwrap(),
+        "x"
     );
 }
 

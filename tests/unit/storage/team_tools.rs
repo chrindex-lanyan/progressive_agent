@@ -869,6 +869,223 @@ fn run_progress(tools_used: u64) -> MemberRunProgress {
     }
 }
 
+fn start_member_message(storage: &mut Storage, session: Uuid, run: &MemberRun) -> Uuid {
+    let operation = Uuid::new_v4();
+    storage
+        .prepare_member_step(
+            session,
+            run.id,
+            run.member_id,
+            1,
+            &json!({"model":"mock"}),
+            &selection(),
+            &json!([]),
+            None,
+        )
+        .unwrap();
+    storage
+        .record_member_tool_intent(
+            session,
+            run.id,
+            run.member_id,
+            1,
+            operation,
+            "share",
+            "team.message",
+            r#"{"content":"review","evidence":"ev.123456789abc"}"#,
+            None,
+        )
+        .unwrap();
+    storage
+        .record_member_tool_prepared(
+            session,
+            run.id,
+            run.member_id,
+            1,
+            operation,
+            "plan-send",
+            "allow",
+            "unknown",
+            None,
+        )
+        .unwrap();
+    storage
+        .record_member_tool_started(session, run.id, run.member_id, 1, operation, None)
+        .unwrap();
+    operation
+}
+
+fn add_command_evidence(storage: &mut Storage, run: &MemberRun, call_id: Uuid, stderr: &str) {
+    let outcome = json!({
+        "status":"completed","effect":"confirmed","artifacts":[],
+        "result":{"business_success":false,"scripts":[
+            {"ordinal":0,"exit_code":7,"stdout":"","stderr":stderr}
+        ]}
+    });
+    storage
+        .db
+        .execute(
+            "INSERT INTO team_member_tool_calls
+             (id,team_id,member_id,run_id,step_index,provider_tool_id,tool_name,
+              arguments_raw,status,effect,result_json,created_at,started_at,finished_at)
+             VALUES (?1,?2,?3,?4,1,?1,'command.execute',?5,'result','confirmed',?6,?7,?7,?7)",
+            params![
+                call_id.to_string(),
+                run.team_id.to_string(),
+                run.member_id.to_string(),
+                run.id.to_string(),
+                r#"{"executor":"sh","args":["-c","exit 7"]}"#,
+                outcome.to_string(),
+                now_timestamp()
+            ],
+        )
+        .unwrap();
+}
+
+#[test]
+fn member_message_evidence_retries_and_reopens_with_only_the_selected_command() {
+    let (root, mut storage, session, member) = fixture();
+    storage.set_team_mode(session, true).unwrap();
+    let run = start_tool(&mut storage, session, member.id);
+    let selected = Uuid::from_u128(0x123456789abc);
+    add_command_evidence(&mut storage, &run, selected, "chosen-output");
+    add_command_evidence(&mut storage, &run, Uuid::from_u128(1), "other-output");
+    let operation = start_member_message(&mut storage, session, &run);
+    let send = |s: &mut Storage, reference: &str| {
+        s.send_member_message_from_run(
+            session,
+            run.id,
+            member.id,
+            "review",
+            operation,
+            Some(reference),
+        )
+    };
+    let first = send(&mut storage, "ev.123456789abc").unwrap();
+    assert!(first.inserted);
+    assert!(first.message.content.contains("chosen-output"));
+    assert!(first.message.content.contains(&selected.to_string()));
+    assert!(!first.message.content.contains("other-output"));
+    assert!(!send(&mut storage, "ev.123456789abc").unwrap().inserted);
+    let changed = send(&mut storage, "ev.000000000001").unwrap_err();
+    assert_eq!(
+        changed.data.unwrap()["code"],
+        "team_message_operation_reused"
+    );
+    drop(storage);
+    // Restart immediately after the message commits, before any runtime notification.
+    let mut storage =
+        Storage::open(&root.path().join("data"), &root.path().join("workspace")).unwrap();
+    let recovered = storage.recover_team_dispatches("restart").unwrap();
+    assert_eq!(recovered.unknown_tools, 0);
+    let calls = storage
+        .member_tool_calls(session, run.id, member.id)
+        .unwrap();
+    let send = calls.iter().find(|call| call.id == operation).unwrap();
+    assert_eq!(send.status, "result");
+    assert_eq!(send.effect.as_deref(), Some("confirmed"));
+    assert_eq!(
+        storage.team_message_source(session, operation).unwrap(),
+        first.message
+    );
+    let inputs = storage.list_inputs(session).unwrap();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].content, first.message.content);
+    assert_eq!(inputs[0].operation_id, operation);
+}
+
+#[test]
+fn member_message_evidence_is_specific_to_one_command_in_the_sending_run() {
+    let (_root, mut storage, session, member) = fixture();
+    storage.set_team_mode(session, true).unwrap();
+    let earlier = start_tool(&mut storage, session, member.id);
+    add_command_evidence(&mut storage, &earlier, Uuid::from_u128(1), "earlier run");
+    storage
+        .complete_member_run_progress(
+            session,
+            earlier.id,
+            member.id,
+            "done",
+            "stop",
+            None,
+            &run_progress(1),
+        )
+        .unwrap();
+    let run = start_tool(&mut storage, session, member.id);
+    let other = storage.create_member(session, "beta", None, "").unwrap();
+    let sibling = start_tool(&mut storage, session, other.id);
+    add_command_evidence(&mut storage, &sibling, Uuid::from_u128(2), "other member");
+    add_command_evidence(&mut storage, &run, Uuid::from_u128(3), "same suffix");
+    add_command_evidence(
+        &mut storage,
+        &run,
+        Uuid::from_u128((1 << 64) | 3),
+        "collision",
+    );
+    let operation = start_member_message(&mut storage, session, &run);
+    for reference in [
+        "ev.000000000001",
+        "ev.000000000002",
+        "ev.000000000003",
+        "ev.0",
+    ] {
+        let err = storage
+            .send_member_message_from_run(
+                session,
+                run.id,
+                member.id,
+                "report",
+                operation,
+                Some(reference),
+            )
+            .unwrap_err();
+        assert_eq!(err.message, "invalid_team_evidence");
+    }
+    let plain = storage
+        .send_member_message_from_run(session, run.id, member.id, "report", operation, None)
+        .unwrap();
+    assert!(plain.inserted);
+    assert_eq!(plain.message.content, "report");
+}
+
+#[test]
+fn member_message_evidence_rolls_back_with_the_send_receipt() {
+    let (root, mut storage, session, member) = fixture();
+    storage.set_team_mode(session, true).unwrap();
+    let run = start_tool(&mut storage, session, member.id);
+    add_command_evidence(&mut storage, &run, Uuid::from_u128(1), "result");
+    storage
+        .db
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_send_result BEFORE UPDATE OF status ON team_member_tool_calls
+             WHEN NEW.tool_name='team.message' AND NEW.status='result'
+             BEGIN SELECT RAISE(ABORT,'receipt fault'); END;",
+        )
+        .unwrap();
+    let operation = start_member_message(&mut storage, session, &run);
+    let error = storage
+        .send_member_message_from_run(
+            session,
+            run.id,
+            member.id,
+            "report",
+            operation,
+            Some("ev.000000000001"),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, STORAGE_ERROR);
+    drop(storage);
+    let storage = Storage::open(&root.path().join("data"), &root.path().join("workspace")).unwrap();
+    assert_eq!(
+        storage
+            .team_message_source(session, operation)
+            .unwrap_err()
+            .code,
+        NOT_FOUND
+    );
+    assert!(storage.list_inputs(session).unwrap().is_empty());
+}
+
 #[test]
 fn tool_loop_is_durable_content_free_and_replayable() {
     let (_root, mut storage, session, member) = fixture();

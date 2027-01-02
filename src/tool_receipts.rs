@@ -4,6 +4,14 @@ use serde_json::{Map, Value};
 
 /// Leave unrelated tools, rejected calls and uncertain foreground effects intact.
 pub(crate) fn model_content(name: &str, normalized: &Value) -> Option<String> {
+    model_content_with_evidence(name, normalized, None)
+}
+
+pub(crate) fn model_content_with_evidence(
+    name: &str,
+    normalized: &Value,
+    evidence_ref: Option<String>,
+) -> Option<String> {
     if normalized["status"] != "completed" || normalized["effect"] == "unknown" {
         return None;
     }
@@ -18,6 +26,21 @@ pub(crate) fn model_content(name: &str, normalized: &Value) -> Option<String> {
     };
     let mut receipt = without(normalized, &["result"])?;
     receipt.insert("result".into(), Value::Object(result));
+    if let Some(evidence_ref) = evidence_ref {
+        // Member history keeps only the start of older receipts. Even the
+        // artifact descriptors of a command batch can exceed that prefix.
+        #[derive(serde::Serialize)]
+        struct MemberReceipt {
+            evidence_ref: String,
+            #[serde(flatten)]
+            receipt: Map<String, Value>,
+        }
+        return serde_json::to_string(&MemberReceipt {
+            evidence_ref,
+            receipt,
+        })
+        .ok();
+    }
     serde_json::to_string(&receipt).ok()
 }
 

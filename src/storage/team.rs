@@ -320,7 +320,9 @@ fn validate_member_tool_effect(
                 "confirmed effect requires completed member work",
             ));
         }
-    } else if mutating && effect == "read" {
+    } else if mutating && effect == "read" && tool_name != "command.execute" {
+        // A command can run in a read-only SSH sandbox. Its actual effect
+        // comes from the executor, independently of the admission category.
         return Err(RpcError::invalid_params(
             "read effect is not valid for mutating member tools",
         ));
@@ -2078,6 +2080,25 @@ impl Storage {
         content: &str,
         operation_id: Option<Uuid>,
     ) -> std::result::Result<SendMessageOutcome, RpcError> {
+        self.send_message_inner(
+            session,
+            sender_member_id,
+            recipient_member_id,
+            content,
+            operation_id,
+            None,
+        )
+    }
+
+    fn send_message_inner(
+        &mut self,
+        session: Uuid,
+        sender_member_id: Option<Uuid>,
+        recipient_member_id: Option<Uuid>,
+        content: &str,
+        operation_id: Option<Uuid>,
+        member_run: Option<Uuid>,
+    ) -> std::result::Result<SendMessageOutcome, RpcError> {
         if !valid_message(content) {
             return Err(RpcError::invalid_params(
                 "team message must be nonblank and at most 256 KiB",
@@ -2193,6 +2214,7 @@ impl Storage {
                         message,
                         leader_directed: true,
                         inserted: false,
+                        committed_call: None,
                     });
                 }
                 if existing_input.is_some() || used_elsewhere != 0 {
@@ -2202,6 +2224,7 @@ impl Storage {
                     message,
                     leader_directed: false,
                     inserted: false,
+                    committed_call: None,
                 });
             }
             // Only new sends acquire an identity. A legacy message remains
@@ -2260,11 +2283,32 @@ impl Storage {
             } else {
                 Self::queue_member_delivery(&tx, message.id).map_err(storage_error)?;
             }
+            // Sending is the entire effect of team.message. Commit its receipt
+            // with the leader input so a crash cannot make a delivery unknown.
+            let committed_call = if let Some(run) = member_run {
+                let receipt = member_message_result(operation);
+                let call = tx.query_row(
+                    "UPDATE team_member_tool_calls
+                     SET status='result',effect='confirmed',result_json=?1,finished_at=?2
+                     WHERE id=?3 AND team_id=?4 AND run_id=?5 AND member_id=?6
+                       AND tool_name='team.message' AND status='started'
+                     RETURNING id,team_id,member_id,run_id,step_index,provider_tool_id,
+                               tool_name,status,risk,effect,format_error,created_at,started_at,finished_at",
+                    params![receipt.to_string(),message.created_at,operation.to_string(),
+                        team_id.to_string(),run.to_string(),sender_member_id.map(|id| id.to_string())],
+                    member_tool_call_row,
+                ).optional().map_err(storage_error)?
+                    .ok_or_else(|| RpcError::new(CONFLICT, "member message call is not started"))?;
+                Some(call)
+            } else {
+                None
+            };
             tx.commit().map_err(storage_error)?;
             Ok(SendMessageOutcome {
                 message,
                 leader_directed,
                 inserted: true,
+                committed_call,
             })
         })();
         self.business_result(result)
@@ -2297,6 +2341,7 @@ impl Storage {
         member_id: Uuid,
         content: &str,
         operation: Uuid,
+        evidence: Option<&str>,
     ) -> std::result::Result<SendMessageOutcome, RpcError> {
         if !self.team_mode(session)? {
             return Err(RpcError::new(CONFLICT, "team communication is disabled"));
@@ -2316,12 +2361,70 @@ impl Storage {
         {
             return Err(RpcError::new(CONFLICT, "member cannot send from this run"));
         }
-        self.send_message_with_operation(
+        // Command results are immutable. Freeze the selected excerpt in the
+        // same content used for idempotency, delivery and replay.
+        let attached = evidence
+            .map(|reference| {
+                self.member_command_evidence(team.id, run_id, member_id, content, reference)
+            })
+            .transpose()?;
+        self.send_message_inner(
             session,
             Some(member_id),
             Some(team.leader_member_id),
-            content,
+            attached.as_deref().unwrap_or(content),
             Some(operation),
+            Some(run_id),
+        )
+    }
+
+    fn member_command_evidence(
+        &self,
+        team: Uuid,
+        run: Uuid,
+        member: Uuid,
+        content: &str,
+        reference: &str,
+    ) -> std::result::Result<String, RpcError> {
+        let (id, args, result, started, finished) = self
+            .db
+            .query_one(
+                "SELECT id, arguments_raw, result_json, started_at, finished_at
+                 FROM team_member_tool_calls
+                 WHERE team_id=?1 AND run_id=?2 AND member_id=?3
+                   AND tool_name='command.execute' AND status='result'
+                   AND result_json IS NOT NULL AND started_at IS NOT NULL AND finished_at IS NOT NULL
+                   AND ('ev.' || substr(id, -12))=?4",
+                params![
+                    team.to_string(),
+                    run.to_string(),
+                    member.to_string(),
+                    reference
+                ],
+                |row| {
+                    Ok((
+                        uuid_column(row, 0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows
+                | rusqlite::Error::QueryReturnedMoreThanOneRow => {
+                    RpcError::invalid_params("invalid_team_evidence")
+                }
+                other => storage_error(other),
+            })?;
+        crate::team::evidence::attach(
+            content,
+            id,
+            &args,
+            &decode_business(&result)?,
+            &started,
+            &finished,
         )
     }
 

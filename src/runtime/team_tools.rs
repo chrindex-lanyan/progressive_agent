@@ -123,7 +123,9 @@ fn member_tool_definitions_for(
     let mut registry = Vec::with_capacity(names.len());
     for allowed in &names {
         let mut definition = if *allowed == super::team_messaging::SEND {
-            Some(super::team_messaging::send_definition(false))
+            Some(super::team_messaging::member_send_definition(
+                names.contains(&"command.execute"),
+            ))
         } else {
             host.iter()
                 .find(|definition| definition["function"]["name"] == *allowed)
@@ -780,7 +782,13 @@ impl Engine {
         let mut result =
             super::tool_loop::preparation_result(slot, &error, Some(&self.definitions));
         result["not_executed"] = json!(true);
-        if error.code == "member_note_unavailable" {
+        if error.code == "invalid_team_message_arguments" {
+            result["hint"] = json!(if self.offers_evidence() {
+                "Send content to the leader. Optional evidence is one evidence_ref string."
+            } else {
+                "Send only content to the leader."
+            });
+        } else if error.code == "member_note_unavailable" {
             result["hint"] = json!("Ask the leader to access PA notes.");
         } else if error.code == "member_tool_requires_approval" {
             result["hint"] = json!(
@@ -1141,6 +1149,14 @@ impl Engine {
         ))
     }
 
+    fn offers_evidence(&self) -> bool {
+        self.definitions.iter().any(|entry| {
+            let tool = &entry["function"];
+            tool["name"] == "team_message"
+                && tool["parameters"]["properties"].get("evidence").is_some()
+        })
+    }
+
     async fn execute_message(
         &self,
         step_index: u32,
@@ -1153,12 +1169,14 @@ impl Engine {
                 .denied(step_index, slot, "invalid_team_message_arguments", true)
                 .await;
         };
-        if !crate::team::valid_message(&args.content) {
+        if !crate::team::valid_message(&args.content)
+            || (args.evidence.is_some() && !self.offers_evidence())
+        {
             return self
                 .denied(step_index, slot, "invalid_team_message_arguments", true)
                 .await;
         }
-        let hash = digest(&encode(&(super::team_messaging::SEND, &args.content))?);
+        let hash = args.plan_hash()?;
         self.record_prepared(step_index, slot, &hash, "allow", "unknown")
             .await?;
         self.control()?;
@@ -1199,12 +1217,16 @@ impl Engine {
                         member,
                         &args.content,
                         operation,
+                        args.evidence.as_deref(),
                     )
                 })
             })
             .await;
         let outcome = match result {
             Ok(sent) => {
+                if let Some(call) = &sent.committed_call {
+                    self.activity(call);
+                }
                 self.runtime
                     .member_message_committed(session, &sent.message, sent.inserted);
                 if sent.inserted
@@ -1212,20 +1234,25 @@ impl Engine {
                 {
                     log::warn!("member message committed but leader notify failed: {error}");
                 }
-                ToolOutcome {
-                    status: "completed".into(),
-                    effect: "confirmed".into(),
-                    result: json!({"message_id":sent.message.id,"sent_to_leader":true}),
-                    artifacts: Vec::new(),
-                }
+                return Ok(crate::team::member_message_result(sent.message.id));
             }
             Err(error) if error.code == STORAGE_ERROR => {
                 return self.mark_write_unknown(step_index, slot).await;
             }
-            Err(_) => ToolOutcome {
+            Err(error) => ToolOutcome {
                 status: "failed".into(),
                 effect: "none".into(),
-                result: json!({"code":"team_message_rejected"}),
+                result: match error.message.as_str() {
+                    "invalid_team_evidence" => json!({
+                        "code":"invalid_team_evidence","format_error":true,
+                        "hint":"Copy one command_execute evidence_ref from this run or omit evidence."
+                    }),
+                    "team_evidence_too_large" => json!({
+                        "code":"team_evidence_too_large","format_error":true,
+                        "hint":"Shorten content or omit evidence."
+                    }),
+                    _ => json!({"code":"team_message_rejected"}),
+                },
                 artifacts: Vec::new(),
             },
         };
@@ -1762,7 +1789,15 @@ impl Engine {
         for (slot, (outcome, uncertain)) in batch.iter().zip(outcomes) {
             replan |= uncertain;
             let outcome = outcome?;
-            let content = match crate::tool_receipts::model_content(&slot.name, &outcome) {
+            let evidence_ref = (slot.name == "command.execute"
+                && crate::team::evidence::eligible(&outcome)
+                && self.offers_evidence())
+            .then(|| crate::team::evidence::reference(slot.call_id));
+            let content = match crate::tool_receipts::model_content_with_evidence(
+                &slot.name,
+                &outcome,
+                evidence_ref,
+            ) {
                 Some(text) => text,
                 None => serde_json::to_string(&outcome)
                     .map_err(|_| problem("member tool result encoding failed"))?,
@@ -2160,6 +2195,39 @@ impl RuntimeService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evidence_ref_survives_compacting_a_large_command_receipt() {
+        let call = Uuid::new_v4();
+        let evidence = crate::team::evidence::reference(call);
+        let artifact =
+            json!({"asset":{"sha256":"a".repeat(64),"bytes":8192},"media_type":"text/plain"});
+        let original = json!({"status":"completed","effect":"confirmed","artifacts":vec![artifact;32],
+            "result":{"business_success":false,"scripts":[{"ordinal":0,"exit_code":7,"stderr":"failed","reaped":true}]}});
+        let plain = crate::tool_receipts::model_content("command.execute", &original).unwrap();
+        assert!(plain.len() > MEMBER_COMPACTED_TOOL_KEEP_BYTES);
+        let shown = crate::tool_receipts::model_content_with_evidence(
+            "command.execute",
+            &original,
+            Some(evidence.clone()),
+        )
+        .unwrap();
+        let mut parsed: Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(
+            parsed.as_object_mut().unwrap().remove("evidence_ref"),
+            Some(json!(evidence))
+        );
+        assert_eq!(parsed, serde_json::from_str::<Value>(&plain).unwrap());
+        assert!(original.get("evidence_ref").is_none());
+        let mut history = vec![
+            json!({"role":"tool","content":shown}),
+            json!({"role":"assistant","content":"later step"}),
+        ];
+        assert!(Engine::compact_oldest_tool_result(&mut history));
+        let compacted = history[0]["content"].as_str().unwrap();
+        assert!(compacted.contains(&evidence));
+        assert!(compacted.ends_with(MEMBER_COMPACTED_TOOL_MARKER));
+    }
 
     #[test]
     fn member_shortens_inline_ssh_output_without_losing_process_evidence() {

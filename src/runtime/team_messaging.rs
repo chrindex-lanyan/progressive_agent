@@ -33,6 +33,17 @@ pub(super) fn send_definition(leader: bool) -> Value {
     }})
 }
 
+pub(super) fn member_send_definition(can_execute: bool) -> Value {
+    let mut definition = send_definition(false);
+    if can_execute {
+        definition["function"]["parameters"]["properties"]["evidence"] = json!({
+            "type":"string",
+            "description":"Copy one command_execute evidence_ref from this run to share all executed scripts and output excerpts."
+        });
+    }
+    definition
+}
+
 pub(super) fn wait_definition() -> Value {
     json!({"type":"function","function":{
         "name":WAIT,
@@ -79,6 +90,17 @@ struct WaitArgs {
 #[serde(deny_unknown_fields)]
 pub(super) struct MemberSendArgs {
     pub(super) content: String,
+    pub(super) evidence: Option<String>,
+}
+
+impl MemberSendArgs {
+    pub(super) fn plan_hash(&self) -> Result<String, RpcError> {
+        let plan = match &self.evidence {
+            Some(reference) => encode(&(SEND, &self.content, reference))?,
+            None => encode(&(SEND, &self.content))?,
+        };
+        Ok(digest(&plan))
+    }
 }
 
 struct Wait {
@@ -430,6 +452,28 @@ impl RuntimeService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_command_capable_members_can_offer_evidence_and_it_changes_the_plan() {
+        for definition in [send_definition(true), member_send_definition(false)] {
+            assert!(
+                definition["function"]["parameters"]["properties"]
+                    .get("evidence")
+                    .is_none()
+            );
+        }
+        let params = &member_send_definition(true)["function"]["parameters"];
+        assert_eq!(params["required"], json!(["content"]));
+        assert_eq!(params["properties"]["evidence"]["type"], "string");
+        let mut args: MemberSendArgs = serde_json::from_value(json!({"content":"done"})).unwrap();
+        let old = digest(&encode(&(SEND, "done")).unwrap());
+        assert_eq!(args.plan_hash().unwrap(), old);
+        args.evidence = Some("ev.0123456789ab".into());
+        let first = args.plan_hash().unwrap();
+        assert_ne!(first, old);
+        args.evidence = Some("ev.0123456789ac".into());
+        assert_ne!(first, args.plan_hash().unwrap());
+    }
 
     #[test]
     fn wait_guard_outlives_the_requested_wait_within_the_tool_deadline() {

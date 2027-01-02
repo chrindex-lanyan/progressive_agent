@@ -237,7 +237,7 @@ test('renderToolPretty renders Core file.read preview, line_count, size, and pre
 
 test('file.read distinguishes partial long lines, byte offsets and legacy ranges', () => {
   const read = (args, result) => allText(renderToolPretty(makeDoc(), {
-    call: {function: {name: 'file.read'}}, args, hasResult: true,
+    call: {function: {name: 'file.read'}}, args, hasResult: true, callLazy: false, resultLazy: false,
     resultValue: {status: 'completed', result},
   }));
   const range = {start_line: 3, end_line: 900};

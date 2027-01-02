@@ -137,9 +137,11 @@ fn job(source: &Value) -> Option<Map<String, Value>> {
             .get("output")
             .filter(|_| terminal["code"] != "output_persistence_failed");
         let mut outcome = command(terminal, page)?;
-        if let Some(success) = outcome.remove("business_success") {
-            // Successful observation of a finished job need not imply exit 0.
-            result.insert("business_success".into(), success);
+        // Successful observation of a finished job need not imply exit 0.
+        for field in ["business_success", "diagnostic"] {
+            if let Some(value) = outcome.remove(field) {
+                result.insert(field.into(), value);
+            }
         }
         state.insert("result".into(), Value::Object(outcome));
     }
@@ -208,6 +210,16 @@ fn command(source: &Value, page: Option<&Value>) -> Option<Map<String, Value>> {
         return Some(result);
     };
     let scripts = scripts.as_array()?;
+    // Job pages may omit process previews. Mention stderr only on pages
+    // showing it, never on an empty poll or a merged SSH log.
+    let page_stderr = page
+        .and_then(|p| p["chunks"].as_array())
+        .is_some_and(|chunks| {
+            chunks.iter().any(|c| {
+                c["stream"] == "stderr" && c["text"].as_str().is_some_and(|s| !s.is_empty())
+            })
+        });
+    let mut review_stderr = false;
     let mut shown = Vec::with_capacity(scripts.len());
     for script in scripts {
         let mut row = without(script, &["stdout", "stderr"])?;
@@ -231,6 +243,12 @@ fn command(source: &Value, page: Option<&Value>) -> Option<Map<String, Value>> {
                 p["has_more"] == true
                     || (script[flag] != true && !needs_decoded_preview(p, key, stream))
             });
+            if key == "stderr" && script["exit_code"] == 0 && (!omit_preview || page_stderr) {
+                review_stderr |= stream
+                    .as_str()
+                    .or_else(|| stream["preview"].as_str())
+                    .is_some_and(|text| !text.is_empty());
+            }
             if let Some(text) = stream.as_str() {
                 if !text.is_empty() && !omit_preview {
                     row.insert(key.into(), stream.clone());
@@ -252,6 +270,12 @@ fn command(source: &Value, page: Option<&Value>) -> Option<Map<String, Value>> {
             }
         }
         shown.push(Value::Object(row));
+    }
+    if review_stderr {
+        result.insert(
+            "diagnostic".into(),
+            "Review stderr on scripts that exited 0.".into(),
+        );
     }
     result.insert("scripts".into(), Value::Array(shown));
     Some(result)
@@ -284,6 +308,7 @@ mod tests {
         assert!(row.get("stderr").is_none() && row.get("timeout_ms").is_none());
         assert_eq!(row["exit_code"], 0);
         assert_eq!(model["result"]["business_success"], true);
+        assert!(model["result"].get("diagnostic").is_none());
         assert_eq!(model["effect"], "confirmed");
 
         let ssh = json!({"status":"completed","effect":"read","artifacts":[],
@@ -300,6 +325,77 @@ mod tests {
         assert_eq!(model["result"]["not_started"], ssh["result"]["not_started"]);
         assert_eq!(model["result"]["business_success"], false);
         assert_eq!(model["result"]["output_complete"], false);
+        assert!(model["result"].get("diagnostic").is_none());
+    }
+
+    #[test]
+    fn successful_stderr_is_flagged_once_without_reclassifying_the_command() {
+        let mut receipt = json!({"status":"completed","effect":"confirmed","artifacts":[],
+        "result":{"business_success":true,"hint":"Check the complete artifact.","scripts":[
+            {"ordinal":0,"exit_code":0,"timeout_ms":30000,"business_success":true,
+             "stderr":{"preview":"compiler warning","bytes":16,"sha256":"digest","encoding":"utf-8","complete":true}},
+            {"ordinal":1,"exit_code":0,"timeout_ms":30000,"business_success":true,
+             "stderr":{"preview":"Git progress","bytes":12,"sha256":"digest","complete":true}}
+        ]}});
+        let model = shown("command.execute", &receipt);
+        let result = &model["result"];
+        assert!(result["diagnostic"].as_str().unwrap().contains("stderr"));
+        assert_eq!(model.to_string().matches("diagnostic").count(), 1);
+        assert_eq!(result["hint"], receipt["result"]["hint"]);
+        assert_eq!(result["business_success"], true);
+        assert_eq!(result["scripts"][1]["stderr"]["preview"], "Git progress");
+        assert_eq!(result["scripts"][1]["exit_code"], 0);
+
+        // SSH foreground scripts use plain text. An earlier failure inside one
+        // shell need not change its final exit code.
+        receipt["result"]["scripts"] = json!([
+            {"ordinal":0,"exit_code":0,"stderr":"head: file not found","stdout":"done",
+             "stderr_truncated":false,"stdout_truncated":false,"cancelled":false,"signal":null}
+        ]);
+        let model = shown("command.execute", &receipt);
+        assert_eq!(model["result"]["diagnostic"], result["diagnostic"]);
+        assert_eq!(model["result"]["business_success"], true);
+
+        // The zero exit and stderr must belong to the same script.
+        receipt["result"]["business_success"] = json!(false);
+        receipt["result"]["scripts"] = json!([
+            {"ordinal":0,"exit_code":0,"stderr":"","stdout":"done"},
+            {"ordinal":1,"exit_code":7,"stderr":"failed"}
+        ]);
+        assert!(
+            shown("command.execute", &receipt)["result"]
+                .get("diagnostic")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn job_diagnostic_follows_separate_stderr_on_the_delivered_page() {
+        let mut receipt = json!({"status":"completed","effect":"read","artifacts":[],"result":{
+        "job":{"id":"job","status":"completed","effect":"confirmed","request":{},
+            "result":{"business_success":true,"scripts":[{"exit_code":0,
+                "stderr":{"preview":"warning","encoding":"utf-8","complete":true}}]}},
+        "output":{"next_seq":2,"has_more":false,"chunks":[
+            {"stream":"stderr","text":"warning","data_base64":"d2FybmluZw=="}
+        ]}}});
+        let page = shown("job.read", &receipt);
+        assert!(page["result"]["diagnostic"].is_string());
+        assert_eq!(page["result"]["business_success"], true);
+        assert_eq!(page.to_string().matches("warning").count(), 1);
+        receipt["result"]["output"]["chunks"] = json!([]);
+        assert!(
+            shown("job.read", &receipt)["result"]
+                .get("diagnostic")
+                .is_none()
+        );
+        receipt["result"]["job"]["result"]["scripts"] = json!([{"exit_code":0}]);
+        receipt["result"]["output"]["chunks"] =
+            json!([{"stream":"stdout","text":"merged SSH log","data_base64":"..."}]);
+        assert!(
+            shown("job.read", &receipt)["result"]
+                .get("diagnostic")
+                .is_none()
+        );
     }
 
     #[test]

@@ -1255,7 +1255,7 @@ async fn cached_l2_candidate_manual_compact_recovers_on_concurrent_skill_switch(
     let mut manual_started = false;
     let initial_plan = f
         .runtime
-        .prepare_main_request(f.session, run, &step, &[], &mut manual_started)
+        .prepare_main_request(f.session, run, &step, &[], &mut manual_started, &mut None)
         .await
         .expect("initial manual L2 preparation must succeed");
     assert!(manual_started);
@@ -2811,12 +2811,15 @@ async fn check_pv4_reuse(with_notes: bool) {
             serde_json::from_value(snap_t3.payload["provider_config"].clone()).unwrap();
         let store = f.runtime.store.lock().unwrap();
         for committed_body in [true, false] {
+            let mut cached = None;
             let base = crate::projection::live_checkpoint(
                 &|r| store.read_asset(r),
                 &history_t4,
                 &json!({"model_id": "different-route"}),
                 &config,
                 committed_body,
+                &crate::projection::live_model_history(&history_t4),
+                &mut cached,
             )
             .unwrap()
             .unwrap();

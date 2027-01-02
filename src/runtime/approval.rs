@@ -621,25 +621,71 @@ fn with_purpose(mut display: Value, purpose: Option<&str>) -> Option<Value> {
 // Approval labels are decoration: never feed them back into the frozen
 // plan, risk evaluation, or command arguments. An unmarked owning snapshot
 // retains its historical UI, even in a mixed-generation test/import.
+fn response_snapshot_id(response: &JournalEvent) -> Option<Uuid> {
+    Uuid::parse_str(response.payload["snapshot_event_id"].as_str()?).ok()
+}
+
+fn approval_snapshot_version(
+    snapshot: &JournalEvent,
+) -> Result<tool_description::Version, RpcError> {
+    Ok(tool_description::Version::from_marker(&snapshot.payload)?
+        .unwrap_or(tool_description::Version::RequiredV1))
+}
+
 fn approval_title_version(
     history: &[JournalEvent],
     response: Option<&JournalEvent>,
 ) -> Result<tool_description::Version, RpcError> {
-    if let Some(id) = response
-        .and_then(|e| e.payload["snapshot_event_id"].as_str())
-        .and_then(|id| Uuid::parse_str(id).ok())
+    if let Some(id) = response.and_then(response_snapshot_id)
         && let Some(snapshot) = history
             .iter()
             .find(|e| e.kind == "request.snapshot" && e.event_id == id)
     {
-        return Ok(tool_description::Version::from_marker(&snapshot.payload)?
-            .unwrap_or(tool_description::Version::RequiredV1));
+        return approval_snapshot_version(snapshot);
     }
     tool_description::Version::from_creation(
         history
             .first()
             .ok_or_else(|| problem("missing session creation"))?,
     )
+}
+
+fn human_approval_context(
+    store: &mut Storage,
+    session: Uuid,
+    run: Uuid,
+    step: Uuid,
+) -> Result<(Value, tool_description::Version), RpcError> {
+    let mut projection = ApprovalProjection::new();
+    let mut creation = None;
+    let mut versions = HashMap::new();
+    let mut owner = None;
+    let (run, step) = (json!(run), json!(step));
+    // Keep only the label version of each snapshot. The last matching response
+    // chooses its owner, so an unrelated snapshot cannot change the label.
+    store.visit_state_history(session, true, |event, _| {
+        projection.observe(event);
+        if creation.is_none() {
+            creation = Some(tool_description::Version::from_creation(event));
+        }
+        let p = &event.payload;
+        match event.kind.as_str() {
+            "request.snapshot" => {
+                versions.insert(event.event_id, approval_snapshot_version(event));
+            }
+            "model.response"
+                if p["purpose"] == "main" && p["run_id"] == run && p["step_id"] == step =>
+            {
+                owner = response_snapshot_id(event);
+            }
+            _ => {}
+        }
+    })?;
+    let version = owner
+        .and_then(|id| versions.remove(&id))
+        .or(creation)
+        .ok_or_else(|| problem("missing session creation"))??;
+    Ok((projection.finish(), version))
 }
 
 pub(super) fn approval_purpose(
@@ -1339,15 +1385,10 @@ impl RuntimeService {
         let id = Uuid::new_v4();
         let call_id = slot.call_id;
         let deadline = Instant::now() + Duration::from_secs(step.settings.approval_timeout_seconds);
-        let history = self.history(session).await?;
-        let approval_state = approval_projection(&history);
-        let response = history.iter().rev().find(|event| {
-            event.kind == "model.response"
-                && event.payload["purpose"] == "main"
-                && event.payload["run_id"] == json!(run)
-                && event.payload["step_id"] == json!(step.id)
-        });
-        let version = approval_title_version(&history, response)?;
+        let step_id = step.id;
+        let (approval_state, version) = self
+            .db(move |store| human_approval_context(store, session, run, step_id))
+            .await?;
         let purpose = approval_purpose(slot, version);
         let mut request = json!({"run_id":run,"step_id":step.id,"generation":self.generation,"plan":plan,
             "phase":"human","display_description":purpose,
@@ -1494,6 +1535,10 @@ impl RuntimeService {
         Ok(())
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[path = "../../tests/unit/runtime/approval_context.rs"]
+mod approval_context_tests;
 
 #[cfg(test)]
 mod escalation_inspection_tests {

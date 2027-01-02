@@ -595,6 +595,35 @@ fn journal_cache_budget_defaults_toml_and_environment_precedence() {
 }
 
 #[test]
+fn journal_mapping_budget_defaults_and_checks_effective_bytes() {
+    const ENV: &str = "PA_STORAGE_JOURNAL_MAP_MAX_BYTES";
+    assert_eq!(
+        load_env(&[]).unwrap().storage.journal_map_max_bytes,
+        4_u64 << 30
+    );
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("core.toml");
+    write(&path, "[storage]\njournal_map_max_bytes = 268435456\n");
+    let config = load_env_file(&path, &[]).unwrap();
+    config.validate().unwrap();
+    assert_eq!(config.storage.journal_map_max_bytes, 256 << 20);
+    let config = load_env_file(&path, &[(ENV, "34359738368")]).unwrap();
+    config.validate().unwrap();
+    assert_eq!(config.storage.journal_map_max_bytes, 32_u64 << 30);
+    assert_eq!(config.storage.journal_cache_max_bytes, 64 << 20);
+    for invalid in ["0", "268435455", "34359738369"] {
+        let config = load_env(&[(ENV, invalid)]).unwrap();
+        assert!(config.validate().is_err());
+        write(
+            &path,
+            &format!("[storage]\njournal_map_max_bytes = {invalid}\n"),
+        );
+        assert!(load_env_file(&path, &[]).unwrap().validate().is_err());
+    }
+    assert!(load_env(&[(ENV, "4GB")]).unwrap_err().contains(ENV));
+}
+
+#[test]
 fn journal_cache_budget_rejects_invalid_numbers_and_unknown_settings() {
     const ENV: &str = "PA_STORAGE_JOURNAL_CACHE_MAX_BYTES";
     for value in [

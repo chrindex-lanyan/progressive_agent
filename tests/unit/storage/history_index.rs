@@ -285,6 +285,9 @@ fn history_index_warm_hits_never_replace_canonical_journal_validation() {
         .unwrap()
         .replace("canonical needle", "canonical NEEDLE");
     fs::write(path, bytes).unwrap();
+    // Even a same-tick edit must be noticed by a later stable query.
+    #[cfg(target_os = "linux")]
+    std::thread::sleep(std::time::Duration::from_millis(1100));
     assert!(
         store
             .session_search(
@@ -424,4 +427,61 @@ fn history_index_workspace_lifecycle_discards_entries_without_altering_retained_
         assert_eq!(search(&store, session, "needle"), before);
         assert_eq!(count(&store), 1);
     }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn search_and_detail_borrow_live_rows_and_keep_cursor_after_snapshot_retirement() {
+    let (_root, _data, _project, mut store, session) = fixture();
+    store.journal_cache_max_bytes = 48 * 1024;
+    let first = message(&mut store, session, "first needle");
+    let second = message(&mut store, session, "second needle");
+    let payload = json!({"purpose":"main","skills":{"catalog":"x".repeat(12*1024)}});
+    for _ in 0..5 {
+        append(&mut store, session, "request.snapshot", payload.clone());
+    }
+    store.main_request_history(session, true).unwrap();
+    // Explicit searches wait out a coarse Linux change timestamp before a hit.
+    #[cfg(target_os = "linux")]
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let page = store
+        .session_search(
+            serde_json::from_value(json!({
+                "session_id":session,"query":"needle","limit":1
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(page["matches"][0]["event_id"], json!(first.event_id));
+    assert!(page["next_cursor"].is_string());
+    append(&mut store, session, "request.snapshot", payload);
+    #[cfg(target_os = "linux")]
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let next = store
+        .session_search(
+            serde_json::from_value(json!({
+                "session_id":session,"query":"needle","limit":1,"cursor":page["next_cursor"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(next["matches"][0]["event_id"], json!(second.event_id));
+    let before = crate::storage::journal_scan_count_for_test();
+    assert_eq!(
+        search(&store, session, "needle")["matches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let read = store
+        .session_event_get(
+            serde_json::from_value(json!({
+                "session_id":session,"event_id":second.event_id
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(read["text"], "second needle");
+    assert_eq!(crate::storage::journal_scan_count_for_test(), before);
 }

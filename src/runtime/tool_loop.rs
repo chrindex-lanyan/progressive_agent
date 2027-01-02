@@ -79,6 +79,7 @@ pub(super) fn visible_versions(messages: &[Value], session: Uuid) -> state::Visi
     state::VisibleVersions {
         files,
         plan_revision,
+        ..Default::default()
     }
 }
 
@@ -563,6 +564,21 @@ enum ReadPlan {
     Remote(Box<RemoteToolPlan>, PermissionMode),
 }
 
+// The journal payload can be moved into a grouped append. Keep the original
+// evidence for a conflicting single append and the post-commit bookkeeping.
+struct PreparedResult {
+    payload: Value,
+    normalized: Value,
+    status: String,
+    effect: String,
+    timing: Option<ToolTiming>,
+    persisting: Instant,
+    layer_failure: bool,
+    format_error: bool,
+    replan: bool,
+    requires_review: bool,
+}
+
 /// Tool-local resource boundaries replace the retired turn wall clock.
 /// Command execution itself is capped by the tool's own timeout (300s max);
 /// preparation gets a shorter fixed window.
@@ -954,6 +970,34 @@ impl RuntimeService {
         // Join all admitted reads even on cancellation. Only the owner settles
         // them, in manifest order, preserving replay and failure streaks.
         let outcomes = futures_util::future::join_all(work).await;
+        if count > 1
+            && outcomes.iter().all(|result| {
+                matches!(result, Ok(Some((outcome, _))) if outcome.status == "completed"
+                && matches!(outcome.effect.as_str(), "none" | "read")
+                && outcome.result["format_error"] != true)
+            })
+        {
+            let mut prepared = Vec::with_capacity(count);
+            for (slot, (outcome, timing)) in
+                batch.iter().zip(outcomes.into_iter().flatten().flatten())
+            {
+                prepared.push(
+                    self.prepare_result(session, slot, outcome, false, false, Some(timing))
+                        .await,
+                );
+            }
+            let committed = self
+                .try_commit_reads(session, &batch[..count], &mut prepared)
+                .await?;
+            for (slot, result) in batch.iter().zip(prepared) {
+                let settled = match result {
+                    Ok(result) => self.settle_prepared(session, slot, result, committed).await,
+                    Err(error) => Err(error),
+                };
+                self.finish_slot(session, slot, settled).await?;
+            }
+            return Ok(count);
+        }
         // All dispatches have ended. Their start records cannot change now.
         // Share one scan only among failed dispatches in this joined batch.
         let mut evidence = None;
@@ -972,6 +1016,46 @@ impl RuntimeService {
             self.finish_slot(session, slot, settled).await?;
         }
         Ok(count)
+    }
+
+    /// Only a pre-write decline returns payloads for individual settlement.
+    /// Never retry an indeterminate write or dispatch a read again.
+    async fn try_commit_reads(
+        &self,
+        session: Uuid,
+        slots: &[CallSlot],
+        prepared: &mut [Result<PreparedResult, RpcError>],
+    ) -> Result<bool, RpcError> {
+        if prepared.iter().any(Result::is_err) {
+            return Ok(false);
+        }
+        let mut drafts: Vec<_> = slots
+            .iter()
+            .zip(prepared.iter_mut().flatten())
+            .map(|(slot, result)| EventDraft {
+                session_id: session,
+                event_id: slot.primary_result_event_id,
+                kind: "tool.result".into(),
+                created_at: now(),
+                payload: result.payload.take(),
+            })
+            .collect();
+        // The first success clears the streak for every subsequent slot.
+        drafts[0].payload["format_streak_reset"] =
+            Value::Bool(self.should_reset_format_streak(session));
+        let (events, drafts) = self
+            .db(move |store| Ok((store.try_append_read_results(&drafts)?, drafts)))
+            .await?;
+        let Some(events) = events else {
+            for (result, draft) in prepared.iter_mut().flatten().zip(drafts) {
+                result.payload = draft.payload;
+            }
+            return Ok(false);
+        };
+        for event in events {
+            self.emit("session.event", json!({"session_id":session,"event":event}));
+        }
+        Ok(true)
     }
 
     pub(super) async fn finish_slot(
@@ -1080,7 +1164,7 @@ impl RuntimeService {
             let offered = self
                 .db(move |store| {
                     let event = store
-                        .event_status(session, snapshot)?
+                        .live_event(session, snapshot)?
                         .filter(|event| event.kind == "request.snapshot")
                         .ok_or_else(|| problem("missing team tool snapshot"))?;
                     Ok(super::tool_description::frozen_tools(store, &event)?
@@ -2025,7 +2109,7 @@ impl RuntimeService {
             Some(
                 self.db(move |store| {
                     let event = store
-                        .event_status(session, snapshot)?
+                        .live_event(session, snapshot)?
                         .filter(|event| event.kind == "request.snapshot")
                         .ok_or_else(|| problem("missing tool request snapshot"))?;
                     tool_description::frozen_tools(store, &event)
@@ -2181,6 +2265,28 @@ impl RuntimeService {
         format_error: bool,
         timing: Option<ToolTiming>,
     ) -> Result<(), RpcError> {
+        let result = self
+            .prepare_result(session, slot, outcome, layer_failure, format_error, timing)
+            .await?;
+        self.settle_prepared(session, slot, result, false).await
+    }
+
+    fn should_reset_format_streak(&self, session: Uuid) -> bool {
+        self.lock()
+            .sessions
+            .get(&session)
+            .is_some_and(|s| !s.force_manual && s.format_failures > 0)
+    }
+
+    async fn prepare_result(
+        &self,
+        session: Uuid,
+        slot: &CallSlot,
+        outcome: ToolOutcome,
+        layer_failure: bool,
+        format_error: bool,
+        timing: Option<ToolTiming>,
+    ) -> Result<PreparedResult, RpcError> {
         let persisting = Instant::now();
         let id = slot.primary_result_event_id;
         let mut assets = Vec::new();
@@ -2213,17 +2319,9 @@ impl RuntimeService {
             )
         };
         let replan = annotate(&mut normalized["result"]);
-        let approval_format_rejected = normalized["result"]["code"] == "approval_format_rejected";
         let instruction_scopes = normalized
             .pointer("/result/project_instructions/scope_dirs")
             .cloned();
-        let reset_format_streak = !format_error
-            && !approval_format_rejected
-            && self
-                .lock()
-                .sessions
-                .get(&session)
-                .is_some_and(|s| !s.force_manual && s.format_failures > 0);
         // The result is escaped a second time inside the model request.
         // A single protected receipt must fit on the wire as well as on disk.
         let mut content =
@@ -2239,7 +2337,7 @@ impl RuntimeService {
         message["content"] = Value::String(content);
         let mut payload = json!({"call_id":slot.call_id,"primary_result_event_id":id,"provider_tool_id":slot.provider_tool_id,
             "status":outcome.status,"effect":outcome.effect,"tool_layer_failure":layer_failure,"format_error":format_error,
-            "format_streak_reset":reset_format_streak});
+            "format_streak_reset":false});
         if replan {
             payload["requires_review"] = json!(false);
         }
@@ -2255,10 +2353,49 @@ impl RuntimeService {
             payload["instruction_scopes"] = scopes;
         }
         self.attach_message(&mut payload, message).await?;
+        Ok(PreparedResult {
+            payload,
+            normalized,
+            status: outcome.status,
+            effect: outcome.effect,
+            timing,
+            persisting,
+            layer_failure,
+            format_error,
+            replan,
+            requires_review,
+        })
+    }
+
+    async fn settle_prepared(
+        &self,
+        session: Uuid,
+        slot: &CallSlot,
+        result: PreparedResult,
+        committed: bool,
+    ) -> Result<(), RpcError> {
+        let PreparedResult {
+            mut payload,
+            mut normalized,
+            status,
+            effect,
+            timing,
+            persisting,
+            layer_failure,
+            format_error,
+            replan,
+            requires_review,
+        } = result;
+        let id = slot.primary_result_event_id;
+        if !committed && !format_error && normalized["result"]["code"] != "approval_format_rejected"
+        {
+            payload["format_streak_reset"] = Value::Bool(self.should_reset_format_streak(session));
+        }
         // The journal already enforces primary identity under the writer lock.
         // Only a conflicting append needs the physical body. Never reinterpret
         // an indeterminate write as a retry or as evidence of completion.
-        if let Err(error) = self.append_id(session, id, "tool.result", payload).await {
+        if !committed && let Err(error) = self.append_id(session, id, "tool.result", payload).await
+        {
             if error.code != CONFLICT || self.is_poisoned() {
                 return Err(error);
             }
@@ -2276,7 +2413,12 @@ impl RuntimeService {
                 && encode(&normalized)?.len() > crate::storage::MAX_LINE_BYTES - 1024
             {
                 crate::tools::trim_command_output(&mut normalized["result"]);
-                annotate(&mut normalized["result"]);
+                crate::tools::annotate_command_result(
+                    &slot.name,
+                    &status,
+                    &effect,
+                    &mut normalized["result"],
+                );
             }
             self.append(
                 session,
@@ -2284,7 +2426,7 @@ impl RuntimeService {
                 json!({"call_id":slot.call_id,"primary_result_event_id":id,"evidence":normalized}),
             )
             .await?;
-            if outcome.effect == "unknown" && !replan {
+            if effect == "unknown" && !replan {
                 self.flag(session, ControlFlag::NeedsReview).await?;
             }
             return Ok(());
@@ -2306,7 +2448,7 @@ impl RuntimeService {
             }
             if layer_failure {
                 s.failures = s.failures.saturating_add(1);
-            } else if outcome.status == "completed" {
+            } else if status == "completed" {
                 // Successful tool-layer settlement breaks the streak, even
                 // when the command's business result is a nonzero exit code.
                 // Denials/cancellations are neutral, not successful execution.

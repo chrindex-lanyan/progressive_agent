@@ -497,7 +497,7 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
         "context.summary",
         json!({"covered_event_ids":ids}),
     );
-    let (history, committed_body) = store.main_request_history(session, true).unwrap();
+    let (history, committed_body, _) = store.main_request_history(session, true).unwrap();
     assert!(committed_body);
     let find = |id| history.iter().find(|e| e.event_id == id).unwrap();
     assert_eq!(
@@ -518,7 +518,7 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
         "tool.intent",
         json!({"run_id":recall_run,"plan":{"name":"context.search"}}),
     );
-    let (scoped, committed_body) = store.main_request_history(session, true).unwrap();
+    let (scoped, committed_body, _) = store.main_request_history(session, true).unwrap();
     assert!(!committed_body);
     let find = |id| scoped.iter().find(|e| e.event_id == id).unwrap();
     assert_eq!(find(target.event_id).payload, target.payload);
@@ -538,10 +538,602 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
         json!({"plan":{"name":"context.search"}}),
     );
     let original = store.observed_journal(session).unwrap();
-    let (private, committed_body) = store.main_request_history(session, true).unwrap();
+    let (private, committed_body, total) = store.main_request_history(session, true).unwrap();
+    assert_eq!(total, original.len());
     assert!(!committed_body);
     assert_eq!(
         serde_json::to_value(private).unwrap(),
         serde_json::to_value(original).unwrap()
     );
+}
+
+// In addition to the original audit-heavy series, replace six of each
+// ten rows by two file-read intent/start/result sequences.
+const TOOL_HEAVY: usize = 40_000;
+
+struct LongHistory {
+    session: Uuid,
+    ids: Vec<Uuid>,
+    snapshot: Uuid,
+    catalog: Vec<Value>,
+}
+
+impl LongHistory {
+    fn seed(root: &tempfile::TempDir, count: usize) -> Self {
+        let data = root.path().join("data");
+        let mut store = Storage::open(&data, root.path()).unwrap();
+        let session = store
+            .create_session(Uuid::new_v4(), "cache boundary")
+            .unwrap()
+            .id;
+        let path = store.journal_path(session);
+        drop(store);
+        let mut file =
+            std::io::BufWriter::new(OpenOptions::new().append(true).open(&path).unwrap());
+        let catalog = vec![
+            json!({"name":"fixture","description":"s".repeat(64),
+            "source":"project","enabled":true});
+            34
+        ];
+        let stamp = now_timestamp();
+        let mut ids = Vec::new();
+        let mut snapshot = Uuid::nil();
+        let mut call_id = Uuid::nil();
+        for seq in 2..=count {
+            let id = Uuid::new_v4();
+            let (kind, payload) = match seq % 10 {
+                0 => {
+                    snapshot = id;
+                    let recent = &ids[ids.len().saturating_sub(420)..];
+                    (
+                        "request.snapshot",
+                        json!({"purpose":"main","skills":{"catalog":catalog},
+                        "context_event_ids":recent,"projection_version":2}),
+                    )
+                }
+                1 => {
+                    ids.push(id);
+                    (
+                        "model.response",
+                        json!({"purpose":"main","snapshot_event_id":snapshot,
+                        "message":{"role":"assistant","content":"a".repeat(3100)}}),
+                    )
+                }
+                2 => {
+                    ids.push(id);
+                    (
+                        "tool.result",
+                        json!({"call_id":id,"status":"completed","effect":"none",
+                        "message":{"role":"tool","content":"b".repeat(3800)}}),
+                    )
+                }
+                3 | 6 if count == TOOL_HEAVY => {
+                    call_id = id;
+                    (
+                        "tool.intent",
+                        json!({"call_id":call_id,"instruction_scopes":[],
+                        "plan":{"name":"file.read","arguments":{"path":"src/lib.rs"}}}),
+                    )
+                }
+                4 | 7 if count == TOOL_HEAVY => ("tool.started", json!({"call_id":call_id})),
+                5 | 8 if count == TOOL_HEAVY => {
+                    ids.push(id);
+                    (
+                        "tool.result",
+                        json!({"call_id":call_id,"status":"completed","effect":"none",
+                        "message":{"role":"tool","content":"f".repeat(3800)}}),
+                    )
+                }
+                _ => (
+                    "audit.note",
+                    json!({"text":"x".repeat(2200),"action":"fixture"}),
+                ),
+            };
+            let mut event = JournalEvent {
+                schema_version: SCHEMA_VERSION,
+                session_id: session,
+                event_id: id,
+                seq: seq.to_string(),
+                kind: kind.into(),
+                created_at: stamp.clone(),
+                payload,
+                checksum: None,
+            };
+            event.checksum = Some(event_digest(&event).unwrap());
+            serde_json::to_writer(&mut file, &event).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+        file.flush().unwrap();
+        Self {
+            session,
+            ids,
+            snapshot,
+            catalog,
+        }
+    }
+}
+
+/// Exercise the decoded-size limit separately from the size of the JSONL file.
+/// Timings are for comparison on the same machine, never pass/fail thresholds.
+#[test]
+#[ignore = "long synthetic history; run explicitly with --nocapture"]
+fn long_history_across_cache_budget() {
+    use std::time::Instant;
+
+    fn assert_visible(rows: &[JournalEvent], expected: &[Uuid]) {
+        let visible = crate::projection::live_model_history(rows);
+        assert!(
+            rows.iter()
+                .filter(|row| visible(row))
+                .map(|row| row.event_id)
+                .eq(expected.iter().copied())
+        );
+    }
+
+    fn last_snapshot(rows: &[JournalEvent]) -> &JournalEvent {
+        rows.iter()
+            .rfind(|row| row.kind == "request.snapshot")
+            .unwrap()
+    }
+
+    for (count, mib) in [
+        (13_000, 64),
+        (15_000, 64),
+        (15_000, 128),
+        (17_000, 64),
+        (22_000, 64),
+        (26_000, 16),
+        (26_000, 64),
+        (26_000, 80),
+        (26_000, 128),
+        (26_000, 256),
+        (TOOL_HEAVY, 64),
+        (100_000, 64),
+    ] {
+        println!("start events={count} mib={mib}");
+        let root = tempfile::tempdir().unwrap();
+        let LongHistory {
+            session,
+            mut ids,
+            snapshot,
+            catalog,
+        } = LongHistory::seed(&root, count);
+        let data = root.path().join("data");
+        println!("stage=reopen");
+        let mut store = Storage::open_with_settings(
+            &data,
+            root.path(),
+            StorageSettings {
+                journal_cache_max_bytes: mib * 1024 * 1024,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let path = store.journal_path(session);
+        println!("stage=initial");
+        let initial = Instant::now();
+        let audit = append_index_note(&mut store, session);
+        let (rows, _, total) = store.main_request_history(session, true).unwrap();
+        println!("initial_ms={}", initial.elapsed().as_millis());
+        assert_eq!(total, count + 1);
+        let returned = rows.len();
+        assert_visible(&rows, &ids);
+        let first = rows
+            .iter()
+            .find(|row| row.kind == "request.snapshot")
+            .unwrap();
+        assert_eq!(first.payload["context_event_ids"], json!([]));
+        assert!(first.payload.get("skills").is_none());
+        let latest = last_snapshot(&rows);
+        assert_eq!(latest.event_id, snapshot);
+        assert_eq!(latest.payload["skills"]["catalog"], json!(catalog));
+        assert_eq!(
+            latest.payload["context_event_ids"],
+            json!(&ids[ids.len() - 420..])
+        );
+        drop(rows);
+        println!("stage=pages");
+        let before = journal_scan_count_for_test();
+        let start = Instant::now();
+        for _ in 0..3 {
+            assert!(
+                store
+                    .verified_transcript_end(session, (count + 1) as u64)
+                    .unwrap()
+            );
+            let (page, _, _) = store
+                .event_page(session, (count - 1) as u64, 1, true)
+                .unwrap();
+            assert_eq!(page[0].event_id, snapshot);
+            assert_eq!(page[0].payload["skills"]["catalog"], json!(catalog));
+        }
+        let ms = start.elapsed().as_millis();
+        let scans = journal_scan_count_for_test() - before;
+        let index = store.verified_offsets(session).unwrap();
+        let hot = index.map(|idx| idx.hot_rows().count());
+        let cold_main = index.map(|idx| idx.cold_main_count());
+        let (mapped, mapped_bytes) = index.map(|idx| idx.mapped_stats()).unwrap_or_default();
+        let charged = index
+            .map(|idx| idx.charge())
+            .unwrap_or_else(|| store.journal_cache.iter().map(|c| c.accounted_bytes).sum());
+        assert!(charged <= mib * 1024 * 1024);
+        let full = store.cached_journal_index(session).is_some();
+        #[cfg(any(target_os = "linux", windows))]
+        assert_eq!(
+            scans, 0,
+            "repeated point and tail reads scanned the journal"
+        );
+        println!("stage=steps");
+        let before = journal_scan_count_for_test();
+        let start = Instant::now();
+        for i in 0..3 {
+            append_index_note(&mut store, session);
+            let (rows, _, total) = store.main_request_history(session, true).unwrap();
+            assert_eq!(total, count + 2 + i);
+            assert_eq!(last_snapshot(&rows).event_id, snapshot);
+            drop(rows);
+            let _ = store.team_mode(session).unwrap();
+        }
+        println!(
+            "events={count} mib={mib} bytes={} full={full} hot={hot:?} charged={charged} reads_ms={ms} read_scans={scans} steps_ms={} step_scans={} returned={returned} cold_main={cold_main:?} mapped={mapped} mapped_bytes={mapped_bytes}",
+            path.metadata().unwrap().len(),
+            start.elapsed().as_millis(),
+            journal_scan_count_for_test() - before
+        );
+        // Grow the same live session through its first eviction. Keep the
+        // distributions visible without a timing threshold tied to this host.
+        #[cfg(any(target_os = "linux", windows))]
+        if count == 22_000 {
+            println!("stage=growth");
+            let scans = journal_scan_count_for_test();
+            let mut phases = [Vec::new(), Vec::new()];
+            for _ in 0..96 {
+                let started = Instant::now();
+                let result = store.append(EventDraft {
+                    event_id: Uuid::new_v4(),
+                    session_id: session,
+                    kind: "audit.note".into(),
+                    created_at: now_timestamp(),
+                    payload: json!({"text":"x".repeat(128 * 1024)}),
+                });
+                let AppendOutcome::Committed(tail) = result else {
+                    panic!("append failed")
+                };
+                let (rows, _, total) = store.main_request_history(session, true).unwrap();
+                assert_eq!(total.to_string(), tail.seq);
+                assert_eq!(last_snapshot(&rows).event_id, snapshot);
+                drop(rows);
+                let elapsed = started.elapsed().as_micros();
+                let idx = store.verified_offsets(session).unwrap().unwrap();
+                assert!(idx.charge() <= store.journal_cache_max_bytes);
+                if idx.partial() && phases[1].is_empty() {
+                    println!("stage=eviction");
+                }
+                phases[usize::from(idx.partial())].push(elapsed);
+            }
+            assert_eq!(journal_scan_count_for_test(), scans);
+            report_history_phases(phases);
+        }
+        println!("stage=increment");
+        let AppendOutcome::Committed(next) = store.append(EventDraft {
+            event_id: Uuid::new_v4(),
+            session_id: session,
+            kind: "user.message".into(),
+            created_at: now_timestamp(),
+            payload: json!({"message":{"role":"user","content":"continue"}}),
+        }) else {
+            panic!("test message did not commit");
+        };
+        let (rows, _, total) = store.main_request_history(session, true).unwrap();
+        assert_eq!(total.to_string(), next.seq);
+        let last = rows.last().unwrap();
+        assert_eq!(last.event_id, next.event_id);
+        assert_eq!(last.payload, next.payload);
+        ids.push(next.event_id);
+        assert_visible(&rows, &ids);
+        drop(rows);
+        let (raw, _, _) = store.event_page(session, count as u64, 1, true).unwrap();
+        assert_eq!(raw[0].event_id, audit.event_id);
+        let (raw, _, _) = store.event_page(session, 9, 1, true).unwrap();
+        assert_eq!(raw[0].payload["skills"]["catalog"], json!(catalog));
+        assert!(
+            !raw[0].payload["context_event_ids"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+/// Use the actual UI read path. Appending and storage diagnostics stay outside
+/// each sample. The smaller mapping in the growth case isolates both transitions.
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+#[ignore = "long incremental transcript timing; run with --release --nocapture"]
+async fn incremental_transcript_across_cache_budget() {
+    use crate::runtime::{RuntimeService, RuntimeSettings};
+    use crate::tools::{ToolHost, ToolSettings};
+    use std::{collections::BTreeMap, sync::Mutex, time::Instant};
+
+    for count in [22_000, TOOL_HEAVY, 100_000] {
+        println!("start events={count} mib=64");
+        let root = tempfile::tempdir().unwrap();
+        let session = LongHistory::seed(&root, count).session;
+        let growing = count == 22_000;
+        let mut settings = StorageSettings::default();
+        if growing {
+            settings.journal_map_max_bytes = 1 << 20;
+        }
+        let mut store =
+            Storage::open_with_settings(&root.path().join("data"), root.path(), settings).unwrap();
+        let mut end = append_index_note(&mut store, session).seq.parse().unwrap();
+        drop(store.main_request_history(session, true).unwrap());
+        let store = Arc::new(Mutex::new(store));
+        let runtime = RuntimeService::new(
+            store.clone(),
+            Arc::new(ToolHost::new(root.path(), ToolSettings::default()).unwrap()),
+            None,
+            None,
+            RuntimeSettings::default(),
+            tokio::sync::broadcast::channel(16).0,
+        );
+        let append = |kind: &str, payload| {
+            let AppendOutcome::Committed(event) = store.lock().unwrap().append(EventDraft {
+                session_id: session,
+                event_id: Uuid::new_v4(),
+                kind: kind.into(),
+                created_at: now_timestamp(),
+                payload,
+            }) else {
+                panic!("failed to append {kind}")
+            };
+            event
+        };
+        let mut samples = BTreeMap::<_, Vec<_>>::new();
+        println!("stage=increment");
+        for n in 0..if growing { 64 } else { 16 } {
+            if growing {
+                append("audit.note", json!({"text":"x".repeat(256 * 1024)}));
+            }
+            let event = if n % 2 == 0 {
+                let snapshot = append(
+                    "request.snapshot",
+                    json!({"purpose":"main","context_event_ids":[]}),
+                );
+                append(
+                    "model.response",
+                    json!({"purpose":"main","snapshot_event_id":snapshot.event_id,
+                    "message":{"role":"assistant","content":"reply"}}),
+                )
+            } else {
+                let call = Uuid::new_v4();
+                append(
+                    "tool.intent",
+                    json!({"call_id":call,"plan":{"name":"file.read"}}),
+                );
+                append("tool.started", json!({"call_id":call}));
+                append(
+                    "tool.result",
+                    json!({"call_id":call,"status":"completed","effect":"none",
+                    "timing":{"execution_ms":1},"message":{"role":"tool","content":"done"}}),
+                )
+            };
+            let start = Instant::now();
+            let page = runtime
+                .transcript_after(session, end, 128, true)
+                .await
+                .unwrap();
+            let new_us = start.elapsed().as_micros();
+            assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(page["messages"][0]["event_id"], json!(event.event_id));
+            assert_eq!(page["next_seq"], event.seq);
+            let start = Instant::now();
+            let repeat = runtime
+                .transcript_after(session, end, 128, true)
+                .await
+                .unwrap();
+            let repeat_us = start.elapsed().as_micros();
+            assert_eq!(page, repeat);
+            end = event.seq.parse().unwrap();
+            let start = Instant::now();
+            let idle = runtime
+                .transcript_after(session, end, 128, true)
+                .await
+                .unwrap();
+            let idle_us = start.elapsed().as_micros();
+            assert_eq!(idle["messages"], json!([]));
+            let guard = store.lock().unwrap();
+            let index = guard.verified_offsets(session).unwrap().unwrap();
+            let phase = if !index.partial() {
+                "hot"
+            } else if index.mapped_stats().0 < index.cold_main_count() {
+                "overflow"
+            } else {
+                "mapped"
+            };
+            samples
+                .entry((phase, event.kind))
+                .or_default()
+                .push([new_us, repeat_us, idle_us]);
+        }
+        if growing {
+            for expected in ["hot", "mapped", "overflow"] {
+                assert!(samples.keys().any(|(phase, _)| *phase == expected));
+            }
+        }
+        for ((phase, kind), mut series) in samples {
+            let n = series.len();
+            for (i, op) in ["new", "repeat", "idle"].iter().enumerate() {
+                series.sort_unstable_by_key(|times| times[i]);
+                println!(
+                    "events={count} phase={phase} kind={kind} op={op} n={n} p50_us={} p95_us={} max_us={}",
+                    series[n / 2][i],
+                    series[(n * 95).div_ceil(100) - 1][i],
+                    series[n - 1][i]
+                );
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn report_history_phases(phases: [Vec<u128>; 2]) {
+    for (phase, mut times) in phases.into_iter().enumerate() {
+        assert!(!times.is_empty());
+        let first = times[0];
+        times.sort_unstable();
+        let n = times.len();
+        println!(
+            "phase={phase} n={n} first_us={first} p50_us={} p95_us={} max_us={}",
+            times[n / 2],
+            times[(n * 95).div_ceil(100) - 1],
+            times[n - 1]
+        );
+    }
+}
+
+// Use large tool outputs to reach the minimum production mapping size
+// without generating millions of events. Time steady reads on both sides.
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+#[ignore = "256 MiB mapping boundary; run explicitly with --release --nocapture"]
+fn request_history_across_mapping_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let settings = StorageSettings {
+        journal_cache_max_bytes: 16 << 20,
+        journal_map_max_bytes: 256 << 20,
+    };
+    let mut store =
+        Storage::open_with_settings(&root.path().join("data"), root.path(), settings).unwrap();
+    let session = store
+        .create_session(Uuid::new_v4(), "map boundary")
+        .unwrap()
+        .id;
+    let mut phases = [Vec::new(), Vec::new()];
+    let mut sealed = None;
+    let mut slowest = (0, 0, 0, 0);
+    let body = "x".repeat(512 * 1024);
+    println!("start events=576 mib=16");
+    let mut before = 0;
+    for n in 1..=576 {
+        let draft = EventDraft {
+            event_id: Uuid::new_v4(),
+            session_id: session,
+            kind: "tool.result".into(),
+            created_at: now_timestamp(),
+            payload: json!({"status":"completed","effect":"none","message":{"role":"tool","content":body},"n":n}),
+        };
+        let start = std::time::Instant::now();
+        assert!(matches!(store.append(draft), AppendOutcome::Committed(_)));
+        if n < 510 {
+            continue;
+        }
+        let committed = start.elapsed().as_micros();
+        let (rows, _, total) = store.main_request_history(session, true).unwrap();
+        let projected = start.elapsed().as_micros();
+        assert_eq!(rows.len(), total);
+        assert!(
+            rows.iter()
+                .skip(1)
+                .enumerate()
+                .all(|(i, row)| row.payload["n"] == i + 1)
+        );
+        assert_eq!(rows.last().unwrap().payload["message"]["content"], body);
+        drop(rows);
+        let elapsed = start.elapsed().as_micros();
+        if n == 510 {
+            println!("stage=steady");
+            before = journal_scan_count_for_test();
+            continue;
+        }
+        let build = projected - committed;
+        let release = elapsed - projected;
+        slowest = slowest.max((elapsed, n, committed, build));
+        let index = store.verified_offsets(session).unwrap().unwrap();
+        let (mapped, bytes) = index.mapped_stats();
+        assert!(bytes as u64 <= settings.journal_map_max_bytes);
+        if mapped < index.cold_main_count() {
+            if sealed.is_none() {
+                println!("stage=full");
+                println!(
+                    "at={n} mapped={mapped} mapped_bytes={bytes} append_us={committed} build_us={build} check_drop_us={release}"
+                );
+            }
+            assert_eq!(*sealed.get_or_insert((mapped, bytes)), (mapped, bytes));
+        }
+        phases[usize::from(sealed.is_some())].push(elapsed);
+    }
+    assert_eq!(journal_scan_count_for_test(), before);
+    let (total, n, append, build) = slowest;
+    println!(
+        "slowest_at={n} total_us={total} append_us={append} build_us={build} check_drop_us={}",
+        total - append - build
+    );
+    report_history_phases(phases);
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+#[ignore = "alternating long and short sessions; run explicitly with --release --nocapture"]
+fn interleaved_history_across_cache_budget() {
+    use std::time::Instant;
+
+    for count in [32_000, 100_000] {
+        let root = tempfile::tempdir().unwrap();
+        let LongHistory { session, ids, .. } = LongHistory::seed(&root, count);
+        let mut store = Storage::open(&root.path().join("data"), root.path()).unwrap();
+        let peers =
+            ["one", "two"].map(|name| store.create_session(Uuid::new_v4(), name).unwrap().id);
+        append_index_note(&mut store, session);
+        store.main_request_history(session, true).unwrap();
+        for peer in peers {
+            append_index_note(&mut store, peer);
+        }
+        let scans = journal_scan_count_for_test();
+        let mut phases = [Vec::new(), Vec::new()];
+        for peer in peers.into_iter().cycle().take(8) {
+            let AppendOutcome::Committed(last) = store.append(EventDraft {
+                event_id: Uuid::new_v4(),
+                session_id: peer,
+                kind: "audit.note".into(),
+                created_at: now_timestamp(),
+                payload: json!({"text":"p".repeat(16_000)}),
+            }) else {
+                panic!("peer append failed");
+            };
+            assert_eq!(
+                store.event_tail(peer, 1).unwrap().0[0].event_id,
+                last.event_id
+            );
+            let note = append_index_note(&mut store, session);
+            // Measure the next request and then a repeated read of the same version.
+            for samples in &mut phases {
+                let start = Instant::now();
+                {
+                    let (rows, _, total) = store.main_request_history(session, true).unwrap();
+                    assert_eq!(total.to_string(), note.seq);
+                    let visible = crate::projection::live_model_history(&rows);
+                    assert!(
+                        rows.iter()
+                            .filter(|r| visible(r))
+                            .map(|r| r.event_id)
+                            .eq(ids.iter().copied())
+                    );
+                }
+                samples.push(start.elapsed().as_micros());
+            }
+        }
+        let rescans = journal_scan_count_for_test() - scans;
+        let (mapped, bytes) = store
+            .verified_offsets(session)
+            .unwrap()
+            .unwrap()
+            .mapped_stats();
+        println!(
+            "events={count} scans={rescans} mapped={mapped} mapped_bytes={bytes} phase0=after_peer phase1=warm"
+        );
+        report_history_phases(phases);
+        assert_eq!(rescans, 0);
+        assert!(mapped > 0);
+    }
 }

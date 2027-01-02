@@ -3,6 +3,7 @@ use super::tool_description::Version as TitleVersion;
 use super::*;
 use crate::permission::PermissionMode;
 use crate::providers::rejections::RejectionHistory;
+use std::borrow::Cow;
 
 /// The frozen main-request prefix. Reusing the prepared prefix in the snapshot
 /// keeps the measured body and the persisted body identical even when a system
@@ -23,6 +24,8 @@ pub(super) struct MainPrefix {
 
 #[derive(Clone, Copy, Default)]
 struct MainViewFlags {
+    /// Full journal length at read time, before request-only filtering.
+    journal_len: usize,
     checkpoint_id: Option<Uuid>,
     checkpoint_history: usize,
     pre_stripped_continuation: bool,
@@ -45,6 +48,16 @@ impl MainHistory {
         view.extend(self.messages);
         (self.ids, view, self.events)
     }
+}
+
+type ProjectedBody = (Value, Vec<u8>, usize, bool);
+
+/// Owned by one request attempt. Reuse the exact prefix and effective history
+/// when planning finishes locally, never across a summary call or checkpoint.
+pub(super) struct MeasuredMain {
+    prefix: MainPrefix,
+    history: MainHistory,
+    pub(super) projected: Option<ProjectedBody>,
 }
 
 pub(super) struct PrefixLayout {
@@ -342,8 +355,9 @@ impl RuntimeService {
         session: Uuid,
         step: &Step,
     ) -> Result<MainPrefix, RpcError> {
-        let history = self.history(session).await?;
-        self.main_prefix_from_history(session, step, &history).await
+        let mut history = self.history(session).await?;
+        self.main_prefix_from_history(session, step, &mut history)
+            .await
     }
 
     pub(super) async fn prepare_main_prefix(
@@ -351,7 +365,7 @@ impl RuntimeService {
         session: Uuid,
         run: Uuid,
         step: &Step,
-        history: &[JournalEvent],
+        history: &mut Vec<JournalEvent>,
     ) -> Result<MainPrefix, RpcError> {
         // Check at the point of freezing the prefix: reconnect may start
         // after planning. The open owns its timeout and publishes its result.
@@ -374,18 +388,36 @@ impl RuntimeService {
         &self,
         session: Uuid,
         step: &Step,
-        history: &[JournalEvent],
+        history: &mut Vec<JournalEvent>,
     ) -> Result<MainPrefix, RpcError> {
         // Mirror the pre-existing main-request rule exactly: a model without
         // tool capability must not observe tools, registry entries or the help
         // reminder. Only main requests can reach this prefix.
         let read_only = self.session_team_read_only(session);
         let (mut environment, mut registry) = self.main_registry(step);
-        if !read_only && super::title_tools::visible_for_prefix(self, session, step).await? {
+        // Both optional tools must observe the same protected provider prefix.
+        let protected = if crate::providers::continuation::enabled(&step.model.config) {
+            history.iter().rev().find(|event| {
+                event.kind == "request.snapshot"
+                    && event.payload["purpose"] == "main"
+                    && serde_json::from_value::<ProviderConfig>(
+                        event.payload["provider_config"].clone(),
+                    )
+                    .is_ok_and(|prior| {
+                        prior.profile == step.model.config.profile
+                            && crate::providers::continuation::enabled(&prior)
+                    })
+            })
+        } else {
+            None
+        };
+        if !read_only
+            && super::title_tools::visible_for_prefix(self, session, step, protected).await?
+        {
             registry.push(super::title_tools::definition());
         }
         let (creation, team_communication) = if step.model.capabilities.tools {
-            self.team_prefix(session, read_only).await?
+            self.team_prefix(session, read_only, history).await?
         } else {
             (false, false)
         };
@@ -400,7 +432,7 @@ impl RuntimeService {
                 super::team_messaging::wait_definition(),
             ]);
         }
-        if !read_only && super::web_read_tools::visible_for_prefix(self, session, step).await? {
+        if !read_only && super::web_read_tools::visible_for_prefix(session, step, protected) {
             registry.extend(super::web_read_tools::definitions());
         }
         if read_only {
@@ -420,11 +452,21 @@ impl RuntimeService {
             allowed.retain(|name| registry.iter().any(|t| t["function"]["name"] == *name));
             super::restrict_help_names(&mut registry, &allowed);
         }
-        let layout = if crate::providers::continuation::enabled(&step.model.config) {
+        let layout = if step.model.config.provider_v2.is_none()
+            && crate::providers::continuation::enabled(&step.model.config)
+        {
             let current = step.model.config.clone();
-            let history = history.to_vec();
-            self.db(move |store| Self::request_prefix_layout(store, &history, &current))
-                .await?
+            // The storage worker needs owned input. Return the same buffer to
+            // the planner instead of cloning every event and its JSON payload.
+            let events = std::mem::take(history);
+            let (layout, events) = self
+                .db(move |store| {
+                    let layout = Self::request_prefix_layout(store, &events, &current)?;
+                    Ok((layout, events))
+                })
+                .await?;
+            *history = events;
+            layout
         } else {
             PrefixLayout::for_version(TitleVersion::from_creation(
                 history
@@ -499,14 +541,13 @@ impl RuntimeService {
                 String::from_utf8(bytes).map_err(|_| problem("invalid workspace note text"))?,
             );
         }
-        let base = layout.compose(&raw_prompt, &environment, &tools);
-        let instruction_offset = base.len();
-        let composed = format!("{base}{}", step.instructions.prompt_suffix());
-        let skills_offset = composed.len();
-        let composed = format!("{composed}{}", step.skills.prompt_suffix());
-        let policy_offset = composed.len();
-        let composed = format!("{composed}{}", step.settings.context_policy.suffix());
-        let system = composed;
+        let mut system = layout.compose(&raw_prompt, &environment, &tools);
+        let instruction_offset = system.len();
+        system.push_str(step.instructions.prompt_suffix());
+        let skills_offset = system.len();
+        system.push_str(step.skills.prompt_suffix());
+        let policy_offset = system.len();
+        system.push_str(&step.settings.context_policy.suffix());
         Ok(MainPrefix {
             title_version: layout.title_version,
             raw_prompt,
@@ -673,9 +714,9 @@ impl RuntimeService {
         session: Uuid,
         boundary: Option<(Uuid, &Step)>,
     ) -> Result<MainHistory, RpcError> {
-        let checkpoint_config = boundary.and_then(|(_, step)| {
+        let checkpoint_selection = boundary.and_then(|(_, step)| {
             (step.settings.compaction.enabled && step.settings.compaction.l2_enabled)
-                .then(|| (json!(step.model.selection), step.model.config.clone()))
+                .then(|| json!(step.model.selection))
         });
         let protected_prefix = boundary
             .is_some_and(|(_, step)| crate::providers::continuation::enabled(&step.model.config));
@@ -685,32 +726,39 @@ impl RuntimeService {
         let blackboard_enabled = boundary.is_some_and(|(_, step)| step.blackboard_enabled);
         let boundary = boundary.map(|(run, step)| (run, step.id, step.clock.clone()));
         self.db(move |s| {
-            let (history, committed_body) = if protected_prefix {
-                (all_events(s, session)?, false)
-            } else {
-                s.main_request_history(session, checkpoint_config.is_some())?
-            };
+            // Continuation binds the request digest and response, not every
+            // earlier list of context IDs. Keep full replay for its checkpoint.
+            let checkpoint_config = checkpoint_selection
+                .as_ref()
+                .zip(projection_config.as_ref());
+            let (history, committed_body, journal_len) =
+                s.main_request_history(session, checkpoint_config.is_some())?;
             let live_history = crate::projection::live_model_history(&history);
-            let checkpoint = match &checkpoint_config {
+            let mut cached = s.live_checkpoint.take();
+            let base = match checkpoint_config {
                 Some((selection, config)) => crate::projection::live_checkpoint(
                     &|r| s.read_asset(r),
                     &history,
                     selection,
                     config,
-                    committed_body,
+                    committed_body && !protected_prefix,
+                    &live_history,
+                    &mut cached,
                 )?,
                 None => None,
             };
-            let base = checkpoint.as_ref();
             let mut ids = Vec::new();
             let mut messages = Vec::new();
-            let mut flags = MainViewFlags::default();
+            let mut flags = MainViewFlags {
+                journal_len,
+                ..Default::default()
+            };
             let cutoff = base
                 .map(|b| b.last_seq.parse::<u64>())
                 .transpose()
                 .map_err(|_| problem("invalid checkpoint sequence"))?
                 .unwrap_or(0);
-            if let (Some(base), Some((_, config))) = (base, &checkpoint_config) {
+            if let (Some(base), Some((_, config))) = (base, checkpoint_config) {
                 flags.checkpoint_id = Some(base.snapshot_id);
                 flags.checkpoint_history = base.projected_len;
                 let hint = if standalone {
@@ -754,6 +802,7 @@ impl RuntimeService {
                 flags.pre_stripped_continuation =
                     crate::providers::continuation::strip_stale_history(&mut messages, &config);
             }
+            s.live_checkpoint = cached;
             drop(live_history);
             Ok(MainHistory {
                 ids,
@@ -769,7 +818,7 @@ impl RuntimeService {
         config: &ProviderConfig,
         messages: &[Value],
         tools: &[Value],
-    ) -> Result<(Value, Vec<u8>, usize, bool), RpcError> {
+    ) -> Result<ProjectedBody, RpcError> {
         Self::build_projected_body(config, messages, tools, 0, false)
     }
 
@@ -779,7 +828,7 @@ impl RuntimeService {
         tools: &[Value],
         checkpoint_history: usize,
         restoring_previews: bool,
-    ) -> Result<(Value, Vec<u8>, usize, bool), RpcError> {
+    ) -> Result<ProjectedBody, RpcError> {
         let require_existing_carriers =
             restoring_previews && crate::compaction::has_prefix_bound_continuation(messages);
         if require_existing_carriers && checkpoint_history != 0 {
@@ -882,10 +931,10 @@ impl RuntimeService {
         &self,
         config: &ProviderConfig,
         messages: &'a [Value],
-    ) -> Result<std::borrow::Cow<'a, [Value]>, RpcError> {
+    ) -> Result<Cow<'a, [Value]>, RpcError> {
         let selected = crate::projection::select_tool_images(config, messages);
         if selected.is_empty() {
-            return Ok(std::borrow::Cow::Borrowed(messages));
+            return Ok(Cow::Borrowed(messages));
         }
         let loaded = self
             .db(move |store| {
@@ -908,6 +957,27 @@ impl RuntimeService {
         checkpoint_history: usize,
         restoring_previews: bool,
     ) -> Result<(usize, usize), RpcError> {
+        self.project_main_body(
+            step,
+            messages,
+            tools,
+            auxiliary,
+            checkpoint_history,
+            restoring_previews,
+        )
+        .await
+        .map(|(_, bytes, estimate, _)| (bytes.len(), estimate))
+    }
+
+    async fn project_main_body(
+        &self,
+        step: &Step,
+        messages: &mut Vec<Value>,
+        tools: &[Value],
+        auxiliary: &[Value],
+        checkpoint_history: usize,
+        restoring_previews: bool,
+    ) -> Result<ProjectedBody, RpcError> {
         // These request-only messages count towards the gate. Restore the history
         // before propagating an encoding error or planning a compression range.
         let history_len = messages.len();
@@ -921,7 +991,6 @@ impl RuntimeService {
                 checkpoint_history,
                 restoring_previews,
             )
-            .map(|(_, bytes, estimate, _)| (bytes.len(), estimate))
         });
         messages.truncate(history_len);
         measured
@@ -1317,7 +1386,16 @@ impl RuntimeService {
         let step = self.begin_step(session, run).await?;
         let mut manual = false;
         while let Some(plan) = self
-            .prepare_main_request_plan(session, run, &step, &[], &mut manual, None, false)
+            .prepare_main_request_plan(
+                session,
+                run,
+                &step,
+                &[],
+                &mut manual,
+                None,
+                false,
+                &mut None,
+            )
             .await?
         {
             self.snapshot_with(
@@ -1329,6 +1407,7 @@ impl RuntimeService {
                 None,
                 None,
                 Some(&plan),
+                None,
             )
             .await?;
             if !plan.next_segment {
@@ -1401,6 +1480,7 @@ impl RuntimeService {
         manual_consumed: &mut bool,
         overflow_failed_bytes: Option<u64>,
         second_segment: bool,
+        measured: &mut Option<MeasuredMain>,
     ) -> Result<Option<PendingCompaction>, RpcError> {
         let overflow_recovery = overflow_failed_bytes.is_some();
         let meets_recovery_target =
@@ -1436,7 +1516,7 @@ impl RuntimeService {
             })
         };
         *manual_consumed = manual;
-        let Some(main) = main_view else {
+        let Some(mut main) = main_view else {
             if manual {
                 self.manual_compact_failed(session, "compaction_disabled", json!({}))
                     .await?;
@@ -1458,12 +1538,26 @@ impl RuntimeService {
         let boundary = Self::checkpoint_boundary(standalone, &step.model.config, &main.messages);
         let auxiliary = boundary.as_deref().unwrap_or(auxiliary);
         let prefix = self
-            .prepare_main_prefix(session, run, step, &main.events)
+            .prepare_main_prefix(session, run, step, &mut main.events)
             .await?;
         let (ids, mut view, history) = main.with_system(&prefix);
+        let mut retain = |prefix, ids, mut messages: Vec<Value>, events, projected| {
+            // MainHistory deliberately excludes the synthetic system message.
+            messages.remove(0);
+            *measured = Some(MeasuredMain {
+                prefix,
+                projected,
+                history: MainHistory {
+                    ids,
+                    messages,
+                    events,
+                    flags,
+                },
+            });
+        };
         let checkpoint_id = flags.checkpoint_id;
-        let (body_bytes, estimate) = self
-            .measure_main_body(
+        let projected = self
+            .project_main_body(
                 step,
                 &mut view,
                 &prefix.tools,
@@ -1472,6 +1566,7 @@ impl RuntimeService {
                 false,
             )
             .await?;
+        let (body_bytes, estimate) = (projected.1.len(), projected.2);
         // A new automatic checkpoint already includes its L2 interval. Only the
         // uncovered L1 previews are missing from this step's initial view.
         let previews = self.preview_history(&history, step, checkpoint_id).await?;
@@ -1541,8 +1636,16 @@ impl RuntimeService {
             && !reuse_summary
             && (!settings.l1_enabled || !(inherit_tail || manual_tail || reuse_pv3))
         {
+            retain(
+                prefix,
+                ids,
+                view,
+                history,
+                auxiliary.is_empty().then_some(projected),
+            );
             return Ok(None);
         }
+        drop(projected);
         let mut failure = gate.unwrap_or(GateFailure::Budget);
         let mut base_detail = json!({
             "run_id": run,
@@ -1615,7 +1718,7 @@ impl RuntimeService {
             return self
                 .prepare_l2(
                     &summary,
-                    history,
+                    Cow::Owned(history),
                     view,
                     &l1,
                     &base_detail,
@@ -1682,7 +1785,7 @@ impl RuntimeService {
                 if let Some(pending) = self
                     .prepare_l2(
                         &summary,
-                        history.clone(),
+                        Cow::Borrowed(&history),
                         restored,
                         &draft,
                         &base_detail,
@@ -1708,6 +1811,7 @@ impl RuntimeService {
                         && pending.plan.gate.window_fallback.is_none()
                         && !Self::compaction_pressure(step, input, summary.anchor).0
                     {
+                        retain(prefix, ids, view, history, None);
                         return Ok(Some(pending));
                     }
                 }
@@ -1753,11 +1857,13 @@ impl RuntimeService {
                     )
                 {
                     pending.manual_l1_reuse = manual_tail && Some(pins) == checkpoint;
+                    retain(prefix, ids, view, history, None);
                     return Ok(Some(pending));
                 }
             }
         }
         if reuse_only {
+            retain(prefix, ids, view, history, None);
             return Ok(None);
         }
         // Prefer stable hashes while extending a summary, but always leave
@@ -1784,7 +1890,7 @@ impl RuntimeService {
         };
         let mut use_l1_pins = true;
         let mut prior_l2_failure: Option<DeferredL2Failure> = None;
-        let mut pass_history = history;
+        let mut history = history;
         let mut pass_view = view;
         loop {
             let (draft, pinned_evicted) = crate::compaction::plan_l1_with_pinned(
@@ -1804,7 +1910,7 @@ impl RuntimeService {
             .ok()
             .flatten()
             .unwrap_or_default();
-            // Only clone history/view if active pins actually filled
+            // Only save the original view if active pins actually filled
             // `max_transforms` while extra candidates existed; if pinned L1/L2
             // cannot admit the gate (e.g. JSON double-escaping or parallel
             // multi-tool groups), retry once with pure unpinned top-K before
@@ -1815,10 +1921,12 @@ impl RuntimeService {
                 raw_below_trigger && !manual && !overflow_recovery && pinned_from_l2;
             let can_retry_unpinned =
                 use_l1_pins && pinned_evicted && !(manual && non_blocking) && !keep_cached_prefix;
-            let saved_for_unpinned = if can_retry_unpinned {
-                Some((pass_history.clone(), pass_view.clone()))
+            // Only the view is edited in place. A retry needs the same
+            // journal, while the final pass can release it before inference.
+            let (pass_history, saved_for_unpinned) = if can_retry_unpinned {
+                (Cow::Borrowed(history.as_slice()), Some(pass_view.clone()))
             } else {
-                None
+                (Cow::Owned(std::mem::take(&mut history)), None)
             };
             let pass_non_blocking = non_blocking || can_retry_unpinned;
             let spent = self
@@ -1989,7 +2097,7 @@ impl RuntimeService {
                 }
                 return Ok(Some(pending));
             }
-            let Some((next_history, next_view)) = saved_for_unpinned else {
+            let Some(next_view) = saved_for_unpinned else {
                 if !manual && !settings.l2_enabled && under_pressure && gate.is_none() {
                     self.automatic_compact_skipped(session, json!(step.id), "l2_disabled")
                         .await?;
@@ -2005,7 +2113,6 @@ impl RuntimeService {
             if spent_pass1 == 0 {
                 prior_l2_failure = None;
             }
-            pass_history = next_history;
             pass_view = next_view;
             use_l1_pins = false;
         }
@@ -2398,6 +2505,7 @@ impl RuntimeService {
                 Some(vec![summary_user]),
                 None,
                 None,
+                None,
             )
             .await
         {
@@ -2547,7 +2655,7 @@ impl RuntimeService {
     async fn prepare_l2(
         &self,
         context: &SummaryContext<'_>,
-        mut history: Vec<JournalEvent>,
+        mut history: Cow<'_, [JournalEvent]>,
         l1_view: Vec<Value>,
         l1: &crate::compaction::L1Draft,
         raw_detail: &Value,
@@ -2816,12 +2924,14 @@ impl RuntimeService {
                     ))
             });
             // A later interval only needs candidate proofs. Release message
-            // bodies and tool results before waiting for the model.
-            history.retain(|event| {
-                event.kind == crate::compaction::L2_CANDIDATE_EVENT
-                    || (event.kind == "request.snapshot"
-                        && event.payload["purpose"] == "context_summary")
-            });
+            // bodies before inference unless the caller still needs them.
+            if let Cow::Owned(events) = &mut history {
+                events.retain(|event| {
+                    event.kind == crate::compaction::L2_CANDIDATE_EVENT
+                        || (event.kind == "request.snapshot"
+                            && event.payload["purpose"] == "context_summary")
+                });
+            }
             // Archive verification forbids marking a candidate generated in the same
             // (run_id, step_id) as `reused: true`, and re-sending the identical
             // summary request during overflow recovery cannot add coverage.
@@ -3693,6 +3803,7 @@ impl RuntimeService {
         let mut retried = false;
         loop {
             let mut manual_consumed = false;
+            let mut measured = None;
             let prepared = self
                 .prepare_main_request(
                     session,
@@ -3700,6 +3811,7 @@ impl RuntimeService {
                     step,
                     auxiliary.as_deref().unwrap_or_default(),
                     &mut manual_consumed,
+                    &mut measured,
                 )
                 .await;
             #[cfg(all(test, target_os = "linux"))]
@@ -3722,6 +3834,7 @@ impl RuntimeService {
                         auxiliary.clone(),
                         reminder.clone(),
                         plan.as_ref(),
+                        measured,
                     )
                     .await
                 }
@@ -3803,6 +3916,7 @@ impl RuntimeService {
                 &mut manual_consumed,
                 Some(failed_body_bytes),
                 false,
+                &mut None,
             )
             .await
         {
@@ -3831,6 +3945,7 @@ impl RuntimeService {
                 None,
                 None,
                 Some(&pending),
+                None,
             )
             .await
         {
@@ -3868,6 +3983,7 @@ impl RuntimeService {
         step: &Step,
         auxiliary: &[Value],
         manual_started: &mut bool,
+        measured: &mut Option<MeasuredMain>,
     ) -> Result<Option<PendingCompaction>, RpcError> {
         let result = async {
             let first = self
@@ -3879,6 +3995,7 @@ impl RuntimeService {
                     manual_started,
                     None,
                     false,
+                    measured,
                 )
                 .await?;
             let Some(plan) = first.as_ref().filter(|p| p.checkpoint_only) else {
@@ -3893,6 +4010,7 @@ impl RuntimeService {
                 None,
                 None,
                 Some(plan),
+                measured.take(),
             )
             .await?;
             self.wait_control(session, run, step.id).await?;
@@ -3905,6 +4023,7 @@ impl RuntimeService {
                 manual_started,
                 None,
                 true,
+                measured,
             )
             .await
         }
@@ -3930,7 +4049,7 @@ impl RuntimeService {
         auxiliary: Option<Vec<Value>>,
     ) -> Result<(Uuid, Value), RpcError> {
         self.snapshot_with(
-            session, run, step, purpose, input_ids, auxiliary, None, None,
+            session, run, step, purpose, input_ids, auxiliary, None, None, None,
         )
         .await
         .map(|(snapshot, _)| snapshot)
@@ -4016,6 +4135,7 @@ impl RuntimeService {
         auxiliary: Option<Vec<Value>>,
         reminder: Option<Value>,
         compaction: Option<&PendingCompaction>,
+        measured: Option<MeasuredMain>,
     ) -> Result<((Uuid, Value), state::VisibleVersions), RpcError> {
         self.wait_control(session, run, step.id).await?;
         let config = if purpose == "context_summary" {
@@ -4023,33 +4143,39 @@ impl RuntimeService {
         } else {
             step.model.config.clone()
         };
-        let main_view = if purpose == "main" {
-            Some(self.main_view(session, Some((run, step))).await?)
-        } else {
-            None
-        };
-        // A validated root-image result carries its own immutable result event ID.
-        let prefix = if let Some(main) = &main_view {
-            let history = &main.events;
-            step.skills.verify_selection(history)?;
-            match compaction {
+        // A concurrent append may have changed the effective history. Rebuild
+        // on that boundary; the final guarded append still checks Skill changes.
+        let mut projected = None;
+        let (main_view, prefix) = if let Some(input) = measured
+            && self.db(move |s| s.event_count(session)).await? == input.history.flags.journal_len
+        {
+            projected = input.projected;
+            (Some(input.history), input.prefix)
+        } else if purpose == "main" {
+            let mut main = self.main_view(session, Some((run, step))).await?;
+            step.skills.verify_selection(&main.events)?;
+            let prefix = match compaction {
                 Some(pending) => pending.prefix.clone(),
                 None => {
-                    self.prepare_main_prefix(session, run, step, history)
+                    self.prepare_main_prefix(session, run, step, &mut main.events)
                         .await?
                 }
-            }
+            };
+            (Some(main), prefix)
         } else if purpose == "context_summary" {
-            MainPrefix {
-                title_version: TitleVersion::RequiredV1, // auxiliary; not persisted
-                raw_prompt: crate::compaction::L2_SUMMARY_SYSTEM.to_owned(),
-                system: crate::compaction::L2_SUMMARY_SYSTEM.to_owned(),
-                instruction_offset: None,
-                policy_offset: None,
-                skills_offset: None,
-                registry: Vec::new(),
-                tools: Vec::new(),
-            }
+            (
+                None,
+                MainPrefix {
+                    title_version: TitleVersion::RequiredV1, // auxiliary; not persisted
+                    raw_prompt: crate::compaction::L2_SUMMARY_SYSTEM.to_owned(),
+                    system: crate::compaction::L2_SUMMARY_SYSTEM.to_owned(),
+                    instruction_offset: None,
+                    policy_offset: None,
+                    skills_offset: None,
+                    registry: Vec::new(),
+                    tools: Vec::new(),
+                },
+            )
         } else {
             return Err(problem("unsupported snapshot purpose"));
         };
@@ -4165,17 +4291,28 @@ impl RuntimeService {
             .map(|_| chat::semantic_v2::checkpoint_prefix(&messages, &config));
         let checkpoint_history = new_prefix.unwrap_or(flags.checkpoint_history);
         let retained_tail = new_prefix.is_some_and(|n| n < messages.len() - 1);
-        if let Some(extra) = &auxiliary {
-            messages.extend(extra.clone());
-        }
-        let hydrated = self.hydrate_tool_images(&config, &messages).await?;
-        let (body, body_bytes, estimate, body_reset) = Self::build_projected_body(
-            &config,
-            &hydrated,
-            &prefix.tools,
-            checkpoint_history,
-            compaction.is_some_and(|c| c.plan.l2.is_none()),
-        )?;
+        let auxiliary_start = auxiliary.map(|extra| {
+            let start = messages.len();
+            messages.extend(extra);
+            start
+        });
+        // Only a plain main request can reuse its measured wire body. Approval
+        // messages are rendered here and can have a different timestamp.
+        let (body, body_bytes, estimate, body_reset) = if let Some(body) = projected
+            && auxiliary_start.is_none()
+            && compaction.is_none()
+        {
+            body
+        } else {
+            let hydrated = self.hydrate_tool_images(&config, &messages).await?;
+            Self::build_projected_body(
+                &config,
+                &hydrated,
+                &prefix.tools,
+                checkpoint_history,
+                compaction.is_some_and(|c| c.plan.l2.is_none()),
+            )?
+        };
         let continuation_reset = body_reset || flags.pre_stripped_continuation;
         if let Some(pending) = compaction {
             if pending.plan.gate.after_body_bytes != body_bytes.len() as u64
@@ -4229,12 +4366,17 @@ impl RuntimeService {
                 }),
             ));
         }
+        // Keep only the auxiliary tail for its separate snapshot asset. The
+        // main request and visible versions no longer borrow the message view.
+        let mut versions = tool_loop::visible_versions(&messages, session);
+        let auxiliary = auxiliary_start.map(|start| messages.split_off(start));
+        drop(messages);
         let prompt_asset = self.asset(prefix.raw_prompt.into_bytes()).await?;
         let system_asset = self.asset(prefix.system.into_bytes()).await?;
         let tools_asset = self.asset(encode(&prefix.tools)?).await?;
         let tool_registry_asset = self.asset(encode(&prefix.registry)?).await?;
-        let request_sha256 = digest(&body_bytes);
         let request_asset = self.asset(body_bytes).await?;
+        let request_sha256 = &request_asset.sha256;
         let projection_version = match compaction {
             Some(pending) if pending.plan.l2.is_some() => 4,
             Some(_) => 3,
@@ -4402,7 +4544,9 @@ impl RuntimeService {
             self.db(move |s| s.consume_inputs(session, &input_ids, id))
                 .await?;
         }
-        Ok(((id, body), tool_loop::visible_versions(&messages, session)))
+        versions.required_descriptions =
+            tool_description::required_descriptions(prefix.title_version, &prefix.tools);
+        Ok(((id, body), versions))
     }
 
     pub(super) async fn model(

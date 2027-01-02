@@ -123,6 +123,22 @@ impl Storage {
         Ok(())
     }
 
+    fn remember_publication(
+        &mut self,
+        reference: &AssetRef,
+        version: Option<journal::TranscriptFileVersion>,
+    ) {
+        // A same-tick rewrite could otherwise inherit the first publication's
+        // timestamp. Only remember generations already stable at verification.
+        if let Some(version) = version.filter(journal::TranscriptFileVersion::reusable) {
+            if self.published_assets.len() == MAX_PAGE_PROOFS {
+                self.published_assets.pop_front();
+            }
+            self.published_assets
+                .push_back((reference.sha256.clone(), version));
+        }
+    }
+
     pub fn put_asset(&mut self, bytes: &[u8]) -> std::result::Result<AssetRef, RpcError> {
         self.put_asset_marked(bytes).map(|(asset, _)| asset)
     }
@@ -144,11 +160,31 @@ impl Storage {
             private_dir(&self.data_dir.join("assets"))?;
             private_dir(&directory)?;
             let target = directory.join(&reference.sha256);
-            if fs::symlink_metadata(&target).is_ok() {
-                self.read_asset_inner(&reference)?;
+            if let Ok(named) = fs::symlink_metadata(&target) {
+                // The digest names immutable bytes. Only reuse a publication
+                // made by this store while its file generation still matches.
+                check_private_file_metadata(&target, &named)?;
+                let version = journal::transcript_metadata_version(&target, &named)?;
+                if let Some(v) = &version
+                    && self
+                        .published_assets
+                        .iter()
+                        .any(|(hash, old)| hash == &reference.sha256 && old == v)
+                {
+                    return Ok(None);
+                }
+                let file = open_private_asset(&target, &named)?;
+                verify_asset_contents(
+                    file,
+                    reference.bytes,
+                    &reference.sha256,
+                    &|| Ok(()),
+                    |_, _| {},
+                )?;
                 #[cfg(unix)]
                 File::open(&target)?.sync_all()?;
                 sync_dir(&directory)?;
+                self.remember_publication(&reference, version);
                 return Ok(None);
             }
             let temporary = directory.join(format!(".pending-{}", Uuid::new_v4()));
@@ -170,7 +206,15 @@ impl Storage {
             sync_dir(&directory)?;
             sync_dir(&self.data_dir.join("assets"))?;
             sync_dir(&self.data_dir)?;
-            self.read_asset_inner(&reference)?;
+            // The new name is a hard link to the private file we just wrote
+            // and synced. No second pass over the request body is needed.
+            let named = fs::symlink_metadata(&target)?;
+            check_private_file_metadata(&target, &named)?;
+            ensure!(named.len() == reference.bytes, "asset length mismatch");
+            self.remember_publication(
+                &reference,
+                journal::transcript_metadata_version(&target, &named)?,
+            );
             Ok(Some(owned))
         })();
         match result {

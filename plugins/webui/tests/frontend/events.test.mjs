@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {webcrypto} from 'node:crypto';
 import {setImmediate} from 'node:timers/promises';
-import {createState,selectSession,approvalScope,approvalChecks} from '../../static/state.mjs';
+import {createState,selectSession,approvalScope,approvalChecks,TRANSCRIPT_WINDOW} from '../../static/state.mjs';
 import {createEvents,applyQuestionList} from '../../static/events.mjs';
 import {createActions} from '../../static/actions.mjs';
 import {Node,doc} from './fake-dom.mjs';
@@ -38,8 +38,66 @@ test('slow plan reads never block state or approvals; only scoped hints request 
   hint('another');assert.equal(f.timeouts.size,0);hint('a');hint('a','session.event');assert.deepEqual(changes,[false]);assert.equal(f.timeouts.size,1);
   await f.flush();const timers=[...f.intervals.values()];assert.deepEqual(timers.map(t=>t.ms),[5000]);await timers[0].fn();
   assert.deepEqual(changes,[false,true,false]);
-  for(const method of ['session.state','approval.window'])assert.equal(f.calls.filter(call=>call.method===method).length,3);
+  for(const method of ['session.state','approval.window'])assert.equal(f.calls.filter(call=>call.method===method).length,2,'only startup and polling refresh the approval state');
   assert.deepEqual(f.errors,[]);release();f.controller.stop();assert.equal(f.intervals.size,0);
+});
+test('a live tool batch reads durable messages without polling unrelated panels',async t=>{
+  const panels=[];
+  const f=fixture(()=>({questions:[]}),{
+    reconcileWorkspace:()=>{panels.push('workspace');},reconcileHistory:()=>{panels.push('history');},
+    reconcileJobs:()=>{panels.push('jobs');},reconcilePlan:()=>{panels.push('plan');},
+  });
+  f.state.capabilities=new Set([TRANSCRIPT_WINDOW,'approval.window','question.list']);
+  f.state.timeline.messageReady=f.state.timeline.eventReady=true;
+  f.controller.start();t.after(()=>f.controller.stop());const ws=f.sockets[0];ws.onopen();await f.flush();
+  const notify=(type,seq,payload={})=>ws.onmessage({data:JSON.stringify({method:'session.event',params:{session_id:'a',event:{type,seq,payload}}})});
+  f.calls.length=panels.length=0;
+  notify('request.snapshot','1',{purpose:'main'});notify('budget.admitted','2');notify('model.request.started','3');
+  await f.flush();assert.deepEqual(f.calls,[]);
+  f.setSeq(4);notify('model.response','4',{purpose:'main'});notify('budget.settled','5');
+  await f.flush();
+  assert.deepEqual(f.calls.map(c=>c.method),['session.transcript','session.state','session.events']);
+  assert.equal(f.state.eventCursor,'4');
+  f.calls.length=0;
+  notify('tool.intent','6');notify('tool.started','7');await f.flush();assert.deepEqual(f.calls,[]);
+  notify('tool.result','8');await f.flush();await setImmediate();
+  assert.deepEqual(f.calls.map(c=>c.method),['session.transcript']);
+  assert.equal(f.state.eventCursor,'4','a notification is not a cursor');
+  assert.deepEqual(panels,[]);
+  ws.onmessage({data:JSON.stringify({method:'job.finished',params:{session_id:'a'}})});
+  await f.flush();assert.deepEqual(panels,['jobs']);
+  f.calls.length=panels.length=0;
+  notify('model.response','9',{purpose:'main'});notify('approval.requested','10');notify('tasknode.updated','11');
+  await f.flush();
+  assert.deepEqual(panels,['plan','workspace','history','jobs']);
+  for(const method of ['question.list','approval.window'])assert.ok(f.calls.some(c=>c.method===method));
+  assert.deepEqual(f.errors,[]);
+});
+test('a failed tool card render does not lose the next in-flight notification',async t=>{
+  let paints=0;
+  const f=fixture(null,{onChange(){if(++paints===1)throw Error('paint failed');}});
+  f.state.capabilities.add(TRANSCRIPT_WINDOW);
+  f.state.timeline.messageReady=true;
+  f.rpc.call=async(method,{after_seq})=>{
+    assert.equal(method,'session.transcript');
+    const seq=String(Number(after_seq)+1);
+    return {messages:[{seq,event_id:'t'+seq,type:'tool.result'}],next_seq:seq};
+  };
+  f.controller.start();t.after(()=>f.controller.stop());
+  for(const seq of ['1','2'])f.sockets[0].onmessage({data:JSON.stringify({
+    method:'session.event',params:{session_id:'a',event:{type:'tool.result',seq}},
+  })});
+  await setImmediate();
+  assert.deepEqual(f.errors.map(e=>e.message),['paint failed']);
+  assert.equal(paints,2);assert.equal(f.state.transcriptCursor,'2');
+});
+test('legacy tool notifications still refresh the transcript without a window capability',async t=>{
+  const f=fixture();f.controller.start();t.after(()=>f.controller.stop());const ws=f.sockets[0];ws.onopen();await f.flush();
+  f.calls.length=0;
+  ws.onmessage({data:JSON.stringify({method:'session.event',params:{session_id:'a',event:{type:'tool.result',seq:'1'}}})});
+  await f.flush();
+  assert.ok(f.calls.some(c=>c.method==='session.transcript'));
+  assert.deepEqual(f.errors,[]);
 });
 test('state and pending summaries keep refreshing while the first history page is pending',async t=>{
   const f=fixture(),history=Promise.withResolvers(),reads=[];let live=true;

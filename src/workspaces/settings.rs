@@ -2,7 +2,9 @@
 use super::registry::{Registry, check_file, current_uid, no_follow};
 #[cfg(unix)]
 use super::registry::{check_private_directory, fd_path};
+use crate::config::{JOURNAL_CACHE_ENV, JOURNAL_MAP_ENV, JOURNAL_MAP_MIB};
 use crate::network::ProxyMode;
+use crate::storage::StorageSettings;
 use pa_plugin_protocol::{self as wire, RpcError};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -20,6 +22,8 @@ use uuid::Uuid;
 
 const FILE: &str = "global-settings.json";
 const VERSION: u32 = 1;
+const MIB: usize = 1024 * 1024;
+const CACHE_RANGE: std::ops::RangeInclusive<u16> = 16..=1024;
 const MAX_BYTES: u64 = 8192;
 const MAX_REVISION: u64 = (1 << 53) - 1;
 
@@ -30,6 +34,8 @@ fn default_blackboard_enabled() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct Snapshot {
     revision: u64,
+    journal_cache_mib: Option<u16>,
+    journal_map_mib: Option<u16>,
     team_enabled_by_default: bool,
     blackboard_enabled_by_default: bool,
     web_read_proxy: Option<String>,
@@ -38,6 +44,24 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    fn encode(&self) -> Result<Vec<u8>, RpcError> {
+        serde_json::to_vec(&Disk {
+            version: VERSION,
+            revision: self.revision,
+            journal_cache_mib: self.journal_cache_mib,
+            journal_map_mib: self.journal_map_mib,
+            team_enabled_by_default: self.team_enabled_by_default,
+            blackboard_enabled_by_default: self.blackboard_enabled_by_default,
+            web_read_proxy: self.web_read_proxy.clone(),
+            proxy_bypass: self.proxy_bypass.clone(),
+            proxy_mode: matches!(self.proxy_mode, ProxyMode::System | ProxyMode::Auto)
+                .then_some(self.proxy_mode),
+            _ai_approval: false,
+            _reminders: None,
+        })
+        .map_err(|_| unavailable())
+    }
+
     fn routes(&self) -> crate::network::ProxyRoutes {
         let mut routes = self.proxy_mode.detect(self.web_read_proxy.clone());
         if self.proxy_mode != ProxyMode::Direct {
@@ -52,6 +76,10 @@ impl Snapshot {
 struct Disk {
     version: u32,
     revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal_cache_mib: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal_map_mib: Option<u16>,
     team_enabled_by_default: bool,
     #[serde(default = "default_blackboard_enabled")]
     blackboard_enabled_by_default: bool,
@@ -72,6 +100,10 @@ struct Disk {
 #[serde(deny_unknown_fields)]
 pub(super) struct Save {
     expected_revision: u64,
+    #[serde(default, deserialize_with = "patch_value")]
+    journal_cache_mib: Option<Option<u16>>,
+    #[serde(default, deserialize_with = "patch_value")]
+    journal_map_mib: Option<Option<u16>>,
     #[serde(default, deserialize_with = "patch_value")]
     team_enabled_by_default: Option<bool>,
     #[serde(default, deserialize_with = "patch_value")]
@@ -139,6 +171,12 @@ impl Publication {
 }
 
 pub(super) struct Settings {
+    // Freeze at host startup so workers opened after a save have the same
+    // budget as existing workers. No live eviction or cross-workspace reload.
+    pub(super) active_storage: StorageSettings,
+    base: StorageSettings,
+    cache_env: bool,
+    map_env: bool,
     state: Mutex<Publication>,
     // Release any retained publication fence before dropping the registry lock.
     registry: Arc<Registry>,
@@ -153,6 +191,8 @@ impl Settings {
         registry: Arc<Registry>,
         startup_team_default: bool,
         startup_blackboard_default: bool,
+        base: StorageSettings,
+        env_set: impl Fn(&str) -> bool,
     ) -> Self {
         #[cfg(unix)]
         let loaded = registry.socket_directory().and_then(|dir| load(&dir));
@@ -163,6 +203,8 @@ impl Settings {
         let snapshot = match loaded {
             Ok(snapshot) => Some(snapshot.unwrap_or(Snapshot {
                 revision: 0,
+                journal_cache_mib: None,
+                journal_map_mib: None,
                 team_enabled_by_default: startup_team_default,
                 blackboard_enabled_by_default: startup_blackboard_default,
                 web_read_proxy: None,
@@ -181,7 +223,20 @@ impl Settings {
             .as_ref()
             .is_some_and(|snapshot| snapshot.blackboard_enabled_by_default);
         let proxy = snapshot.as_ref().map(Snapshot::routes).unwrap_or_default();
+        let cache_env = env_set(JOURNAL_CACHE_ENV);
+        let map_env = env_set(JOURNAL_MAP_ENV);
+        let mut active_storage = base;
+        if !cache_env && let Some(mib) = snapshot.as_ref().and_then(|s| s.journal_cache_mib) {
+            active_storage.journal_cache_max_bytes = usize::from(mib) * MIB;
+        }
+        if !map_env && let Some(mib) = snapshot.as_ref().and_then(|s| s.journal_map_mib) {
+            active_storage.journal_map_max_bytes = u64::from(mib) << 20;
+        }
         Self {
+            active_storage,
+            base,
+            cache_env,
+            map_env,
             registry,
             state: Mutex::new(snapshot.map_or(Publication::Unavailable, Publication::Ready)),
             team_enabled_by_default: AtomicBool::new(team),
@@ -214,6 +269,14 @@ impl Settings {
     pub fn view(&self, snapshot: Snapshot) -> Value {
         let mut value = json!({
             "revision": snapshot.revision,
+            "journal_cache_mib": snapshot.journal_cache_mib,
+            "journal_cache_base_bytes": self.base.journal_cache_max_bytes,
+            "journal_cache_env": self.cache_env,
+            "journal_cache_active_bytes": self.active_storage.journal_cache_max_bytes,
+            "journal_map_mib": snapshot.journal_map_mib,
+            "journal_map_base_bytes": self.base.journal_map_max_bytes,
+            "journal_map_env": self.map_env,
+            "journal_map_active_bytes": self.active_storage.journal_map_max_bytes,
             "proxy_mode": snapshot.proxy_mode,
             "proxy_bypass": snapshot.proxy_bypass,
             "team_enabled_by_default": snapshot.team_enabled_by_default,
@@ -237,8 +300,22 @@ impl Settings {
             && args.web_read_proxy.is_none()
             && args.proxy_mode.is_none()
             && args.proxy_bypass.is_none()
+            && args.journal_cache_mib.is_none()
+            && args.journal_map_mib.is_none()
         {
             return Err(RpcError::invalid_params("global settings patch is empty"));
+        }
+        let journal_cache_mib = args.journal_cache_mib.unwrap_or(current.journal_cache_mib);
+        if journal_cache_mib.is_some_and(|mib| !CACHE_RANGE.contains(&mib)) {
+            return Err(RpcError::invalid_params(
+                "journal_cache_mib must be 16..1024 or null",
+            ));
+        }
+        let journal_map_mib = args.journal_map_mib.unwrap_or(current.journal_map_mib);
+        if journal_map_mib.is_some_and(|mib| !JOURNAL_MAP_MIB.contains(&mib)) {
+            return Err(RpcError::invalid_params(
+                "journal_map_mib must be 256..32768 or null",
+            ));
         }
         let next_proxy_patch = match args.web_read_proxy {
             Some(raw) => Some(normalize_proxy_patch(raw)?),
@@ -287,6 +364,8 @@ impl Settings {
         }
         Ok(Snapshot {
             revision,
+            journal_cache_mib,
+            journal_map_mib,
             proxy_bypass,
             team_enabled_by_default: args
                 .team_enabled_by_default
@@ -328,7 +407,6 @@ impl Settings {
         let mut state = self.state.lock().map_err(|_| unavailable())?;
         let current = state.snapshot()?;
         let next = Self::next(&current, args)?;
-        let revision = next.revision;
         let dir = self
             .registry
             .socket_directory()
@@ -339,19 +417,7 @@ impl Settings {
         }
         let directory = fd_path(&dir);
         let temporary = directory.join(format!(".global-settings-{}.tmp", Uuid::new_v4()));
-        let bytes = serde_json::to_vec(&Disk {
-            version: VERSION,
-            revision,
-            team_enabled_by_default: next.team_enabled_by_default,
-            blackboard_enabled_by_default: next.blackboard_enabled_by_default,
-            web_read_proxy: next.web_read_proxy.clone(),
-            proxy_bypass: next.proxy_bypass.clone(),
-            proxy_mode: matches!(next.proxy_mode, ProxyMode::System | ProxyMode::Auto)
-                .then_some(next.proxy_mode),
-            _ai_approval: false,
-            _reminders: None,
-        })
-        .map_err(|_| unavailable())?;
+        let bytes = next.encode()?;
         let mut file = no_follow()
             .create_new(true)
             .write(true)
@@ -387,7 +453,6 @@ impl Settings {
         let mut state = self.state.lock().map_err(|_| unavailable())?;
         let current = state.snapshot()?;
         let next = Self::next(&current, args)?;
-        let revision = next.revision;
         let dir = self
             .registry
             .verified_data_dir()
@@ -415,19 +480,7 @@ impl Settings {
             return Err(unavailable());
         }
         let temporary = dir.join(format!(".global-settings-{}.tmp", Uuid::new_v4()));
-        let bytes = serde_json::to_vec(&Disk {
-            version: VERSION,
-            revision,
-            team_enabled_by_default: next.team_enabled_by_default,
-            blackboard_enabled_by_default: next.blackboard_enabled_by_default,
-            web_read_proxy: next.web_read_proxy.clone(),
-            proxy_bypass: next.proxy_bypass.clone(),
-            proxy_mode: matches!(next.proxy_mode, ProxyMode::System | ProxyMode::Auto)
-                .then_some(next.proxy_mode),
-            _ai_approval: false,
-            _reminders: None,
-        })
-        .map_err(|_| unavailable())?;
+        let bytes = next.encode()?;
         let uid = current_uid();
         let result = (|| -> io::Result<()> {
             let mut file = crate::platform::create_private_file(&temporary, false)?;
@@ -476,6 +529,12 @@ fn parse_settings_file(file: File, uid: u32) -> io::Result<Snapshot> {
     Ok(Snapshot {
         proxy_mode,
         proxy_bypass: disk.proxy_bypass,
+        journal_cache_mib: disk
+            .journal_cache_mib
+            .filter(|mib| CACHE_RANGE.contains(mib)),
+        journal_map_mib: disk
+            .journal_map_mib
+            .filter(|mib| JOURNAL_MAP_MIB.contains(mib)),
         revision: disk.revision,
         team_enabled_by_default: disk.team_enabled_by_default,
         blackboard_enabled_by_default: disk.blackboard_enabled_by_default,
@@ -538,7 +597,7 @@ mod tests {
     }
 
     fn open(registry: Arc<Registry>, team: bool) -> Settings {
-        Settings::open(registry, team, true)
+        Settings::open(registry, team, true, StorageSettings::default(), |_| false)
     }
 
     fn patch(settings: &Settings, body: Value) -> Result<Value, RpcError> {
@@ -548,13 +607,164 @@ mod tests {
     }
 
     #[test]
+    fn journal_budget_is_optional_and_applies_at_host_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        let mut base = StorageSettings {
+            journal_cache_max_bytes: 0,
+            ..StorageSettings::default()
+        };
+        let settings = Settings::open(reg.clone(), false, true, base, |_| false);
+        let initial = settings.view(settings.get().unwrap());
+        assert!(initial["journal_cache_mib"].is_null());
+        assert_eq!(initial["journal_cache_active_bytes"], 0);
+        for invalid in [json!(15), json!(1025), json!(64.5), json!("64")] {
+            assert!(
+                patch(
+                    &settings,
+                    json!({"expected_revision":0, "journal_cache_mib":invalid})
+                )
+                .is_err()
+            );
+        }
+        let saved = patch(
+            &settings,
+            json!({"expected_revision":0,"journal_cache_mib":16}),
+        )
+        .unwrap();
+        assert_eq!(saved["journal_cache_active_bytes"], 0);
+        assert_eq!(saved["journal_cache_mib"], 16);
+        let reopened = open(reg.clone(), false);
+        assert_eq!(reopened.active_storage.journal_cache_max_bytes, 16 * MIB);
+        let saved = patch(
+            &reopened,
+            json!({"expected_revision":1,"journal_cache_mib":1024}),
+        )
+        .unwrap();
+        assert_eq!(saved["journal_cache_active_bytes"], 16 * MIB);
+        patch(
+            &reopened,
+            json!({"expected_revision":2,"team_enabled_by_default":true}),
+        )
+        .unwrap();
+        assert_eq!(
+            open(reg.clone(), false)
+                .active_storage
+                .journal_cache_max_bytes,
+            1024 * MIB
+        );
+        base.journal_cache_max_bytes = 1234;
+        let env = Settings::open(reg.clone(), false, true, base, |name| {
+            name == JOURNAL_CACHE_ENV
+        });
+        assert_eq!(env.active_storage.journal_cache_max_bytes, 1234);
+        let view = env.view(env.get().unwrap());
+        assert_eq!(view["journal_cache_active_bytes"], 1234);
+        assert_eq!(view["journal_cache_env"], true);
+        patch(
+            &reopened,
+            json!({"expected_revision":3,"journal_cache_mib":null}),
+        )
+        .unwrap();
+        assert_eq!(
+            open(reg, false).active_storage.journal_cache_max_bytes,
+            StorageSettings::default().journal_cache_max_bytes
+        );
+    }
+
+    #[test]
+    fn journal_mapping_budget_is_independent_and_frozen_until_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        let settings = open(reg.clone(), false);
+        for invalid in [json!(255), json!(32769), json!(512.25), json!("512")] {
+            assert!(
+                patch(
+                    &settings,
+                    json!({"expected_revision":0, "journal_map_mib":invalid})
+                )
+                .is_err()
+            );
+        }
+        let saved = patch(
+            &settings,
+            json!({"expected_revision":0,"journal_map_mib":256,"journal_cache_mib":32}),
+        )
+        .unwrap();
+        assert_eq!(saved["journal_map_mib"], 256);
+        assert_eq!(saved["journal_map_active_bytes"], 4_u64 << 30);
+        let reopened = open(reg.clone(), false);
+        assert_eq!(reopened.active_storage.journal_map_max_bytes, 256 << 20);
+        let saved = patch(
+            &reopened,
+            json!({"expected_revision":1,"journal_map_mib":32768}),
+        )
+        .unwrap();
+        assert_eq!(saved["journal_map_active_bytes"], 256 << 20);
+        assert_eq!(saved["journal_cache_mib"], 32);
+        patch(
+            &reopened,
+            json!({"expected_revision":2,"team_enabled_by_default":true}),
+        )
+        .unwrap();
+        assert_eq!(
+            open(reg.clone(), false)
+                .active_storage
+                .journal_map_max_bytes,
+            32_u64 << 30
+        );
+
+        let base = StorageSettings {
+            journal_map_max_bytes: 1024 << 20,
+            ..StorageSettings::default()
+        };
+        let env = Settings::open(reg.clone(), false, true, base, |name| {
+            name == JOURNAL_MAP_ENV
+        });
+        assert_eq!(
+            env.active_storage.journal_map_max_bytes,
+            base.journal_map_max_bytes
+        );
+        assert_eq!(env.active_storage.journal_cache_max_bytes, 32 * MIB);
+        let view = env.view(env.get().unwrap());
+        assert_eq!(view["journal_map_active_bytes"], 1024 << 20);
+        assert_eq!(view["journal_map_env"], true);
+        patch(
+            &reopened,
+            json!({"expected_revision":3,"journal_map_mib":null}),
+        )
+        .unwrap();
+        let reset = Settings::open(reg, false, true, base, |_| false);
+        assert_eq!(
+            reset.active_storage.journal_map_max_bytes,
+            base.journal_map_max_bytes
+        );
+        assert_eq!(
+            reset.view(reset.get().unwrap())["journal_map_active_bytes"],
+            1024 << 20
+        );
+    }
+
+    #[test]
     fn persists_team_default_with_cas_and_legacy_file_compat() {
         let dir = tempfile::tempdir().unwrap();
         let reg = registry(dir.path());
         let settings = open(reg.clone(), false);
+        let expected = |revision: u64, team: bool, blackboard: bool| {
+            json!({
+                "revision": revision,
+                "team_enabled_by_default": team,
+                "blackboard_enabled_by_default": blackboard,
+                "web_read_proxy": null, "proxy_mode":"direct", "proxy_bypass":"",
+                "journal_cache_mib": null, "journal_cache_base_bytes": 64 * MIB,
+                "journal_cache_active_bytes": 64 * MIB, "journal_cache_env":false,
+                "journal_map_mib": null, "journal_map_base_bytes": 4_u64 << 30,
+                "journal_map_active_bytes": 4_u64 << 30, "journal_map_env":false
+            })
+        };
         assert_eq!(
             settings.view(settings.get().unwrap()),
-            json!({"revision": 0, "team_enabled_by_default": false, "blackboard_enabled_by_default": true, "web_read_proxy": null, "proxy_mode":"direct","proxy_bypass":""})
+            expected(0, false, true)
         );
         assert!(settings.blackboard_enabled());
         assert_eq!(settings.web_read_proxy(), None);
@@ -563,20 +773,14 @@ mod tests {
             json!({"expected_revision": 0, "team_enabled_by_default": true}),
         )
         .unwrap();
-        assert_eq!(
-            saved,
-            json!({"revision": 1, "team_enabled_by_default": true, "blackboard_enabled_by_default": true, "web_read_proxy": null, "proxy_mode":"direct","proxy_bypass":""})
-        );
+        assert_eq!(saved, expected(1, true, true));
         assert!(settings.team_enabled());
         let saved_bb = patch(
             &settings,
             json!({"expected_revision": 1, "blackboard_enabled_by_default": false}),
         )
         .unwrap();
-        assert_eq!(
-            saved_bb,
-            json!({"revision": 2, "team_enabled_by_default": true, "blackboard_enabled_by_default": false, "web_read_proxy": null, "proxy_mode":"direct","proxy_bypass":""})
-        );
+        assert_eq!(saved_bb, expected(2, true, false));
         assert!(!settings.blackboard_enabled());
         assert_eq!(
             patch(
@@ -595,7 +799,7 @@ mod tests {
         let reopened = open(reg, false);
         assert_eq!(
             reopened.view(reopened.get().unwrap()),
-            json!({"revision": 3, "team_enabled_by_default": true, "blackboard_enabled_by_default": true, "web_read_proxy": null, "proxy_mode":"direct","proxy_bypass":""})
+            expected(3, true, true)
         );
         assert!(reopened.team_enabled());
         assert!(reopened.blackboard_enabled());
@@ -799,6 +1003,8 @@ mod tests {
                     web_read_proxy: Some(Some("http://127.0.0.1:7890".into())),
                     proxy_mode: None,
                     proxy_bypass: None,
+                    journal_cache_mib: None,
+                    journal_map_mib: None,
                 },
                 |_| Err(io::Error::other("sync failed")),
             )

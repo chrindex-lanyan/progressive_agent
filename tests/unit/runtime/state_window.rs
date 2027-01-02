@@ -55,19 +55,13 @@ fn runtime_full_history_verifies_one_snapshot_and_rejects_changed_prefix() {
             root.path(),
             crate::storage::StorageSettings {
                 journal_cache_max_bytes: serialized,
+                ..Default::default()
             },
         )
         .unwrap();
-        std::thread::sleep(Duration::from_millis(1100));
-        let scans = crate::storage::journal_scan_count_for_test();
-        for _ in 0..2 {
-            let (facts, _) = RuntimeService::state_history(&mut store, session, true).unwrap();
-            assert_eq!(facts.len(), 1);
-            assert_eq!(Some(&facts[0].event_id), expected.last());
-        }
-        assert_eq!(crate::storage::journal_scan_count_for_test() - scans, 1);
-        RuntimeService::state_history(&mut store, session, false).unwrap();
-        assert_eq!(crate::storage::journal_scan_count_for_test() - scans, 2);
+        let (facts, _) = RuntimeService::state_history(&mut store, session, true).unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(Some(&facts[0].event_id), expected.last());
 
         let db = rusqlite::Connection::open(data.join("storage.sqlite3")).unwrap();
         let set_title = |title: &str| {
@@ -80,11 +74,7 @@ fn runtime_full_history_verifies_one_snapshot_and_rejects_changed_prefix() {
         set_title("out of sync");
         assert!(RuntimeService::state_history(&mut store, session, true).is_err());
         set_title("runtime history");
-        let scans = crate::storage::journal_scan_count_for_test();
-        for _ in 0..2 {
-            RuntimeService::state_history(&mut store, session, true).unwrap();
-        }
-        assert_eq!(crate::storage::journal_scan_count_for_test() - scans, 1);
+        RuntimeService::state_history(&mut store, session, true).unwrap();
     }
 
     // A changed prefix outside the state window invalidates its cached facts.
@@ -121,6 +111,164 @@ fn runtime_full_history_verifies_one_snapshot_and_rejects_changed_prefix() {
         }
         assert_eq!(crate::storage::journal_scan_count_for_test() - scans, 2);
     }
+}
+
+/// Synthetic over-budget history. Only the scan count is a correctness gate.
+#[tokio::test]
+#[ignore = "long window timing; run explicitly with --nocapture"]
+async fn state_window_beyond_the_decoded_journal_budget() {
+    use std::io::{BufWriter, Write};
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let session = store
+        .create_session(Uuid::new_v4(), "long window")
+        .unwrap()
+        .id;
+    drop(store);
+    let path = data
+        .join("sessions")
+        .join(session.to_string())
+        .join("events.jsonl");
+    let mut fixture = BufWriter::new(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap(),
+    );
+    let stamp = now();
+    let payload = json!({"action":"approval_started","risk_reasons":["example".repeat(40)],
+        "text":"x".repeat(2700)});
+    for seq in 2..=22_000 {
+        let mut row = json!({"created_at":stamp,"event_id":Uuid::new_v4(),"payload":payload,
+            "schema_version":crate::storage::SCHEMA_VERSION,"seq":seq.to_string(),"session_id":session,
+            "type":"audit.note"});
+        row.sort_all_objects();
+        row["checksum"] = json!(digest(&encode(&row).unwrap()));
+        serde_json::to_writer(&mut fixture, &row).unwrap();
+        fixture.write_all(b"\n").unwrap();
+    }
+    fixture.flush().unwrap();
+    drop(fixture);
+    let bytes = path.metadata().unwrap().len();
+    assert!(bytes > 64 * 1024 * 1024);
+    let store = Storage::open(&data, &workspace).unwrap();
+    let runtime = RuntimeService::new(
+        Arc::new(Mutex::new(store)),
+        Arc::new(ToolHost::new(&workspace, ToolSettings::default()).unwrap()),
+        None,
+        None,
+        RuntimeSettings::default(),
+        broadcast::channel(16).0,
+    );
+    runtime.recover().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let scans = || runtime.db(|_| Ok(crate::storage::journal_scan_count_for_test()));
+    let start = Instant::now();
+    let first = runtime.state_window(session).await.unwrap();
+    let cold = start.elapsed();
+    let before = scans().await.unwrap();
+    let start = Instant::now();
+    for _ in 0..5 {
+        let next = runtime.state_window(session).await.unwrap();
+        assert_eq!(first["approval_state"], next["approval_state"]);
+        assert_eq!(first["usage"], next["usage"]);
+    }
+    let warm = start.elapsed();
+    let repeated = scans().await.unwrap() - before;
+    println!("events=22000 bytes={bytes} cold={cold:?} warm_5={warm:?} warm_scans={repeated}");
+    assert_eq!(repeated, 0);
+}
+
+#[tokio::test]
+async fn state_window_reuses_final_summary_when_journal_facts_exceed_four_mib() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let mut store = Storage::open(&data, &workspace).unwrap();
+    let session = store.create_session(Uuid::new_v4(), "summary").unwrap().id;
+    // Many old approval observations, only the latest state remains relevant.
+    for n in 0..18 {
+        let reason = if n == 17 {
+            "last".into()
+        } else {
+            "a".repeat(256 * 1024)
+        };
+        assert!(matches!(
+            store.append(EventDraft {
+                session_id: session,
+                event_id: Uuid::new_v4(),
+                kind: "audit.note".into(),
+                created_at: now(),
+                payload: json!({"action":"approval_started","risk_reasons":[reason]}),
+            }),
+            AppendOutcome::Committed(_)
+        ));
+    }
+    drop(store);
+    let store = Storage::open_with_settings(
+        &data,
+        &workspace,
+        crate::storage::StorageSettings {
+            journal_cache_max_bytes: 512 * 1024,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let runtime = RuntimeService::new(
+        Arc::new(Mutex::new(store)),
+        Arc::new(ToolHost::new(&workspace, ToolSettings::default()).unwrap()),
+        None,
+        None,
+        RuntimeSettings::default(),
+        broadcast::channel(16).0,
+    );
+    runtime.recover().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let scans = || runtime.db(|_| Ok(crate::storage::journal_scan_count_for_test()));
+    let before = scans().await.unwrap();
+    let first = runtime.state_window(session).await.unwrap();
+    assert_eq!(first["approval_state"]["risk_reasons"], json!(["last"]));
+    let cached = runtime.state_window_cache.lock().unwrap().clone().unwrap();
+    runtime
+        .db(move |store| {
+            store.enqueue_input(session, Uuid::new_v4(), "dynamic input")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let next = runtime.state_window(session).await.unwrap();
+    assert_eq!(next["approval_state"], first["approval_state"]);
+    assert_eq!(next["window"]["pending_inputs"], 1);
+    assert_eq!(scans().await.unwrap() - before, 1);
+    assert!(Arc::ptr_eq(
+        &cached,
+        runtime.state_window_cache.lock().unwrap().as_ref().unwrap()
+    ));
+    runtime.state(session).await.unwrap();
+    assert_eq!(scans().await.unwrap() - before, 2);
+    runtime
+        .append(
+            session,
+            "audit.note",
+            json!({"action":"approval_started","risk_reasons":["new"]}),
+        )
+        .await
+        .unwrap();
+    let updated = runtime.state_window(session).await.unwrap();
+    assert_eq!(updated["approval_state"]["risk_reasons"], json!(["new"]));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    runtime.state_window(session).await.unwrap();
+    let db = rusqlite::Connection::open(data.join("storage.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE sessions SET title='wrong' WHERE id=?1",
+        [session.to_string()],
+    )
+    .unwrap();
+    assert!(runtime.state_window(session).await.is_err());
 }
 
 #[tokio::test]

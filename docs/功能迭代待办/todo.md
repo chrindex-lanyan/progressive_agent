@@ -2,6 +2,37 @@
 
 这里记录未完成的工作、验收方法和已有的实测证据。已交付功能见[使用指南](../使用指南.md)，实现细节见[文档导航](../README.md)。
 
+## 长会话性能复测
+
+以下九条路径已调整。下一步用 Windows 桌面连接 SSH 工作区，对照 RC4 复测同一份长会话。分开记录工具排队、执行、卡片更新和下一请求准备时间。首次打开和连续操作分别计时。
+
+| 顺序 | 路径 | 验收重点 |
+| --- | --- | --- |
+| P0-1 | 历史定位与追加 | 精简历史超过缓存预算后仍能增量追加、定位原始事件。区分重建正文与单条读取的开销 |
+| P0-2 | 状态刷新 | 状态记录超过 4 MiB 后，检查 30 秒无变化期间的扫描次数。控制、输入与审批变化仍须可见 |
+| P1-1 | 压缩检查点 | 多层摘要跨步复用，切换模型、显式回放和重启后保持请求一致 |
+| P1-2 | 团队权限 | 测量派发前的耗时，权限变化在执行时生效 |
+| P1-3 | 插件、MCP、帮助与新输入 | 按请求定位已提交的工具清单和输入，核对所属会话与步骤 |
+| P1-4 | 请求构建与资产 | 核对编码、重复资产读写和首次发布的持久性 |
+| P2-1 | 文件预览 | 比较本地与 SSH 分块读取，保存前仍校验文件版本 |
+| P2-2 | 后台作业 | 观察折叠、运行和完成后的查询量及通知 |
+| P2-3 | 历史搜索 | 验证分页、详情和跨工作区可见性 |
+
+以下测试使用独立的合成会话。计时时逐项运行，同时记录进程私有内存和工作集。增量读取要分开比较新消息、重复页和空读，多会话交替要同时核对耗时和日志重扫次数。
+
+```sh
+# 1.3 万至 10 万条历史，比较首次淘汰前后的请求构建
+cargo test --release --locked -p progressive_agent --lib long_history_across_cache_budget -- --ignored --nocapture
+# 增量读取。用 1 MiB 测试映射连续跨过内存和映射上限，另测工具密集及超长会话
+cargo test --release --locked -p progressive_agent --lib incremental_transcript_across_cache_budget -- --ignored --nocapture
+# 同一工作区交替使用一个长会话和两个短会话
+cargo test --release --locked -p progressive_agent --lib interleaved_history_across_cache_budget -- --ignored --nocapture
+# 以大块工具输出写满实际可配置的最小映射 256 MiB
+cargo test --release --locked -p progressive_agent --lib request_history_across_mapping_limit -- --ignored --nocapture
+# Linux 下比较首次和连续五次状态查询
+cargo test --locked -p progressive_agent --lib state_window_beyond_the_decoded_journal_budget -- --ignored --nocapture
+```
+
 ## JavaScript 脚本工具
 
 **已评估，尚未开发。** [方案与验证记录](JavaScript脚本工具评估.md)以 v0.2.41 为基线。先验证实际构建，再并行接入本地和 SSH，最后对照验收。P1 在只读版验证后单独决定。

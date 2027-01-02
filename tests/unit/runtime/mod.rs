@@ -735,6 +735,78 @@ async fn offline_ssh_member_reports_a_workspace_failure_before_sending() {
 }
 
 #[tokio::test]
+async fn below_pressure_main_request_keeps_measured_history_for_snapshot() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let (run, step) = admission_owner(&f).await;
+    let mut measured = None;
+    let mut manual = false;
+    let plan = f
+        .runtime
+        .prepare_main_request(f.session, run, &step, &[], &mut manual, &mut measured)
+        .await
+        .unwrap();
+    assert!(plan.is_none());
+    let (body, encoded, _, _) = measured.unwrap().projected.unwrap();
+    assert_eq!(encoded, serde_json::to_vec(&body).unwrap());
+}
+
+#[tokio::test]
+async fn switching_to_a_protected_route_keeps_history_and_original_snapshot_ids() {
+    let f = fixture(
+        vec![text("first"), text("second")],
+        RuntimeSettings::default(),
+    )
+    .await;
+    for _ in 0..2 {
+        submit(&f).await;
+        done(&f).await;
+    }
+    let original = events(&f).await;
+    let first = original
+        .iter()
+        .find(|e| e.kind == "request.snapshot")
+        .unwrap();
+    assert!(
+        !first.payload["context_event_ids"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let (run, mut step) = admission_owner(&f).await;
+    let view = f
+        .runtime
+        .main_view(f.session, Some((run, &step)))
+        .await
+        .unwrap();
+    step.model.config.profile = Profile::OpenAiResponses;
+    step.model.config.reasoning_effort = Some("high".into());
+    let protected = f
+        .runtime
+        .main_view(f.session, Some((run, &step)))
+        .await
+        .unwrap();
+    assert_eq!(protected.messages, view.messages);
+    // The legacy continuation lookup hands the verified history to the
+    // storage worker. Planning still needs the exact same events afterwards.
+    step.model.config.provider_v2 = None;
+    let mut after = events(&f).await;
+    let before_prefix = serde_json::to_vec(&after).unwrap();
+    f.runtime
+        .prepare_main_prefix(f.session, run, &step, &mut after)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_vec(&after).unwrap(), before_prefix);
+    assert_eq!(
+        after
+            .iter()
+            .find(|e| e.event_id == first.event_id)
+            .unwrap()
+            .payload,
+        first.payload
+    );
+}
+
+#[tokio::test]
 async fn main_prefix_keeps_ssh_environment_and_tools_consistent_across_disconnect() {
     let mut f = fixture(vec![], RuntimeSettings::default()).await;
     let (backend, opening) = crate::workspace_backend::tests::pending_ssh_fixture(&f._temp);
@@ -742,10 +814,10 @@ async fn main_prefix_keeps_ssh_environment_and_tools_consistent_across_disconnec
     drop(opening);
     Arc::get_mut(&mut f.runtime).unwrap().backend = backend.clone();
     let (run, step) = admission_owner(&f).await;
-    let history = events(&f).await;
+    let mut history = events(&f).await;
     let prefix = f
         .runtime
-        .prepare_main_prefix(f.session, run, &step, &history);
+        .prepare_main_prefix(f.session, run, &step, &mut history);
     tokio::pin!(prefix);
     {
         let _store = f.runtime.store.lock().unwrap();
@@ -797,10 +869,10 @@ async fn main_prefix_waits_for_ssh_capabilities_and_can_be_cancelled() {
         Arc::get_mut(&mut f.runtime).unwrap().backend = backend.clone();
         let (run, step) = admission_owner(&f).await;
         backend.set_connection_state(crate::workspace_backend::RemoteConnectionState::Connecting);
-        let history = events(&f).await;
+        let mut history = events(&f).await;
         let prefix = f
             .runtime
-            .prepare_main_prefix(f.session, run, &step, &history);
+            .prepare_main_prefix(f.session, run, &step, &mut history);
         tokio::pin!(prefix);
         assert!(futures_util::poll!(&mut prefix).is_pending());
         if stop {
@@ -1141,6 +1213,10 @@ async fn reopen_fixture(f: &mut Fixture) {
 }
 
 async fn reopen_drained_fixture(f: &mut Fixture) {
+    reopen_with_storage_settings(f, Default::default()).await;
+}
+
+async fn reopen_with_storage_settings(f: &mut Fixture, settings: crate::storage::StorageSettings) {
     assert_eq!(f.runtime.leaders.load(Ordering::SeqCst), 0);
     let generation = f.runtime.generation;
     let store = f.runtime.store.clone();
@@ -1154,7 +1230,7 @@ async fn reopen_drained_fixture(f: &mut Fixture) {
         let replacement = Storage::open(&scratch, &workspace).unwrap();
         let mut guard = store.lock().unwrap();
         drop(std::mem::replace(&mut *guard, replacement));
-        *guard = Storage::open(&data, &workspace).unwrap();
+        *guard = Storage::open_with_settings(&data, &workspace, settings).unwrap();
     })
     .await
     .unwrap();
@@ -5816,8 +5892,10 @@ async fn read_batch_preserves_result_order_and_write_barriers() {
     .await;
     std::fs::write(f.workspace.join("source.txt"), "before").unwrap();
     std::fs::write(f.workspace.join("second.txt"), "second").unwrap();
+    let db = tool_recovery::track_group_commits(&f);
     submit(&f).await;
     done(&f).await;
+    assert_eq!(tool_recovery::group_sizes(&db), [4, 2]);
 
     let history = events(&f).await;
     let mut pending = 0;
@@ -5865,6 +5943,90 @@ async fn read_batch_preserves_result_order_and_write_barriers() {
         .collect();
     assert_eq!(tools.len(), 8);
     assert!(tools[6]["content"].as_str().unwrap().contains("after"));
+}
+
+#[tokio::test]
+async fn read_batch_resets_format_streak_once_and_keeps_mixed_results_serial() {
+    let f = fixture(
+        vec![
+            calls(&[
+                ("bad", "missing", json!({})),
+                ("a", "file.read", json!({"path":"source.txt"})),
+                ("b", "file.list", json!({"path":"."})),
+            ]),
+            calls(&[
+                ("absent", "file.read", json!({"path":"absent.txt"})),
+                ("c", "file.read", json!({"path":"source.txt"})),
+            ]),
+            text("done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    std::fs::write(f.workspace.join("source.txt"), "test").unwrap();
+    let db = tool_recovery::track_group_commits(&f);
+    submit(&f).await;
+    done(&f).await;
+    assert_eq!(tool_recovery::group_sizes(&db), [2]);
+    let history = events(&f).await;
+    let results: Vec<_> = history.iter().filter(|e| e.kind == "tool.result").collect();
+    assert_eq!(results.len(), 5);
+    assert_eq!(results[1].payload["format_streak_reset"], true);
+    assert_eq!(results[2].payload["format_streak_reset"], false);
+    assert_eq!(results[3].payload["status"], "failed");
+    assert_eq!(results[4].payload["status"], "completed");
+    assert_eq!(f.runtime.lock().sessions[&f.session].format_failures, 0);
+}
+
+#[tokio::test]
+async fn read_batch_rejected_result_does_not_reexecute_or_strand_other_reads() {
+    let mut f = fixture(
+        vec![
+            calls(&[
+                ("first", "file.read", json!({"path":"source.txt"})),
+                ("second", "file.read", json!({"path":"source.txt"})),
+            ]),
+            text("done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    // No cached append proof: the grouped path must return both payloads for
+    // serial settlement. Reject the first individual append only.
+    f.runtime.shutdown();
+    reopen_with_storage_settings(
+        &mut f,
+        crate::storage::StorageSettings {
+            journal_cache_max_bytes: 0,
+            ..Default::default()
+        },
+    )
+    .await;
+    std::fs::write(f.workspace.join("source.txt"), "test").unwrap();
+    *f.runtime.append_rejection_gate.lock().unwrap() = Some(Arc::new(AppendRejectionGate {
+        session: f.session,
+        kind: "tool.result",
+    }));
+    submit(&f).await;
+    done(&f).await;
+    f.runtime.reconcile_calls(f.session).await.unwrap();
+    let history = events(&f).await;
+    assert_eq!(
+        history.iter().filter(|e| e.kind == "tool.started").count(),
+        2
+    );
+    let results: Vec<_> = history.iter().filter(|e| e.kind == "tool.result").collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].payload["status"], "interrupted");
+    assert_eq!(results[1].payload["status"], "completed");
+    assert_eq!(results[1].payload["provider_tool_id"], "second");
+    assert!(
+        results[1].payload["message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("test")
+    );
+    assert!(!history.iter().any(|e| e.kind == "tool.late_evidence"));
 }
 
 #[tokio::test]
@@ -9451,7 +9613,7 @@ async fn disabled_compaction_with_queued_compact_and_skill_switch_recovers_witho
     let mut manual_started = false;
     let Err(err) = f
         .runtime
-        .prepare_main_request(f.session, run, &step, &[], &mut manual_started)
+        .prepare_main_request(f.session, run, &step, &[], &mut manual_started, &mut None)
         .await
     else {
         panic!("skill precheck must reject even when compaction is disabled");

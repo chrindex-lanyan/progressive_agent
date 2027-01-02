@@ -467,6 +467,7 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
                 offset: 0,
                 max_bytes: None,
                 encoding: FsReadEncoding::Auto,
+                omit_sha256: false,
             },
         ),
     )
@@ -532,12 +533,14 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
                 offset: 0,
                 max_bytes: None,
                 encoding: FsReadEncoding::Auto,
+                omit_sha256: false,
             },
         ),
     )
     .await;
     assert_eq!(rd_auto_bin["result"]["encoding"], "omitted");
     assert_eq!(rd_auto_bin["result"]["binary"], true);
+    assert_eq!(rd_auto_bin["result"]["sha256"], wr_bin["result"]["sha256"]);
 
     let rd_b64 = rpc(
         &rt,
@@ -551,10 +554,12 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
                 offset: 0,
                 max_bytes: None,
                 encoding: FsReadEncoding::Base64,
+                omit_sha256: true,
             },
         ),
     )
     .await;
+    assert!(rd_b64["result"]["sha256"].is_null());
     assert_eq!(
         BASE64
             .decode(rd_b64["result"]["content"].as_str().unwrap())

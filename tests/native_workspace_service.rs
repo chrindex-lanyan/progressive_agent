@@ -788,6 +788,43 @@ fn observation_worker_proc(store_dir: &Path) -> PathBuf {
     );
 }
 
+#[tokio::test]
+async fn new_workers_keep_both_history_budgets_until_host_restart() {
+    let f = Fixture::new("http://127.0.0.1:9");
+    let native = f.start().await;
+    let mut cli = Client::connect(&native).await;
+    let active = cli.success(None, "workbench.settings.get", json!({})).await;
+    let config = fs::read_to_string(&f.config).unwrap();
+    fs::write(&f.config, format!("{config}\n[storage]\njournal_cache_max_bytes=33554432\njournal_map_max_bytes=536870912\n")).unwrap();
+    let workspace = cli
+        .success(None, "workbench.add", json!({"directory":f.a}))
+        .await["workspace"]["id"]
+        .clone();
+    create_session(&mut cli, &workspace, Uuid::new_v4()).await;
+    let dir = f.state.join("workers").join(workspace.as_str().unwrap());
+    let process = observation_worker_proc(&dir);
+    let env = fs::read(process.join("environ")).unwrap();
+    for (name, key) in [
+        (
+            "PA_STORAGE_JOURNAL_CACHE_MAX_BYTES",
+            "journal_cache_active_bytes",
+        ),
+        (
+            "PA_STORAGE_JOURNAL_MAP_MAX_BYTES",
+            "journal_map_active_bytes",
+        ),
+    ] {
+        let expected = format!("{name}={}", active[key]);
+        assert!(
+            env.split(|b| *b == 0)
+                .any(|pair| pair == expected.as_bytes()),
+            "{name}"
+        );
+    }
+    drop(cli);
+    native.close().await;
+}
+
 // Measure the same three reads made by an idle WebUI. "cold" below is the
 // first RPC of each kind after worker startup, not a dropped OS page cache.
 #[tokio::test]
@@ -826,6 +863,7 @@ async fn benchmark_idle_session_observations() {
         workspace_id,
         StorageSettings {
             journal_cache_max_bytes: 128 * 1024 * 1024,
+            ..Default::default()
         },
     )
     .unwrap();

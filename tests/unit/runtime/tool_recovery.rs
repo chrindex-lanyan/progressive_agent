@@ -1,5 +1,81 @@
 use super::*;
 
+// Observe how far each commit advances the durable receipt. This also catches
+// a regression where the runtime silently falls back to individual appends.
+pub(super) fn track_group_commits(f: &Fixture) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(f._temp.path().join("data/storage.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE read_groups(width INTEGER);
+         CREATE TRIGGER record_group AFTER UPDATE ON journal_heads WHEN NEW.seq > OLD.seq + 1
+         BEGIN INSERT INTO read_groups VALUES (NEW.seq - OLD.seq); END;",
+    )
+    .unwrap();
+    db
+}
+
+pub(super) fn group_sizes(db: &rusqlite::Connection) -> Vec<usize> {
+    db.prepare("SELECT width FROM read_groups ORDER BY rowid")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn ssh_read_batch_publishes_each_receipt_in_recovered_order() {
+    let mut f = fixture(
+        vec![
+            calls(&[
+                (
+                    "lines",
+                    "file.read",
+                    json!({"path":"hello.txt","start_line":2,"end_line":2}),
+                ),
+                (
+                    "meta",
+                    "file.read",
+                    json!({"path":"hello.txt","metadata_only":true}),
+                ),
+            ]),
+            text("done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    let (backend, supervisor) = crate::workspace_backend::mock_remote_backend(&f._temp).await;
+    Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
+    let db = track_group_commits(&f);
+    let mut notices = f.runtime.events.subscribe();
+    submit(&f).await;
+    done(&f).await;
+    supervisor.shutdown().await;
+    assert_eq!(group_sizes(&db), [2]);
+    drop(db);
+
+    let mut published = Vec::new();
+    while let Ok(frame) = notices.try_recv() {
+        let event = &frame["params"]["event"];
+        if frame["method"] == "session.event" && event["type"] == "tool.result" {
+            published.push(event.clone());
+        }
+    }
+    assert_eq!(published.len(), 2);
+    assert_eq!(published[0]["payload"]["provider_tool_id"], "lines");
+    assert_eq!(published[1]["payload"]["provider_tool_id"], "meta");
+    for event in &published {
+        assert_eq!(event["payload"]["status"], "completed");
+        assert_eq!(event["payload"]["effect"], "read");
+    }
+    reopen_fixture(&mut f).await;
+    let recovered: Vec<_> = events(&f)
+        .await
+        .into_iter()
+        .filter(|e| e.kind == "tool.result")
+        .collect();
+    assert_eq!(json!(recovered), json!(published));
+}
+
 #[tokio::test]
 async fn observed_rejections_keep_the_current_feedback_and_replay_every_snapshot() {
     let bad = |id| calls(&[(id, "execute", json!({"scripts":["-lc"]}))]);

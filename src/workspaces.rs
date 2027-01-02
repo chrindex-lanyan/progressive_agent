@@ -2173,6 +2173,8 @@ pub async fn run(
         registry.clone(),
         options.team_enabled_by_default,
         options.blackboard_enabled_by_default,
+        base_config.storage,
+        |name| std::env::var_os(name).is_some(),
     ));
     provider.registry().bind_network(&settings.network);
     let mcp_manager = crate::mcp::McpManager::with_network(

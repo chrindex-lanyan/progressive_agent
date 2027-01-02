@@ -1389,7 +1389,11 @@ impl Storage {
             recent: Default::default(),
             journal_cache: Vec::new(),
             journal_cache_max_bytes: settings.journal_cache_max_bytes,
+            journal_map_max_bytes: settings.journal_map_max_bytes,
             oversized_journal: None,
+            published_assets: Default::default(),
+            live_index: None,
+            live_checkpoint: None,
             verified_large_append: None,
             checked_frames: Default::default(),
             #[cfg(test)]
@@ -1399,7 +1403,6 @@ impl Storage {
             transcript_boundaries: Default::default(),
             transcript_pages: Default::default(),
             event_window: None,
-            state_history: None,
             history_index: history_index::HistoryIndex::default(),
         }
     }

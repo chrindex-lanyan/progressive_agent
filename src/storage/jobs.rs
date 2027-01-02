@@ -192,42 +192,48 @@ impl Storage {
         session: Uuid,
     ) -> std::result::Result<Vec<BackgroundJob>, RpcError> {
         self.get_session(session)?;
-        let mut statement = self.db.prepare(
-            &format!("SELECT {JOB_COLUMNS} FROM background_jobs WHERE session_id=?1 ORDER BY created_at DESC,id DESC LIMIT ?2"),
+        // Use SQLite JSON values (->) so booleans and arrays retain their types.
+        // The list never materializes script bodies, arguments or captured output.
+        let mut statement = self.db.prepare_cached(
+            "SELECT id,session_id,status,effect,reason,output_bytes,output_truncated,created_at,
+                    json_object('name',request_json->'name','summary',request_json->'summary',
+                                'plan_hash',request_json->'plan_hash','source',request_json->'source'),
+                    CASE WHEN result_json IS NOT NULL THEN
+                        json_object('code',result_json->'code',
+                                    'business_success',result_json->'business_success',
+                                    'spawned',result_json->'spawned','reaped',result_json->'reaped',
+                                    'output_complete',result_json->'output_complete',
+                                    'artifacts',result_json->'artifacts',
+                                    'exit_code',result_json->'$.scripts[#-1].exit_code') END,
+                    updated_at,finished_at,json_type(result_json,'$.artifacts') IS NOT NULL
+               FROM background_jobs WHERE session_id=?1 ORDER BY created_at DESC,id DESC LIMIT ?2",
         ).map_err(storage_error)?;
         let rows = statement
             .query_map(
                 params![session.to_string(), MAX_JOBS_PER_SESSION as i64],
-                job_row,
+                |row| {
+                    let mut job = job_row(row)?;
+                    if job.request["source"] != "ssh"
+                        && let Some(request) = job.request.as_object_mut()
+                    {
+                        request.remove("source");
+                    }
+                    if let Some(Value::Object(summary)) = &mut job.result {
+                        if !row.get::<_, bool>(12)? {
+                            summary.remove("artifacts");
+                        }
+                        if !summary.get("exit_code").is_some_and(Value::is_i64) {
+                            summary.remove("exit_code");
+                        }
+                    }
+                    Ok(job)
+                },
             )
             .map_err(storage_error)?;
         let mut jobs = rows
             .map(|row| row.map_err(storage_error))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         jobs.reverse();
-        for job in &mut jobs {
-            let remote = job.request["source"] == "ssh";
-            job.request = json!({
-                "name":job.request["name"],
-                "summary":job.request["summary"],
-                "plan_hash":job.request["plan_hash"],
-            });
-            if remote {
-                job.request["source"] = json!("ssh");
-            }
-            if let Some(result) = &job.result {
-                // Keep the frozen journal projection unchanged for replay.
-                let mut summary = result_summary(result);
-                if let Some(exit) = result["scripts"]
-                    .as_array()
-                    .and_then(|rows| rows.last())
-                    .and_then(|row| row["exit_code"].as_i64())
-                {
-                    summary["exit_code"] = json!(exit);
-                }
-                job.result = Some(summary);
-            }
-        }
         Ok(jobs)
     }
 

@@ -123,13 +123,25 @@ pub(crate) fn checkpoint_config_matches(frozen: &Value, current: &Value) -> bool
         })
 }
 
-pub(crate) fn live_checkpoint(
+/// One verified anchor per worker. Only live history uses this shortcut.
+/// The store verifies the append-only prefix before calling us. New records
+/// can still change visibility of earlier reminders and preempted goal rounds.
+pub(crate) struct LiveCheckpoint {
+    session: Uuid,
+    committed_body: bool,
+    visible: Vec<bool>,
+    base: ContextCheckpoint,
+}
+
+pub(crate) fn live_checkpoint<'a>(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     history: &[JournalEvent],
     selection: &Value,
     config: &ProviderConfig,
     committed_body: bool,
-) -> Result<Option<ContextCheckpoint>, RpcError> {
+    live: &impl Fn(&JournalEvent) -> bool,
+    cached: &'a mut Option<LiveCheckpoint>,
+) -> Result<Option<&'a ContextCheckpoint>, RpcError> {
     let Some(index) = history.iter().rposition(is_main_projection) else {
         return Ok(None);
     };
@@ -163,8 +175,24 @@ pub(crate) fn live_checkpoint(
     } else {
         return Ok(None);
     };
-    resolve(read, history, anchor, committed_body)
+    let row = &history[anchor];
+    let visible = || history[..anchor].iter().map(live);
+    if !cached.as_ref().is_some_and(|entry| {
+        entry.session == row.session_id
+            && entry.base.snapshot_id == row.event_id
+            && entry.committed_body == committed_body
+            && entry.visible.iter().copied().eq(visible())
+    }) {
+        *cached = resolve(read, history, anchor, committed_body)?.map(|base| LiveCheckpoint {
+            session: row.session_id,
+            committed_body,
+            visible: visible().collect(),
+            base,
+        });
+    }
+    Ok(cached.as_ref().map(|entry| &entry.base))
 }
+
 pub(crate) fn context_checkpoint(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     history: &[JournalEvent],

@@ -21,7 +21,7 @@
 #   PA_MODEL_PROVIDER, PA_MODEL_ID
 #   PA_INGRESS_CONFIG_JSON
 #   PA_EXPORTS_TTL_SECONDS
-#   PA_STORAGE_JOURNAL_CACHE_MAX_BYTES
+#   PA_STORAGE_JOURNAL_CACHE_MAX_BYTES, PA_STORAGE_JOURNAL_MAP_MAX_BYTES
 #
 # A relative path supplied through an environment variable is anchored to the
 # same base as a relative path in this file: this file's directory. When the
@@ -52,12 +52,12 @@
 # data_dir = "/absolute/private/workspaces"
 # allowed_roots = ["/absolute/projects"]
 #
-# Per-workspace decoded journal cache for appends and live session observation
-# (startup only). Both the four-journal LRU limit and this accounted-byte budget
-# apply. Zero disables caching; oversized journals always use full verification.
-# This is NOT a total heap/RSS limit; see docs/03-详细设计/开发运维与发布指南.md, "Journal cache budget".
+# Per-workspace history cache. Both limits are in bytes, applied at startup.
+# One temporary file mapping holds older request inputs on demand.
+# Setting the memory budget to zero disables both tiers.
 # [storage]
-# journal_cache_max_bytes = 67108864  # 64 MiB, default
+# journal_cache_max_bytes = 67108864    # 64 MiB of accounted heap
+# journal_map_max_bytes = 4294967296    # 4 GiB capacity, range 256 MiB to 32 GiB
 #
 # Optional model provider
 # ---------------------------------------------------------------------------

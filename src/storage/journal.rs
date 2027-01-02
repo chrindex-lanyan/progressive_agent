@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 
 #[path = "main_request_history.rs"]
 mod main_request_history;
+pub(super) use main_request_history::LiveIndex;
 #[path = "journal_pages.rs"]
 mod pages;
 #[path = "journal_recovery.rs"]
@@ -16,14 +17,10 @@ const INDEXED_EVENT: &str =
     "SELECT EXISTS(SELECT 1 FROM event_index WHERE session_id=?1 AND seq=?2 AND event_id=?3)";
 
 const OBSERVATION_BYTES: usize = 512 * 1024;
-// Mixed coding histories carry usage for every model step. Keep one reduced
-// state projection per worker; the event page budget is independent.
-const STATE_HISTORY_BYTES: usize = 4 * 1024 * 1024;
-
 // Bind an append proof to the file identity, length and change timestamp.
 // Observation caches have a separate, stricter stability requirement.
 #[derive(Clone, PartialEq, Eq)]
-struct TranscriptFileVersion {
+pub(super) struct TranscriptFileVersion {
     #[cfg(target_os = "linux")]
     identity: (u64, u64, u64, i64, i64, i64, i64, u32, u32, u32, u64),
     #[cfg(windows)]
@@ -31,8 +28,14 @@ struct TranscriptFileVersion {
 }
 
 impl TranscriptFileVersion {
+    fn bytes(&self) -> u64 {
+        #[cfg(any(target_os = "linux", windows))]
+        return self.identity.2;
+        #[cfg(not(any(target_os = "linux", windows)))]
+        0
+    }
     #[cfg(target_os = "linux")]
-    fn reusable(&self) -> bool {
+    pub(super) fn reusable(&self) -> bool {
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
         let (_, _, _, seconds, nanos, ..) = self.identity;
         let Some(changed_at) = u64::try_from(seconds)
@@ -49,8 +52,14 @@ impl TranscriptFileVersion {
             .is_ok_and(|age| age >= Duration::from_secs(1))
     }
 
-    #[cfg(not(target_os = "linux"))]
-    fn reusable(&self) -> bool {
+    #[cfg(windows)]
+    pub(super) fn reusable(&self) -> bool {
+        // windows_version requires both a stable file ID and ChangeTime.
+        true
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    pub(super) fn reusable(&self) -> bool {
         false
     }
 }
@@ -70,6 +79,8 @@ pub(super) struct VerifiedLargeAppend {
     file: TranscriptFileVersion,
     data_version: i64,
     changes: u64,
+    // The only guarded append in the main loop checks the current skill selection.
+    latest_skill: Option<Uuid>,
 }
 
 pub(super) struct CachedJournal {
@@ -77,9 +88,7 @@ pub(super) struct CachedJournal {
     version: TranscriptFileVersion,
     head: Option<(u64, String, String)>,
     events: Vec<JournalEvent>,
-    // A live read establishes its own proof from an already stable file.
-    // Conversely that proof alone does not qualify the index for incremental append.
-    live_verified: bool,
+    // A read may validate the journal without verifying the SQLite event index.
     append_verified: bool,
     // Reserved even while synchronous append owns the event Vec. This avoids
     // undercounting an in-flight prefix and makes idempotent refill exact.
@@ -149,7 +158,7 @@ fn transcript_file_version(path: &Path) -> Result<Option<TranscriptFileVersion>>
     }
 }
 
-fn transcript_metadata_version(
+pub(super) fn transcript_metadata_version(
     path: &Path,
     m: &fs::Metadata,
 ) -> Result<Option<TranscriptFileVersion>> {
@@ -245,13 +254,6 @@ pub(crate) struct RecoveryVersion {
     point: JournalPointVersion,
     title: String,
     chain: String,
-}
-
-pub(super) struct CachedStateHistory {
-    session: Uuid,
-    version: RecoveryVersion,
-    // Store the reduced projection as bytes so the capacity limit includes nested JSON.
-    facts: Box<[u8]>,
 }
 
 pub(super) struct CheckedTranscriptBoundary {
@@ -371,7 +373,7 @@ pub(super) struct CommittedBoundary {
 
 /// The digest `validate_event` already proved for this record. Schema-2 events
 /// carry it as their checksum; only a v1 creation event has none.
-fn committed_digest(event: &JournalEvent) -> Result<String> {
+pub(super) fn committed_digest(event: &JournalEvent) -> Result<String> {
     match event.checksum.as_deref() {
         Some(checksum) => Ok(checksum.to_string()),
         None => event_digest(event),
@@ -742,15 +744,19 @@ impl Storage {
 
     /// Borrow a verified prefix only for the live UI projections. A warm read
     /// still proves the file generation, creation, durable receipt and committed
-    /// boundary. Explicit on-disk audit, replay and execution keep physical reads.
+    /// boundary. Explicit audit and replay keep physical reads.
     pub(crate) fn with_live_observation<T>(
         &mut self,
         session_id: Uuid,
         project: impl FnOnce(&Self, &[JournalEvent]) -> std::result::Result<T, RpcError>,
     ) -> std::result::Result<T, RpcError> {
         self.check_healthy()?;
-        let session = self.get_session(session_id)?;
         let path = self.journal_path(session_id);
+        if let Some(cached) = self.live_cached_journal(session_id)? {
+            let result = project(self, &cached.events);
+            self.confirm_observation(&path, session_id, &cached.version, &cached.head)?;
+            return result;
+        }
         let version = if self.journal_cache_max_bytes == 0 {
             None
         } else {
@@ -762,41 +768,7 @@ impl Storage {
             let journal = self.verified_journal(session_id).map_err(storage_error)?;
             return project(self, &journal);
         };
-        let operation = self.observed_creation(&session).map_err(storage_error)?;
         let head = self.journal_head(session_id).map_err(storage_error)?;
-        let matched = self.matching_journal_cache(session_id, &operation, &head, &version);
-        if let Some(index) = matched.filter(|&index| {
-            let entry = &self.journal_cache[index];
-            entry.live_verified
-                && self
-                    .boundaries
-                    .get(&session_id)
-                    .and_then(|boundary| boundary.title(&entry.events))
-                    == Some(session.title.as_str())
-        }) {
-            let entry = self.journal_cache.remove(index);
-            self.journal_cache.push(entry);
-            let result = project(
-                self,
-                &self
-                    .journal_cache
-                    .last()
-                    .expect("recent journal entry")
-                    .events,
-            );
-            if let Err(error) = self.confirm_observation(&path, session_id, &version, &head) {
-                self.invalidate_journal_cache(session_id);
-                return Err(error);
-            }
-            return result;
-        }
-
-        // Even an append cache hit can originate in a coarse ctime tick.
-        // Establish the observation proof from a physical read of a file that
-        // was already stable before scanning. Preserve any matching, existing
-        // append proof, but do not grant incremental indexing based on a read.
-        let append_verified =
-            matched.is_some_and(|index| self.journal_cache[index].append_verified);
         self.invalidate_journal_cache(session_id);
         let journal = self.verified_journal(session_id).map_err(storage_error)?;
         let result = project(self, &journal)?;
@@ -804,8 +776,6 @@ impl Storage {
         let heap = self.measure_journal_heap(&journal);
         if self.reserve_cached_journal(session_id, version, head, journal.capacity(), heap) {
             let cached = self.journal_cache.last_mut().expect("reserved cache entry");
-            cached.live_verified = true;
-            cached.append_verified = append_verified;
             cached.events = journal;
         }
         Ok(result)
@@ -864,10 +834,20 @@ impl Storage {
         &self,
         session_id: Uuid,
     ) -> std::result::Result<Option<RecoveryVersion>, RpcError> {
+        Ok(self
+            .live_version(session_id)?
+            .filter(|version| version.point.file.reusable()))
+    }
+
+    fn live_version(
+        &self,
+        session_id: Uuid,
+    ) -> std::result::Result<Option<RecoveryVersion>, RpcError> {
+        self.check_healthy()?;
         let session = self.get_session(session_id)?;
         let Some(point) = self
             .journal_point_version(&session, &self.journal_path(session_id))?
-            .filter(|point| point.file.reusable() && point.head.is_some())
+            .filter(|point| point.head.is_some())
         else {
             return Ok(None);
         };
@@ -886,45 +866,72 @@ impl Storage {
         }))
     }
 
-    pub(crate) fn cached_state_history(
-        &mut self,
+    /// The window caches its final journal summary, never mutable database rows.
+    pub(crate) fn state_window_version(
+        &self,
         session: Uuid,
-    ) -> std::result::Result<Option<StateHistory>, RpcError> {
-        let Some(cached) = self.state_history.as_ref().filter(|c| c.session == session) else {
-            return Ok(None);
-        };
-        if self.recovery_version(session)?.as_ref() != Some(&cached.version) {
-            self.state_history = None;
+    ) -> std::result::Result<Option<(RecoveryVersion, usize)>, RpcError> {
+        let limit = self.journal_cache_max_bytes.min(4 * 1024 * 1024);
+        if limit == 0 {
             return Ok(None);
         }
-        let Ok(facts) = serde_json::from_slice(&cached.facts) else {
-            self.state_history = None;
-            return Ok(None);
-        };
-        if self.recovery_version(session)?.as_ref() != Some(&cached.version) {
-            self.state_history = None;
-            return Err(observation_changed());
-        }
-        Ok(Some(facts))
+        Ok(self
+            .recovery_version(session)?
+            .map(|version| (version, limit)))
     }
 
-    pub(crate) fn remember_state_history(
-        &mut self,
+    /// Message bodies and tool bindings are intact. Snapshot-only metadata
+    /// may be abbreviated, so use live_event for a complete frozen record.
+    pub(super) fn live_rows(
+        &self,
         session: Uuid,
-        version: RecoveryVersion,
-        facts: &StateHistory,
-    ) {
-        let mut bytes = vec![0; self.journal_cache_max_bytes.min(STATE_HISTORY_BYTES)];
-        let mut writer = std::io::Cursor::new(bytes.as_mut_slice());
-        if serde_json::to_writer(&mut writer, facts).is_ok() {
-            let size = writer.position() as usize;
-            bytes.truncate(size);
-            self.state_history = Some(CachedStateHistory {
-                session,
-                version,
-                facts: bytes.into_boxed_slice(),
-            });
+    ) -> std::result::Result<Option<(&TranscriptFileVersion, &[JournalEvent])>, RpcError> {
+        if let Some(index) = self.live_index_for(session)? {
+            return Ok(Some((&index.version.point.file, index.rows())));
         }
+        Ok(self
+            .live_cached_journal(session)?
+            .map(|cached| (&cached.version, cached.events.as_slice())))
+    }
+
+    /// Only skill evidence, instruction scopes, budget and team mode.
+    /// A spilled index retains these facts in their original order.
+    pub(crate) fn visit_step_facts(
+        &self,
+        session: Uuid,
+        mut visit: impl FnMut(&JournalEvent) -> std::result::Result<(), RpcError>,
+    ) -> std::result::Result<(), RpcError> {
+        if let Some(idx) = self.verified_offsets(session)?
+            && let Some(mut rows) = idx.step_rows()
+        {
+            return rows.try_for_each(visit);
+        }
+        if let Some(cached) = self.live_cached_journal(session)? {
+            return cached.events.iter().try_for_each(visit);
+        }
+        self.visit_observed_journal(session, &mut visit)
+    }
+
+    // Append and live reads share the same verified records. A read never
+    // promotes a journal to an incremental SQLite append proof.
+    fn live_cached_journal(
+        &self,
+        session: Uuid,
+    ) -> std::result::Result<Option<&CachedJournal>, RpcError> {
+        let Some(i) = self.cached_journal_index(session) else {
+            return Ok(None);
+        };
+        let cached = &self.journal_cache[i];
+        if let Some(version) = self.live_version(session)?
+            && version.point.file == cached.version
+            && version.point.head == cached.head
+            && self.boundaries[&session].title(&cached.events) == Some(version.title.as_str())
+            && committed_digest(&cached.events[0]).map_err(storage_error)?
+                == version.point.creation_digest
+        {
+            return Ok(Some(cached));
+        }
+        Ok(None)
     }
 
     /// Borrow a decoded journal only if a previous operation already proved it.
@@ -933,44 +940,40 @@ impl Storage {
         &mut self,
         session: Uuid,
         window: bool,
-        mut visit: impl FnMut(&JournalEvent),
-    ) -> std::result::Result<Option<RecoveryVersion>, RpcError> {
-        let mut stable = None;
+        mut visit: impl FnMut(&JournalEvent, Option<usize>),
+    ) -> std::result::Result<(), RpcError> {
         if window && self.journal_cache_max_bytes > 0 {
-            let path = self.journal_path(session);
-            if let Some(file) = transcript_file_version(&path)
-                .map_err(storage_error)?
-                .filter(TranscriptFileVersion::reusable)
+            if let Some(index) = self
+                .verified_offsets(session)?
+                .filter(|idx| idx.step_rows().is_some())
             {
-                if self.journal_cache.iter().any(|entry| {
-                    entry.session == session && entry.live_verified && entry.version == file
-                }) {
-                    self.with_live_observation(session, |_, journal| {
-                        journal.iter().for_each(visit);
-                        Ok(())
-                    })?;
-                    return Ok(None);
+                if index.partial() {
+                    let path = self.journal_path(session);
+                    let mut file = open_journal_for_read(&path).map_err(storage_error)?;
+                    index
+                        .visit_cold(&mut file, |i, event| visit(&event, index.original_count(i)))
+                        .map_err(storage_error)?;
+                    self.confirm_observation(
+                        &path,
+                        session,
+                        &index.version.point.file,
+                        &index.version.point.head,
+                    )?;
                 }
-                stable = Some((
-                    path,
-                    file,
-                    self.journal_head(session).map_err(storage_error)?,
-                    self.recovery_version(session)?,
-                ));
+                for (i, event) in index.hot_rows() {
+                    visit(event, index.original_count(i));
+                }
+                return Ok(());
+            }
+            if let Some(cached) = self.live_cached_journal(session)? {
+                cached.events.iter().for_each(|event| visit(event, None));
+                return Ok(());
             }
         }
         self.visit_observed_journal(session, |event| {
-            visit(event);
+            visit(event, None);
             Ok(())
-        })?;
-        if let Some((path, file, head, version)) = stable {
-            self.confirm_observation(&path, session, &file, &head)?;
-            if version.is_some() && version != self.recovery_version(session)? {
-                return Err(observation_changed());
-            }
-            return Ok(version);
-        }
-        Ok(None)
+        })
     }
 
     /// Snapshot one immutable event and the journal version checked for it.
@@ -1069,6 +1072,86 @@ impl Storage {
         self.append_impl(draft, None, |_| Ok(()))
     }
 
+    /// The runtime selects ordinary successful reads. A group is only an I/O
+    /// optimization: each line remains independently recoverable. None means
+    /// no write was attempted and the caller should settle the slots singly.
+    pub(crate) fn try_append_read_results(
+        &mut self,
+        drafts: &[EventDraft],
+    ) -> std::result::Result<Option<Vec<JournalEvent>>, RpcError> {
+        self.check_healthy()?;
+        let [first, _, ..] = drafts else {
+            return Ok(None);
+        };
+        let session = first.session_id;
+        if self.journal_cache_max_bytes == 0 {
+            return Ok(None);
+        }
+        let result = (|| -> std::result::Result<_, RpcError> {
+            let mut ids = HashSet::with_capacity(drafts.len());
+            for draft in drafts {
+                if draft.session_id != session
+                    || draft.kind != "tool.result"
+                    || !ids.insert(draft.event_id)
+                {
+                    return Ok(None);
+                }
+                self.validate_draft(draft)?;
+            }
+            let info = self.get_session(session)?;
+            let Some(index) = self.cached_journal_index(session) else {
+                let path = self.journal_path(session);
+                let version = transcript_file_version(&path).map_err(storage_error)?;
+                return self.try_streamed_append(
+                    drafts,
+                    &path,
+                    version.as_ref(),
+                    None,
+                    &|_| Ok(()),
+                );
+            };
+            let cached = &self.journal_cache[index];
+            if !cached.append_verified {
+                return Ok(None);
+            }
+            let operation = self.observed_creation(&info).map_err(storage_error)?;
+            let head = self.journal_head(session).map_err(storage_error)?;
+            if cached.head != head
+                || !self.cached_journal_matches(session, &operation, &head, &cached.events)
+                || cached.events.iter().any(|e| ids.contains(&e.event_id))
+            {
+                return Ok(None);
+            }
+            for draft in drafts {
+                self.validate_new_append(draft)?;
+            }
+            let (events, lines) = Self::encode_append_group(drafts, cached.events.len() as u64)?;
+            let prior = cached.version.clone();
+            let (mut file, path) = self.open_append_file(session, Some(&prior))?;
+            let mut journal = std::mem::take(&mut self.journal_cache[index].events);
+            journal.extend_from_slice(&events);
+            // A failed write can leave any complete prefix on disk. Only restart
+            // recovery may reconcile the physical journal with the old receipt.
+            sync_append(&mut file, &path, &lines)
+                .and_then(|()| {
+                    self.index_verified(&journal, IndexUpdate::Append(events.len()), &path, &file)
+                })
+                .map_err(|error| storage_error(error).with_data(json!({"certainty":"unknown"})))?;
+            drop(file);
+            self.publish_append(&events, Some((path, journal)), Some(&prior), &lines);
+            Ok(Some(events))
+        })();
+        match result {
+            Ok(events) => Ok(events),
+            Err(error) if error.code != STORAGE_ERROR => Ok(None),
+            Err(error) => {
+                self.invalidate_journal_cache(session);
+                self.poisoned.store(true, Ordering::Release);
+                Err(error)
+            }
+        }
+    }
+
     /// Check the latest event of this kind in the prefix that assigns the new
     /// sequence. An exact idempotent retry still resolves before this check.
     pub(crate) fn append_checking_latest(
@@ -1095,16 +1178,7 @@ impl Storage {
         }
         let prepared = (|| -> std::result::Result<_, RpcError> {
             self.get_session(draft.session_id)?;
-            self.check_retired_operation(draft.event_id)?;
-            if draft.event_id.is_nil()
-                || event_impact(&draft.kind).is_none()
-                || !draft.payload.is_object()
-                || chrono::DateTime::parse_from_rfc3339(&draft.created_at).is_err()
-            {
-                return Err(RpcError::invalid_params(
-                    "invalid event identity, kind, timestamp or payload",
-                ));
-            }
+            self.validate_draft(&draft)?;
             let path = self.journal_path(draft.session_id);
             let metadata = fs::symlink_metadata(&path).map_err(storage_error)?;
             let version = transcript_metadata_version(&path, &metadata).map_err(storage_error)?;
@@ -1116,10 +1190,18 @@ impl Storage {
                     || self.oversized_journal.is_some_and(|(session, size)| {
                         session == draft.session_id && metadata.len() >= size
                     }))
-                && let Some(outcome) =
-                    self.try_streamed_append(&draft, &path, version.as_ref(), latest_kind, &check)?
+                && let Some(mut events) = self.try_streamed_append(
+                    std::slice::from_ref(&draft),
+                    &path,
+                    version.as_ref(),
+                    latest_kind,
+                    &check,
+                )?
             {
-                return Ok((Some(outcome), None));
+                let event = events
+                    .pop()
+                    .ok_or_else(|| storage_error("missing committed event"))?;
+                return Ok((Some(AppendOutcome::Committed(event)), None));
             }
             let (mut journal, cache_hit) = self
                 .take_verified_journal_for_append(draft.session_id)
@@ -1165,7 +1247,10 @@ impl Storage {
             let (event, line, file, path) =
                 self.prepare_append_record(&draft, journal.len() as u64, version.as_ref())?;
             journal.push(event.clone());
-            Ok((None, Some((event, journal, line, file, path, cache_hit))))
+            Ok((
+                None,
+                Some((event, journal, line, file, path, cache_hit, version)),
+            ))
         })();
         let pending = match prepared {
             Ok((Some(outcome), _)) => return outcome,
@@ -1184,19 +1269,53 @@ impl Storage {
                 return AppendOutcome::RejectedBeforeWrite(error);
             }
         };
-        let (event, journal, line, mut file, path, cache_hit) = pending;
+        let (event, journal, line, mut file, path, cache_hit, prior) = pending;
         let result = (|| -> Result<()> {
             // From this point every error is Indeterminate, including index commit.
             sync_append(&mut file, &path, &line)?;
             let update = if cache_hit {
-                IndexUpdate::Append
+                IndexUpdate::Append(1)
             } else {
                 IndexUpdate::Replace
             };
             self.index_verified(&journal, update, &path, &file)?;
             Ok(())
         })();
-        self.finish_append_write(event, result, Some((path, journal)))
+        drop(file);
+        match result {
+            Ok(()) => {
+                self.publish_append(
+                    std::slice::from_ref(&event),
+                    Some((path, journal)),
+                    prior.as_ref(),
+                    &line,
+                );
+                AppendOutcome::Committed(event)
+            }
+            Err(error) => {
+                self.invalidate_journal_cache(event.session_id);
+                self.poisoned.store(true, Ordering::Release);
+                AppendOutcome::Indeterminate {
+                    event_id: event.event_id,
+                    error: storage_error(error)
+                        .with_data(json!({"event_id": event.event_id, "certainty": "unknown"})),
+                }
+            }
+        }
+    }
+
+    fn validate_draft(&self, draft: &EventDraft) -> std::result::Result<(), RpcError> {
+        self.check_retired_operation(draft.event_id)?;
+        if draft.event_id.is_nil()
+            || event_impact(&draft.kind).is_none()
+            || !draft.payload.is_object()
+            || chrono::DateTime::parse_from_rfc3339(&draft.created_at).is_err()
+        {
+            return Err(RpcError::invalid_params(
+                "invalid event identity, kind, timestamp or payload",
+            ));
+        }
+        Ok(())
     }
 
     fn validate_new_append(&self, draft: &EventDraft) -> std::result::Result<(), RpcError> {
@@ -1240,6 +1359,17 @@ impl Storage {
         count: u64,
         expected: Option<&TranscriptFileVersion>,
     ) -> std::result::Result<(JournalEvent, Vec<u8>, File, PathBuf), RpcError> {
+        let mut line = Vec::with_capacity(128);
+        let event = Self::encode_append_record(draft, count, &mut line)?;
+        let (file, path) = self.open_append_file(draft.session_id, expected)?;
+        Ok((event, line, file, path))
+    }
+
+    fn encode_append_record(
+        draft: &EventDraft,
+        count: u64,
+        lines: &mut Vec<u8>,
+    ) -> std::result::Result<JournalEvent, RpcError> {
         let seq = count
             .checked_add(1)
             .filter(|seq| *seq <= i64::MAX as u64)
@@ -1255,14 +1385,39 @@ impl Storage {
             checksum: None,
         };
         event.checksum = Some(event_digest(&event).map_err(storage_error)?);
-        let mut line = serde_json::to_vec(&event).map_err(storage_error)?;
-        line.push(b'\n');
-        if line.len() > MAX_LINE_BYTES {
+        let offset = lines.len();
+        serde_json::to_writer(&mut *lines, &event).map_err(storage_error)?;
+        lines.push(b'\n');
+        if lines.len() - offset > MAX_LINE_BYTES {
             return Err(RpcError::invalid_params(
                 "event exceeds 1 MiB journal line limit",
             ));
         }
-        let path = self.journal_path(draft.session_id);
+        Ok(event)
+    }
+
+    fn encode_append_group(
+        drafts: &[EventDraft],
+        count: u64,
+    ) -> std::result::Result<(Vec<JournalEvent>, Vec<u8>), RpcError> {
+        let mut events = Vec::with_capacity(drafts.len());
+        let mut lines = Vec::new();
+        for draft in drafts {
+            events.push(Self::encode_append_record(
+                draft,
+                count + events.len() as u64,
+                &mut lines,
+            )?);
+        }
+        Ok((events, lines))
+    }
+
+    fn open_append_file(
+        &self,
+        session: Uuid,
+        expected: Option<&TranscriptFileVersion>,
+    ) -> std::result::Result<(File, PathBuf), RpcError> {
+        let path = self.journal_path(session);
         check_private_file(&path).map_err(storage_error)?;
         // Existing journals only: never create a replacement for lost history.
         let mut file = OpenOptions::new()
@@ -1272,42 +1427,30 @@ impl Storage {
             .map_err(storage_error)?;
         confirm_append_file(&path, &file, expected)?;
         file.seek(SeekFrom::End(0)).map_err(storage_error)?;
-        Ok((event, line, file, path))
+        Ok((file, path))
     }
 
-    fn finish_append_write(
+    fn publish_append(
         &mut self,
-        event: JournalEvent,
-        result: Result<()>,
+        events: &[JournalEvent],
         cache: Option<(PathBuf, Vec<JournalEvent>)>,
-    ) -> AppendOutcome {
-        match result {
-            Ok(()) => {
-                self.remember_recent(&event);
-                if self.extend_boundary(event.session_id, &event).is_err() {
-                    // The append is durable. Refuse later reads instead of
-                    // publishing a boundary that no longer proves the journal.
-                    self.poisoned.store(true, Ordering::Release);
-                }
-                if let Some((path, journal)) = cache {
-                    self.refresh_cached_journal_after_append(
-                        event.session_id,
-                        &path,
-                        &event,
-                        journal,
-                    );
-                }
-                AppendOutcome::Committed(event)
-            }
-            Err(error) => {
-                self.invalidate_journal_cache(event.session_id);
+        prior: Option<&TranscriptFileVersion>,
+        bytes: &[u8],
+    ) {
+        for event in events {
+            self.remember_recent(event);
+            if self.extend_boundary(event.session_id, event).is_err() {
+                // The append is durable. Refuse later reads instead of
+                // publishing a boundary that no longer proves the journal.
                 self.poisoned.store(true, Ordering::Release);
-                AppendOutcome::Indeterminate {
-                    event_id: event.event_id,
-                    error: storage_error(error)
-                        .with_data(json!({"event_id": event.event_id, "certainty": "unknown"})),
-                }
+                return;
             }
+        }
+        if let Some(prior) = prior {
+            self.extend_live_index(events, prior, bytes);
+        }
+        if let Some((path, journal)) = cache {
+            self.refresh_cached_journal_after_append(&path, events, journal);
         }
     }
 
@@ -1315,14 +1458,16 @@ impl Storage {
     /// full-prefix repair. A healthy large append retains only a matching retry.
     fn try_streamed_append(
         &mut self,
-        draft: &EventDraft,
+        drafts: &[EventDraft],
         path: &Path,
         version: Option<&TranscriptFileVersion>,
         latest_kind: Option<&str>,
         check: &impl Fn(Option<Uuid>) -> std::result::Result<(), RpcError>,
-    ) -> std::result::Result<Option<AppendOutcome>, RpcError> {
+    ) -> std::result::Result<Option<Vec<JournalEvent>>, RpcError> {
+        const SKILL_SELECTION: &str = "skill.selection";
+        let first = &drafts[0];
         let tx = self.db.unchecked_transaction().map_err(storage_error)?;
-        let id = draft.session_id;
+        let id = first.session_id;
         let head = self.journal_head(id).map_err(storage_error)?;
         let Some(boundary) = self
             .boundaries
@@ -1333,10 +1478,17 @@ impl Storage {
         };
         let count = boundary.count;
         let owner = id.to_string();
-        let mut latest = None;
-        // data_version tracks commits by other connections, total_changes
-        // tracks writes (including trigger effects) on this one. The deferred
-        // transaction has already established its snapshot by reading the head.
+        let indexed_count = || {
+            tx.query_row(
+                "SELECT count(*) FROM event_index WHERE session_id=?1",
+                [&owner],
+                |r| r.get::<_, u64>(0),
+            )
+            .map_err(storage_error)
+        };
+        // The deferred transaction has established its snapshot by reading the
+        // head. External writes invalidate the proof. Ordinary writes on this
+        // connection (e.g. run status) do not rewrite a session's prefix.
         let changes = tx.total_changes();
         let data_version = version
             .filter(|_| self.journal_cache_max_bytes != 0)
@@ -1344,13 +1496,24 @@ impl Storage {
                 tx.query_row("PRAGMA main.data_version", [], |row| row.get::<_, i64>(0))
                     .ok()
             });
-        let reuse = self.verified_large_append.as_ref().is_some_and(|proof| {
-            proof.session == id && Some(&proof.file) == version
-                && Some(proof.data_version) == data_version && proof.changes == changes
-        }) && latest_kind.is_none()
+        let proof = self.verified_large_append.as_ref().filter(|proof| {
+            proof.session == id
+                && Some(&proof.file) == version
+                && Some(proof.data_version) == data_version
+                && latest_kind.is_none_or(|kind| kind == SKILL_SELECTION)
+        });
+        let mut latest = None;
+        let mut latest_skill = None;
+        if let Some(proof) = proof
+            && (proof.changes == changes || indexed_count()? == count)
             // A replay needs its physical body even when SQLite is write-locked.
-            && matches!(self.indexed_event_owner(draft.event_id), Ok(None));
-        if !reuse {
+            && drafts.iter().all(|draft| self.validate_new_append(draft).is_ok())
+        {
+            latest_skill = proof.latest_skill;
+            if latest_kind.is_some() {
+                latest = latest_skill;
+            }
+        } else {
             let mut indexed = tx.prepare_cached(INDEXED_EVENT);
             let mut matched = true;
             let mut previous = None;
@@ -1363,7 +1526,10 @@ impl Storage {
                 if latest_kind == Some(event.kind.as_str()) {
                     latest = Some(event.event_id);
                 }
-                if event.event_id == draft.event_id {
+                if event.kind == SKILL_SELECTION {
+                    latest_skill = Some(event.event_id);
+                }
+                if drafts.iter().any(|draft| draft.event_id == event.event_id) {
                     previous = Some(event.clone());
                 }
                 if matched && let Ok(statement) = &mut indexed {
@@ -1379,24 +1545,20 @@ impl Storage {
             })?;
             confirm_append_file(path, &read_file, version)?;
             if let Some(previous) = previous {
-                check_append_replay(draft, &previous)?;
-                return Ok(Some(AppendOutcome::Committed(previous)));
+                if drafts.len() > 1 {
+                    return Ok(None);
+                }
+                check_append_replay(first, &previous)?;
+                return Ok(Some(vec![previous]));
             }
             drop(indexed.map_err(storage_error)?);
-            if !matched
-                || tx
-                    .query_row(
-                        "SELECT count(*) FROM event_index WHERE session_id=?1",
-                        [&owner],
-                        |r| r.get::<_, u64>(0),
-                    )
-                    .map_err(storage_error)?
-                    != count
-            {
+            if !matched || indexed_count()? != count {
                 return Ok(None);
             }
+            for draft in drafts {
+                self.validate_new_append(draft)?;
+            }
         }
-        self.validate_new_append(draft)?;
         // Claim the writer after read-only replays. SQLite upgrades this exact
         // snapshot, without changing a row or firing a trigger.
         match tx.execute("UPDATE journal_heads SET seq=seq WHERE 0", []) {
@@ -1414,28 +1576,36 @@ impl Storage {
             Err(error) => return Err(storage_error(error)),
         }
         check(latest)?;
-        let (event, line, mut file, path) = self.prepare_append_record(draft, count, version)?;
+        let (events, lines) = Self::encode_append_group(drafts, count)?;
+        let (mut file, path) = self.open_append_file(id, version)?;
         let mut proof = None;
         let result = (|| -> Result<()> {
-            sync_append(&mut file, &path, &line)?;
-            let event_id = event.event_id.to_string();
-            tx.execute(
-                "INSERT INTO event_index(event_id,session_id,seq) VALUES (?1,?2,?3)",
-                params![event_id, owner, event.seq],
-            )?;
+            sync_append(&mut file, &path, &lines)?;
+            {
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO event_index(event_id,session_id,seq) VALUES (?1,?2,?3)",
+                )?;
+                for event in &events {
+                    insert.execute(params![event.event_id.to_string(), owner, event.seq])?;
+                    if event.kind == SKILL_SELECTION {
+                        latest_skill = Some(event.event_id);
+                    }
+                }
+            }
+            let last = events.last().context("missing streamed event")?;
             write_journal_projection(
                 &tx,
                 &owner,
-                count + 1,
-                &event_id,
-                &committed_digest(&event)?,
+                count + events.len() as u64,
+                &last.event_id.to_string(),
+                &committed_digest(last)?,
                 None,
             )?;
-            // Exactly the expected index insert and head update may carry the
+            // Exactly the expected index inserts and head update may carry the
             // proof forward. Capture the actual file before SQLite commits.
             let new_changes = tx.total_changes();
             if let Some(data_version) = data_version
-                && new_changes.checked_sub(changes) == Some(2)
+                && new_changes.checked_sub(changes) == Some(events.len() as u64 + 1)
                 && let Ok(metadata) = file.metadata()
                 && file.stream_position().ok() == Some(metadata.len())
                 && let Ok(Some(file)) = transcript_metadata_version(&path, &metadata)
@@ -1445,13 +1615,19 @@ impl Storage {
                     file,
                     data_version,
                     changes: new_changes,
+                    latest_skill,
                 });
             }
             commit_append(tx, &path, &file)?;
             Ok(())
         })();
+        drop(file);
         self.verified_large_append = if result.is_ok() { proof } else { None };
-        Ok(Some(self.finish_append_write(event, result, None)))
+        result.map_err(|error| {
+            storage_error(error).with_data(json!({"event_id":first.event_id,"certainty":"unknown"}))
+        })?;
+        self.publish_append(&events, None, version, &lines);
+        Ok(Some(events))
     }
 
     /// Cheap append-only history length used by warm hydrate. The durable
@@ -1631,6 +1807,41 @@ impl Storage {
         Ok(())
     }
 
+    /// Use the derived sequence only to locate an already committed event.
+    /// A stale or absent locator cannot decide ownership or absence.
+    pub(crate) fn live_event(
+        &self,
+        session: Uuid,
+        id: Uuid,
+    ) -> std::result::Result<Option<JournalEvent>, RpcError> {
+        let seq: Option<String> = self
+            .db
+            .query_row(
+                "SELECT seq FROM event_index WHERE event_id=?1 AND session_id=?2",
+                params![id.to_string(), session.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        if let Some(i) = seq
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+        {
+            let event = if let Some(cached) = self.live_cached_journal(session)? {
+                cached.events.get(i).cloned()
+            } else {
+                self.indexed_event_at(session, i)?
+            };
+            if event
+                .as_ref()
+                .is_some_and(|e| e.event_id == id && e.session_id == session)
+            {
+                return Ok(event);
+            }
+        }
+        self.event_status(session, id)
+    }
+
     pub fn event_status(
         &self,
         session_id: Uuid,
@@ -1660,11 +1871,12 @@ impl Storage {
     /// Invalidate every cached journal. Used where a maintenance path also drops
     /// the in-memory committed boundary.
     pub(super) fn clear_journal_caches(&mut self) {
+        self.live_checkpoint = None;
+        self.live_index = None;
         self.journal_cache.clear();
         self.oversized_journal = None;
         self.verified_large_append = None;
         self.event_window = None;
-        self.state_history = None;
     }
 
     fn measure_journal_heap(&mut self, events: &[JournalEvent]) -> Option<usize> {
@@ -1701,32 +1913,40 @@ impl Storage {
             }
             return false;
         };
-        // There are at most four entries: summing stored charges is bounded
-        // metadata work, never a traversal/serialization of retained history.
+        // Keep the complete journals within budget before sharing the
+        // remaining space with the mapped index.
         while self.journal_cache.len() >= MAX_CACHED_JOURNALS
             || self
                 .journal_cache
                 .iter()
-                .try_fold(0usize, |bytes, cached| {
-                    bytes.checked_add(cached.accounted_bytes)
-                })
-                .is_none_or(|bytes| bytes > remaining)
+                .map(|cached| cached.accounted_bytes)
+                .sum::<usize>()
+                > remaining
         {
             self.journal_cache.remove(0);
-        }
-        if self.oversized_journal.is_some_and(|(id, _)| id == session) {
-            self.oversized_journal = None;
         }
         self.journal_cache.push(CachedJournal {
             session,
             version,
             head,
             events: Vec::new(),
-            live_verified: false,
             append_verified: false,
             event_heap_bytes,
             accounted_bytes,
         });
+        if let Some(index) = self.live_index.take()
+            && index.session != session
+        {
+            self.install_live_index(index);
+            if self.journal_cache.is_empty() {
+                // Even the index's non-evictable facts and this newest
+                // entry cannot coexist. No full cache slot was reserved.
+                return false;
+            }
+        }
+        if self.oversized_journal.is_some_and(|(id, _)| id == session) {
+            self.oversized_journal = None;
+        }
         true
     }
 
@@ -1861,20 +2081,20 @@ impl Storage {
     /// its outcome must stay `Committed`.
     fn refresh_cached_journal_after_append(
         &mut self,
-        session: Uuid,
         path: &Path,
-        event: &JournalEvent,
+        appended: &[JournalEvent],
         events: Vec<JournalEvent>,
     ) {
+        let Some(event) = appended.last() else { return };
+        let session = event.session_id;
         let Some(index) = self.cached_journal_index(session) else {
             // A disabled, oversized, overflowed or unstable cold prefix was
             // deliberately not admitted. Do not measure it again after append.
             return;
         };
         let prefix_heap = self.journal_cache[index].event_heap_bytes;
-        let suffix_heap = events
-            .last()
-            .and_then(|last| self.measure_journal_heap(std::slice::from_ref(last)));
+        // Charge the allocations actually retained by the cached journal.
+        let suffix_heap = self.measure_journal_heap(&events[events.len() - appended.len()..]);
         let heap = suffix_heap.and_then(|suffix| prefix_heap.checked_add(suffix));
         let refreshed = (|| -> Result<(TranscriptFileVersion, (u64, String, String))> {
             ensure!(
@@ -2172,7 +2392,7 @@ impl Storage {
         let seq: u64 = last.seq.parse()?;
         let session_id = last.session_id.to_string();
         let tx = self.db.transaction()?;
-        let to_index = if matches!(update, IndexUpdate::Append) {
+        let to_index = if let IndexUpdate::Append(count) = update {
             let prior: Option<u64> = tx
                 .query_row(
                     "SELECT seq FROM journal_heads WHERE session_id=?1",
@@ -2180,13 +2400,13 @@ impl Storage {
                     |r| r.get(0),
                 )
                 .optional()?;
-            // A cached prefix can differ from its receipt by just one event.
+            // Only the suffix written under this append may advance the receipt.
             ensure!(
-                prior.is_none_or(|prior| journal.len() as u64 == prior + 1),
-                "incremental index requires exactly one new event"
+                prior.is_none_or(|prior| journal.len() as u64 == prior + count as u64),
+                "incremental index does not match the appended suffix"
             );
             if prior.is_some() {
-                std::slice::from_ref(last)
+                &journal[journal.len() - count..]
             } else {
                 journal
             }
@@ -2298,7 +2518,7 @@ fn write_journal_projection(
 
 pub(super) enum IndexUpdate {
     Replace,
-    Append,
+    Append(usize),
 }
 
 #[cfg(test)]

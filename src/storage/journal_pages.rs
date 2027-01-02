@@ -3,6 +3,118 @@
 //! sequential reads without retaining event bodies or indexing every record.
 use super::*;
 
+impl TranscriptCursor {
+    fn range(self, count: usize, limit: usize) -> std::ops::Range<usize> {
+        match self {
+            Self::After(after) => {
+                let start = after.min(count as u64) as usize;
+                start..count.min(start.saturating_add(limit))
+            }
+            Self::Earlier(before) => {
+                let end = before.map_or(count, |n| n.saturating_sub(1).min(count as u64) as usize);
+                end.saturating_sub(limit)..end
+            }
+        }
+    }
+}
+
+/// The projector needs context outside the requested window, but ordinarily
+/// that context is in the same hot suffix. Keep absolute journal coordinates.
+pub(crate) struct TranscriptRows<'a> {
+    pub(crate) rows: &'a [JournalEvent],
+    pub(crate) window: &'a [JournalEvent],
+    pub(crate) offset: usize,
+    pub(crate) earlier_turns: &'a [(u64, Uuid)],
+}
+
+impl<'a> TranscriptRows<'a> {
+    fn full(rows: &'a [JournalEvent], cursor: TranscriptCursor, limit: usize) -> Self {
+        Self {
+            rows,
+            window: &rows[cursor.range(rows.len(), limit)],
+            offset: 0,
+            earlier_turns: &[],
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.offset + self.rows.len()
+    }
+}
+
+/// Only positions of direct user turns and identifiers that can link a new
+/// page to older evidence. Decisions about visibility stay in the projector.
+#[derive(Default)]
+pub(super) struct TranscriptPrefix {
+    turns: Vec<(u64, Uuid)>,
+    links: HashSet<Uuid>,
+    unscoped_notice: bool,
+}
+
+impl TranscriptPrefix {
+    pub(super) fn charge(&self) -> usize {
+        self.turns.capacity() * size_of::<(u64, Uuid)>() + self.links.capacity() * 32
+    }
+
+    pub(super) fn observe(&mut self, index: usize, event: &JournalEvent) {
+        let key = match event.kind.as_str() {
+            "user.message" if crate::projection::is_direct_turn(event) => {
+                self.turns.push((index as u64 + 1, event.event_id));
+                return;
+            }
+            "request.snapshot" => Some(event.event_id),
+            "tool.intent" | "tool.started" | "tool.result" => session_artifacts::event_call(event),
+            _ if crate::projection::is_gated_periodic_notice(event) => {
+                let step = event.payload["step_id"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok());
+                self.unscoped_notice |=
+                    step.is_none() || crate::projection::is_legacy_periodic_notice(event);
+                step
+            }
+            _ => None,
+        };
+        self.links.extend(key);
+    }
+
+    pub(super) fn view<'a>(
+        &'a self,
+        rows: &'a [JournalEvent],
+        offset: usize,
+        range: std::ops::Range<usize>,
+    ) -> Option<TranscriptRows<'a>> {
+        let window = &rows[range];
+        let linked = |value: &Value| {
+            value
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .is_some_and(|id| self.links.contains(&id))
+        };
+        // A cold witness must participate in the original ordered checks.
+        // Older periodic notices can bind across steps; modern ones cannot.
+        if offset != 0
+            && window.iter().any(|event| match event.kind.as_str() {
+                "tool.result" => linked(&event.payload["call_id"]),
+                "model.response" => {
+                    linked(&event.payload["snapshot_event_id"])
+                        || self.unscoped_notice
+                        || linked(&event.payload["step_id"])
+                }
+                "reminder.injected" | "injection.delivered" => true,
+                _ => false,
+            })
+        {
+            return None;
+        }
+        Some(TranscriptRows {
+            rows,
+            window,
+            offset,
+            earlier_turns: &self.turns,
+        })
+    }
+}
+
 pub(in crate::storage) struct CheckedTranscriptPage {
     session: Uuid,
     cursor: TranscriptCursor,
@@ -39,6 +151,28 @@ struct Window {
 }
 
 impl Window {
+    fn new(after: Option<u64>, limit: usize, capped: bool) -> Self {
+        Self {
+            after,
+            limit,
+            capped,
+            rows: VecDeque::new(),
+            bytes: 0,
+            next: Position::default(),
+            full: false,
+        }
+    }
+
+    fn finish(self, count: u64) -> (Vec<JournalEvent>, String, bool) {
+        let cursor = self.after.map_or(count, |a| a + self.rows.len() as u64);
+        let rows = self.rows.into_iter().map(|(_, _, event)| event).collect();
+        (
+            rows,
+            cursor.to_string(),
+            self.after.is_some() && cursor < count,
+        )
+    }
+
     fn include(&mut self, start: Position, end: Position, event: JournalEvent) -> Result<()> {
         let bytes = if self.capped {
             serde_json::to_vec(&event)?.len()
@@ -77,7 +211,8 @@ impl Window {
         } else {
             [proof.next, proof.start]
                 .into_iter()
-                .find(|pos| pos.after <= wanted)
+                .filter(|pos| pos.after <= wanted)
+                .max_by_key(|pos| pos.after)
                 .unwrap_or_default()
         };
         file.seek(SeekFrom::Start(pos.offset))?;
@@ -116,16 +251,27 @@ impl Storage {
         limit: usize,
         operator: bool,
         project: impl FnOnce(
-            &[JournalEvent],
+            TranscriptRows<'_>,
             &dyn Fn(&AssetRef) -> std::result::Result<Vec<u8>, RpcError>,
         ) -> std::result::Result<Value, RpcError>,
     ) -> std::result::Result<Value, RpcError> {
-        let version =
-            if self.journal_cache_max_bytes > 0 && self.cached_journal_index(session).is_none() {
-                self.recovery_version(session)?
-            } else {
-                None
-            };
+        let index = self.take_live_index(session, None)?;
+        let version = match &index {
+            Some(idx) => (idx.partial() || idx.charge() > self.journal_cache_max_bytes)
+                .then(|| idx.version.clone()),
+            None if self.journal_cache_max_bytes > 0
+                && self.cached_journal_index(session).is_none() =>
+            {
+                self.live_version(session)?.filter(|v| {
+                    v.point.file.reusable()
+                        || self
+                            .live_index
+                            .as_ref()
+                            .is_some_and(|i| i.session == session && i.version == *v)
+                })
+            }
+            None => None,
+        };
         if let Some(version) = &version
             && let Some(page) = self.transcript_pages.iter().find(|page| {
                 page.session == session
@@ -139,14 +285,18 @@ impl Storage {
             for reference in &page.assets {
                 reader.verify(reference)?;
             }
-            if self.recovery_version(session)?.as_ref() != Some(version) {
+            if self.live_version(session)?.as_ref() != Some(version) {
                 return Err(observation_changed());
             }
-            return serde_json::from_slice(&page.bytes).map_err(storage_error);
+            let result = serde_json::from_slice(&page.bytes).map_err(storage_error);
+            if let Some(idx) = index {
+                self.install_live_index(idx);
+            }
+            return result;
         }
 
         let assets = std::cell::RefCell::new(Vec::new());
-        let page = self.with_live_observation(session, |store, journal| {
+        let render = |store: &Storage, journal: TranscriptRows<'_>| {
             project(journal, &|reference| {
                 let bytes = store.read_asset(reference)?;
                 if version.is_some() {
@@ -154,10 +304,34 @@ impl Storage {
                 }
                 Ok(bytes)
             })
-        })?;
+        };
+        let page = if let Some(mut index) = index {
+            let page = if let Some(rows) = index.transcript_rows(cursor.range(index.len(), limit)) {
+                render(self, rows)?
+            } else {
+                let mut file =
+                    open_journal_for_read(&self.journal_path(session)).map_err(storage_error)?;
+                let rows = index
+                    .hydrated_rows(&mut file, self.journal_cache_max_bytes)
+                    .map_err(storage_error)?;
+                render(self, TranscriptRows::full(&rows, cursor, limit))?
+            };
+            self.confirm_observation(
+                &self.journal_path(session),
+                session,
+                &index.version.point.file,
+                &index.version.point.head,
+            )?;
+            self.install_live_index(index);
+            page
+        } else {
+            self.with_live_observation(session, |store, rows| {
+                render(store, TranscriptRows::full(rows, cursor, limit))
+            })?
+        };
         if let Some(version) = version
             && self.cached_journal_index(session).is_none()
-            && self.recovery_version(session)?.as_ref() == Some(&version)
+            && self.live_version(session)?.as_ref() == Some(&version)
         {
             let bytes = serde_json::to_vec(&page).map_err(storage_error)?;
             if bytes.len() <= OBSERVATION_BYTES.min(self.journal_cache_max_bytes / 2) {
@@ -192,6 +366,9 @@ impl Storage {
         {
             return Ok(false);
         }
+        if let Some(index) = self.verified_offsets(session)? {
+            return Ok(after >= index.len() as u64);
+        }
         if self.cached_journal_index(session).is_some() {
             return self
                 .with_live_observation(session, |_, journal| Ok(after >= journal.len() as u64));
@@ -212,12 +389,36 @@ impl Storage {
                 "events observation limit must be 1..1000",
             ));
         }
+        if let Some(cached) = self.live_cached_journal(session_id)? {
+            // A complete, verified journal already has the original (untrimmed)
+            // records. Use the same byte cap and contiguous tail as the reader.
+            let count = cached.events.len() as u64;
+            let wanted = after
+                .unwrap_or_else(|| count.saturating_sub(limit as u64))
+                .min(count);
+            let mut window = Window::new(after, limit, capped);
+            for event in &cached.events[wanted as usize..] {
+                window
+                    .include(Position::default(), Position::default(), event.clone())
+                    .map_err(storage_error)?;
+                if window.full {
+                    break;
+                }
+            }
+            return Ok(window.finish(count));
+        }
         let session = self.get_session(session_id)?;
         let path = self.journal_path(session_id);
         let operation = self.observed_creation(&session).map_err(storage_error)?;
         let head = self.journal_head(session_id).map_err(storage_error)?;
         let version = match transcript_file_version(&path).map_err(storage_error)? {
-            Some(file) if self.journal_cache_max_bytes > 0 && file.reusable() => {
+            Some(file)
+                if self.journal_cache_max_bytes > 0
+                    && (file.reusable()
+                        || self.live_index.as_ref().is_some_and(|i| {
+                            i.session == session_id && i.version.point.file == file
+                        })) =>
+            {
                 Some(JournalPointVersion {
                     file,
                     head: head.clone(),
@@ -235,16 +436,33 @@ impl Storage {
         let wanted = after
             .unwrap_or_else(|| count.saturating_sub(limit as u64))
             .min(count);
-        let mut window = Window {
-            after,
-            limit,
-            capped,
-            rows: VecDeque::new(),
-            bytes: 0,
-            next: Position::default(),
-            full: false,
-        };
-        let available = self.event_window.take();
+        let mut window = Window::new(after, limit, capped);
+        // Raw event pages return original records, including any ID lists
+        // omitted from the live projection. Seek directly to the first row.
+        let indexed = self
+            .live_index
+            .as_ref()
+            .filter(|i| {
+                i.session == session_id
+                    && i.len() as u64 == count
+                    && i.version.chain == committed.chain
+            })
+            .map(|index| CheckedEventWindow {
+                session: session_id,
+                version: index.version.point.clone(),
+                title: index.version.title.clone(),
+                start: Position {
+                    after: wanted,
+                    offset: if wanted == count {
+                        index.version.point.file.bytes()
+                    } else {
+                        index.offset(wanted as usize)
+                    },
+                },
+                next: Position::default(),
+                tail_limit: None,
+            });
+        let available = indexed.or_else(|| self.event_window.take());
         let hit = available.as_ref().filter(|proof| {
             proof.session == session_id
                 && proof.title == session.title
@@ -296,7 +514,6 @@ impl Storage {
             self.confirm_observation(&path, session_id, &proof.file, &head)?;
         }
         read.map_err(storage_error)?;
-        let cursor = after.map_or(count, |a| a + window.rows.len() as u64);
         self.event_window = if hit.is_some() && window.rows.is_empty() {
             // An idle poll beyond the head supplies no new seek positions.
             available
@@ -310,8 +527,7 @@ impl Storage {
                 tail_limit: after.is_none().then_some(limit),
             })
         };
-        let rows = window.rows.into_iter().map(|(_, _, event)| event).collect();
-        Ok((rows, cursor.to_string(), after.is_some() && cursor < count))
+        Ok(window.finish(count))
     }
 
     /// Visits verified records in order. Callers build a local projection and

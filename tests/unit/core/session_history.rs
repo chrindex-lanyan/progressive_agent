@@ -558,6 +558,7 @@ async fn transcript_page_and_preview_recheck_original_asset_after_a_cached_read(
         temp.path(),
         crate::storage::StorageSettings {
             journal_cache_max_bytes: 192 * 1024,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -687,7 +688,7 @@ async fn transcript_preview_rejects_noncanonical_versioned_original() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn stable_session_event_pages_share_one_verified_scan() {
+fn stable_session_event_pages_reuse_verified_append() {
     use crate::storage::journal_scan_count_for_test;
 
     // All RPC reads and the thread-local scan counter run on the same worker.
@@ -739,8 +740,8 @@ fn stable_session_event_pages_share_one_verified_scan() {
             .unwrap();
         assert_eq!(
             after - before,
-            1,
-            "stable pages should share one physical scan"
+            0,
+            "stable pages should borrow the verified append cache"
         );
 
         let path = temp
@@ -1517,4 +1518,18 @@ async fn transcript_reports_durable_request_and_tool_durations() {
     assert_eq!(row(res_ok)["duration_ms"], 250);
     assert!(row(res_denied).get("duration_ms").is_none());
     assert!(row(res_skew).get("duration_ms").is_none());
+
+    // A one-event increment must still find its older snapshot or start.
+    for id in [reply, res_ok] {
+        let expected = row(id);
+        let seq = expected["seq"].as_str().unwrap().parse::<u64>().unwrap();
+        let incremental = core
+            .business(
+                "session.transcript",
+                json!({"session_id": session, "after_seq": (seq - 1).to_string(), "limit": 1}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(incremental["messages"], json!([expected]));
+    }
 }

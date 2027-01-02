@@ -70,6 +70,7 @@ pub(crate) const MAX_LINE_BYTES: usize = 1_048_576;
 const MAX_EVENTS: usize = 1000;
 const DATABASE_NAME: &str = "storage.sqlite3";
 mod assets;
+mod mapped_file;
 pub(crate) use business::AttachmentPersistError;
 #[cfg(target_os = "linux")]
 mod asset_gc;
@@ -138,7 +139,6 @@ pub(crate) enum TranscriptCursor {
     Earlier(Option<u64>),
 }
 
-pub(crate) type StateHistory = (Vec<JournalEvent>, Vec<JournalEvent>);
 mod lifecycle;
 pub(crate) mod workspace_note;
 mod workspaces;
@@ -152,7 +152,7 @@ pub(crate) use session_search::ListSessionPage;
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) use session_search::read_workbench_session_page;
 mod session_artifacts;
-pub(crate) use session_artifacts::{transcript_artifact_origins, transcript_artifacts};
+pub(crate) use session_artifacts::{TranscriptTools, transcript_artifacts};
 mod history_index;
 mod session_history;
 pub(crate) use session_history::{ReadSessionEvent, SearchSession, SearchWorkspace};
@@ -192,19 +192,21 @@ impl Drop for InstanceLock {
     }
 }
 
-/// Startup-only, per-workspace limits for the decoded journal cache.
-/// This is an accounted-byte budget, not a process RSS or total heap limit.
+/// Startup-only, per-workspace limits for decoded history and its temporary mapping.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StorageSettings {
-    /// Zero disables caching; oversized journals always take full verification.
+    /// Accounted heap budget. Zero disables both cache tiers.
     pub journal_cache_max_bytes: usize,
+    /// Logical capacity of a single, lazily created file mapping.
+    pub journal_map_max_bytes: u64,
 }
 
 impl Default for StorageSettings {
     fn default() -> Self {
         Self {
             journal_cache_max_bytes: 64 * 1024 * 1024,
+            journal_map_max_bytes: 4 * 1024 * 1024 * 1024,
         }
     }
 }
@@ -231,7 +233,11 @@ pub struct Storage {
     // full physical verification. Entries are keyed by the file generation and
     // the durable receipt, and are only extended by this Store's own appends.
     journal_cache: Vec<journal::CachedJournal>,
+    published_assets: std::collections::VecDeque<(String, journal::TranscriptFileVersion)>,
+    live_index: Option<journal::LiveIndex>,
+    pub(crate) live_checkpoint: Option<crate::projection::LiveCheckpoint>,
     journal_cache_max_bytes: usize,
+    journal_map_max_bytes: u64,
     // Route ordinary appends through streaming after the decoded prefix exceeded the cache.
     oversized_journal: Option<(Uuid, u64)>,
     verified_large_append: Option<journal::VerifiedLargeAppend>,
@@ -243,7 +249,6 @@ pub struct Storage {
     transcript_boundaries: std::collections::VecDeque<journal::CheckedTranscriptBoundary>,
     transcript_pages: std::collections::VecDeque<journal::CheckedTranscriptPage>,
     event_window: Option<journal::CheckedEventWindow>,
-    state_history: Option<journal::CachedStateHistory>,
     // Derived visible text only; never persisted or used to admit a read.
     history_index: history_index::HistoryIndex,
 }

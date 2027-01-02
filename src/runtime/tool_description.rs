@@ -77,39 +77,23 @@ impl RuntimeService {
     ) -> Result<Version, crate::wire::RpcError> {
         self.db(move |store| session_version(store, session)).await
     }
-
-    /// Resolve once for an entire response batch, not once per unlabeled slot.
-    pub(super) async fn required_descriptions(
-        &self,
-        session: Uuid,
-        snapshot: Uuid,
-    ) -> Result<std::collections::HashSet<String>, crate::wire::RpcError> {
-        self.db(move |store| {
-            let event = store
-                .event_status(session, snapshot)?
-                .filter(|event| event.kind == "request.snapshot")
-                .ok_or_else(|| problem("missing tool description snapshot"))?;
-            snapshot_requirements(store, &event)
-        })
-        .await
-    }
 }
 
-fn snapshot_requirements(
-    store: &super::Storage,
-    snapshot: &super::JournalEvent,
-) -> Result<std::collections::HashSet<String>, crate::wire::RpcError> {
-    // The owning request is authoritative even in mixed-generation history.
-    // V2 never requires decorative text, so no tools asset is needed here.
-    if Version::from_marker(&snapshot.payload)? == Some(Version::OptionalV2) {
-        return Ok(std::collections::HashSet::new());
+/// Use the exact wire schemas being frozen for this response, including a
+/// compatible older prefix. These labels never grant execution authority.
+pub(super) fn required_descriptions(
+    version: Version,
+    tools: &[Value],
+) -> std::collections::HashSet<String> {
+    if version == Version::OptionalV2 {
+        return std::collections::HashSet::new();
     }
-    Ok(frozen_tools(store, snapshot)?
+    tools
         .iter()
         .filter(|entry| has_current_schema(entry))
         .filter_map(|entry| entry["function"]["name"].as_str())
         .map(|name| core_tool_name(name).to_owned())
-        .collect())
+        .collect()
 }
 
 pub(super) fn frozen_tools(
@@ -325,21 +309,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn batch_title_requirements_use_owning_snapshot_and_skip_v2_assets() {
-        let root = tempfile::tempdir().unwrap();
-        let mut store =
-            super::super::Storage::open(&root.path().join("data"), root.path()).unwrap();
-        let session = store
-            .create_session(Uuid::new_v4(), "title fixture")
-            .unwrap();
-        let mut snapshot = store.events(session.id, 0, 1).unwrap().remove(0);
-        snapshot.kind = "request.snapshot".into();
-        // No tools_asset exists: V2 must not attempt to read it.
-        snapshot.payload = json!({VERSION_FIELD:2});
-        assert!(snapshot_requirements(&store, &snapshot).unwrap().is_empty());
-        snapshot.payload[VERSION_FIELD] = json!(3);
+    fn batch_title_requirements_use_the_frozen_schemas() {
         assert_eq!(
-            snapshot_requirements(&store, &snapshot)
+            Version::from_marker(&json!({VERSION_FIELD:3}))
                 .unwrap_err()
                 .message,
             "unsupported tool description version"
@@ -349,17 +321,11 @@ mod tests {
         add_schema(&mut required);
         let optional = json!({"function":{"name":"job_start","parameters":{
             "properties":{},"required":[]}}});
-        let tools = store
-            .put_asset(&serde_json::to_vec(&json!([required, optional])).unwrap())
-            .unwrap();
-        // A new V2 session does not override an unmarked/V1 owning request.
-        for marker in [None, Some(json!(1))] {
-            snapshot.payload = json!({"tools_asset":tools});
-            if let Some(marker) = marker {
-                snapshot.payload[VERSION_FIELD] = marker;
-            }
+        let tools = [required, optional];
+        assert!(required_descriptions(Version::OptionalV2, &tools).is_empty());
+        for version in [Version::Legacy, Version::RequiredV1] {
             assert_eq!(
-                snapshot_requirements(&store, &snapshot).unwrap(),
+                required_descriptions(version, &tools),
                 std::collections::HashSet::from(["file.read".to_owned()])
             );
         }

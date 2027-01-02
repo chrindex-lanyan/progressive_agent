@@ -26,13 +26,17 @@ function pageRecords(result,field,low,high,limit=TRANSCRIPT_PAGE_LIMIT){
 }
 // Retain only positions near visited pages, never their message contents.
 function rememberTurnNeighbors(timeline,page){
-  if(!Array.isArray(page.turn_neighbors))return;
+  if(!Array.isArray(page.turn_neighbors))return false;
   const markers=timeline.turnNeighbors;
+  let changed=false;
   for(const marker of page.turn_neighbors){
+    const previous=markers.get(marker.turn_index);
+    if(!previous||previous.event_id!==marker.event_id||previous.seq!==marker.seq)changed=true;
     markers.delete(marker.turn_index);
     markers.set(marker.turn_index,marker);
   }
   while(markers.size>TRANSCRIPT_PAGE_LIMIT)markers.delete(markers.keys().next().value);
+  return changed;
 }
 function olderCursor(result,max){
   if(typeof result.has_older!=='boolean')throw new Error('分页响应缺少历史分页状态');
@@ -41,7 +45,7 @@ function olderCursor(result,max){
   if(more&&(decimal(before)===0n||decimal(before)>max))throw new Error('历史分页游标未推进');
   return more?before:null;
 }
-export async function readPages({rpc,state,ctx,method,field,map,cursor,maxPages=8,legacyBounded=false,now=Date.now,isCurrent=()=>current(state,ctx)}) {
+export async function readPages({rpc,state,ctx,method,field,map,cursor,maxPages=8,legacyBounded=false,now=Date.now,isCurrent=()=>current(state,ctx),onVisibleChange}) {
   const transcript=field==='messages', limits=transcript?LIVE_MESSAGES:LIVE_EVENTS;
   const ready=transcript?'messageReady':'eventReady';
   const windowed=state.capabilities.has(TRANSCRIPT_WINDOW), timeline=state.timeline;
@@ -68,15 +72,23 @@ export async function readPages({rpc,state,ctx,method,field,map,cursor,maxPages=
     const floor=timeline.liveBefore;
     const patch=floor===null?late:late.filter(record=>decimal(record.seq)>=decimal(floor));
     const priorLiveBefore=timeline.liveBefore;
-    const retained=retainRecords(state[map],[...records,...patch],limits);
+    // A cursor can advance across journal entries that have no visible row.
+    const retained=records.length||patch.length?retainRecords(state[map],[...records,...patch],limits):null;
+    let changed=!!retained||!timeline[ready];
     state[cursor]=result.next_seq;
     timeline[ready]=true;
     if(transcript){
-      if(windowed&&result.late_messages_truncated===true)timeline.lateLimited=true;
+      if(windowed&&result.late_messages_truncated===true&&!timeline.lateLimited){
+        timeline.lateLimited=true;changed=true;
+      }
       if(tail)timeline.liveBefore=before;
-      if(windowed)rememberTurnNeighbors(timeline,result);
-      if(windowed&&Array.isArray(result.recent_turns))timeline.recentTurns=result.recent_turns;
-      if(retained.dropped){
+      if(windowed&&rememberTurnNeighbors(timeline,result))changed=true;
+      if(windowed&&Array.isArray(result.recent_turns)){
+        // Only the ten ruler positions, never the message bodies.
+        changed||=JSON.stringify(timeline.recentTurns)!==JSON.stringify(result.recent_turns);
+        timeline.recentTurns=result.recent_turns;
+      }
+      if(retained?.dropped){
         const nextBoundary=retained.firstSeq??String(high+1n);
         timeline.liveBefore=nextBoundary;
         // Live retention can discard the oldest live rows while the operator
@@ -90,6 +102,7 @@ export async function readPages({rpc,state,ctx,method,field,map,cursor,maxPages=
         }
       }
     }
+    if(changed||(legacy&&more&&!timeline.legacyLimited))onVisibleChange?.();
     // Legacy Core can only walk forward. Advance one page per round and
     // throttle while catching up, even if notifications trigger faster rounds.
     if(legacy){
@@ -131,7 +144,7 @@ export function applyQuestionList(state,records,mutation) {
 export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onError,onHealthy=()=>{},onConnection,onConnectionReady=()=>{},onTeamActivity=()=>{},onWorkspaceChanged=()=>{},onHistoryState=()=>{},onTitleChange=()=>{},onRunActivity=()=>{},reconcileHistory=null,reconcileWorkspace=null,onJob=()=>{},reconcileJobs=async()=>false,reconcilePlan=null,onBlackboardChanged=()=>{},WebSocketClass=globalThis.WebSocket,location=globalThis.location,clock=globalThis,random=Math.random}) {
   let socket=null,connected=false,reconnect=null,tick=null,debounce=null,stopped=true,disconnectNotice=null,lossNotified=false,reconnectAttempt=0;
   let backgroundRead=null, statusRead=null, backgroundRetry=null, statusRetry=null, expired=null;
-  let transcriptRead=null, previewHandoff=null, planHint=null;
+  let transcriptRead=null, previewHandoff=null, planHint=null, pendingTopics;
   const now=()=>clock.Date?.now()??Date.now();
   function clearDisconnectNotice(){
     if(disconnectNotice!==null){clock.clearTimeout(disconnectNotice);disconnectNotice=null;}
@@ -395,7 +408,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     timeline.request=null;timeline.requestDirection=null;timeline.archive=null;
     timeline.error='';timeline.errorDirection=null;onChange();
   }
-  const readTranscript=(ctx,maxPages)=>readPages({rpc,state,ctx,method:'session.transcript',field:'messages',map:'messages',cursor:'transcriptCursor',legacyBounded:true,now,maxPages,isCurrent:()=>observing(ctx)});
+  const readTranscript=(ctx,options)=>readPages({rpc,state,ctx,method:'session.transcript',field:'messages',map:'messages',cursor:'transcriptCursor',legacyBounded:true,now,...options,isCurrent:()=>observing(ctx)});
   function settlePreviewHandoff(){
     const handoff=previewHandoff,preview=state.preview;
     if(handoff?.timeline===state.timeline&&state.messages.get(handoff.id)?.type==='model.response'){
@@ -406,45 +419,46 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     // before its corresponding raw event read. Retire it before repainting.
     if(preview&&publishedResponse(state,preview))clearPreview(state);
   }
-  function loadIncrementalTranscript(ctx, hintedSeq=null){
+  function loadIncrementalTranscript(ctx,hintedSeq=null,forcePaint=false){
     if(!observing(ctx))return;
     const timeline=state.timeline;
     if(transcriptRead?.timeline===timeline){
+      transcriptRead.changed||=forcePaint;
       if(hintedSeq!==null&&(transcriptRead.hintedSeq===null||hintedSeq>transcriptRead.hintedSeq))transcriptRead.hintedSeq=hintedSeq;
       return transcriptRead.promise;
     }
-    const request={timeline,hintedSeq:null,promise:null};transcriptRead=request;
-    request.promise=readTranscript(ctx).then(more=>{
+    const request={timeline,hintedSeq:null,promise:null,changed:forcePaint};transcriptRead=request;
+    request.promise=readTranscript(ctx,{onVisibleChange(){request.changed=true;}}).then(more=>{
       if(!observing(ctx)||transcriptRead!==request)return false;
-      settlePreviewHandoff();onHealthy();onChange();
+      onHealthy();
       return more;
     }).catch(error=>{
       request.hintedSeq=null; // Regular polling handles failures without an eager retry.
-      if(observing(ctx)&&transcriptRead===request){settlePreviewHandoff();readError(ctx,error);}
+      if(observing(ctx)&&transcriptRead===request)readError(ctx,error);
       return null;
     }).finally(()=>{
       if(transcriptRead!==request)return;
       transcriptRead=null;
+      if(!observing(ctx))return;
+      const preview=state.preview;
+      settlePreviewHandoff();
       // Only a notice received during this read may request one follow-up.
-      if(request.hintedSeq!==null&&observing(ctx)&&request.hintedSeq>decimal(state.transcriptCursor))void loadIncrementalTranscript(ctx);
+      if(request.hintedSeq!==null&&request.hintedSeq>decimal(state.transcriptCursor))void loadIncrementalTranscript(ctx);
+      if(request.changed||preview!==state.preview)onChange();
+    }).catch(error=>{
+      if(observing(ctx))readError(ctx,error);
+      return null;
     });
     return request.promise;
   }
-  function noteModelResponse(event){
-    if(!state.capabilities.has(TRANSCRIPT_WINDOW)||!state.timeline.messageReady||event.payload?.purpose!=='main')return;
-    let seq;try{seq=decimal(event.seq);}catch{return;}
+  function noteTranscriptChange(event){
+    let seq;try{seq=decimal(event.seq);}catch{schedule();return;}
     if(seq<=decimal(state.transcriptCursor))return;
     const preview=state.preview, payload=event.payload;
-    if(typeof event.event_id==='string'&&event.event_id&&preview?.run_id===payload.run_id&&preview?.step_id===payload.step_id){
+    if(event.type==='model.response'&&typeof event.event_id==='string'&&event.event_id&&preview?.run_id===payload.run_id&&preview?.step_id===payload.step_id){
       previewHandoff={timeline:state.timeline,id:event.event_id,run:payload.run_id,step:payload.step_id};
     }
     // A notification is an invalidation hint, never the source of the card or cursor.
-    void loadIncrementalTranscript(readingContext(),seq);
-  }
-  function noteToolResult(event){
-    if(!state.capabilities.has(TRANSCRIPT_WINDOW)||!state.timeline.messageReady)return;
-    let seq;try{seq=decimal(event.seq);}catch{return;}
-    if(seq<=decimal(state.transcriptCursor))return;
     void loadIncrementalTranscript(readingContext(),seq);
   }
   function loadInitialTranscript(ctx){
@@ -452,7 +466,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     if(timeline.initialRequest)return timeline.initialRequest;
     timeline.initialError=false;
     // Initial history owns only the transcript, never session state or write eligibility.
-    timeline.initialRequest=readTranscript(ctx,1).catch(error=>{
+    timeline.initialRequest=readTranscript(ctx,{maxPages:1}).catch(error=>{
       if(!observing(ctx))return;
       timeline.initialError=true;
       if(error?.status===401)readError(ctx,error);
@@ -469,19 +483,25 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     await request;
     if(observing(ctx)&&timeline.messageReady)await reconcile();
   }
-  async function reconcile() {
+  async function reconcile(topics=null) {
     const ctx=readingContext(), timeline=state.timeline;
     if(!observing(ctx))return;
     const initial=!!ctx.session_id&&!timeline.messageReady;
+    // A narrower hint must not replace an already scheduled catch-up.
+    const full=!topics||topics.has('all')||initial||timeline.resumed||statusRetry!==null||backgroundRetry!==null;
+    const step=full||topics.has('step');
     // First history and current run state can each paint on arrival.
     if(initial&&!timeline.initialError)loadInitialTranscript(ctx);
-    const status=refreshStatus(ctx);
+    const status=step&&refreshStatus(ctx,full);
     const changed=!!planHint&&planHint.connection===state.connectionEpoch&&current(state,planHint.ctx);
     planHint=null;
-    if(ctx.session_id&&reconcilePlan)void Promise.resolve(reconcilePlan({changed})).catch(error=>readError(ctx,error));
-    await Promise.all([status,refreshBackground(ctx,initial)]);
+    if((full||changed)&&ctx.session_id&&reconcilePlan)void Promise.resolve(reconcilePlan({changed})).catch(error=>readError(ctx,error));
+    if(!full&&topics.has('jobs'))void Promise.resolve(reconcileJobs()).then(more=>{
+      if(more&&observing(ctx))queueRefresh('jobs');
+    }).catch(error=>readError(ctx,error));
+    if(step)await Promise.all([status,refreshBackground(ctx,initial,full)]);
   }
-  async function refreshBackground(ctx,initial) {
+  async function refreshBackground(ctx,initial,full=true) {
     if(backgroundRetry!==null){clock.clearTimeout(backgroundRetry);backgroundRetry=null;}
     if(!observing(ctx))return;
     if(sameSelection(backgroundRead?.ctx,ctx)){backgroundRead.again=true;return;}
@@ -498,12 +518,21 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       const catchUp=timeline.resumed?loadIncrementalTranscript(ctx):null;
       timeline.resumed=false;
       // These reads must not delay the run and approval projection above.
-      await read(reconcileWorkspace);await read(reconcileHistory);
+      if(full){await read(reconcileWorkspace);await read(reconcileHistory);}
       if(!ctx.session_id||!valid())return;
       if(initial&&timeline.initialRequest)await timeline.initialRequest;
+      const before=state.eventCursor;
       const moreEvents=await read(()=>readPages({rpc,state,ctx,method:'session.events',field:'events',map:'events',cursor:'eventCursor',legacyBounded:true,now,isCurrent:valid}));
       if(!valid())return;
-      const moreMessages=!initial&&await (catchUp??loadIncrementalTranscript(ctx));
+      const eventsChanged=before!==state.eventCursor;
+      if(!full){
+        // The model response already requested its transcript directly. Raw
+        // events carry retry notices, but cannot retire a preview on their own.
+        if(eventsChanged)onChange();
+        ticket.again||=moreEvents;
+        return;
+      }
+      const moreMessages=!initial&&await (catchUp??loadIncrementalTranscript(ctx,null,eventsChanged));
       if(!valid())return;
       const preview=state.preview, data=state.data;
       // Do not blank the preview just because the independent state read won
@@ -521,7 +550,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       }
     }
   }
-  async function refreshStatus(ctx) {
+  async function refreshStatus(ctx,full=true) {
     if(statusRetry!==null){clock.clearTimeout(statusRetry);statusRetry=null;}
     if(!ctx.session_id||!observing(ctx))return;
     const connection=state.connectionEpoch;
@@ -557,6 +586,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       if(titleChanged)onTitleChange();
       if(state.preview&&data.controls?.user_stopped){retainInterruptedPreview(state);clearPreview(state);}
       settlePreviewHandoff();onChange();
+      if(!full&&!pendingApprovalId(state)&&!data.pending_question_id&&!data.session.pending_question_id)return;
       const hasQuestions=state.capabilities.has('question.list');
       const approvalWindow=state.capabilities.has('approval.window');
       const hasApprovals=approvalWindow||state.capabilities.has('approval.list');
@@ -565,7 +595,9 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
         const mutation=state.questionMutation??0;
         try {
           const questions=await rpc.call('question.list',{session_id:ctx.session_id,limit:50},undefined,signal);
-          if(observationCurrent()&&applyQuestionList(state,questions.questions??[],mutation))onChange();
+          const hadQuestions=state.questions.length>0;
+          if(observationCurrent()&&applyQuestionList(state,questions.questions??[],mutation)
+            &&(hadQuestions||state.questions.length))onChange();
         } catch(error){observationError(error);}
       }
       async function readApprovals(){
@@ -576,7 +608,8 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
           if(!observationCurrent())return null;
           if(approvalWindow&&(approvals.session_id!==ctx.session_id||!Object.hasOwn(approvals,'pending')))throw Error('待审批响应范围不匹配');
           const records=approvalWindow?(approvals.pending?[approvals.pending]:[]):approvals.approvals;
-          if(applyApprovalList(state,records,mutation))onChange();
+          const hadApprovals=state.approvals.length>0;
+          if(applyApprovalList(state,records,mutation)&&(hadApprovals||records.length))onChange();
           return mutation;
         } catch(error){observationError(error);return null;}
       }
@@ -614,9 +647,14 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       }
     }
   }
-  function schedule() {
-    if(stopped||debounce!==null)return;
-    debounce=clock.setTimeout(()=>{debounce=null;return reconcile();},RECONCILE_DELAY_MS);
+  function schedule(){queueRefresh('all');}
+  function queueRefresh(topic) {
+    if(stopped)return;
+    if(debounce===null){
+      pendingTopics=new Set();
+      debounce=clock.setTimeout(()=>{debounce=null;return reconcile(pendingTopics);},RECONCILE_DELAY_MS);
+    }
+    pendingTopics.add(topic);
   }
   function bumpConnection(){
     state.connectionEpoch=(Number.isSafeInteger(state.connectionEpoch)?state.connectionEpoch:0)+1;
@@ -670,15 +708,28 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       }
       if(frame.method==='team.activity') {onTeamActivity(p);return;}
       if(frame.method==='session.blackboard.changed') {onBlackboardChanged();return;}
-      if(frame.method==='job.started'||frame.method==='job.finished') {onJob(p);schedule();return;}
+      if(frame.method==='job.started'||frame.method==='job.finished') {onJob(p);queueRefresh('jobs');return;}
       if(frame.method==='model.preview') {if(acceptPreview(state,p))onPreviewChange(); else schedule();return;}
       if(frame.method==='session.event'||frame.method==='session.state'||frame.method==='tasknode.updated') {
         // The raw event cursor only advances on HTTP reads. A newer sequence
         // here is not proof of loss and must not blank the preview mid-handoff.
-        if(frame.method==='session.event'&&p.event?.type==='blackboard.updated')onBlackboardChanged();
-        if(frame.method==='tasknode.updated'||(frame.method==='session.event'&&p.event?.type==='tasknode.updated'))planHint={ctx:context(state),connection:state.connectionEpoch};
-        if(frame.method==='session.event'&&p.event?.type==='model.response')noteModelResponse(p.event);
-        if(frame.method==='session.event'&&p.event?.type==='tool.result')noteToolResult(p.event);
+        const type=frame.method==='session.event'?p.event?.type:frame.method;
+        if(type==='blackboard.updated'){onBlackboardChanged();return;}
+        if(type==='tasknode.updated'){
+          planHint={ctx:context(state),connection:state.connectionEpoch};
+          queueRefresh('plan');return;
+        }
+        // The live transcript owns visible tool cards. Intermediate journal
+        // records have no independent UI and remain covered by cursor reads.
+        if(state.capabilities.has(TRANSCRIPT_WINDOW)&&state.timeline.messageReady){
+          if(type==='tool.result'||(type==='model.response'&&p.event.payload?.purpose==='main')){
+            noteTranscriptChange(p.event);
+            if(type==='model.response')queueRefresh('step');
+            return;
+          }
+          if(type==='tool.intent'||type==='tool.started'||type==='budget.admitted'||type==='budget.settled'||
+            type==='model.request.started'||(type==='request.snapshot'&&p.event.payload?.purpose==='main'))return;
+        }
         schedule();
       }
     };

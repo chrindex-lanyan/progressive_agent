@@ -356,6 +356,54 @@ async fn newer_manual_checkpoint_keeps_the_original_cutoff_chain_after_reopen() 
 }
 
 #[tokio::test]
+async fn live_checkpoint_reuses_frozen_prefix_but_not_a_different_proof_mode() {
+    let f = compacted(true, None).await;
+    let first = events(&f).await;
+    let anchor = first.iter().find(|e| e.kind == CHECKPOINT_KIND).unwrap();
+    let config: ProviderConfig =
+        serde_json::from_value(anchor.payload["provider_config"].clone()).unwrap();
+    let selection = &anchor.payload["selection"];
+    send(&f, "new tail").await;
+    let next = events(&f).await;
+    let store = f.runtime.store.lock().unwrap();
+    let calls = std::cell::Cell::new(0);
+    let read = |r: &crate::journal::AssetRef| {
+        calls.set(calls.get() + 1);
+        store.read_asset(r)
+    };
+    let mut cached = None;
+    let mut resolve = |events: &[JournalEvent], saved| {
+        live_checkpoint(
+            &read,
+            events,
+            selection,
+            &config,
+            saved,
+            &crate::projection::live_model_history(events),
+            &mut cached,
+        )
+        .unwrap()
+        .unwrap()
+        .snapshot_id
+    };
+    assert_eq!(resolve(&first, true), anchor.event_id);
+    let initial = calls.get();
+    assert!(initial > 0);
+    assert_eq!(resolve(&next, true), anchor.event_id);
+    assert_eq!(calls.get(), initial);
+    assert_eq!(resolve(&next, false), anchor.event_id);
+    assert!(calls.get() > initial);
+    calls.set(0);
+    assert_eq!(resolve(&next, false), anchor.event_id);
+    assert_eq!(calls.get(), 0);
+    crate::projection::replay_events(f.session, &next, &read).unwrap();
+    assert!(
+        calls.get() > 0,
+        "explicit replay must load the original assets"
+    );
+}
+
+#[tokio::test]
 async fn manual_checkpoint_preserves_candidate_proof_and_legacy_threshold_across_models() {
     let f = compacted(true, None).await;
     let mut history = events(&f).await;
@@ -371,16 +419,35 @@ async fn manual_checkpoint_preserves_candidate_proof_and_legacy_threshold_across
     let mut changed = config.clone();
     changed.model = "different-wire-model".into();
     assert_eq!(
-        live_checkpoint(&read, &history, &selection, &changed, true)
-            .unwrap()
-            .unwrap()
-            .snapshot_id,
+        live_checkpoint(
+            &read,
+            &history,
+            &selection,
+            &changed,
+            true,
+            &crate::projection::live_model_history(&history),
+            &mut None
+        )
+        .unwrap()
+        .unwrap()
+        .snapshot_id,
         history[index].event_id
     );
     // Even a matching stored request copy is not evidence of a standalone summary.
     let mut bad = history.clone();
     bad[index].payload["context_summary_candidate_event_id"] = json!(Uuid::new_v4());
-    assert!(live_checkpoint(&read, &bad, &selection, &changed, true).is_err());
+    assert!(
+        live_checkpoint(
+            &read,
+            &bad,
+            &selection,
+            &changed,
+            true,
+            &crate::projection::live_model_history(&bad),
+            &mut None
+        )
+        .is_err()
+    );
     assert!(crate::projection::replay_events(f.session, &bad, &read).is_err());
     // An old, unmarked v4 snapshot with a short prefix still follows the automatic threshold.
     history[index].kind = "request.snapshot".into();
@@ -390,18 +457,34 @@ async fn manual_checkpoint_preserves_candidate_proof_and_legacy_threshold_across
         .unwrap()
         .remove("manual_compact");
     assert!(
-        live_checkpoint(&read, &history, &selection, &config, true)
-            .unwrap()
-            .is_none()
+        live_checkpoint(
+            &read,
+            &history,
+            &selection,
+            &config,
+            true,
+            &crate::projection::live_model_history(&history),
+            &mut None
+        )
+        .unwrap()
+        .is_none()
     );
     // A new route cannot use the old candidate cache. Even a short committed
     // summary survives when switching back to a non-continuation model.
     let other = json!({"provider_id":"other","model_id":"default"});
     assert_eq!(
-        live_checkpoint(&read, &history, &other, &config, true)
-            .unwrap()
-            .unwrap()
-            .snapshot_id,
+        live_checkpoint(
+            &read,
+            &history,
+            &other,
+            &config,
+            true,
+            &crate::projection::live_model_history(&history),
+            &mut None
+        )
+        .unwrap()
+        .unwrap()
+        .snapshot_id,
         history[index].event_id
     );
 }

@@ -304,35 +304,17 @@ pub(super) async fn visible_for_prefix(
     runtime: &RuntimeService,
     session: Uuid,
     step: &Step,
+    protected: Option<&JournalEvent>,
 ) -> Result<bool, RpcError> {
     if !step.model.capabilities.tools {
         return Ok(false);
     }
-    let config = step.model.config.clone();
+    // A protected prefix fixes visibility. The call still checks live title state.
+    if let Some(event) = protected {
+        return Ok(offered(event));
+    }
     runtime
-        .db(move |store| {
-            let pending = store.automatic_title_pending(session)?;
-            use crate::providers::continuation;
-            if !continuation::enabled(&config) {
-                return Ok(pending);
-            }
-            // Keep the original tool prefix on continuation routes even after the
-            // title is set. Runtime admission still forbids a second write.
-            let journal = store.observed_journal(session)?;
-            Ok(journal
-                .into_iter()
-                .filter(|event| {
-                    main_snapshot(event)
-                        && serde_json::from_value::<ProviderConfig>(
-                            event.payload["provider_config"].clone(),
-                        )
-                        .is_ok_and(|prior| {
-                            prior.profile == config.profile && continuation::enabled(&prior)
-                        })
-                })
-                .max_by_key(|event| event.seq.parse::<u64>().ok())
-                .map_or(pending, |event| offered(&event)))
-        })
+        .db(move |store| store.automatic_title_pending(session))
         .await
 }
 
@@ -359,15 +341,11 @@ pub(super) async fn call(
     let step_id = step.id;
     let allowed = runtime
         .db(move |store| {
-            let journal = store.observed_journal(session)?;
-            Ok(journal
-                .into_iter()
-                .find(|event| event.event_id == snapshot)
-                .is_some_and(|event| {
-                    offered(&event)
-                        && event.payload["run_id"] == json!(run)
-                        && event.payload["step_id"] == json!(step_id)
-                }))
+            Ok(store.live_event(session, snapshot)?.is_some_and(|event| {
+                offered(&event)
+                    && event.payload["run_id"] == json!(run)
+                    && event.payload["step_id"] == json!(step_id)
+            }))
         })
         .await?;
     if !allowed {

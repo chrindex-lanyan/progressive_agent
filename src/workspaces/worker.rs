@@ -159,6 +159,17 @@ impl Worker {
             .worker_dir(record.id)
             .map_err(|_| invalid_ready())?;
         let mut command = Command::new(&host.core);
+        // Workers load the TOML again. Pass both startup budgets even when
+        // they came from that file so a later edit cannot split workspaces.
+        let storage = host.settings.active_storage;
+        command.env(
+            crate::config::JOURNAL_CACHE_ENV,
+            storage.journal_cache_max_bytes.to_string(),
+        );
+        command.env(
+            crate::config::JOURNAL_MAP_ENV,
+            storage.journal_map_max_bytes.to_string(),
+        );
         if let Some(config) = &host.config {
             command.arg("--config").arg(config);
             if !record.default {

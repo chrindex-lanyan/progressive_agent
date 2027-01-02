@@ -276,6 +276,30 @@ type RuntimeStoreTask = Box<dyn FnOnce() + Send>;
 /// not stampede rate-limited enterprise gateways simultaneously.
 pub(super) const MAX_CONCURRENT_MEMBER_REQUESTS: usize = 4;
 
+// Only journal-derived output is reusable. SQL rows, coordinator state and
+// the contents of referenced assets are observed afresh for every request.
+#[derive(Serialize, Deserialize)]
+struct WindowSummary {
+    usage: Value,
+    approvals: Value,
+    snapshots: Vec<JournalEvent>,
+    finished: Option<Value>,
+}
+
+struct CachedWindow {
+    session: Uuid,
+    revision: u64,
+    version: crate::storage::RecoveryVersion,
+    configuration: std::sync::Weak<LiveConfiguration>,
+    registry: std::sync::Weak<ProviderRegistry>,
+    bytes: Box<[u8]>,
+}
+
+enum StateRead {
+    Cached(Arc<CachedWindow>),
+    Fresh(Vec<JournalEvent>, Vec<JournalEvent>),
+}
+
 pub struct RuntimeService {
     // Immutable pre-ledger evidence captured before activation, never reset by resume.
     legacy_budget: Mutex<HashMap<Uuid, crate::budget::LegacyUsage>>,
@@ -325,6 +349,7 @@ pub struct RuntimeService {
     poisoned: AtomicBool,
     storage_poisoned: Arc<AtomicBool>,
     transcript_preview_cache: Arc<Mutex<Option<Arc<DecodedTranscriptPreview>>>>,
+    state_window_cache: Mutex<Option<Arc<CachedWindow>>>,
     workspace_gate: Arc<crate::workspace_gate::WorkspaceGate>,
     leaders: AtomicUsize,
     changed: Notify,
@@ -936,6 +961,7 @@ impl RuntimeService {
             store,
             storage_poisoned,
             transcript_preview_cache: Arc::default(),
+            state_window_cache: Mutex::default(),
             workspace_gate,
             backend: Arc::new(crate::workspace_backend::LocalBackend::new(tools.clone())),
             tools,
@@ -1662,6 +1688,23 @@ impl RuntimeService {
                 live.is_some_and(|s| s.waiting_for_team()),
             )
         };
+        let live = self.live_configuration();
+        let registry = self.registry();
+        let cache_window = window && self.recovered.load(Ordering::SeqCst);
+        let cached = if cache_window {
+            self.state_window_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|entry| {
+                    entry.session == session
+                        && entry.configuration.as_ptr() == Arc::as_ptr(&live)
+                        && entry.registry.as_ptr() == Arc::as_ptr(&registry)
+                })
+                .cloned()
+        } else {
+            None
+        };
         let (
             info,
             controls,
@@ -1670,9 +1713,8 @@ impl RuntimeService {
             metadata,
             pending_question,
             window,
-            history,
-            snapshots,
-            evaluations,
+            version,
+            observed,
             waiting_members,
         ) = self
             .db(move |s| {
@@ -1694,8 +1736,20 @@ impl RuntimeService {
                         None,
                     )
                 };
-                let (history, snapshots) = Self::state_history(s, session, window.is_some())?;
-                let evaluations = approval::approval_evaluations(&history);
+                let version = if cache_window {
+                    s.state_window_version(session)?
+                } else {
+                    None
+                };
+                let observed = if let Some(hit) = cached
+                    && hit.revision == metadata.revision
+                    && version.as_ref().is_some_and(|(v, _)| v == &hit.version)
+                {
+                    StateRead::Cached(hit)
+                } else {
+                    let (history, snapshots) = Self::state_history(s, session, window.is_some())?;
+                    StateRead::Fresh(history, snapshots)
+                };
                 // Recheck the same busy predicate as the scheduler. A member
                 // may have settled while its peers still have work.
                 let waiting_members =
@@ -1717,37 +1771,81 @@ impl RuntimeService {
                     metadata,
                     pending_question,
                     window,
-                    history,
-                    snapshots,
-                    evaluations,
+                    version,
+                    observed,
                     waiting_members,
                 ))
             })
             .await?;
-        // One live generation feeds both the configuration projection and the
-        // usage budget; a concurrent save applies to the next observation.
-        let live = self.live_configuration();
-        let configuration = self.configuration_for_metadata_with(&metadata, &live);
-        let mut approval_state = approval_projection(&history);
-        approval_state["evaluations"] = evaluations.into();
+        let configuration = self.configuration_from_registry(&metadata, &live, &registry);
+        let WindowSummary {
+            mut usage,
+            approvals: approval_state,
+            snapshots,
+            finished,
+        } = match observed {
+            StateRead::Cached(hit) => serde_json::from_slice(&hit.bytes)
+                .map_err(|_| problem("unable to decode cached window summary"))?,
+            StateRead::Fresh(history, snapshots) => {
+                let mut approvals = approval_projection(&history);
+                approvals["evaluations"] = approval::approval_evaluations(&history).into();
+                let mut usage = usage::project_with_checkpoint(
+                    &history,
+                    &configuration,
+                    &live.settings,
+                    |frozen| {
+                        metadata.selection.as_ref().is_some_and(|selection| {
+                            registry
+                                .catalog()
+                                .resolve_with_thinking(
+                                    selection,
+                                    metadata.thinking_level.as_deref(),
+                                )
+                                .is_ok_and(|model| {
+                                    crate::projection::checkpoint_config_matches(
+                                        frozen,
+                                        &json!(model.config),
+                                    )
+                                })
+                        })
+                    },
+                );
+                usage["cumulative"] =
+                    self.budget_projection(session, &history, &live.settings.cumulative)?;
+                let finished = history
+                    .iter()
+                    .rev()
+                    .find(|e| {
+                        e.kind == "run.finished" && e.payload["context_block_reason"].is_string()
+                    })
+                    .map(|event| event.payload.clone());
+                let summary = WindowSummary {
+                    usage,
+                    approvals,
+                    snapshots,
+                    finished,
+                };
+                if let Some((version, limit)) = version
+                    && let Ok(bytes) = serde_json::to_vec(&summary)
+                    && bytes.len() <= limit
+                {
+                    *self
+                        .state_window_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(CachedWindow {
+                        session,
+                        revision: metadata.revision,
+                        version,
+                        configuration: Arc::downgrade(&live),
+                        registry: Arc::downgrade(&registry),
+                        bytes: bytes.into_boxed_slice(),
+                    }));
+                }
+                summary
+            }
+        };
         let project_instructions = instructions::projection(self, &snapshots).await?;
         let skills = skills::projection(self, &snapshots).await?;
-        let mut usage =
-            usage::project_with_checkpoint(&history, &configuration, &live.settings, |frozen| {
-                metadata.selection.as_ref().is_some_and(|selection| {
-                    self.registry()
-                        .catalog()
-                        .resolve_with_thinking(selection, metadata.thinking_level.as_deref())
-                        .is_ok_and(|model| {
-                            crate::projection::checkpoint_config_matches(
-                                frozen,
-                                &json!(model.config),
-                            )
-                        })
-                })
-            });
-        usage["cumulative"] =
-            self.budget_projection(session, &history, &live.settings.cumulative)?;
         let c = self.lock();
         let live = c.sessions.get(&session);
         usage["compaction"]["manual_pending"] =
@@ -1767,15 +1865,14 @@ impl RuntimeService {
             "auto_continue":live.map(|s|s.auto_continue.clone()).unwrap_or_default(),
             "configuration":configuration,"approval_state":approval_state,"project_instructions":project_instructions,"skills":skills,"usage":usage});
         // Reconnects can have a chat window newer than the failed turn.
-        if let Some(finished) = history.iter().rev().find(|e| e.kind == "run.finished")
-            && finished.payload["context_block_reason"].is_string()
+        if let Some(finished) = finished
             && let Some(run) = result["runs"].as_array_mut().and_then(|runs| {
                 runs.iter_mut()
                     .rev()
-                    .find(|r| r["id"] == finished.payload["run_id"])
+                    .find(|r| r["id"] == finished["run_id"])
             })
         {
-            copy_context_block(&finished.payload, run);
+            copy_context_block(&finished, run);
         }
         if let Some(window) = window {
             result["window"] = window;
@@ -1816,9 +1913,6 @@ impl RuntimeService {
                 checksum: None, // projection only; the source was verified
             }
         }
-        if window && let Some(facts) = store.cached_state_history(session)? {
-            return Ok(facts);
-        }
         let mut history = Vec::new();
         let mut last_goal = None;
         let mut last_main = None;
@@ -1828,7 +1922,7 @@ impl RuntimeService {
         let mut last_run = None;
         let mut first_run = None;
         let mut seq = 0_u64;
-        let version = store.visit_state_history(session, window, |event| {
+        store.visit_state_history(session, window, |event, original_count| {
             seq += 1; // the verified sequence is contiguous and one-based
             let p = &event.payload;
             let payload = match event.kind.as_str() {
@@ -1878,9 +1972,9 @@ impl RuntimeService {
                         fields(&p["provider_config"], &["profile", "model", "max_output_tokens"])
                     };
                     if p["projection_version"] == 4
-                        && let Some(ids) = p["context_event_ids"].as_array()
+                        && let Some(count) = original_count.or_else(|| p["context_event_ids"].as_array().map(Vec::len))
                     {
-                        view["context_event_count"] = json!(ids.len());
+                        view["context_event_count"] = json!(count);
                     }
                     let plan = &p["context_plan_summary"];
                     let l2 = &plan["l2"];
@@ -2026,14 +2120,10 @@ impl RuntimeService {
             .chain(last_instruction_error)
             .collect();
         snapshots.sort_unstable_by_key(|(seq, _)| *seq);
-        let facts = (
+        Ok((
             history.into_iter().map(|(_, event)| event).collect(),
             snapshots.into_iter().map(|(_, event)| event).collect(),
-        );
-        if let Some(version) = version {
-            store.remember_state_history(session, version, &facts);
-        }
-        Ok(facts)
+        ))
     }
     pub async fn request_compact(self: &Arc<Self>, session: Uuid) -> Result<Value, RpcError> {
         let queued = self.queue_compact(session).await?;
@@ -2383,73 +2473,42 @@ impl RuntimeService {
                 Ok(json!({"session_id":session,"messages":[],"next_seq":after.to_string(),"has_more":false,
                     "late_messages":[],"late_messages_truncated":false}))
             }
-            _ => store.with_transcript_page(session, cursor, limit, operator, |journal, read| {
-            let size = journal.len() as u64;
-            let mut window = std::collections::VecDeque::new();
-            for event in journal {
-                let seq: u64 = event.seq.parse().expect("verified sequence");
-                match cursor {
-                    TranscriptCursor::After(after) if seq > after && window.len() < limit => {
-                        window.push_back(event);
-                    }
-                    TranscriptCursor::Earlier(before) if before.is_none_or(|before| seq < before) => {
-                        if window.len() == limit { window.pop_front(); }
-                        window.push_back(event);
-                    }
-                    _ => {}
-                }
-            }
-            let events: Vec<_> = window.into();
-            // Resolve presentation policy from the owning request, not today's
-            // session default. Use this already verified journal once per page.
-            let mut snapshots: HashMap<Uuid, &Value> = HashMap::new();
-            let mut request_timestamps: HashMap<Uuid, i64> = HashMap::new();
-            let mut tool_starts: HashMap<Uuid, i64> = HashMap::new();
-            for event in journal {
-                match event.kind.as_str() {
-                    "request.snapshot" if event.payload["purpose"] == "main" => {
-                        snapshots.insert(event.event_id, &event.payload);
-                        if let Some(ts) = usage::timestamp_ms(&event.created_at) {
-                            request_timestamps.insert(event.event_id, ts);
-                        }
-                    }
-                    "tool.started" => {
-                        if let Some(id) = event.payload["call_id"]
-                            .as_str()
-                            .and_then(|id| Uuid::parse_str(id).ok())
-                            && let Some(ts) = usage::timestamp_ms(&event.created_at)
-                        {
-                            tool_starts.entry(id).or_insert(ts);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let bound = crate::projection::observation_bound_history(
-                journal.iter(), &events,
-                |id| journal.iter().find(|event| event.event_id == id),
-            );
-            let artifact_origins = crate::storage::transcript_artifact_origins(journal, &events);
-            // Global user-turn ordinals are stable across transcript pages. Count
-            // only effective direct user messages so injections and legacy
-            // operator/team inputs do not consume a round number.
-            let mut turn_indexes: HashMap<Uuid, u64> = HashMap::new();
-            // The ruler can move past a page in either direction. Keep positions
-            // from this pass, without reading message assets outside the page.
-            let mut turns = Vec::new();
+            _ => store.with_transcript_page(session, cursor, limit, operator, |page, read| {
+            let size = page.len() as u64;
+            let journal = page.rows;
+            // Verified journals have contiguous, one-based sequence numbers.
+            let (mut scanned, backwards) = match cursor {
+                TranscriptCursor::After(after) => (after.min(size), false),
+                TranscriptCursor::Earlier(before) => (before.unwrap_or(size + 1).clamp(1, size + 1), true),
+            };
+            let window = page.window;
+            let events: Vec<_> = window.iter().collect();
+            // Index only possible binding targets. A response can name thousands
+            // of context events; walking the journal for each ID was quadratic.
+            let mut references = HashMap::new();
+            let mut tools = crate::storage::TranscriptTools::new(window);
+            let mut turns = page.earlier_turns.to_vec();
             for (index, event) in journal.iter().enumerate() {
-                if event.kind == "user.message"
-                    && is_effective_history(event, &bound)
-                    && event.payload.get("origin").and_then(Value::as_str).is_none_or(|origin| origin == "user")
-                {
-                    turns.push((index as u64 + 1, event));
-                    turn_indexes.insert(event.event_id, turns.len() as u64);
+                match event.kind.as_str() {
+                    "request.snapshot" | "reminder.injected" | "progress.reminder" | crate::context::CLOCK_NOTICE_EVENT => {
+                        references.insert(event.event_id, event);
+                    }
+                    // Only direct user messages consume a round number.
+                    "user.message" if crate::projection::is_direct_turn(event) => {
+                        turns.push(((page.offset + index) as u64 + 1, event.event_id));
+                    }
+                    "tool.intent" | "tool.started" | "tool.result" => tools.visit(event),
+                    _ => {}
                 }
             }
+            let turn_indexes: HashMap<_,_> = turns.iter().enumerate()
+                .map(|(index, (_, id))| (*id, index as u64 + 1)).collect();
+            let lookup = |id| references.get(&id).copied();
+            let bound = crate::projection::observation_bound_history(journal.iter(), &events, lookup);
             let with_turns = |mut page: Value, first: u64, last: u64| {
                 const LIMIT: usize = 10;
-                let marker = |(_, event): &(u64, &JournalEvent)| {
-                    json!({"event_id":event.event_id,"seq":event.seq,"turn_index":turn_indexes[&event.event_id]})
+                let marker = |(seq, id): &(u64, Uuid)| {
+                    json!({"event_id":id,"seq":seq.to_string(),"turn_index":turn_indexes[id]})
                 };
                 let recent = if last == size && !turns.is_empty() {
                     let start = turns.len().saturating_sub(LIMIT);
@@ -2470,10 +2529,6 @@ impl RuntimeService {
                 }
                 page
             };
-            let (mut scanned, backwards) = match cursor {
-                TranscriptCursor::After(after) => (after.min(size), false),
-                TranscriptCursor::Earlier(before) => (before.unwrap_or(size + 1).min(size + 1).max(1), true),
-            };
             let render = |event: &JournalEvent| -> Result<Value, RpcError> {
                     let (mut original_message, original_user) = crate::projection::message_and_original_from_reader(
                         read, event,
@@ -2483,10 +2538,13 @@ impl RuntimeService {
                     {
                         message.remove("reasoning_content");
                     }
-                    let labels = if event.kind == "model.response" && let Some(snapshot) = event.payload["snapshot_event_id"]
-                        .as_str().and_then(|id| Uuid::parse_str(id).ok()).and_then(|id| snapshots.get(&id))
-                    {
-                        tool_description::Version::from_marker(snapshot)?
+                    let snapshot = if event.kind == "model.response" {
+                        event.payload["snapshot_event_id"].as_str()
+                            .and_then(|id| Uuid::parse_str(id).ok()).and_then(lookup)
+                            .filter(|s| s.kind == "request.snapshot" && s.payload["purpose"] == "main")
+                    } else { None };
+                    let labels = if let Some(snapshot) = snapshot {
+                        tool_description::Version::from_marker(&snapshot.payload)?
                     } else { None };
                     let (mut message, truncated, thinking_truncated) = presentation_message_sections(
                         &original_message, operator && event.kind == "model.response", labels,
@@ -2526,11 +2584,8 @@ impl RuntimeService {
                                 item[key] = json!(id);
                             }
                         }
-                        if let Some(ms) = usage::request_duration_ms(
-                            &event.payload,
-                            &request_timestamps,
-                            &event.created_at,
-                        ) {
+                        if let Some(ms) = snapshot.and_then(|s| usage::timestamp_ms(&s.created_at))
+                            .and_then(|start| usage::elapsed_ms(start, &event.created_at)) {
                             item["request_duration_ms"] = json!(ms);
                         }
                     }
@@ -2546,13 +2601,13 @@ impl RuntimeService {
                             item["call_id"] = json!(id);
                             let execution_ms = event.payload["timing"]["execution_ms"].as_u64();
                             if let Some(ms) = execution_ms.or_else(|| {
-                                usage::elapsed_ms(*tool_starts.get(&id)?, &event.created_at)
+                                usage::elapsed_ms(usage::timestamp_ms(tools.started_at(id)?)?, &event.created_at)
                             }) {
                                 item["duration_ms"] = json!(ms);
                             }
                         }
                     }
-                    if let Some(tool) = artifact_origins.get(&event.event_id) {
+                    if let Some(tool) = tools.origin(event.event_id) {
                         item["artifact_display"] = crate::storage::transcript_artifacts(tool, event, &original_message);
                     }
                     if modern_user {
@@ -2607,7 +2662,7 @@ impl RuntimeService {
             let TranscriptCursor::After(after) = cursor else { unreachable!() };
             let (late, mut late_truncated) = crate::projection::observation_late_history(
                 journal.iter(), &events[..scanned_count],
-                |id| journal.iter().find(|event| event.event_id == id), after, scanned,
+                lookup, after, scanned,
             );
             let mut late_messages = Vec::new();
             let mut late_bytes = 0usize;
@@ -3141,11 +3196,22 @@ impl ApprovalStreak {
 }
 
 /// Read-only observations; never reconstruct grants, owners or permits.
-fn approval_projection(history: &[JournalEvent]) -> Value {
-    let mut state = json!({"phase":"idle","format_failures":0,"force_manual":false,
-        "last_decision":null,"reason":null,"category":null,"fallback_reason":null,"risk_reasons":[],"recovery_reason":null});
-    let mut streak = ApprovalStreak::default();
-    for event in history {
+struct ApprovalProjection {
+    state: Value,
+    streak: ApprovalStreak,
+}
+
+impl ApprovalProjection {
+    fn new() -> Self {
+        Self {
+            state: json!({"phase":"idle","last_decision":null,"reason":null,"category":null,
+                "fallback_reason":null,"risk_reasons":[],"recovery_reason":null}),
+            streak: ApprovalStreak::default(),
+        }
+    }
+
+    fn observe(&mut self, event: &JournalEvent) {
+        let Self { state, streak } = self;
         let p = &event.payload;
         streak.observe(event);
         if event.kind == "audit.note" && p["action"] == "approval_started" {
@@ -3201,9 +3267,20 @@ fn approval_projection(history: &[JournalEvent]) -> Value {
             state["recovery_reason"] = json!("explicit_human_approval");
         }
     }
-    state["format_failures"] = json!(streak.formats);
-    state["force_manual"] = json!(streak.manual);
-    state
+
+    fn finish(mut self) -> Value {
+        self.state["format_failures"] = json!(self.streak.formats);
+        self.state["force_manual"] = json!(self.streak.manual);
+        self.state
+    }
+}
+
+fn approval_projection(history: &[JournalEvent]) -> Value {
+    let mut projection = ApprovalProjection::new();
+    for event in history {
+        projection.observe(event);
+    }
+    projection.finish()
 }
 
 fn durable_slots(store: &Storage, response: &JournalEvent) -> Result<Vec<CallSlot>, RpcError> {
@@ -3286,6 +3363,10 @@ mod batch_limit_tests {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/unit/runtime/mod.rs"]
 mod tests;
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[path = "../tests/unit/runtime/transcript_pages.rs"]
+mod transcript_pages;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/unit/runtime/settings.rs"]

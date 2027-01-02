@@ -2,6 +2,7 @@
 use super::*;
 use crate::journal::InputOrigin;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -129,7 +130,7 @@ impl<'a> Reader<'a> {
     pub(super) fn history(
         &self,
         session: Uuid,
-    ) -> std::result::Result<Vec<JournalEvent>, RpcError> {
+    ) -> std::result::Result<Cow<'_, [JournalEvent]>, RpcError> {
         if self
             .source_scope
             .is_some_and(|(_, expected)| expected != session)
@@ -146,10 +147,25 @@ impl<'a> Reader<'a> {
         {
             return Err(RpcError::new(NOT_FOUND, "session history is not available"));
         }
+        let mut stable = None;
+        if workspace == self.store.workspace_id
+            && let Some((file, rows)) = self.store.live_rows(session)?
+            && file.reusable()
+        {
+            if self.store.history_index.verified(file) {
+                self.check()?;
+                return Ok(Cow::Borrowed(rows));
+            }
+            stable = Some(file);
+        }
         let guard = || self.check().map_err(|error| anyhow::anyhow!(error.message));
         let result = self.store.verified_journal_controlled(session, &guard);
         self.check()?; // A deadline is not durable corruption.
-        result.map_err(storage_error)
+        let rows = result.map_err(storage_error)?;
+        if let Some(file) = stable {
+            self.store.history_index.remember_verified(file);
+        }
+        Ok(Cow::Owned(rows))
     }
     fn cursor_version(&self) -> u32 {
         if self.workspace_text_only { 2 } else { 1 }
@@ -480,7 +496,7 @@ impl Storage {
                 case_mode: case_mode.clone(),
                 cutoff: head.seq.clone(),
                 head_id: head.event_id,
-                head_digest: event_digest(head).map_err(storage_error)?,
+                head_digest: journal::committed_digest(head).map_err(storage_error)?,
                 next_seq: "1".into(),
                 offset: 0,
             }
@@ -493,7 +509,7 @@ impl Storage {
             .ok_or_else(invalid)?;
         if start > cutoff
             || frozen_head.event_id != cursor.head_id
-            || event_digest(frozen_head).map_err(storage_error)? != cursor.head_digest
+            || journal::committed_digest(frozen_head).map_err(storage_error)? != cursor.head_digest
         {
             return Err(invalid());
         }

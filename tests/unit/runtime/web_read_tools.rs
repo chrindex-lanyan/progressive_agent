@@ -252,6 +252,57 @@ async fn web_read_denial_and_duplicate_arguments_never_dispatch() {
 }
 
 #[tokio::test]
+async fn web_read_requires_the_latest_main_offer_across_cold_and_hot_rows() {
+    let mut f = fixture(vec![], RuntimeSettings::default()).await;
+    f.runtime.shutdown();
+    reopen_with_storage_settings(
+        &mut f,
+        crate::storage::StorageSettings {
+            journal_cache_max_bytes: 16 << 10,
+            ..Default::default()
+        },
+    )
+    .await;
+    let (run, step) = admission_owner(&f).await;
+    let session = f.session;
+    let offered = json!({"purpose":"main","run_id":run,"step_id":step.id,
+        "tool_name_mapping":{"web_read":"web.read"}});
+    f.runtime
+        .append(session, "request.snapshot", offered.clone())
+        .await
+        .unwrap();
+    f.runtime
+        .append(session, "audit.note", json!({"text":"x".repeat(65_536)}))
+        .await
+        .unwrap();
+    f.runtime
+        .append(session, "request.snapshot", json!({"purpose":"summary"}))
+        .await
+        .unwrap();
+    f.runtime
+        .db(move |store| store.main_request_history(session, true).map(drop))
+        .await
+        .unwrap();
+    let visible = |run| web_read_tools::visible_for_step(&f.runtime, session, run, &step);
+    assert!(visible(run).await.unwrap());
+    assert!(!visible(Uuid::new_v4()).await.unwrap());
+    let mut superseded = offered.clone();
+    superseded["step_id"] = json!(Uuid::new_v4());
+    f.runtime
+        .append(session, "request.snapshot", superseded)
+        .await
+        .unwrap();
+    assert!(!visible(run).await.unwrap());
+    let mut hidden = offered;
+    hidden["tool_name_mapping"] = json!({});
+    f.runtime
+        .append(session, "request.snapshot", hidden)
+        .await
+        .unwrap();
+    assert!(!visible(run).await.unwrap());
+}
+
+#[tokio::test]
 async fn web_read_preserves_old_protected_tool_sets_and_rejects_guessed_calls() {
     for profile in [Profile::OpenAiResponses, Profile::AnthropicMessages] {
         let f = fixture(vec![], RuntimeSettings::default()).await;
@@ -291,10 +342,7 @@ async fn web_read_preserves_old_protected_tool_sets_and_rejects_guessed_calls() 
                 .any(tool_description::has_current_schema)
         );
         assert!(
-            !f.runtime
-                .required_descriptions(f.session, snapshot.event_id)
-                .await
-                .unwrap()
+            !tool_description::required_descriptions(tool_description::Version::Legacy, &legacy)
                 .contains("help")
         );
         let slot = read_slot();

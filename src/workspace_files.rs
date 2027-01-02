@@ -13,6 +13,7 @@
 use crate::plugin_registry::classify_media_by_extension;
 use crate::wire::{self, RpcError};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use pa_plugin_protocol::workspace::{FsReadEncoding as ReadEncoding, FsReadParams as ReadParams};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -49,27 +50,6 @@ const MAX_HASH_BYTES: u64 = 8 * 1024 * 1024;
 #[serde(default, deny_unknown_fields)]
 struct ListParams {
     path: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReadParams {
-    path: String,
-    #[serde(default)]
-    offset: u64,
-    #[serde(default)]
-    max_bytes: Option<usize>,
-    #[serde(default)]
-    encoding: ReadEncoding,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum ReadEncoding {
-    #[default]
-    Auto,
-    Utf8,
-    Base64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -581,7 +561,7 @@ where
         "mime": media.mime,
         "display_aware": media.display_aware,
     });
-    let sha256 = if file_len <= MAX_HASH_BYTES {
+    let sha256 = if !args.omit_sha256 && file_len <= MAX_HASH_BYTES {
         Some(sha256_file_hex(&file_canon)?)
     } else {
         None
@@ -661,6 +641,7 @@ where
             .strip_prefix(&root_canon)
             .is_ok_and(touches_git_dir);
         let writable = workspace_writable
+            && !args.omit_sha256
             && !is_symlink
             && !touches_git_dir(&rel)
             && !canonical_touches_git
@@ -919,6 +900,10 @@ where
     }
 }
 
+pub(crate) fn document_sha256(bytes: &[u8]) -> Option<String> {
+    (bytes.len() as u64 <= MAX_HASH_BYTES).then(|| sha256_hex(bytes))
+}
+
 pub(crate) fn inspect_document<F>(
     workspace_root: &Path,
     params: Value,
@@ -971,11 +956,7 @@ where
             "document exceeds preview size limit",
         ));
     }
-    let sha256 = if bytes.len() as u64 <= MAX_HASH_BYTES {
-        Some(sha256_hex(&bytes))
-    } else {
-        None
-    };
+    let sha256 = document_sha256(&bytes);
     let inspected =
         crate::office_inspect::inspect_document(media.extension, &bytes, args.sheet.as_deref())
             .map_err(|err| coded_error(wire::NOT_READY, err.code, err.message))?;
@@ -1312,23 +1293,35 @@ mod tests {
 
         let full = read(dir.path(), true, json!({"path": "note.md"}), unprotected).unwrap();
         assert_eq!(full["content"], text);
+        assert_eq!(full["sha256"], sha256_hex(text.as_bytes()));
+        let preview = read(
+            dir.path(),
+            true,
+            json!({"path": "note.md", "omit_sha256": true}),
+            unprotected,
+        )
+        .unwrap();
+        assert_eq!(preview["writable"], false);
+        assert!(preview["sha256"].is_null());
         assert_eq!(full["writable"], true);
         assert_eq!(full["media"]["display_aware"], false);
 
         fs::write(dir.path().join("doc.pdf"), b"%PDF-1.7\x00body").unwrap();
         let auto = read(dir.path(), true, json!({"path": "doc.pdf"}), unprotected).unwrap();
         assert_eq!(auto["encoding"], "omitted");
+        assert!(auto["sha256"].is_string());
         assert_eq!(auto["binary"], true);
         assert_eq!(auto["writable"], false);
 
         let b64 = read(
             dir.path(),
             true,
-            json!({"path": "doc.pdf", "encoding": "base64", "max_bytes": 4}),
+            json!({"path": "doc.pdf", "encoding": "base64", "max_bytes": 4, "omit_sha256": true}),
             unprotected,
         )
         .unwrap();
         assert_eq!(b64["encoding"], "base64");
+        assert!(b64["sha256"].is_null());
         assert_eq!(b64["content"], BASE64.encode(b"%PDF"));
         assert_eq!(b64["has_more"], true);
     }

@@ -316,7 +316,11 @@ pub(super) fn open_for_relocation(data: &Path) -> Result<Storage> {
         recent: Default::default(),
         journal_cache: Vec::new(),
         journal_cache_max_bytes: 0,
+        journal_map_max_bytes: 0,
         oversized_journal: None,
+        published_assets: Default::default(),
+        live_index: None,
+        live_checkpoint: None,
         verified_large_append: None,
         checked_frames: Default::default(),
         #[cfg(test)]
@@ -326,7 +330,6 @@ pub(super) fn open_for_relocation(data: &Path) -> Result<Storage> {
         transcript_boundaries: Default::default(),
         transcript_pages: Default::default(),
         event_window: None,
-        state_history: None,
         history_index: history_index::HistoryIndex::default(),
     })
 }

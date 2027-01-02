@@ -29,46 +29,23 @@ pub(super) fn help_selected(args: &Value) -> bool {
         .is_some_and(|names| names.iter().any(|name| name == NAME || name == "web_read"))
 }
 
-fn main_snapshot(event: &JournalEvent) -> bool {
-    event.kind == "request.snapshot" && event.payload["purpose"] == "main"
-}
-
 fn exposed(event: &JournalEvent) -> bool {
     event.payload["tool_name_mapping"]["web_read"] == NAME
 }
 
-pub(super) async fn visible_for_prefix(
-    runtime: &RuntimeService,
-    session: Uuid,
+pub(super) fn visible_for_prefix(
+    _session: Uuid,
     step: &Step,
-) -> Result<bool, RpcError> {
+    protected: Option<&JournalEvent>,
+) -> bool {
     if !step.model.capabilities.tools {
-        return Ok(false);
+        return false;
     }
     #[cfg(test)]
-    if legacy_fixture::active(session) {
-        return Ok(false);
+    if legacy_fixture::active(_session) {
+        return false;
     }
-    if !crate::providers::continuation::enabled(&step.model.config) {
-        return Ok(true);
-    }
-    // Adding even one tool changes the protected provider prefix. Retain the
-    // same choice made by the most recent protected main request in this profile.
-    let profile = step.model.config.profile;
-    let history = runtime.history(session).await?;
-    Ok(history
-        .iter()
-        .rev()
-        .find(|event| {
-            main_snapshot(event)
-                && serde_json::from_value::<crate::providers::chat::ProviderConfig>(
-                    event.payload["provider_config"].clone(),
-                )
-                .is_ok_and(|config| {
-                    config.profile == profile && crate::providers::continuation::enabled(&config)
-                })
-        })
-        .is_none_or(exposed))
+    protected.is_none_or(exposed)
 }
 
 pub(super) async fn visible_for_step(
@@ -80,16 +57,16 @@ pub(super) async fn visible_for_step(
     if !step.model.capabilities.tools || runtime.session_team_read_only(session) {
         return Ok(false);
     }
-    let history = runtime.history(session).await?;
-    Ok(history
-        .iter()
-        .rev()
-        .find(|event| main_snapshot(event))
-        .is_some_and(|event| {
-            event.payload["run_id"] == json!(run)
-                && event.payload["step_id"] == json!(step.id)
-                && exposed(event)
-        }))
+    let step_id = step.id;
+    runtime
+        .db(move |store| {
+            store.latest_main_matches(session, |event| {
+                event.payload["run_id"] == json!(run)
+                    && event.payload["step_id"] == json!(step_id)
+                    && exposed(event)
+            })
+        })
+        .await
 }
 
 pub(super) async fn call(

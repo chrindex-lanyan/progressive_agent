@@ -322,7 +322,7 @@ pub(super) async fn frozen_help(
     let (tools, names) = runtime
         .db(move |store| {
             let event = store
-                .event_status(session, snapshot)?
+                .live_event(session, snapshot)?
                 .filter(|event| {
                     event.kind == "request.snapshot"
                         && event.payload["purpose"] == "main"

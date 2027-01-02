@@ -412,7 +412,7 @@ impl Storage {
     ) -> std::result::Result<(), RpcError> {
         self.require_active(session)?;
         let snapshot = self
-            .event_status(session, snapshot_event_id)?
+            .live_event(session, snapshot_event_id)?
             .ok_or_else(|| {
                 RpcError::new(CONFLICT, "input consumption requires a committed snapshot")
             })?;

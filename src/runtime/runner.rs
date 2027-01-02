@@ -1265,7 +1265,7 @@ impl RuntimeService {
                 }
             } else {
                 empty = 0;
-                let required_descriptions = self.required_descriptions(session, snapshot.0).await?;
+                let required_descriptions = &step.versions.required_descriptions;
                 let mut replan = false;
                 let mut pending = slots.as_slice();
                 while let Some((slot, rest)) = pending.split_first() {
@@ -1274,7 +1274,7 @@ impl RuntimeService {
                         // the untouched suffix instead of dispatching each slot.
                         self.wait_control(session, run, step.id).await?;
                         let count = self
-                            .run_read_batch(session, run, &step, pending, &required_descriptions)
+                            .run_read_batch(session, run, &step, pending, required_descriptions)
                             .await?;
                         if count > 0 {
                             pending = &pending[count..];

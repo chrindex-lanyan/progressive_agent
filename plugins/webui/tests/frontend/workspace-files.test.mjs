@@ -427,6 +427,7 @@ test('raster images stream in chunks into blob URLs and SVG toggles safe img pre
   const rpc = {
     async call(method, params) {
       if (method === 'workspace.files.read' && params.path === 'shot.png') {
+        assert.equal(params.omit_sha256, true);
         if (params.encoding === 'base64') {
           return {
             path: 'shot.png', bytes: 6, offset: 0, chunk_bytes: 6, next_offset: 6,
@@ -444,6 +445,7 @@ test('raster images stream in chunks into blob URLs and SVG toggles safe img pre
         };
       }
       if (method === 'workspace.files.read' && params.path === 'icon.svg') {
+        assert.equal(params.omit_sha256, undefined);
         return {
           path: 'icon.svg', bytes: 28, offset: 0, chunk_bytes: 28, next_offset: 28,
           has_more: false, sha256: '2'.repeat(64), encoding: 'utf8',

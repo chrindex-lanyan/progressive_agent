@@ -154,6 +154,58 @@ pub fn resolve_existing_confined(root_canon: &Path, rel: &Path) -> Result<PathBu
     Ok(canon)
 }
 
+fn sensitive(path: &Path) -> bool {
+    path.iter().any(|part| {
+        part.to_str()
+            .is_none_or(pa_linux_sandbox::workspace::secret_component)
+    })
+}
+
+fn nearby_files(root: &Path, rel: &Path) -> Option<Vec<String>> {
+    use pa_plugin_protocol::workspace::{SUGGESTION_SCAN_LIMIT, similar_file_names};
+    use std::os::unix::fs::MetadataExt;
+
+    let name = rel.file_name()?.to_str()?;
+    if name.starts_with('.') || sensitive(rel) {
+        return None;
+    }
+    let parent = resolve_existing_confined(root, rel.parent()?).ok()?;
+    if sensitive(parent.strip_prefix(root).ok()?) {
+        return None;
+    }
+    // fs.list would sort the entire directory, even for a one-entry page.
+    let mut files = Vec::new();
+    for (i, entry) in fs::read_dir(parent).ok()?.enumerate() {
+        if i >= SUGGESTION_SCAN_LIMIT {
+            return None;
+        }
+        let Ok(entry) = entry else { continue };
+        let Ok(file) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !file.starts_with('.')
+            && !pa_linux_sandbox::workspace::secret_component(&file)
+            && let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && meta.nlink() == 1
+        {
+            files.push(file);
+        }
+    }
+    Some(similar_file_names(name, files.into_iter()))
+}
+
+pub(crate) fn file_error(root: &Path, rel: &Path, mut error: RpcError) -> RpcError {
+    if error.code == NOT_FOUND
+        && let Some(data) = &mut error.data
+        && let Some(names) = nearby_files(root, rel)
+        && !names.is_empty()
+    {
+        data["same_directory_candidates"] = json!(names);
+    }
+    error
+}
+
 /// A tool can observe a file, a directory, or a path about to be created.
 /// Resolve the deepest existing directory without probing outside this workspace.
 fn instruction_directory(root: &Path, raw: &str) -> Result<Option<String>, RpcError> {
@@ -162,12 +214,6 @@ fn instruction_directory(root: &Path, raw: &str) -> Result<Option<String>, RpcEr
         return Ok(None);
     }
     let (rel, _) = normalize_rel_path(raw, true)?;
-    let sensitive = |path: &Path| {
-        path.iter().any(|part| {
-            part.to_str()
-                .is_none_or(pa_linux_sandbox::workspace::secret_component)
-        })
-    };
     if sensitive(&rel) {
         return Ok(None);
     }
@@ -578,7 +624,8 @@ pub fn stat(root_canon: &Path, params: FsStatParams) -> Result<FsStatResult, Rpc
 /// selected text should cross SSH. Bound a growing file as well as its stat.
 pub fn read_text(root_canon: &Path, params: FsTextParams) -> Result<FsTextResult, RpcError> {
     let (rel, _) = normalize_rel_path(&params.path, false)?;
-    let path = resolve_existing_confined(root_canon, &rel)?;
+    let path =
+        resolve_existing_confined(root_canon, &rel).map_err(|e| file_error(root_canon, &rel, e))?;
     let limit = if matches!(params.selection, FsTextSelection::Edit) {
         MAX_EDIT_FILE_BYTES
     } else {
@@ -900,11 +947,8 @@ pub fn write(root_canon: &Path, params: FsWriteParams) -> Result<FsWriteResult, 
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if !params.create {
-                return Err(coded_error(
-                    NOT_FOUND,
-                    "not_found",
-                    "file not found in workspace",
-                ));
+                let error = coded_error(NOT_FOUND, "not_found", "file not found in workspace");
+                return Err(file_error(root_canon, &rel, error));
             }
             None
         }
@@ -1244,6 +1288,47 @@ mod tests {
         assert_eq!(resolve("hidden"), None);
         assert_eq!(resolve("outside"), None);
         assert!(instruction_directory(&root, "../outside").is_err());
+    }
+
+    #[test]
+    fn missing_file_suggestions_stay_in_the_ordinary_parent_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/test_ipc_peer.cpp"), "private content").unwrap();
+        fs::write(root.join("src/test_ipc_rpc_peer.key"), "secret").unwrap();
+        std::os::unix::fs::symlink("test_ipc_peer.cpp", root.join("src/test_ipc_rpc_peek.cpp"))
+            .unwrap();
+        let path = "src/test_ipc_rpc_peer.cpp";
+        let error = read_text(
+            &root,
+            FsTextParams {
+                path: path.into(),
+                selection: FsTextSelection::Edit,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.data.as_ref().unwrap()["same_directory_candidates"],
+            json!(["test_ipc_peer.cpp"])
+        );
+        let write_error = write(
+            &root,
+            FsWriteParams {
+                path: path.into(),
+                content: "update".into(),
+                encoding: FsWriteEncoding::Utf8,
+                expected_sha256: Some("a".repeat(64)),
+                create: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(write_error.data, error.data);
+        assert!(!root.join(path).exists());
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(root.join(".git/test_ipc_peer.cpp"), "protected").unwrap();
+        std::os::unix::fs::symlink(".git", root.join("alias")).unwrap();
+        assert!(nearby_files(&root, Path::new("alias/test_ipc_rpc_peer.cpp")).is_none());
     }
 
     #[test]

@@ -2379,6 +2379,11 @@ impl Inner {
                 .enumerate()
             {
                 check_start(cancel, not_after)?;
+                if args.missing.is_some()
+                    && index >= pa_plugin_protocol::workspace::SUGGESTION_SCAN_LIMIT
+                {
+                    return Err(err("not_found"));
+                }
                 if index >= MAX_LIST_SCAN {
                     return Err(err("directory_too_large"));
                 }
@@ -2422,6 +2427,9 @@ impl Inner {
                 entries.push((name.to_owned(), kind, metadata.len()));
             }
             self.verify_directory(&target)?;
+            if let Some(name) = &args.missing {
+                return Ok(missing_file_result(name, entries));
+            }
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             let offset = args.offset.unwrap_or(0);
             let limit = args.limit.unwrap_or(100);
@@ -3930,6 +3938,31 @@ impl ToolHost {
         {
             return Err(err("outside_workspace"));
         }
+        // Name suggestions run through the same read admission and filtering
+        // as file.list. Never broaden a selected file, note or external scope.
+        let missing_read = |error: ToolError, arguments: Value| {
+            if error.code != "not_found"
+                || self.inner.selected_read_file.is_some()
+                || self.inner.read_only_external_dir
+                || self.inner.note_file.is_some()
+            {
+                return Err(error);
+            }
+            let Some(args) = ListArgs::for_missing_file(&arguments) else {
+                return Err(error);
+            };
+            let target = self
+                .inner
+                .directory(args.path.as_deref().unwrap_or("."))
+                .map_err(|_| error)?;
+            Ok(self.seal_prepared(
+                call_id,
+                name,
+                arguments,
+                Plan::List { args, target },
+                "Suggest similar filenames in the same directory".into(),
+            ))
+        };
         let s = &self.inner.settings;
         let (plan, summary) = match name {
             SYSTEM_TIME_TOOL => {
@@ -3945,7 +3978,10 @@ impl ToolHost {
             "file.read" => {
                 let a: ReadArgs = decode(&arguments)?;
                 a.validate_range(s.max_file_bytes)?;
-                let target = self.inner.resolve(self.inner.relative(&a.path)?, false)?;
+                let target = match self.inner.resolve(self.inner.relative(&a.path)?, false) {
+                    Ok(target) => target,
+                    Err(error) => return missing_read(error, arguments),
+                };
                 (
                     Plan::Read { args: a, target },
                     "Read a workspace UTF-8 file".to_owned(),
@@ -4023,7 +4059,7 @@ impl ToolHost {
                         check_search_start_path(&file.resolved)?;
                         SearchTarget::File(file)
                     }
-                    Err(e) => return Err(e),
+                    Err(error) => return missing_read(error, arguments),
                 };
                 (
                     Plan::Search {
@@ -5430,6 +5466,14 @@ mod tests {
             .unwrap();
 
         let rt = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(
+            reader
+                .prepare(Uuid::new_v4(), "file.read", json!({"path":"safe/ok1.txt"}))
+                .err()
+                .unwrap()
+                .code,
+            "not_found"
+        );
         let list_plan = reader
             .prepare(Uuid::new_v4(), "file.list", json!({"path": "."}))
             .unwrap();

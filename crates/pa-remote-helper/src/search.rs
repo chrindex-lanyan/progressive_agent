@@ -315,7 +315,8 @@ pub fn search(root_canon: &Path, params: FsSearchParams) -> Result<FsSearchResul
         return Err(RpcError::invalid_params("invalid search query"));
     }
     let (rel, norm) = normalize_rel_path(params.path.as_deref().unwrap_or(""), true)?;
-    let base_canon = resolve_existing_confined(root_canon, &rel)?;
+    let base_canon = resolve_existing_confined(root_canon, &rel)
+        .map_err(|e| crate::fs_ops::file_error(root_canon, &rel, e))?;
     if !base_canon.is_dir() && !base_canon.is_file() {
         return Err(RpcError::invalid_params(
             "search path must be a regular file or directory",

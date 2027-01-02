@@ -14,6 +14,8 @@ use crate::ProtocolVersion;
 
 mod output;
 pub use output::BoundedOutput;
+mod suggestions;
+pub use suggestions::{SUGGESTION_SCAN_LIMIT, similar_file_names};
 
 pub const WORKSPACE_PROTOCOL_MAJOR: u16 = 1;
 pub const WORKSPACE_PROTOCOL_MINOR: u16 = 0;

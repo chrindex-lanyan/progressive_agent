@@ -311,6 +311,10 @@ pub(super) fn preparation_result(
         result["hint"] = json!(
             r#"Use cwd="." or omit cwd for the root. Other directories must be workspace-relative."#
         );
+    } else if error.code == "not_found" && matches!(slot.name.as_str(), "file.edit" | "file.write")
+    {
+        result["hint"] =
+            json!("Check the parent with file_list. Use file_read before updating a file.");
     } else if error.code == "not_directory"
         && matches!(slot.name.as_str(), "file.list" | "file.glob")
     {

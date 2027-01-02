@@ -1042,7 +1042,45 @@ pub(crate) struct ListArgs {
     pub(crate) offset: Option<usize>,
     #[serde(default, deserialize_with = "present")]
     pub(crate) limit: Option<usize>,
+    // A failed workspace read may use the admitted listing path for names only.
+    #[serde(skip)]
+    missing: Option<String>,
 }
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "uclibc"))))]
+impl ListArgs {
+    fn for_missing_file(arguments: &Value) -> Option<Self> {
+        let path = Path::new(arguments["path"].as_str()?);
+        let name = path.file_name()?.to_str()?;
+        if path.is_absolute() || name.starts_with('.') {
+            return None;
+        }
+        Some(Self {
+            path: path
+                .parent()?
+                .to_str()
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned),
+            offset: None,
+            limit: None,
+            missing: Some(name.into()),
+        })
+    }
+}
+
+#[cfg(any(windows, all(target_os = "linux", not(target_env = "uclibc"))))]
+fn missing_file_result(name: &str, entries: Vec<(String, &str, u64)>) -> ToolOutcome {
+    let files = entries
+        .into_iter()
+        .filter_map(|(file, kind, _)| (kind == "file").then_some(file));
+    let names = pa_plugin_protocol::workspace::similar_file_names(name, files);
+    let mut outcome = failure(err("not_found"), "none");
+    if !names.is_empty() {
+        outcome.result["same_directory_candidates"] = json!(names);
+    }
+    outcome
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CaseMode {
@@ -2519,13 +2557,81 @@ mod preview_head_tail_tests {
                 out.result
             );
         }
-        assert!(
-            host.prepare(
+        let absent = host
+            .prepare(
                 uuid::Uuid::new_v4(),
                 "file.search",
-                json!({"path":"absent.md","query":"needle"})
+                json!({"path":"absent.md","query":"needle"}),
             )
-            .is_err()
+            .unwrap();
+        let outcome = host
+            .execute(
+                absent,
+                tokio_util::sync::CancellationToken::new(),
+                Box::new(|| Ok(())),
+            )
+            .await;
+        assert_eq!(outcome.result["code"], "not_found");
+        assert!(outcome.result.get("same_directory_candidates").is_none());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[tokio::test]
+    async fn missing_file_suggestions_require_admission_and_never_redirect_writes() {
+        use serde_json::json;
+        use tokio_util::sync::CancellationToken;
+        use uuid::Uuid;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/test_ipc_rpc_peers.cpp")).unwrap();
+        std::fs::write(root.join("src/test_ipc_peer.cpp"), "not for the receipt").unwrap();
+        std::fs::write(root.join("src/.test_ipc_rpc_peer.cpp"), "hidden").unwrap();
+        std::fs::write(root.join("test_ipc_rpc_peek.cpp"), "wrong directory").unwrap();
+        let path = "src/test_ipc_rpc_peer.cpp";
+        let host = super::ToolHost::new(root, super::ToolSettings::default()).unwrap();
+        for (name, args) in [
+            ("file.read", json!({"path":path})),
+            ("file.search", json!({"path":path,"query":"needle"})),
+        ] {
+            let plan = || host.prepare(Uuid::new_v4(), name, args.clone()).unwrap();
+            let blocked = host
+                .execute(
+                    plan(),
+                    CancellationToken::new(),
+                    Box::new(|| Err(super::ToolError::new("denied", false))),
+                )
+                .await;
+            assert_eq!(blocked.result["code"], "denied");
+            assert!(blocked.result.get("same_directory_candidates").is_none());
+            let out = host
+                .execute(plan(), CancellationToken::new(), Box::new(|| Ok(())))
+                .await;
+            assert_eq!(out.status, "failed");
+            assert_eq!(
+                out.result,
+                json!({"code":"not_found","format_error":false,
+                "same_directory_candidates":["test_ipc_peer.cpp"]})
+            );
+        }
+        for (name, args) in [
+            (
+                "file.write",
+                json!({"path":path,"expected_sha256":"a".repeat(64),"content":"new"}),
+            ),
+            (
+                "file.edit",
+                json!({"path":path,"expected_sha256":"a".repeat(64),"edits":[{"old":"x","new":"y"}]}),
+            ),
+        ] {
+            assert_eq!(
+                host.prepare(Uuid::new_v4(), name, args).err().unwrap().code,
+                "not_found"
+            );
+        }
+        assert!(!root.join(path).exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/test_ipc_peer.cpp")).unwrap(),
+            "not for the receipt"
         );
     }
 

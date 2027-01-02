@@ -1270,6 +1270,14 @@ fn outcome_from_rpc_error(err: RpcError, default_effect: &str) -> ToolOutcome {
     {
         result["hint"] = json!(crate::tools::FILE_CONFLICT_HINT);
     }
+    if code == "not_found"
+        && let Some(names) = err
+            .data
+            .as_ref()
+            .and_then(|data| data.get("same_directory_candidates"))
+    {
+        result["same_directory_candidates"] = names.clone();
+    }
     if code == "file_too_large"
         && let Some(bytes) = err.data.as_ref().and_then(|d| d["bytes"].as_u64())
     {
@@ -2428,6 +2436,20 @@ pub(crate) mod tests {
     use pa_plugin_protocol::workspace::DEFAULT_JOB_TIMEOUT_MS;
     #[cfg(unix)]
     use std::sync::Arc;
+
+    #[test]
+    fn missing_file_feedback_preserves_the_helpers_suggestions() {
+        let outcome = outcome_from_rpc_error(
+            RpcError::new(crate::wire::NOT_FOUND, "path not found in workspace")
+                .with_data(json!({"code":"not_found","effect":"none","same_directory_candidates":["peer.cpp"]})),
+            "none",
+        );
+        assert_eq!(outcome.result["code"], "not_found");
+        assert_eq!(
+            outcome.result["same_directory_candidates"],
+            json!(["peer.cpp"])
+        );
+    }
 
     fn handshake(caps: &[&str]) -> HandshakeResult {
         HandshakeResult {

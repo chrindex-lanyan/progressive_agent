@@ -481,6 +481,11 @@ impl Inner {
             self.record_list_read();
             for (index, entry) in target.dir.entries().map_err(io_error)?.enumerate() {
                 check_start(cancel, not_after)?;
+                if args.missing.is_some()
+                    && index >= pa_plugin_protocol::workspace::SUGGESTION_SCAN_LIMIT
+                {
+                    return Err(err("not_found"));
+                }
                 if index >= MAX_LIST_SCAN {
                     return Err(err("directory_too_large"));
                 }
@@ -511,6 +516,9 @@ impl Inner {
             self.verify_directory(&target)?;
             if before != stamp(&target.dir.dir_metadata().map_err(io_error)?) {
                 return Err(err("conflict"));
+            }
+            if let Some(name) = &args.missing {
+                return Ok(missing_file_result(name, entries));
             }
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             let offset = args.offset.unwrap_or(0);

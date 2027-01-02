@@ -2,7 +2,7 @@ use super::*;
 use crate::runtime::auto_continue_tools::ControlAction;
 use crate::runtime::state::AutoContinueStatus;
 
-async fn install_coordinator(f: &Fixture) -> Arc<TeamCoordinator> {
+pub(super) async fn install_coordinator(f: &Fixture) -> Arc<TeamCoordinator> {
     f.runtime.activate();
     // Finish the activation sweep first. Only the notification under test may
     // wake an idle leader after a member completion.
@@ -32,6 +32,88 @@ async fn wait_for_requests(f: &Fixture, count: usize) {
     .await
     .expect("queued work must reach the model without further user input");
     done(f).await;
+}
+
+#[tokio::test]
+async fn team_wait_tracks_spawn_and_followup_without_repeating_other_members_reports() {
+    let f = fixture(
+        vec![text("first report"), text("second report")],
+        RuntimeSettings::default(),
+    )
+    .await;
+    let coordinator = install_coordinator(&f).await;
+    let session = f.session;
+    f.runtime
+        .db(move |store| {
+            store.set_team_mode(session, true)?;
+            store.ensure_team(session)?;
+            store.create_member(session, "unrelated", None, "")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (run, step) = admission_owner(&f).await;
+    let invoke = async |name: &str, args: Value| {
+        let slot = CallSlot {
+            index: 0,
+            call_id: Uuid::new_v4(),
+            primary_result_event_id: Uuid::new_v4(),
+            provider_tool_id: Uuid::new_v4().to_string(),
+            name: name.into(),
+            provider_tool_name: wire_tool_name(name).into(),
+            raw_arguments: args.to_string(),
+        };
+        let snapshot = record_artifact_call(&f, run, &step, &slot).await;
+        f.runtime
+            .call_from_snapshot(session, run, &step, &slot, Some((snapshot, false)))
+            .await
+            .unwrap();
+        let h = events(&f).await;
+        let event = h
+            .iter()
+            .find(|e| e.event_id == slot.primary_result_event_id)
+            .unwrap();
+        let receipt = crate::projection::message_from_reader(
+            &|asset| f.runtime.store.lock().unwrap().read_asset(asset),
+            event,
+        )
+        .unwrap();
+        let mut outcome: Value =
+            serde_json::from_str(receipt["content"].as_str().unwrap()).unwrap();
+        assert_eq!(outcome["status"], "completed", "{outcome}");
+        outcome["result"].take()
+    };
+
+    let poll = json!({"scope":"current_run","timeout_ms":0});
+    assert_eq!(
+        invoke("team.wait", poll.clone()).await["members"],
+        json!([])
+    );
+    let spawn = invoke("team.spawn", json!({"name":"reviewer","task":"first"})).await;
+    let wait = json!({"scope":"current_run","mode":"all","timeout_ms":5000});
+    let first = invoke("team.wait", wait.clone()).await;
+    assert_eq!(first["status"], "settled", "{first}");
+    assert_eq!(first["members"].as_array().unwrap().len(), 1);
+    assert_eq!(first["members"][0]["message_id"], spawn["message_id"]);
+    assert_eq!(first["members"][0]["untrusted_text"], "first report");
+    let roster = invoke("team.wait", json!({"timeout_ms":0})).await;
+    assert_eq!(roster["members"].as_array().unwrap().len(), 2);
+    assert!(
+        roster["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row.get("untrusted_text").is_none())
+    );
+    let followup = invoke(
+        "team.message",
+        json!({"member_id":spawn["member_id"],"content":"second"}),
+    )
+    .await;
+    let second = invoke("team.wait", wait).await;
+    assert_eq!(second["members"][0]["message_id"], followup["message_id"]);
+    assert_eq!(second["members"][0]["untrusted_text"], "second report");
+    assert!(coordinator.shutdown(Duration::from_secs(2)).await);
 }
 
 #[tokio::test]

@@ -99,6 +99,7 @@ impl RuntimeService {
                 waiting: None,
                 question_waiting: None,
                 attempted_inputs: HashSet::new(),
+                team_dispatches: HashMap::new(),
                 successful_work_tools: 0,
                 auto_continue_started_in_run: false,
                 auto_continue_candidate: auto_continue,

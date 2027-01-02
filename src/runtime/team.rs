@@ -295,8 +295,7 @@ async fn call_team_spawn(
                 "team.activity",
                 json!({"session_id":session,"kind":"member","member_id":saved.id,"status":"created"}),
             ));
-            runtime.member_message_committed(session, &message, inserted);
-            runtime.notify_member_inbox(session);
+            runtime.leader_message_committed(session, run, &message, inserted);
             Ok(json!({
                 "member_id": saved.id,
                 "name": saved.name,

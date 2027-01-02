@@ -533,6 +533,7 @@ async fn active_and_waiting_owners_reject_management_before_any_control_or_lifec
                     }),
                     question_waiting: None,
                     attempted_inputs: HashSet::new(),
+                    team_dispatches: Default::default(),
                     successful_work_tools: 0,
                     auto_continue_started_in_run: false,
                     auto_continue_candidate: false,

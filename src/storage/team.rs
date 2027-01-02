@@ -1265,10 +1265,13 @@ impl Storage {
     }
 
     pub fn members(&self, session: Uuid) -> std::result::Result<Vec<TeamMember>, RpcError> {
-        self.get_session(session)?;
         let Some(team) = self.team(session)? else {
             return Ok(Vec::new());
         };
+        self.members_for_team(team.id)
+    }
+
+    fn members_for_team(&self, team_id: Uuid) -> std::result::Result<Vec<TeamMember>, RpcError> {
         let mut stmt = self
             .db
             .prepare(
@@ -1278,7 +1281,7 @@ impl Storage {
             )
             .map_err(storage_error)?;
         let rows = stmt
-            .query_map([team.id.to_string()], member_row)
+            .query_map([team_id.to_string()], member_row)
             .map_err(storage_error)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)

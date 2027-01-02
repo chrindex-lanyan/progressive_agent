@@ -143,6 +143,9 @@ pub(super) struct Owner {
     /// Inputs whose batch admission was attempted by this owner. Used only to
     /// distinguish a newly arrived input from a zero-request failed retry.
     pub(super) attempted_inputs: HashSet<Uuid>,
+    /// This leader run's latest committed message per child. The durable
+    /// delivery determines which child run (if any) received the message.
+    pub(super) team_dispatches: HashMap<Uuid, Uuid>,
     /// Successful non-auto_continue tool settlements in this run (no-progress detector).
     pub(super) successful_work_tools: u32,
     /// True if this run called `auto_continue(action="start")`.

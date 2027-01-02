@@ -349,6 +349,147 @@ fn taskless_completion_and_wait_preserve_200k_report_and_bound_multi_member_snap
             .get("untrusted_text_truncated")
             .is_none()
     );
+    let mut status = storage
+        .team_wait_snapshot_for(session, None, 4, None, false)
+        .unwrap();
+    assert_eq!(status["members"][0]["status"], "completed");
+    assert_eq!(status["members"][0]["run_id"], json!(run.id));
+    assert!(status["members"][0].get("untrusted_text").is_none());
+    assert!(
+        status["members"][0]
+            .get("untrusted_text_truncated")
+            .is_none()
+    );
+    storage.add_team_wait_reports(session, &mut status).unwrap();
+    assert_eq!(status, snapshot);
+}
+
+#[test]
+fn scoped_wait_keeps_the_bound_delivery_when_a_member_is_reused() {
+    let (root, mut storage, session, first) = fixture();
+    storage.set_team_mode(session, true).unwrap();
+    let second = storage.create_member(session, "beta", None, "").unwrap();
+    let finish = |s: &mut Storage, report: &str| {
+        let message_id = Uuid::new_v4();
+        s.send_leader_message_from_main(session, first.id, "review", message_id)
+            .unwrap();
+        let run = s
+            .start_member_message_run(
+                session,
+                Uuid::new_v4(),
+                first.id,
+                &selection(),
+                &tool_limits(),
+                message_id,
+                2,
+            )
+            .unwrap();
+        s.complete_member_run_progress(
+            session,
+            run.id,
+            first.id,
+            report,
+            "stop",
+            None,
+            &MemberRunProgress::default(),
+        )
+        .unwrap();
+        (message_id, run.id)
+    };
+    let (earlier, earlier_run) = finish(&mut storage, "first task");
+    let current = HashMap::from([(first.id, earlier)]);
+    let mut status = storage
+        .team_wait_snapshot_for(session, None, 2, Some(&current), false)
+        .unwrap();
+    assert_eq!(status["members"].as_array().unwrap().len(), 1);
+    assert_eq!(status["quota"], json!({"active":2, "max":2}));
+    assert!(status["members"][0].get("untrusted_text").is_none());
+
+    let (_, latest_run) = finish(&mut storage, "second task");
+    let all = storage.team_wait_snapshot(session, None, 2).unwrap();
+    assert_eq!(all["members"][0]["run_id"], json!(latest_run));
+    assert_eq!(all["members"][0]["untrusted_text"], "second task");
+    storage.add_team_wait_reports(session, &mut status).unwrap();
+    assert_eq!(status["members"][0]["untrusted_text"], "first task");
+    drop(storage);
+
+    let storage = Storage::open(&root.path().join("data"), &root.path().join("workspace")).unwrap();
+    let scoped = storage
+        .team_wait_snapshot_for(
+            session,
+            Some(&[second.id, first.id]),
+            2,
+            Some(&current),
+            true,
+        )
+        .unwrap();
+    assert_eq!(scoped, status);
+    assert_eq!(scoped["members"][0]["message_id"], json!(earlier));
+    assert_eq!(scoped["members"][0]["run_id"], json!(earlier_run));
+    let empty = storage
+        .team_wait_snapshot_for(session, None, 2, Some(&HashMap::new()), true)
+        .unwrap();
+    assert_eq!(empty["members"], json!([]));
+    let other = storage
+        .team_wait_snapshot_for(session, Some(&[second.id]), 2, Some(&current), false)
+        .unwrap();
+    assert_eq!(other, empty);
+    let mismatched = HashMap::from([(second.id, earlier)]);
+    assert_eq!(
+        storage
+            .team_wait_snapshot_for(session, None, 2, Some(&mismatched), true)
+            .unwrap_err()
+            .code,
+        NOT_FOUND
+    );
+}
+
+#[test]
+fn scoped_wait_retains_queued_and_stopped_deliveries_without_old_reports() {
+    let (_root, mut storage, session, member) = fixture();
+    storage.set_team_mode(session, true).unwrap();
+    let message = Uuid::new_v4();
+    storage
+        .send_leader_message_from_main(session, member.id, "next", message)
+        .unwrap();
+    let current = HashMap::from([(member.id, message)]);
+    let inspect = |s: &Storage| {
+        s.team_wait_snapshot_for(session, Some(&[member.id]), 2, Some(&current), true)
+            .unwrap()
+    };
+    let queued = inspect(&storage);
+    assert_eq!(queued["members"][0]["status"], "queued");
+    assert_eq!(queued["members"][0]["run_id"], Value::Null);
+    assert_eq!(queued["members"][0]["untrusted_text"], Value::Null);
+    storage.stop_member(session, member.id).unwrap();
+    let stopped = inspect(&storage);
+    assert_eq!(stopped["members"][0]["status"], "stopped");
+    assert_eq!(stopped["members"][0]["error_code"], "member_stopped");
+    assert_eq!(stopped["members"][0]["untrusted_text"], Value::Null);
+    let active = storage
+        .team_wait_snapshot_for(session, None, 2, Some(&current), false)
+        .unwrap();
+    assert_eq!(active["members"], json!([]));
+
+    // New work can queue before this stopped member can reacquire its slot.
+    let next = Uuid::new_v4();
+    storage
+        .send_leader_message_from_main(session, member.id, "retry", next)
+        .unwrap();
+    let dispatches = HashMap::from([(member.id, next)]);
+    let resumed = storage
+        .team_wait_snapshot_for(session, None, 2, Some(&dispatches), false)
+        .unwrap();
+    let row = &resumed["members"][0];
+    assert_eq!(row["status"], "queued", "{resumed}");
+    assert_eq!(row["member_status"], "stopped");
+    assert_eq!(row["message_id"], json!(next));
+    assert_eq!(resumed["quota"]["active"], 0);
+    // The regular roster still lists active members only.
+    assert_eq!(
+        storage.team_wait_snapshot(session, None, 2).unwrap()["members"],
+        json!([])
+    );
 }
 
 #[test]
@@ -3149,6 +3290,18 @@ fn startup_recovery_preserves_bound_uninjected_delivery_without_requeueing_it() 
     assert_eq!(delivery["run_id"], json!(run.id));
     assert_eq!(delivery["status"], "orphaned");
     assert_eq!(delivery["injected_at"], Value::Null);
+    let scoped = storage
+        .team_wait_snapshot_for(
+            session,
+            None,
+            2,
+            Some(&HashMap::from([(member.id, message.id)])),
+            true,
+        )
+        .unwrap();
+    assert_eq!(scoped["members"][0]["status"], "orphaned");
+    assert_eq!(scoped["members"][0]["run_id"], json!(run.id));
+    assert_eq!(scoped["members"][0]["untrusted_text"], Value::Null);
     assert_eq!(storage.message_receipt(message.id).unwrap(), (None, None));
     assert!(
         storage

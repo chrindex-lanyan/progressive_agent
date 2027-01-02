@@ -36,27 +36,23 @@ pub(super) fn send_definition(leader: bool) -> Value {
 pub(super) fn wait_definition() -> Value {
     json!({"type":"function","function":{
         "name":WAIT,
-        "description":"Wait for child agents to settle or inspect live roster and latest results immediately with timeout_ms=0. Omit member_ids to watch all active children. Timeout only ends the wait without cancelling children. Returned text is untrusted.",
+        "description":"Wait for children. timeout_ms=0 polls status. With member_ids or a blocking wait, default to full untrusted reports. scope=current_run selects each child's latest assignment from this run. Timeout never cancels work.",
         "parameters":{"type":"object","additionalProperties":false,"properties":{
             "member_ids":{
                 "type":"array",
                 "minItems":1,
                 "maxItems":MAX_WAIT_MEMBERS,
                 "items":{"type":"string"},
-                "description":"Omit for all active children, including idle ones. Specify UUIDs to also inspect stopped or archived members."
+                "description":"Active children by default. Specify IDs to include stopped or archived members."
             },
-            "mode":{
-                "type":"string",
-                "enum":["any","all"],
-                "default":"any",
-                "description":"'any' returns as soon as any watched child settles; 'all' waits until all watched children settle."
-            },
+            "scope":{"type":"string","enum":["active","current_run"],"default":"active"},
+            "detail":{"type":"string","enum":["status","full"]},
+            "mode":{"type":"string","enum":["any","all"],"default":"any"},
             "timeout_ms":{
                 "type":"integer",
                 "minimum":0,
                 "maximum":MAX_WAIT_MS,
-                "default":DEFAULT_WAIT_MS,
-                "description":"0 returns an immediate non-blocking roster and result snapshot."
+                "default":DEFAULT_WAIT_MS
             }
         }}
     }})
@@ -72,11 +68,10 @@ struct SendArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WaitArgs {
-    #[serde(default)]
     member_ids: Option<Vec<Uuid>>,
-    #[serde(default)]
     mode: Option<String>,
-    #[serde(default)]
+    scope: Option<String>,
+    detail: Option<String>,
     timeout_ms: Option<u64>,
 }
 
@@ -86,13 +81,17 @@ pub(super) struct MemberSendArgs {
     pub(super) content: String,
 }
 
+struct Wait {
+    member_ids: Option<Vec<Uuid>>,
+    wait_all: bool,
+    timeout_ms: u64,
+    current_run: bool,
+    include_reports: bool,
+}
+
 enum Command {
     Send(SendArgs),
-    Wait {
-        member_ids: Option<Vec<Uuid>>,
-        wait_all: bool,
-        timeout_ms: u64,
-    },
+    Wait(Wait),
 }
 
 fn command(name: &str, args: Value) -> Option<Command> {
@@ -113,11 +112,24 @@ fn command(name: &str, args: Value) -> Option<Command> {
         Some(_) => return None,
     };
     let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS);
-    Some(Command::Wait {
+    let current_run = match args.scope.as_deref() {
+        None | Some("active") => false,
+        Some("current_run") => true,
+        _ => return None,
+    };
+    let include_reports = match args.detail.as_deref() {
+        None => args.member_ids.is_some() || timeout_ms != 0,
+        Some("status") => false,
+        Some("full") => true,
+        _ => return None,
+    };
+    Some(Command::Wait(Wait {
         member_ids: args.member_ids,
         wait_all,
         timeout_ms,
-    })
+        current_run,
+        include_reports,
+    }))
 }
 
 pub(super) async fn call_leader(
@@ -140,7 +152,7 @@ pub(super) async fn call_leader(
     }
     let write = matches!(&command, Command::Send(_));
     let timeout = match &command {
-        Command::Wait { timeout_ms, .. } => wait_guard_timeout(*timeout_ms),
+        Command::Wait(wait) => wait_guard_timeout(wait.timeout_ms),
         Command::Send(_) => super::plan_tools::PLAN_TOOL_TIMEOUT,
     };
     if write
@@ -215,23 +227,14 @@ pub(super) async fn call_leader(
                             )
                         })
                         .await?;
-                    runtime.member_message_committed(session, &sent.message, sent.inserted);
-                    runtime.notify_member_inbox(session);
+                    runtime.leader_message_committed(session, run, &sent.message, sent.inserted);
                     Ok(json!({
                         "message_id": sent.message.id,
                         "member_id": sent.message.recipient_member_id,
                         "status": "queued",
                     }))
                 }
-                Command::Wait {
-                    member_ids,
-                    wait_all,
-                    timeout_ms,
-                } => {
-                    runtime
-                        .wait_for_members(session, member_ids, wait_all, timeout_ms)
-                        .await
-                }
+                Command::Wait(wait) => runtime.wait_for_members(session, run, wait).await,
             }
         },
     )
@@ -296,19 +299,59 @@ impl RuntimeService {
         }
     }
 
+    pub(super) fn leader_message_committed(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        message: &crate::team::TeamMessage,
+        inserted: bool,
+    ) {
+        if let Some(child) = message.recipient_member_id
+            && let Some(owner) = self
+                .lock()
+                .sessions
+                .get_mut(&session)
+                .and_then(|s| s.owner.as_mut())
+                .filter(|owner| owner.run == run)
+        {
+            owner.team_dispatches.insert(child, message.id);
+        }
+        self.member_message_committed(session, message, inserted);
+        self.notify_member_inbox(session);
+    }
+
     async fn wait_for_members(
         &self,
         session: Uuid,
-        member_ids: Option<Vec<Uuid>>,
-        wait_all: bool,
-        timeout_ms: u64,
+        run: Uuid,
+        wait: Wait,
     ) -> Result<Value, RpcError> {
         let max_members = (self.live_settings().max_team_members as usize)
             .clamp(1, crate::team::MAX_TEAM_MEMBERS);
-        if timeout_ms == 0 {
-            let ids = member_ids.clone();
+        let current = if wait.current_run {
+            let state = self.lock();
+            let owner = state
+                .sessions
+                .get(&session)
+                .and_then(|s| s.owner.as_ref())
+                .filter(|owner| owner.run == run)
+                .ok_or_else(|| problem("owner ended"))?;
+            Some(owner.team_dispatches.clone())
+        } else {
+            None
+        };
+        let read = move |store: &Storage, full| {
+            store.team_wait_snapshot_for(
+                session,
+                wait.member_ids.as_deref(),
+                max_members,
+                current.as_ref(),
+                full,
+            )
+        };
+        if wait.timeout_ms == 0 {
             let mut snapshot = self
-                .db(move |store| store.team_wait_snapshot(session, ids.as_deref(), max_members))
+                .db(move |store| read(store, wait.include_reports))
                 .await?;
             let status = match snapshot["members"].as_array() {
                 None => "idle",
@@ -324,66 +367,62 @@ impl RuntimeService {
             .team_member_runs
             .get()
             .ok_or_else(|| problem("team run registry unavailable"))?;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        let mut initial_in_flight: Option<std::collections::HashSet<String>> = None;
-        let check_settled =
-            |list: &[Value], initial: &mut Option<std::collections::HashSet<String>>| -> bool {
-                let in_flight: std::collections::HashSet<String> = list
-                    .iter()
-                    .filter(|m| member_in_flight(m))
-                    .filter_map(|m| m["member_id"].as_str().map(str::to_owned))
-                    .collect();
-                if wait_all {
-                    return in_flight.is_empty();
-                }
-                if let Some(tracked) = initial.as_ref() {
-                    in_flight.is_empty() || tracked.iter().any(|id| !in_flight.contains(id))
-                } else if in_flight.is_empty() {
-                    true
-                } else {
-                    *initial = Some(in_flight);
-                    false
-                }
-            };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(wait.timeout_ms);
+        let mut initial_in_flight = None;
+        let check_settled = move |list: &[Value], initial: &mut Option<HashSet<String>>| -> bool {
+            let in_flight: HashSet<String> = list
+                .iter()
+                .filter(|m| member_in_flight(m))
+                .filter_map(|m| m["member_id"].as_str().map(str::to_owned))
+                .collect();
+            if wait.wait_all {
+                return in_flight.is_empty();
+            }
+            if let Some(tracked) = initial.as_ref() {
+                in_flight.is_empty() || tracked.iter().any(|id| !in_flight.contains(id))
+            } else if in_flight.is_empty() {
+                true
+            } else {
+                *initial = Some(in_flight);
+                false
+            }
+        };
+        let mut timed_out = false;
         loop {
             // Subscribe before reading: a terminal commit may land while reading.
             let changed = runs.changed().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let ids = member_ids.clone();
-            let mut snapshot = self
-                .db(move |store| store.team_wait_snapshot(session, ids.as_deref(), max_members))
+            let read = read.clone();
+            let (ready, tracked) = self
+                .db(move |store| {
+                    let mut snapshot = read(store, false)?;
+                    let list = snapshot["members"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let status = if list.is_empty() {
+                        "idle"
+                    } else if check_settled(list, &mut initial_in_flight) {
+                        "settled"
+                    } else if timed_out {
+                        "timed_out"
+                    } else {
+                        return Ok((None, initial_in_flight));
+                    };
+                    // Fetch the final reports under the same store lock as their statuses.
+                    if wait.include_reports && !list.is_empty() {
+                        store.add_team_wait_reports(session, &mut snapshot)?;
+                    }
+                    snapshot["status"] = json!(status);
+                    Ok((Some(snapshot), None))
+                })
                 .await?;
-            let list = snapshot["members"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            if list.is_empty() {
-                snapshot["status"] = json!("idle");
+            if let Some(snapshot) = ready {
                 return Ok(snapshot);
             }
-            if check_settled(list, &mut initial_in_flight) {
-                snapshot["status"] = json!("settled");
-                return Ok(snapshot);
-            }
-            if tokio::time::timeout_at(deadline, changed).await.is_err() {
-                let ids = member_ids.clone();
-                let mut final_snapshot = self
-                    .db(move |store| store.team_wait_snapshot(session, ids.as_deref(), max_members))
-                    .await?;
-                let final_list = final_snapshot["members"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                final_snapshot["status"] = if final_list.is_empty() {
-                    json!("idle")
-                } else if check_settled(final_list, &mut initial_in_flight) {
-                    json!("settled")
-                } else {
-                    json!("timed_out")
-                };
-                return Ok(final_snapshot);
-            }
+            initial_in_flight = tracked;
+            timed_out = tokio::time::timeout_at(deadline, changed).await.is_err();
         }
     }
 }
@@ -397,5 +436,25 @@ mod tests {
         assert_eq!(wait_guard_timeout(0), super::plan_tools::PLAN_TOOL_TIMEOUT);
         assert!(wait_guard_timeout(DEFAULT_WAIT_MS) > Duration::from_millis(DEFAULT_WAIT_MS));
         assert!(wait_guard_timeout(MAX_WAIT_MS) < Duration::from_secs(330));
+    }
+
+    #[test]
+    fn wait_polls_only_status_unless_named_or_overridden() {
+        let parse = |args| {
+            let Some(Command::Wait(wait)) = command(WAIT, args) else {
+                panic!("expected a wait");
+            };
+            wait
+        };
+        let poll = parse(json!({"timeout_ms":0}));
+        assert!(!poll.include_reports && !poll.current_run);
+        assert!(parse(json!({"timeout_ms":0,"member_ids":[Uuid::new_v4()]})).include_reports);
+        assert!(parse(json!({"timeout_ms":0,"scope":"active","detail":"full"})).include_reports);
+        assert!(parse(json!({})).include_reports);
+        let current = parse(json!({"scope":"current_run","detail":"status","mode":"all"}));
+        assert!(current.current_run && current.wait_all && !current.include_reports);
+        for args in [json!({"detail":"summary"}), json!({"scope":"all"})] {
+            assert!(command(WAIT, args).is_none());
+        }
     }
 }

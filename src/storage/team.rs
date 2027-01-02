@@ -248,64 +248,41 @@ fn last_member_assistant_text(
 
 fn settle_unfinished_tool_evidence(
     tx: &Transaction<'_>,
-    run_id: &str,
+    run_id: Option<&str>,
     now: &str,
     settle_started_reads: bool,
-) -> rusqlite::Result<usize> {
+) -> rusqlite::Result<(usize, usize)> {
+    // A failed finalizer may still receive a late result. In that case leave
+    // every started call unknown so the result can resolve the evidence.
+    let reads = if settle_started_reads {
+        json!(MEMBER_READ_ONLY_TOOL_NAMES).to_string()
+    } else {
+        "[]".to_owned()
+    };
+    // Only startup recovery scans all runs. Keep the per-run query indexed.
+    let scope = if run_id.is_some() {
+        " AND run_id=?"
+    } else {
+        ""
+    };
     let interrupted = tx.execute(
-        "UPDATE team_member_tool_calls
-         SET status='interrupted',effect='none',finished_at=?1
-         WHERE run_id=?2 AND status IN ('intent','prepared')",
-        params![now, run_id],
+        &format!(
+            "UPDATE team_member_tool_calls
+             SET status='interrupted',effect='none',finished_at=?
+             WHERE (status IN ('intent','prepared') OR
+                    (status='started' AND tool_name IN (SELECT value FROM json_each(?)))){scope}"
+        ),
+        rusqlite::params_from_iter([now, &reads].into_iter().chain(run_id)),
     )?;
-    let read_only_started = if settle_started_reads {
-        tx.execute(
+    let unknown = tx.execute(
+        &format!(
             "UPDATE team_member_tool_calls
-             SET status='interrupted',effect='none',finished_at=?1
-             WHERE run_id=?2 AND status='started'
-               AND tool_name IN (?3,?4,?5,?6,?7)",
-            params![
-                now,
-                run_id,
-                MEMBER_READ_ONLY_TOOL_NAMES[0],
-                MEMBER_READ_ONLY_TOOL_NAMES[1],
-                MEMBER_READ_ONLY_TOOL_NAMES[2],
-                MEMBER_READ_ONLY_TOOL_NAMES[3],
-                MEMBER_READ_ONLY_TOOL_NAMES[4],
-            ],
-        )?
-    } else {
-        0
-    };
-    let unknown = if settle_started_reads {
-        tx.execute(
-            "UPDATE team_member_tool_calls
-             SET status='unknown',effect='unknown',finished_at=?1
-             WHERE run_id=?2 AND status='started'
-               AND tool_name NOT IN (?3,?4,?5,?6,?7)",
-            params![
-                now,
-                run_id,
-                MEMBER_READ_ONLY_TOOL_NAMES[0],
-                MEMBER_READ_ONLY_TOOL_NAMES[1],
-                MEMBER_READ_ONLY_TOOL_NAMES[2],
-                MEMBER_READ_ONLY_TOOL_NAMES[3],
-                MEMBER_READ_ONLY_TOOL_NAMES[4],
-            ],
-        )?
-    } else {
-        // A failed finalizer may still receive a late tool result. Keep every
-        // started call unknown so that result can resolve the evidence.
-        tx.execute(
-            "UPDATE team_member_tool_calls
-             SET status='unknown',effect='unknown',finished_at=?1
-             WHERE run_id=?2 AND status='started'",
-            params![now, run_id],
-        )?
-    };
-    Ok(interrupted
-        .saturating_add(read_only_started)
-        .saturating_add(unknown))
+             SET status='unknown',effect='unknown',finished_at=?
+             WHERE status='started'{scope}"
+        ),
+        rusqlite::params_from_iter([now].into_iter().chain(run_id)),
+    )?;
+    Ok((interrupted, unknown))
 }
 
 fn validate_member_tool_effect(
@@ -375,6 +352,7 @@ fn member_row(row: &Row<'_>) -> rusqlite::Result<TeamMember> {
         role: row.get(3)?,
         model_selection,
         thinking_level: row.get(10)?,
+        read_only: row.get(11)?,
         status: row.get(5)?,
         context: row.get(6)?,
         revision: row.get(7)?,
@@ -1267,7 +1245,7 @@ impl Storage {
     ) -> std::result::Result<Option<TeamMember>, RpcError> {
         self.db
             .query_row(
-                "SELECT id,team_id,name,role,model_selection_json,status,context,revision,created_at,updated_at,thinking_level
+                "SELECT id,team_id,name,role,model_selection_json,status,context,revision,created_at,updated_at,thinking_level,read_only
                  FROM team_members WHERE id=?1 AND team_id=?2",
                 params![member_id.to_string(), team_id.to_string()],
                 member_row,
@@ -1294,7 +1272,7 @@ impl Storage {
         let mut stmt = self
             .db
             .prepare(
-                "SELECT id,team_id,name,role,model_selection_json,status,context,revision,created_at,updated_at,thinking_level
+                "SELECT id,team_id,name,role,model_selection_json,status,context,revision,created_at,updated_at,thinking_level,read_only
                  FROM team_members WHERE team_id=?1
                  ORDER BY CASE role WHEN 'leader' THEN 0 ELSE 1 END, created_at, rowid",
             )
@@ -1319,10 +1297,12 @@ impl Storage {
             model_selection,
             None,
             context,
+            false,
             MAX_TEAM_MEMBERS,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_member_with_options(
         &mut self,
         session: Uuid,
@@ -1330,6 +1310,7 @@ impl Storage {
         model_selection: Option<&ModelSelection>,
         thinking_level: Option<&str>,
         context: &str,
+        read_only: bool,
         max_active_workers: usize,
     ) -> std::result::Result<TeamMember, RpcError> {
         if !valid_member_name(name) {
@@ -1385,8 +1366,8 @@ impl Storage {
         let result = (|| {
             let tx = self.db.transaction().map_err(storage_error)?;
             tx.execute(
-                "INSERT INTO team_members(id,team_id,name,role,model_selection_json,thinking_level,status,context,revision,created_at,updated_at)
-                 VALUES (?1,?2,?3,'member',?4,?5,'active',?6,0,?7,?7)",
+                "INSERT INTO team_members(id,team_id,name,role,model_selection_json,thinking_level,status,context,read_only,revision,created_at,updated_at)
+                 VALUES (?1,?2,?3,'member',?4,?5,'active',?6,?7,0,?8,?8)",
                 params![
                     id.to_string(),
                     team.id.to_string(),
@@ -1394,6 +1375,7 @@ impl Storage {
                     selection_json,
                     thinking_level,
                     context,
+                    read_only,
                     now
                 ],
             )
@@ -1756,7 +1738,7 @@ impl Storage {
                         &now,
                     )
                     .map_err(storage_error)?;
-                    settle_unfinished_tool_evidence(&tx, run_id, &now, true)
+                    settle_unfinished_tool_evidence(&tx, Some(run_id), &now, true)
                         .map_err(storage_error)?;
                 }
                 tx.execute(
@@ -5739,7 +5721,7 @@ impl Storage {
                 &now,
             )
             .map_err(storage_error)?;
-            settle_unfinished_tool_evidence(&tx, &run_id.to_string(), &now, true)
+            settle_unfinished_tool_evidence(&tx, Some(&run_id.to_string()), &now, true)
                 .map_err(storage_error)?;
             if let Some(dispatch_id) = run.dispatch_id {
                 let changed = tx
@@ -5918,7 +5900,7 @@ impl Storage {
                 &now,
             )
             .map_err(storage_error)?;
-            settle_unfinished_tool_evidence(&tx, &run_id.to_string(), &now, false)
+            settle_unfinished_tool_evidence(&tx, Some(&run_id.to_string()), &now, false)
                 .map_err(storage_error)?;
             if let Some(dispatch_id) = run.dispatch_id {
                 let changed = tx
@@ -6573,54 +6555,9 @@ impl Storage {
             // reservation) and rows with any execution evidence are never
             // matched by this loop.
             Self::release_claim_only_tasks(&tx, &now, &mut report, None)?;
-            // Tool evidence is settled exactly once, even if startup recovery is
-            // repeated. intent/prepared never executed; started KB reads always
-            // settle interrupted/none, while other started tools may have reached
-            // an unknown point and are never treated as success or replayed.
-            let interrupted = tx
-                .execute(
-                    "UPDATE team_member_tool_calls
-                     SET status='interrupted',effect='none',finished_at=?1
-                     WHERE status IN ('intent','prepared')",
-                    [now.as_str()],
-                )
-                .map_err(storage_error)?;
-            let read_only_started = tx
-                .execute(
-                    "UPDATE team_member_tool_calls
-                     SET status='interrupted',effect='none',finished_at=?1
-                     WHERE status='started'
-                       AND tool_name IN (?2,?3,?4,?5,?6)",
-                    params![
-                        now.as_str(),
-                        MEMBER_READ_ONLY_TOOL_NAMES[0],
-                        MEMBER_READ_ONLY_TOOL_NAMES[1],
-                        MEMBER_READ_ONLY_TOOL_NAMES[2],
-                        MEMBER_READ_ONLY_TOOL_NAMES[3],
-                        MEMBER_READ_ONLY_TOOL_NAMES[4],
-                    ],
-                )
-                .map_err(storage_error)?;
-            let unknown = tx
-                .execute(
-                    "UPDATE team_member_tool_calls
-                     SET status='unknown',effect='unknown',finished_at=?1
-                     WHERE status='started'
-                       AND tool_name NOT IN (?2,?3,?4,?5,?6)",
-                    params![
-                        now.as_str(),
-                        MEMBER_READ_ONLY_TOOL_NAMES[0],
-                        MEMBER_READ_ONLY_TOOL_NAMES[1],
-                        MEMBER_READ_ONLY_TOOL_NAMES[2],
-                        MEMBER_READ_ONLY_TOOL_NAMES[3],
-                        MEMBER_READ_ONLY_TOOL_NAMES[4],
-                    ],
-                )
-                .map_err(storage_error)?;
-            report.interrupted_tools = report
-                .interrupted_tools
-                .saturating_add(interrupted)
-                .saturating_add(read_only_started);
+            let (interrupted, unknown) =
+                settle_unfinished_tool_evidence(&tx, None, &now, true).map_err(storage_error)?;
+            report.interrupted_tools = report.interrupted_tools.saturating_add(interrupted);
             report.unknown_tools = report.unknown_tools.saturating_add(unknown);
             if let Some(hook) = after_cleanup.as_mut() {
                 hook(&tx);
@@ -7033,6 +6970,7 @@ impl Storage {
         model_selection: Option<&ModelSelection>,
         thinking_level: Option<&str>,
         context: &str,
+        read_only: bool,
         task: &str,
         max_active_workers: usize,
         operation: Uuid,
@@ -7099,7 +7037,7 @@ impl Storage {
                 }
                 let member = tx
                     .query_row(
-                        "SELECT id,team_id,name,role,model_selection_json,status,context,revision,created_at,updated_at,thinking_level
+                        "SELECT id,team_id,name,role,model_selection_json,status,context,revision,created_at,updated_at,thinking_level,read_only
                          FROM team_members WHERE id=?1 AND team_id=?2",
                         params![member_id.to_string(), team.id.to_string()],
                         member_row,
@@ -7109,6 +7047,7 @@ impl Storage {
                     .ok_or_else(team_message_operation_reused)?;
                 if member.name != name
                     || member.context != context
+                    || member.read_only != read_only
                     || member.model_selection.as_ref() != model_selection
                     || member.thinking_level.as_deref() != thinking_level
                 {
@@ -7153,8 +7092,8 @@ impl Storage {
             let member_id = Uuid::new_v4();
             let now = now_timestamp();
             tx.execute(
-                "INSERT INTO team_members(id,team_id,name,role,model_selection_json,thinking_level,status,context,revision,created_at,updated_at)
-                 VALUES (?1,?2,?3,'member',?4,?5,'active',?6,0,?7,?7)",
+                "INSERT INTO team_members(id,team_id,name,role,model_selection_json,thinking_level,status,context,read_only,revision,created_at,updated_at)
+                 VALUES (?1,?2,?3,'member',?4,?5,'active',?6,?7,0,?8,?8)",
                 params![
                     member_id.to_string(),
                     team.id.to_string(),
@@ -7162,6 +7101,7 @@ impl Storage {
                     selection_json,
                     thinking_level,
                     context,
+                    read_only,
                     now
                 ],
             )
@@ -7201,7 +7141,7 @@ impl Storage {
             .map_err(storage_error)?;
             let member = tx
                 .query_row(
-                    "SELECT id,team_id,name,role,model_selection_json,status,context,revision,created_at,updated_at,thinking_level
+                    "SELECT id,team_id,name,role,model_selection_json,status,context,revision,created_at,updated_at,thinking_level,read_only
                      FROM team_members WHERE id=?1 AND team_id=?2",
                     params![member_id.to_string(), team.id.to_string()],
                     member_row,

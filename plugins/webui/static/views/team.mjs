@@ -318,7 +318,9 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       } else {
         head.append(el(document, 'span', 'badge is-muted', statusLabel(member.status)));
       }
-      if (toolsEnabled() && act?.tools === true) {
+      if (member.read_only === true) {
+        head.append(el(document, 'span', 'badge settings-team-tools', '只读'));
+      } else if (toolsEnabled() && act?.tools === true) {
         head.append(el(document, 'span', 'badge settings-team-tools', '工具'));
       }
       summary.append(head);

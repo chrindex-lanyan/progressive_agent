@@ -690,6 +690,17 @@ fn error_run_id(error: &RpcError) -> Uuid {
     .unwrap()
 }
 
+const MEMBER_TOOLS: &[&str] = &[
+    "file_read",
+    "file_list",
+    "file_glob",
+    "file_search",
+    "help",
+    "file_write",
+    "file_edit",
+    "command_execute",
+];
+
 fn tool_names(value: &Value) -> Vec<String> {
     value
         .as_array()
@@ -773,16 +784,7 @@ async fn manual_file_read_uses_two_requests_and_durable_evidence() {
     let first = fixture.mock.request(0);
     assert_eq!(
         tool_names(&first["tools"]),
-        vec![
-            "file_read",
-            "file_list",
-            "file_glob",
-            "file_search",
-            "help",
-            "file_write",
-            "file_edit",
-            "command_execute"
-        ],
+        MEMBER_TOOLS,
         "the member request exposes the fixed read/write/execute definitions"
     );
     assert!(
@@ -804,19 +806,7 @@ async fn manual_file_read_uses_two_requests_and_durable_evidence() {
         .iter()
         .filter_map(Value::as_str)
         .collect::<Vec<_>>();
-    assert_eq!(
-        help_names,
-        vec![
-            "file_read",
-            "file_list",
-            "file_glob",
-            "file_search",
-            "help",
-            "file_write",
-            "file_edit",
-            "command_execute"
-        ]
-    );
+    assert_eq!(help_names, MEMBER_TOOLS);
     assert!(help_names.contains(&"file_write"));
     assert!(help_names.contains(&"command_execute"));
 
@@ -855,19 +845,7 @@ async fn manual_file_read_uses_two_requests_and_durable_evidence() {
         assert_eq!(selection["model_id"], "tools");
         let definitions =
             tool_names(&serde_json::from_str(step["tools"].as_str().unwrap()).unwrap());
-        assert_eq!(
-            definitions,
-            vec![
-                "file_read",
-                "file_list",
-                "file_glob",
-                "file_search",
-                "help",
-                "file_write",
-                "file_edit",
-                "command_execute"
-            ]
-        );
+        assert_eq!(definitions, MEMBER_TOOLS);
         assert!(!step["response"].is_null());
     }
     assert_eq!(steps[0]["finish"], "tool_calls");
@@ -1181,6 +1159,71 @@ async fn member_workspace_write_and_sandboxed_command_are_confirmed() {
         assert_eq!(result["status"], "completed");
         assert_eq!(result["effect"], "confirmed");
     }
+}
+
+#[tokio::test]
+async fn explicit_read_only_member_rejects_unoffered_calls_even_with_write_authority() {
+    let f = fixture_with_large_context().await;
+    f.start_team().await;
+    let session = f.session().await;
+    establish_direct_authority(&f, session).await;
+    let member = f
+        .call(
+            "team.member.create",
+            json!({
+                "session_id":session, "name":"reviewer", "read_only":true,
+                "model_selection":{"provider_id":"mock","model_id":"tools"}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(member["read_only"], true);
+    let first = f.mock.count();
+    f.mock.push(calls_message(vec![
+        call("read", "file_read", json!({"path":"note.txt"})),
+        call("write", "file_write", json!({"path":"forbidden.txt","content":"x","create_new":true})),
+        call("edit", "file_edit", json!({"path":"note.txt","old_text":"note-content","new_text":"changed"})),
+        call("exec", "command_execute", json!({"executor":"printf","args":["blocked"]})),
+        call("host", "command_execute", json!({"executor":"sh","args":["-c","pwd"],"escalate":"host_once","justification":"Check location"})),
+        call("hidden", "help", json!({"names":["command_execute"]})),
+    ]));
+    f.mock.push(text_message("review complete"));
+    let result = f.call("team.member.invoke", json!({
+        "session_id":session, "member_id":member["id"], "input":"Inspect note.txt", "tools":true,
+    })).await.unwrap();
+    assert_eq!(result["content"], "review complete");
+    let request = f.mock.request(first);
+    assert!(
+        request["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("read-only reviewer")
+    );
+    let offered = tool_names(&request["tools"]);
+    assert!(offered.iter().any(|name| name == "file_read"));
+    for hidden in ["file_write", "file_edit", "command_execute"] {
+        assert!(!request["tools"].to_string().contains(hidden));
+    }
+    let run = serde_json::from_value(result["run"]["id"].clone()).unwrap();
+    let calls = f.tool_rows(run);
+    assert_eq!(calls.len(), 6);
+    assert_eq!(calls[0]["status"], "result");
+    for call in &calls[1..] {
+        assert_eq!(call["status"], "denied");
+        let value: Value = serde_json::from_str(call["result"].as_str().unwrap()).unwrap();
+        assert_eq!(value["result"]["code"], "member_tool_unsupported");
+        assert_eq!(value["result"]["not_executed"], true);
+    }
+    assert!(!f.workspace.join("forbidden.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(f.workspace.join("note.txt")).unwrap(),
+        "note-content"
+    );
+    let approvals: i64 = f
+        .db()
+        .query_row("SELECT count(*) FROM approvals", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(approvals, 0);
 }
 
 #[tokio::test]
@@ -1548,16 +1591,7 @@ async fn member_generic_help_is_a_bounded_index() {
             .iter()
             .map(|card| card["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        vec![
-            "file_read",
-            "file_list",
-            "file_glob",
-            "file_search",
-            "help",
-            "file_write",
-            "file_edit",
-            "command_execute"
-        ]
+        MEMBER_TOOLS
     );
     assert!(cards.iter().all(|card| card.get("function").is_none()));
 }
@@ -1674,19 +1708,7 @@ async fn help_and_file_list_keep_allowlist_order_and_filter_help() {
     assert_eq!(invocation["content"], "listed");
 
     let first = fixture.mock.request(0);
-    assert_eq!(
-        tool_names(&first["tools"]),
-        vec![
-            "file_read",
-            "file_list",
-            "file_glob",
-            "file_search",
-            "help",
-            "file_write",
-            "file_edit",
-            "command_execute"
-        ]
-    );
+    assert_eq!(tool_names(&first["tools"]), MEMBER_TOOLS);
     let help = first["tools"]
         .as_array()
         .unwrap()
@@ -1699,22 +1721,10 @@ async fn help_and_file_list_keep_allowlist_order_and_filter_help() {
         .iter()
         .filter_map(Value::as_str)
         .collect::<Vec<_>>();
-    assert_eq!(
-        names,
-        vec![
-            "file_read",
-            "file_list",
-            "file_glob",
-            "file_search",
-            "help",
-            "file_write",
-            "file_edit",
-            "command_execute"
-        ]
-    );
+    assert_eq!(names, MEMBER_TOOLS);
     assert_eq!(
         help["function"]["parameters"]["properties"]["names"]["maxItems"],
-        8
+        MEMBER_TOOLS.len()
     );
 
     let run_id: Uuid = serde_json::from_value(invocation["run"]["id"].clone()).unwrap();
@@ -2048,19 +2058,7 @@ async fn openai_responses_round_trips_file_read() {
     assert_eq!(fixture.mock.count(), 2);
 
     let first = fixture.mock.request(0);
-    assert_eq!(
-        named_tool_names(&first["tools"]),
-        vec![
-            "file_read",
-            "file_list",
-            "file_glob",
-            "file_search",
-            "help",
-            "file_write",
-            "file_edit",
-            "command_execute"
-        ]
-    );
+    assert_eq!(named_tool_names(&first["tools"]), MEMBER_TOOLS);
     assert!(first.get("messages").is_none());
     let second = fixture.mock.request(1);
     let second_text = serde_json::to_string(&second).unwrap();
@@ -2171,19 +2169,7 @@ async fn anthropic_messages_round_trips_file_read() {
     assert_eq!(fixture.mock.count(), 2);
 
     let first = fixture.mock.request(0);
-    assert_eq!(
-        named_tool_names(&first["tools"]),
-        vec![
-            "file_read",
-            "file_list",
-            "file_glob",
-            "file_search",
-            "help",
-            "file_write",
-            "file_edit",
-            "command_execute"
-        ]
-    );
+    assert_eq!(named_tool_names(&first["tools"]), MEMBER_TOOLS);
     let second = fixture.mock.request(1);
     let second_text = serde_json::to_string(&second).unwrap();
     assert!(second_text.contains("toolu-read-1"));
@@ -3596,17 +3582,7 @@ async fn running_member_can_reply_by_tool_to_a_stopped_leader() {
     let request = f.mock.request(0);
     assert_eq!(
         tool_names(&request["tools"]),
-        vec![
-            "file_read",
-            "file_list",
-            "file_glob",
-            "file_search",
-            "help",
-            "file_write",
-            "file_edit",
-            "command_execute",
-            "team_message"
-        ]
+        [MEMBER_TOOLS, &["team_message"]].concat()
     );
     let msg_tool = request["tools"]
         .as_array()
@@ -4450,6 +4426,7 @@ async fn minimal_four_tool_team_parallel_spawn_wait_message_and_archive() {
             json!({
                 "name": "deep-reader",
                 "task": "Read note.txt and report its content.",
+                "read_only": true,
                 "context": "Inspect workspace files carefully.",
                 "provider_id": "mock",
                 "model_id": "deep",
@@ -4551,6 +4528,8 @@ async fn minimal_four_tool_team_parallel_spawn_wait_message_and_archive() {
     assert!(plain_res["result"].get("roster").is_none());
     assert_eq!(deep_res["result"]["model_selection"]["model_id"], "deep");
     assert_eq!(deep_res["result"]["thinking_level"], "high");
+    assert_eq!(deep_res["result"]["read_only"], true);
+    assert_eq!(plain_res["result"]["read_only"], false);
     assert_eq!(deep_res["result"]["quota"], json!({"active": 1, "max": 2}));
     assert_eq!(plain_res["result"]["quota"], json!({"active": 2, "max": 2}));
 
@@ -4562,6 +4541,11 @@ async fn minimal_four_tool_team_parallel_spawn_wait_message_and_archive() {
     let deep_tools = tool_names(&deep_req["tools"]);
     assert!(deep_tools.iter().any(|n| n == "file_read"));
     assert!(deep_tools.iter().any(|n| n == "team_message"));
+    assert!(
+        !deep_tools
+            .iter()
+            .any(|n| matches!(n.as_str(), "file_write" | "file_edit" | "command_execute"))
+    );
 
     let plain_req = (1..f.mock.count())
         .map(|i| f.mock.request(i))
@@ -4695,7 +4679,11 @@ async fn minimal_four_tool_team_parallel_spawn_wait_message_and_archive() {
     assert_eq!(peek["result"]["quota"], json!({"active": 2, "max": 2}));
     let members = peek["result"]["members"].as_array().unwrap();
     assert_eq!(members.len(), 2);
-    assert!(members.iter().any(|m| m["member_id"] == json!(deep_id)));
+    assert!(
+        members
+            .iter()
+            .any(|m| m["member_id"] == json!(deep_id) && m["read_only"] == true)
+    );
     assert!(members.iter().any(|m| m["member_id"] == json!(plain_id)));
     let busy_arch = chat_tool_result(after_peek, "archive-busy");
     assert_eq!(busy_arch["status"], "failed");

@@ -76,7 +76,7 @@ impl Storage {
         let mut sql = String::from(
             "SELECT member.id,member.team_id,member.name,member.role,member.model_selection_json,
                     member.status,member.context,member.revision,member.created_at,member.updated_at,
-                    member.thinking_level,delivery.message_id
+                    member.thinking_level,member.read_only,delivery.message_id
              FROM team_member_deliveries delivery
              JOIN team_messages message ON message.id=delivery.message_id
              JOIN team_members member ON member.id=message.member_id AND member.team_id=message.team_id
@@ -116,7 +116,7 @@ impl Storage {
                 &sql,
                 rusqlite::params_from_iter(args.iter().map(String::as_str)),
                 |row| -> rusqlite::Result<(TeamMember, Uuid)> {
-                    Ok((member_row(row)?, uuid_column(row, 11)?))
+                    Ok((member_row(row)?, uuid_column(row, 12)?))
                 },
             )
             .optional()
@@ -543,6 +543,7 @@ impl Storage {
                 "status": status,
                 "model_selection": member.model_selection,
                 "thinking_level": member.thinking_level,
+                "read_only": member.read_only,
                 "run_id": run_id,
                 "injected_at": injected_at,
                 "untrusted_text": Value::Null,

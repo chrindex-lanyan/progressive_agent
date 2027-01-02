@@ -678,13 +678,13 @@ async fn member_command_batch(
                 None,
                 &limits,
             )?;
-            Ok(member.id)
+            Ok(member)
         })
         .await
         .unwrap();
     let runs = ActiveRunRegistry::new();
     let token = CancellationToken::new();
-    assert!(runs.register(run, session, member, None, token.clone()));
+    assert!(runs.register(run, session, member.id, None, token.clone()));
     f.mock
         .replies
         .lock()
@@ -695,7 +695,7 @@ async fn member_command_batch(
             runs,
             session,
             run,
-            member,
+            &member,
             step.model,
             step.settings,
             vec![json!({"role":"user","content":"test"})],
@@ -715,7 +715,7 @@ async fn member_command_batch(
             serde_json::from_str(reply["content"].as_str().unwrap()).unwrap()
         })
         .collect();
-    (run, member, results)
+    (run, member.id, results)
 }
 
 fn member_command_scopes(f: &Fixture) -> Value {

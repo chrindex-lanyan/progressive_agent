@@ -352,6 +352,47 @@ fn taskless_completion_and_wait_preserve_200k_report_and_bound_multi_member_snap
 }
 
 #[test]
+fn legacy_members_inherit_and_read_only_delivery_survives_restart() {
+    let (root, storage, session, original) = fixture();
+    legacy_schema::demote_schema_to(&storage.db, 39, "PRAGMA user_version=39;").unwrap();
+    drop(storage);
+    let reopen =
+        || Storage::open(&root.path().join("data"), &root.path().join("workspace")).unwrap();
+    let mut storage = reopen();
+    assert_eq!(storage.member(session, original.id).unwrap(), original);
+    assert!(!original.read_only);
+    storage.set_team_mode(session, true).unwrap();
+    let (reviewer, message, _) = storage
+        .spawn_member_from_main(
+            session,
+            "reviewer",
+            None,
+            None,
+            "",
+            true,
+            "Review only",
+            2,
+            Uuid::new_v4(),
+        )
+        .unwrap();
+    drop(storage);
+
+    let mut storage = reopen();
+    storage.recover_team_dispatches("restarted").unwrap();
+    let (pending, trigger) = storage
+        .pending_member_delivery(session, &BTreeSet::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.id, reviewer.id);
+    assert!(pending.read_only);
+    assert_eq!(trigger, message.id);
+    let roster = storage
+        .team_wait_snapshot(session, Some(&[pending.id]), 2)
+        .unwrap();
+    assert_eq!(roster["members"][0]["read_only"], true);
+}
+
+#[test]
 fn team_wait_lists_idle_workers_and_keeps_stopped_and_archived_workers_addressable() {
     let (_temp, mut storage, session, first) = fixture();
     let second = storage.create_member(session, "beta", None, "").unwrap();
@@ -435,7 +476,7 @@ fn stopping_a_member_cancels_queued_work_without_blocking_later_archive() {
 fn stopped_member_releases_active_quota() {
     let (_temp, mut storage, session, member) = fixture();
     let error = storage
-        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", 1)
+        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", false, 1)
         .unwrap_err();
     assert_eq!(
         error.data.as_ref().and_then(|data| data["code"].as_str()),
@@ -444,7 +485,7 @@ fn stopped_member_releases_active_quota() {
 
     storage.stop_member(session, member.id).unwrap();
     let new_member = storage
-        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", 1)
+        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", false, 1)
         .unwrap();
     assert_eq!(new_member.status, MEMBER_STATUS_ACTIVE);
 }
@@ -455,7 +496,7 @@ fn stopped_member_wake_respects_active_quota() {
     let leader = storage.team(session).unwrap().unwrap().leader_member_id;
     storage.stop_member(session, alpha.id).unwrap();
     storage
-        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", 1)
+        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", false, 1)
         .unwrap();
     let message = storage
         .send_message(session, Some(leader), Some(alpha.id), "wake")
@@ -483,7 +524,15 @@ fn stopped_member_wake_rejects_active_duplicate_name_without_poisoning() {
     let leader = storage.team(session).unwrap().unwrap().leader_member_id;
     storage.stop_member(session, alpha.id).unwrap();
     storage
-        .create_member_with_options(session, "alpha", Some(&selection()), None, "replacement", 8)
+        .create_member_with_options(
+            session,
+            "alpha",
+            Some(&selection()),
+            None,
+            "replacement",
+            false,
+            8,
+        )
         .unwrap();
     let message = storage
         .send_message(session, Some(leader), Some(alpha.id), "wake")

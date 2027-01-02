@@ -711,13 +711,19 @@ async fn offline_ssh_member_reports_a_workspace_failure_before_sending() {
     drop(opening);
     Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
     let (_, step) = admission_owner(&f).await;
+    let session = f.session;
+    let member = f
+        .runtime
+        .db(move |store| store.create_member(session, "tester", None, ""))
+        .await
+        .unwrap();
     let failure = f
         .runtime
         .member_tool_loop_with_cancel(
             ActiveRunRegistry::new(),
             f.session,
             Uuid::new_v4(),
-            Uuid::new_v4(),
+            &member,
             step.model,
             step.settings,
             vec![],

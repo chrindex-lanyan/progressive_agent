@@ -3750,6 +3750,7 @@ impl Core {
                             args.model_selection.as_ref(),
                             args.thinking_level.as_deref(),
                             &args.context,
+                            args.read_only,
                             crate::team::MAX_TEAM_MEMBERS,
                         )
                     })
@@ -4100,9 +4101,8 @@ impl Core {
                     .then(|| serde_json::to_value(&settings))
                     .transpose()
                     .map_err(|_| internal())?;
-                let (system, member_instructions) = runtime
-                    .member_system_prompt(&member.name, &member.context, tools)
-                    .await?;
+                let (system, member_instructions) =
+                    runtime.member_system_prompt(&member, tools).await?;
                 let mut messages = Vec::with_capacity(history.len() + 2);
                 messages.push(json!({"role":"system","content":system}));
                 for message in &history {
@@ -4190,7 +4190,7 @@ impl Core {
                         self.team_runs.clone(),
                         session,
                         run_id,
-                        member_id,
+                        &member,
                         model,
                         settings,
                         messages,
@@ -5093,6 +5093,8 @@ struct CreateTeamMember {
     thinking_level: Option<String>,
     #[serde(default, alias = "persona")]
     context: String,
+    #[serde(default)]
+    read_only: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -277,6 +277,9 @@ pub struct TeamMember {
     pub model_selection: Option<ModelSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
+    /// A lifetime restriction on this member. Otherwise follow the session.
+    #[serde(default)]
+    pub read_only: bool,
     pub status: String,
     pub context: String,
     pub revision: u64,

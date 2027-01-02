@@ -456,11 +456,13 @@ async fn ssh_rules_come_from_the_checkout_and_gate_nested_writes() {
     std::fs::write(&user_path, USER_RULE).unwrap();
     f.runtime
         .set_instruction_user_file_for_test(Some(user_path));
-    let (member, _) = f
+    let session = f.session;
+    let tester = f
         .runtime
-        .member_system_prompt("tester", "", true)
+        .db(move |store| store.create_member(session, "tester", None, ""))
         .await
         .unwrap();
+    let (member, _) = f.runtime.member_system_prompt(&tester, true).await.unwrap();
     assert!(member.contains(USER_RULE) && member.contains(ROOT_V1));
     assert!(!member.contains(ROOT_V3));
 

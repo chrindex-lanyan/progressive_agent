@@ -8,20 +8,9 @@ use super::*;
 use crate::permission::PermissionMode;
 use crate::team::{
     MAX_INBOX_BYTES_PER_STEP, MAX_MEMBER_TOOL_ARGUMENT_BYTES, MEMBER_MUTATING_TOOL_NAMES,
-    MEMBER_READ_ONLY_TOOL_NAMES, MemberRunProgress, MemberStepError, MemberToolCall,
+    MEMBER_READ_ONLY_TOOL_NAMES, MemberRunProgress, MemberStepError, MemberToolCall, TeamMember,
 };
 
-/// One authoritative dynamic registry for definitions, help validation and
-/// execution admission. Members share the leader's workspace and permission
-/// mode; the tool list is fixed, while execution still goes through the
-/// session's permission and sandbox policy.
-pub(super) fn member_tool_names(_runtime: &RuntimeService) -> Vec<&'static str> {
-    MEMBER_READ_ONLY_TOOL_NAMES
-        .iter()
-        .chain(MEMBER_MUTATING_TOOL_NAMES.iter())
-        .copied()
-        .collect()
-}
 pub(super) const MAX_MEMBER_REQUEST_BYTES: usize = 6 * 1024 * 1024;
 pub(super) const MAX_MEMBER_TOOL_RESULT_BYTES: usize = 1024 * 1024;
 const MEMBER_COMPACTED_TOOL_KEEP_BYTES: usize = 2048;
@@ -105,30 +94,29 @@ fn member_can_escalate(session: &state::Session, scope: &str) -> bool {
     }
 }
 
-/// Definitions originate at the real ToolHost, then pass through an exact
-/// allowlist in a stable order. Members may mutate and execute, but still cannot
-/// enumerate unrelated host tools (jobs, web, team management).
+/// One frozen registry controls the request, help and execution. A read-only
+/// member never receives a command tool, even on a host with manual approval.
 fn member_tool_definitions_for(
     runtime: &RuntimeService,
     version: tool_description::Version,
     team_send: bool,
     session: Uuid,
+    read_only: bool,
 ) -> Result<Vec<Value>, RpcError> {
     let host = runtime.backend.definitions();
     let is_remote = !runtime.backend.location().is_local();
-    let mut names: Vec<&'static str> = member_tool_names(runtime)
-        .into_iter()
-        .filter(|name| {
-            // Remote workspaces omit `command.execute` when the remote host
-            // lacks bwrap (ADR-094). Degrade cleanly instead of blocking all
-            // team member spawns on that workspace.
-            if is_remote && *name == "command.execute" {
-                host.iter().any(|def| def["function"]["name"] == *name)
-            } else {
-                true
-            }
-        })
-        .collect();
+    let mut names = MEMBER_READ_ONLY_TOOL_NAMES.to_vec();
+    if !read_only {
+        names.extend(MEMBER_MUTATING_TOOL_NAMES);
+        // Remote workspaces without bwrap cannot offer commands (ADR-094).
+        if is_remote
+            && !host
+                .iter()
+                .any(|def| def["function"]["name"] == "command.execute")
+        {
+            names.retain(|name| *name != "command.execute");
+        }
+    }
     if team_send {
         names.push(super::team_messaging::SEND);
     }
@@ -1248,17 +1236,15 @@ impl Engine {
         replan: &mut bool,
     ) -> Result<Value, RpcError> {
         self.control()?;
-        let tool_names = self
-            .definitions
-            .iter()
-            .filter_map(|definition| definition["function"]["name"].as_str().map(core_tool_name))
-            .collect::<Vec<_>>();
-
-        if !tool_names.contains(&slot.name.as_str()) {
+        let Some(definition) = self.definitions.iter().find(|entry| {
+            entry["function"]["name"]
+                .as_str()
+                .is_some_and(|wire| core_tool_name(wire) == slot.name)
+        }) else {
             return self
                 .denied(step_index, slot, "member_tool_unsupported", true)
                 .await;
-        }
+        };
         if slot.raw_arguments.len() > MAX_MEMBER_TOOL_ARGUMENT_BYTES {
             return self
                 .denied(step_index, slot, "member_tool_arguments_too_large", false)
@@ -1273,12 +1259,7 @@ impl Engine {
                     .await;
             }
         };
-        if description.is_none()
-            && self
-                .definitions
-                .iter()
-                .any(|entry| tool_description::required_for(entry, &slot.name))
-        {
+        if description.is_none() && tool_description::required_for(definition, &slot.name) {
             return self
                 .denied(step_index, slot, "invalid_tool_description", true)
                 .await;
@@ -2052,7 +2033,7 @@ impl RuntimeService {
         runs: Arc<ActiveRunRegistry>,
         session: Uuid,
         run_id: Uuid,
-        member_id: Uuid,
+        member: &TeamMember,
         model: ActiveModel,
         settings: RuntimeSettings,
         messages: Vec<Value>,
@@ -2064,7 +2045,7 @@ impl RuntimeService {
             runs,
             session,
             run_id,
-            member_id,
+            member,
             model,
             settings,
             messages,
@@ -2082,7 +2063,7 @@ impl RuntimeService {
         runs: Arc<ActiveRunRegistry>,
         session: Uuid,
         run_id: Uuid,
-        member_id: Uuid,
+        member: &TeamMember,
         model: ActiveModel,
         settings: RuntimeSettings,
         messages: Vec<Value>,
@@ -2108,7 +2089,7 @@ impl RuntimeService {
                     }
                 }
                 let can_send = self.db(move |store| store.team_mode(session)).await?;
-                member_tool_definitions_for(self, version, can_send, session)
+                member_tool_definitions_for(self, version, can_send, session, member.read_only)
                     .map(|defs| (defs, version))
             } else {
                 Ok((Vec::new(), version))
@@ -2139,7 +2120,7 @@ impl RuntimeService {
             runs,
             session,
             run_id,
-            member_id,
+            member_id: member.id,
             model,
             messages,
             definitions,

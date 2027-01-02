@@ -1698,7 +1698,15 @@ impl RuntimeService {
             settings.l1_keep_recent_messages,
             budget.recent_keep_budget(),
         );
-        let (sources, verified) = self.build_l1_inputs(session, &ids, &history).await?;
+        let recall = prefix.tools.iter().any(|t| {
+            t["function"]["name"] == "context_event_get"
+                && t["function"]["parameters"]["properties"]
+                    .get("call_id")
+                    .is_some()
+        });
+        let (sources, verified) = self
+            .build_l1_inputs(session, &ids, &history, recall)
+            .await?;
         let summary = SummaryContext {
             session,
             run,
@@ -3700,6 +3708,7 @@ impl RuntimeService {
         session: Uuid,
         ids: &[Uuid],
         history: &[JournalEvent],
+        recall: bool,
     ) -> Result<
         (
             Vec<crate::compaction::MessageSource>,
@@ -3713,6 +3722,21 @@ impl RuntimeService {
             .collect();
         let mut sources = Vec::with_capacity(ids.len());
         let observed = crate::projection::observed_unknown_results(history);
+        // Forked results have no local intent. Recall tools also exclude their
+        // own replies, so neither should advertise a direct read.
+        let readable: HashSet<&str> = history
+            .iter()
+            .filter_map(|e| {
+                if !recall || e.kind != "tool.intent" {
+                    return None;
+                }
+                let name = e.payload["plan"]["name"].as_str()?;
+                if crate::recall::NAMES.contains(&name) {
+                    return None;
+                }
+                e.payload["call_id"].as_str()
+            })
+            .collect();
         for id in ids {
             let event = events
                 .get(id)
@@ -3735,6 +3759,9 @@ impl RuntimeService {
                     effect,
                     verified: false,
                     observed: observed.contains(id),
+                    direct_read: event.payload["call_id"]
+                        .as_str()
+                        .is_some_and(|c| readable.contains(c)),
                 })
             } else {
                 None

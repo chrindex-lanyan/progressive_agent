@@ -165,6 +165,7 @@ fn facts(call_id: Uuid, provider_call_id: &str, status: &str, effect: &str) -> T
         effect: effect.into(),
         verified: false,
         observed: false,
+        direct_read: false,
     }
 }
 
@@ -1020,6 +1021,57 @@ fn truncation_respects_utf8_boundaries_and_never_grows() {
     assert!(truncate_tool_content("short", Uuid::new_v4(), "x", 256, 75).is_none());
     assert!(truncate_tool_content("", Uuid::new_v4(), "x", 256, 75).is_none());
     assert!(truncate_tool_content("x".repeat(100).as_str(), Uuid::new_v4(), "x", 0, 75).is_none());
+}
+
+#[test]
+fn direct_read_marker_respects_the_asset_limit_and_reuses_frozen_text() {
+    let mut view = selectable_view(&"中".repeat(40_000));
+    let mut limits = limits();
+    limits.min_result_bytes = 65_536;
+    limits.preview_bytes = MAX_REPLACEMENT_BYTES as usize;
+    let draft = |view: &View| {
+        plan_l1(
+            &view.messages,
+            &view.sources,
+            &limits,
+            &BTreeSet::new(),
+            &contract(),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let old = draft(&view);
+    let target = &old.transforms[0];
+    view.sources[2].tool_result.as_mut().unwrap().direct_read = true;
+    let fresh = draft(&view);
+    let text = std::str::from_utf8(&fresh.replacements[0].content).unwrap();
+    assert!(text.contains("context_event_get"));
+    assert!(text.len() <= MAX_REPLACEMENT_BYTES as usize);
+    let new = &fresh.transforms[0];
+    assert_eq!(
+        new.head_bytes + new.tail_bytes + new.omitted_bytes,
+        new.original_bytes
+    );
+    assert_eq!(new.head_bytes % 3, 0);
+    assert_eq!(new.tail_bytes % 3, 0);
+    let pins = BTreeMap::from([(
+        target.target_event_id,
+        target.replacement_asset.sha256.clone(),
+    )]);
+    let restored = plan_l1_pinned_only(
+        &view.messages,
+        &view.sources,
+        &limits,
+        &BTreeSet::new(),
+        &contract(),
+        &pins,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        restored.replacements[0].content,
+        old.replacements[0].content
+    );
 }
 
 #[test]

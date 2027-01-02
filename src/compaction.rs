@@ -533,6 +533,8 @@ pub struct ToolResultFacts {
     /// A main response followed a request containing this exact result.
     /// This says nothing about whether the external effect succeeded.
     pub observed: bool,
+    /// The main request exposes direct reads and has the original intent.
+    pub direct_read: bool,
 }
 
 /// Provider IDs identify outstanding calls. A later assistant response may
@@ -681,6 +683,9 @@ pub struct TruncatedContent {
     pub original_sha256: String,
 }
 
+const ORIGINAL_NOTICE: &str = "full original is retained in the session journal and export";
+const READ_NOTICE: &str = "read omitted bytes via context_event_get with call_id";
+
 /// Replaces the middle of a tool result string with a fixed marker. Both kept
 /// windows end on UTF-8 character boundaries; the full original stays in the
 /// journal event and is never modified here.
@@ -691,44 +696,79 @@ pub fn truncate_tool_content(
     preview_bytes: usize,
     head_ratio_pct: u32,
 ) -> Option<TruncatedContent> {
+    tool_preview(
+        content,
+        call_id,
+        tool,
+        preview_bytes,
+        head_ratio_pct,
+        ORIGINAL_NOTICE,
+        false,
+    )
+}
+
+fn tool_preview(
+    content: &str,
+    call_id: Uuid,
+    tool: &str,
+    mut preview_bytes: usize,
+    head_ratio_pct: u32,
+    notice: &str,
+    unknown: bool,
+) -> Option<TruncatedContent> {
     if content.is_empty() || preview_bytes == 0 || !(1..100).contains(&head_ratio_pct) {
         return None;
     }
     let original_bytes = content.len();
     let original_sha256 = digest(content.as_bytes());
-    let head_target = preview_bytes.saturating_mul(head_ratio_pct as usize) / 100;
-    let tail_target = preview_bytes.saturating_sub(head_target);
-    let head_end = floor_char_boundary(content, head_target);
-    let tail_start = ceil_char_boundary(content, content.len().saturating_sub(tail_target));
-    if head_end == 0 || tail_start <= head_end || tail_start >= content.len() {
-        return None;
+    let warning = if unknown {
+        "outcome unknown, verify before repeating; "
+    } else {
+        ""
+    };
+    loop {
+        let head_target = preview_bytes.saturating_mul(head_ratio_pct as usize) / 100;
+        let tail_target = preview_bytes.saturating_sub(head_target);
+        let head_end = floor_char_boundary(content, head_target);
+        let tail_start = ceil_char_boundary(content, content.len().saturating_sub(tail_target));
+        if head_end == 0 || tail_start <= head_end || tail_start >= content.len() {
+            return None;
+        }
+        let head_bytes = head_end as u64;
+        let tail_bytes = (content.len() - tail_start) as u64;
+        let omitted_bytes = original_bytes as u64 - head_bytes - tail_bytes;
+        if omitted_bytes == 0 {
+            return None;
+        }
+        let head_marker = format!(
+            "{TRUNCATION_PREFIX}{warning}call_id={call_id}; tool={tool}; original_bytes={original_bytes}; original_sha256={original_sha256}; kept=first {head_bytes}B + last {tail_bytes}B; {notice}]"
+        );
+        let omitted_marker = format!("[... {omitted_bytes} bytes omitted by the Harness ...]");
+        // The stored replacement includes both markers as well as the visible
+        // text. Usually there is plenty of room; at the maximum, trim only text.
+        let available = (MAX_REPLACEMENT_BYTES as usize)
+            .checked_sub(head_marker.len() + omitted_marker.len() + 3)?;
+        if head_end + (original_bytes - tail_start) > available {
+            preview_bytes = available;
+            continue;
+        }
+        let replacement = format!(
+            "{head_marker}\n{}\n{omitted_marker}\n{}",
+            &content[..head_end],
+            &content[tail_start..]
+        );
+        if replacement.len() >= original_bytes {
+            return None;
+        }
+        return Some(TruncatedContent {
+            content: replacement,
+            head_bytes,
+            tail_bytes,
+            omitted_bytes,
+            original_bytes: original_bytes as u64,
+            original_sha256,
+        });
     }
-    let head_bytes = head_end as u64;
-    let tail_bytes = (content.len() - tail_start) as u64;
-    let omitted_bytes = original_bytes as u64 - head_bytes - tail_bytes;
-    if omitted_bytes == 0 {
-        return None;
-    }
-    let head_marker = format!(
-        "[Harness-truncated tool result: call_id={call_id}; tool={tool}; original_bytes={original_bytes}; original_sha256={original_sha256}; kept=first {head_bytes}B + last {tail_bytes}B; full original is retained in the session journal and export]"
-    );
-    let omitted_marker = format!("[... {omitted_bytes} bytes omitted by the Harness ...]");
-    let replacement = format!(
-        "{head_marker}\n{}\n{omitted_marker}\n{}",
-        &content[..head_end],
-        &content[tail_start..]
-    );
-    if replacement.len() >= original_bytes {
-        return None;
-    }
-    Some(TruncatedContent {
-        content: replacement,
-        head_bytes,
-        tail_bytes,
-        omitted_bytes,
-        original_bytes: original_bytes as u64,
-        original_sha256,
-    })
 }
 
 fn floor_char_boundary(text: &str, index: usize) -> usize {
@@ -2386,13 +2426,23 @@ fn plan_l1_inner(
             .ok_or(PlanError::Structure)?
             .to_owned();
         let facts = source.tool_result.as_ref().ok_or(PlanError::Structure)?;
-        let Some(mut truncated) = truncate_tool_content(
-            content,
-            facts.call_id,
-            &tool,
-            limits.preview_bytes,
-            limits.head_ratio_pct,
-        ) else {
+        let pin = pinned_replacements.get(&source.event_id);
+        let preview = |notice| {
+            tool_preview(
+                content,
+                facts.call_id,
+                &tool,
+                limits.preview_bytes,
+                limits.head_ratio_pct,
+                notice,
+                facts.unknown(),
+            )
+        };
+        let Some(mut truncated) = preview(if facts.direct_read {
+            READ_NOTICE
+        } else {
+            ORIGINAL_NOTICE
+        }) else {
             pending_skips.push((
                 index,
                 PlanSkipped {
@@ -2402,11 +2452,16 @@ fn plan_l1_inner(
             ));
             continue;
         };
-        if facts.unknown() {
-            truncated.content.insert_str(
-                TRUNCATION_PREFIX.len(),
-                "outcome unknown, verify before repeating; ",
-            );
+        let mut replacement_sha256 = digest(truncated.content.as_bytes());
+        // A native continuation can depend on the exact older marker.
+        if facts.direct_read
+            && let Some(expected) = pin
+            && expected != &replacement_sha256
+            && let Some(original) = preview(ORIGINAL_NOTICE)
+            && digest(original.content.as_bytes()) == *expected
+        {
+            truncated = original;
+            replacement_sha256 = expected.clone();
         }
         let savings = content_bytes.saturating_sub(truncated.content.len()) as u64;
         if savings < limits.min_savings_bytes as u64 {
@@ -2419,10 +2474,7 @@ fn plan_l1_inner(
             ));
             continue;
         }
-        let replacement_sha256 = digest(truncated.content.as_bytes());
-        let matches_pin = pinned_replacements
-            .get(&source.event_id)
-            .is_some_and(|expected| expected == &replacement_sha256);
+        let matches_pin = pin == Some(&replacement_sha256);
         if pinned_only && !matches_pin {
             continue;
         }

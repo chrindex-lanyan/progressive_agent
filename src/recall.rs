@@ -12,6 +12,7 @@ pub(crate) const NAMES: [&str; 2] = ["context.search", "context.event.get"];
 pub(crate) const MAX_RESULT: usize = 32_768;
 pub(crate) const MAX_RUN_BYTES: usize = 131_072;
 pub(crate) const MAX_CALLS: usize = 8;
+const MAX_GET_BYTES: usize = 16_384;
 const MAX_CURSOR_BYTES: usize = 2048;
 const MAX_EVENTS: usize = 1000;
 const MAX_SCAN: usize = 1024 * 1024;
@@ -662,9 +663,6 @@ pub(crate) fn execute(
     {
         return Err(fail("recall_view_invalid"));
     }
-    if request.name == "context.event.get" && reference.is_none() {
-        return Err(RpcError::invalid_params("view_ref is required"));
-    }
     let snapshot = snapshot(history, &request, reference)?;
     let guarded_read = |r: &AssetRef| {
         check()?;
@@ -694,7 +692,7 @@ pub(crate) fn execute(
             &all,
             &view,
             &resolved,
-            parse(request.args)?,
+            resolve_get(request.args, &all, &view, &resolved)?,
             previous,
             max_bytes,
         )?,
@@ -983,6 +981,38 @@ fn search(
     Ok(result)
 }
 
+/// A marker identifies a gap in the current request, not an arbitrary past
+/// call. Normalize to the existing event key so paging, duplicates and replay
+/// use the same frozen bytes as a search followed by an event read.
+fn resolve_get(
+    args: Value,
+    all: &[Source<'_>],
+    view: &View,
+    reference: &str,
+) -> Result<Get, RpcError> {
+    if args.get("call_id").is_none() {
+        return parse(args);
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ByCall {
+        call_id: Uuid,
+        offset: Option<usize>,
+        max_bytes: Option<usize>,
+    }
+    let args: ByCall = parse(args)?;
+    let source = all
+        .iter()
+        .find(|s| s.call == Some(args.call_id) && view.representation(s) == "l1_transformed")
+        .ok_or_else(|| fail("event_not_recallable"))?;
+    Ok(Get {
+        view_ref: reference.into(),
+        event_id: source.event.event_id,
+        offset: args.offset,
+        max_bytes: args.max_bytes.unwrap_or(MAX_GET_BYTES),
+    })
+}
+
 fn get(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     all: &[Source<'_>],
@@ -992,7 +1022,7 @@ fn get(
     previous: &[Previous],
     max_bytes: usize,
 ) -> Result<Value, RpcError> {
-    if args.event_id.is_nil() || args.max_bytes == 0 || args.max_bytes > 16_384 {
+    if args.event_id.is_nil() || args.max_bytes == 0 || args.max_bytes > MAX_GET_BYTES {
         return Err(RpcError::invalid_params("invalid recall read limit"));
     }
     let source = all
@@ -1174,7 +1204,6 @@ pub(crate) fn validate_frozen(
     )?;
     if requested_view
         .is_some_and(|r| r != reference || !prior.iter().any(|p| p.result["view_ref"] == r))
-        || (name == "context.event.get" && requested_view.is_none())
     {
         return Err(fail("recall_view_invalid"));
     }
@@ -1218,7 +1247,7 @@ pub(crate) fn validate_frozen(
         search_args = Some(args);
         fingerprint
     } else {
-        let mut args: Get = parse(request.args)?;
+        let mut args = resolve_get(request.args, &all, &view, reference)?;
         let source = all
             .iter()
             .find(|s| s.event.event_id == args.event_id)
@@ -1227,7 +1256,7 @@ pub(crate) fn validate_frozen(
         let range = view.range(source, &text)?;
         args.offset = Some(args.offset.unwrap_or(range.0));
         let fingerprint = digest(&json!({"tool":name,"args":args}))?;
-        get_args = Some(args);
+        get_args = Some((args, source, text, range));
         fingerprint
     };
     if result["status"] == "duplicate" {
@@ -1447,17 +1476,12 @@ pub(crate) fn validate_frozen(
                 "truncated",
             ],
         )?;
-        let args = get_args.unwrap();
-        let source = all
-            .iter()
-            .find(|s| s.event.event_id == args.event_id)
-            .ok_or_else(|| fail("recall_evidence_invalid"))?;
-        let text = canonical(read, source)?;
-        let range = view.range(source, &text)?;
+        let (args, source, text, range) =
+            get_args.ok_or_else(|| fail("recall_evidence_invalid"))?;
         let start = number(&result["start_offset"])?;
         let end = number(&result["next_offset"])?;
         if args.max_bytes == 0
-            || args.max_bytes > 16_384
+            || args.max_bytes > MAX_GET_BYTES
             || Some(start) != args.offset
             || start < range.0
             || end > range.1

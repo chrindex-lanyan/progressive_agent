@@ -160,13 +160,13 @@ fn recall_l1_omitted_middle_and_l2_precedence_use_original_utf8_offsets() {
             &v,
             1,
             "tool.intent",
-            json!({"call_id":call,"plan":{"name":"file.read"}}),
+            json!({"call_id":call,"plan":{"name":"job.read"}}),
         ),
         event(
             &v,
             2,
             "tool.result",
-            json!({"call_id":call,"message":{"role":"tool","content":text}}),
+            json!({"call_id":call,"model_content":text,"message":{"role":"tool","content":"longer raw receipt with request and duplicate logs"}}),
         ),
     ];
     let id = h[1].event_id;
@@ -177,6 +177,10 @@ fn recall_l1_omitted_middle_and_l2_precedence_use_original_utf8_offsets() {
         0
     );
     let hit = run_search(&v, &h, json!({"query":"needle"}), &[]);
+    assert_eq!(
+        run_search(&v, &h, json!({"query":"duplicate logs"}), &[])["match_count"],
+        0
+    );
     assert_eq!(hit["matches"][0]["representation"], "l1_transformed");
     assert_eq!(hit["matches"][0]["match_start"], 11);
     let all = sources(&h, &v, &|| Ok(())).unwrap();
@@ -199,6 +203,37 @@ fn recall_l1_omitted_middle_and_l2_precedence_use_original_utf8_offsets() {
     assert_eq!(r["text"], "中");
     assert_eq!(r["start_offset"], 4);
     assert_eq!(r["next_offset"], 7);
+    let reference = v.reference().unwrap();
+    let direct = resolve_get(json!({"call_id":call,"max_bytes":3}), &all, &v, &reference).unwrap();
+    let page = get(&no_asset, &all, &v, &reference, direct, &[], MAX_RESULT).unwrap();
+    assert_eq!(page, r, "same gap and fingerprint without needing a search");
+    let continuation = resolve_get(
+        json!({"view_ref":page["view_ref"],"event_id":page["source"]["event_id"],"offset":page["next_offset"]}),
+        &all,
+        &v,
+        &reference,
+    )
+    .unwrap();
+    let tail = get(
+        &no_asset,
+        &all,
+        &v,
+        &reference,
+        continuation,
+        &[],
+        MAX_RESULT,
+    )
+    .unwrap();
+    assert_eq!(tail["text"], "间 needle");
+    assert_eq!(tail["end_of_event"], true);
+    for args in [
+        json!({"call_id":Uuid::new_v4()}),
+        json!({"call_id":call,"event_id":id}),
+        json!({"call_id":call,"view_ref":reference}),
+        json!({"event_id":id}),
+    ] {
+        assert!(resolve_get(args, &all, &v, &reference).is_err());
+    }
     for offset in [0, 5, text.len() - 5, text.len()] {
         assert!(
             get(
@@ -226,9 +261,13 @@ fn recall_l1_omitted_middle_and_l2_precedence_use_original_utf8_offsets() {
         .is_err()
     );
     v.l2.insert(id);
+    assert!(resolve_get(json!({"call_id":call}), &all, &v, &reference).is_err());
     let r = run_search(&v, &h, json!({"query":"HEAD"}), &[]);
     assert_eq!(r["match_count"], 1);
     assert_eq!(r["matches"][0]["representation"], "summary_only");
+    v.l2.clear();
+    v.l1.clear();
+    assert!(resolve_get(json!({"call_id":call}), &all, &v, &reference).is_err());
 }
 
 #[test]

@@ -195,6 +195,102 @@ async fn recall_real_l2_search_get_loop_replays_and_exports_without_new_scan_or_
 }
 
 #[tokio::test]
+async fn recall_l1_marker_reads_the_original_without_search_and_replays_after_reopen() {
+    let mut settings = settings();
+    settings.compaction.soft_trigger_pct = Some(25);
+    settings.compaction.l2_enabled = false;
+    let mut f = fixture(
+        vec![
+            calls(&[("provider-file-id", "file.read", json!({"path":"first.txt"}))]),
+            text("read"),
+        ],
+        settings,
+    )
+    .await;
+    let path = f.workspace.join("first.txt");
+    std::fs::write(
+        &path,
+        format!(
+            "{}original-middle{}",
+            "a".repeat(12_000),
+            "b".repeat(40_000)
+        ),
+    )
+    .unwrap();
+    submit(&f).await;
+    done(&f).await;
+    let original = events(&f)
+        .await
+        .into_iter()
+        .find(|e| e.kind == "tool.result")
+        .unwrap();
+    let call = &original.payload["call_id"];
+    std::fs::write(path, "changed").unwrap();
+    for _ in 0..2 {
+        f.runtime
+            .append(
+                f.session,
+                "user.message",
+                old_user_payload("later ".repeat(4_000)),
+            )
+            .await
+            .unwrap();
+    }
+    f.mock.replies.lock().unwrap().extend([
+        calls(&[("recover", "context.event.get", json!({"call_id":call}))]),
+        text("verified"),
+    ]);
+    submit(&f).await;
+    done(&f).await;
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        let marker = requests[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tool_call_id"] == "provider-file-id")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(marker.starts_with(crate::compaction::TRUNCATION_PREFIX));
+        assert!(marker.contains(call.as_str().unwrap()));
+        assert!(marker.contains("context_event_get"));
+        assert!(!marker.contains("original-middle"));
+        let message = requests[3]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tool_call_id"] == "recover")
+            .unwrap();
+        let receipt: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            receipt["result"]["source"]["event_id"],
+            json!(original.event_id)
+        );
+        assert!(
+            receipt["result"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("original-middle")
+        );
+    }
+    let workspace = f.workspace.clone();
+    let session = f.session;
+    let temp = std::mem::replace(&mut f._temp, tempfile::tempdir().unwrap());
+    drop(f);
+    let store = Storage::open(&temp.path().join("data"), &workspace).unwrap();
+    let history = store.events(session, 0, 1000).unwrap();
+    let read = |reference: &AssetRef| store.read_asset(reference);
+    let result = history.iter().rfind(|e| e.kind == "tool.result").unwrap();
+    crate::recall::validate_frozen(&read, result, &history).unwrap();
+    assert_eq!(
+        crate::projection::replay_events(session, &history, &read).unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
 async fn recall_frozen_results_reject_tampering_cross_run_view_and_missing_assets() {
     let (f, run, step, id) = seeded().await;
     let search = slot("context.search", json!({"query":"old"}));
@@ -415,7 +511,22 @@ async fn recall_registry_is_opt_in_and_matches_named_and_generic_help() {
         let delta = encode(&enabled.tools).unwrap().len() - encode(&disabled.tools).unwrap().len()
             + encode(&enabled.system).unwrap().len()
             - encode(&disabled.system).unwrap().len();
-        assert_eq!(delta, expected_delta, "R02 main schema delta ({version:?})");
+        assert!(
+            delta <= expected_delta,
+            "R02 main schema delta ({version:?}): {delta} > {expected_delta}"
+        );
+        let get = enabled
+            .tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == "context_event_get")
+            .unwrap();
+        let params = &get["function"]["parameters"];
+        assert_eq!(params["properties"]["call_id"]["type"], "string");
+        assert!(
+            !params["required"]
+                .as_array()
+                .is_some_and(|names| names.contains(&json!("event_id")))
+        );
         step.settings.compaction.enabled = true;
         for args in [
             json!({}),

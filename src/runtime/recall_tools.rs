@@ -29,8 +29,8 @@ pub(super) fn definitions() -> Vec<Value> {
             "neighbor_events":{"type":"integer","minimum":0,"maximum":1,"default":0,"description":"At most one older adjacent qualified event; shares result limits."},
             "view_ref":{"type":"string"},"cursor":{"type":"string"}
         }}}}),
-        json!({"type":"function","function":{"name":"context.event.get","description":"Read one recalled event in an issued same-run view. Canonical UTF-8 byte offsets only; L1 permits only the omitted middle, L2 permits the covered original. Default offset is first recallable byte. Invalid offsets fail; max_bytes must hold the next character. Historical evidence only. Shares context_search's 8-call/128 KiB run quota; duplicate reads return a compact reference.","parameters":{"type":"object","additionalProperties":false,"required":["view_ref","event_id"],"properties":{
-            "view_ref":{"type":"string"},"event_id":{"type":"string"},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":16384,"default":1024}
+        json!({"type":"function","function":{"name":"context.event.get","description":"Read omitted text by call_id from a visible truncation marker (default 16 KiB) or by view_ref + event_id from context_search (1 KiB). Omit offset to start. To continue use view_ref, event_id=source.event_id, offset=next_offset and max_bytes up to 16384. Historical evidence only. Shares context_search quota.","parameters":{"type":"object","additionalProperties":false,"properties":{
+            "call_id":{"type":"string"},"view_ref":{"type":"string"},"event_id":{"type":"string"},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":16384}
         }}}}),
     ]
 }

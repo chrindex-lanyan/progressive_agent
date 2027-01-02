@@ -703,7 +703,11 @@ pub fn encode_member_message_completion_notice(
         obj.insert("member_id".into(), serde_json::json!(member_id));
         obj.insert("status".into(), serde_json::json!(status));
         obj.insert("error_code".into(), serde_json::json!(error_code));
-        obj.insert("untrusted_summary".into(), serde_json::json!(summary));
+        // The automatic summary is the first 1024 characters of the answer.
+        // Only omit it when those exact bytes are already in the delivered report.
+        if report_text.is_none_or(|text| !text.starts_with(summary)) {
+            obj.insert("untrusted_summary".into(), serde_json::json!(summary));
+        }
         if let Some(text) = report_text {
             obj.insert("untrusted_report".into(), serde_json::json!(text));
             if truncated {

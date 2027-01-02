@@ -109,6 +109,49 @@ fn team_capabilities_message_wake_is_additive_and_defaults_off() {
 }
 
 #[test]
+fn member_completion_omits_only_summaries_repeated_in_the_report() {
+    let run = Uuid::new_v4();
+    let member = Uuid::new_v4();
+    let notice = |summary: &str, report: Option<&str>| -> Value {
+        let content = encode_member_message_completion_notice(
+            run,
+            member,
+            "completed",
+            None,
+            summary,
+            report,
+        );
+        serde_json::from_str(&content).unwrap()
+    };
+    let report = "检查完成。\n发现新问题。";
+    for summary in [report, "检查完成。"] {
+        let body = notice(summary, Some(report));
+        assert!(body.get("untrusted_summary").is_none());
+        assert_eq!(body["untrusted_report"], report);
+        assert_eq!(body["member_id"], json!(member));
+        assert_eq!(body["run_id"], json!(run));
+    }
+    let distinct = "检查完成。还须复测。";
+    assert_eq!(
+        notice(distinct, Some(report))["untrusted_summary"],
+        distinct
+    );
+    assert_eq!(notice(distinct, None)["untrusted_summary"], distinct);
+    let failure = encode_member_message_completion_notice(
+        run,
+        member,
+        "failed",
+        Some("timeout"),
+        distinct,
+        Some(report),
+    );
+    let failed: Value = serde_json::from_str(&failure).unwrap();
+    assert_eq!(failed["untrusted_summary"], distinct);
+    assert_eq!(failed["error_code"], "timeout");
+    assert!(failed.get("untrusted_report").is_none());
+}
+
+#[test]
 fn valid_message_bounds_escaped_json_and_member_completion_report_checks_identity() {
     assert!(valid_message("normal report"));
     // Control-char spam that expands 6x under JSON escaping must be rejected

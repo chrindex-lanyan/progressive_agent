@@ -301,6 +301,30 @@ test('member message completion notice renders its untrusted report section', ()
   assert.doesNotMatch(pretty.textContent, /untrusted_report/);
 });
 
+test('a report without a duplicate summary stays readable when opening the notice', () => {
+  const doc=docForTest();
+  const view=report=>{
+    const payload=JSON.stringify({kind:'member_message_completion',status:'completed',untrusted_report:report});
+    const article=messageNode(doc,{event_id:'report-only',seq:1,message:{role:'user',content:payload},injection:{origin:'team_message'}});
+    return descendants(article).find(node=>node.className==='tool-card-pretty system-notice-pretty');
+  };
+  const short=view('验证完成 <img src=x>');
+  assert.equal(short.textContent.split('验证完成').length,2);
+  assert.ok(!descendants(short).some(node=>['DETAILS','IMG'].includes(node.tagName)));
+  const long=view('开始'+ '文'.repeat(1021)+'📌'.repeat(4)+'末尾');
+  assert.match(long.textContent,/开始/);
+  assert.doesNotMatch(long.textContent,/末尾|�/);
+  const details=descendants(long).find(node=>node.className==='system-notice-report');
+  const preview=descendants(long).find(node=>node.tagName==='PRE'&&node.textContent.startsWith('开始'));
+  details.open=true;
+  details.dispatch('toggle');
+  assert.equal(preview.hidden,true);
+  assert.match(long.textContent,/📌末尾/);
+  details.open=false;
+  details.dispatch('toggle');
+  assert.equal(preview.hidden,false);
+});
+
 test('completion notice JSON renders sections and switches between readable view and raw JSON', () => {
   const doc = docForTest();
   const payload = JSON.stringify({

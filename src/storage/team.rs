@@ -1197,6 +1197,16 @@ fn ensure_member_tool_run_live(
     Ok(limits)
 }
 
+fn active_worker_count(db: &Connection, team_id: Uuid) -> std::result::Result<usize, RpcError> {
+    db.query_row(
+        "SELECT COUNT(*) FROM team_members
+         WHERE team_id=?1 AND role='member' AND status='active'",
+        [team_id.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(storage_error)
+}
+
 impl Storage {
     pub fn team(&self, session: Uuid) -> std::result::Result<Option<Team>, RpcError> {
         self.get_session(session)?;
@@ -3138,15 +3148,8 @@ impl Storage {
                 }
                 if let Some(max_active_workers) = max_active_workers {
                     let limit = max_active_workers.clamp(1, MAX_TEAM_MEMBERS);
-                    let active_workers: i64 = tx
-                        .query_row(
-                            "SELECT COUNT(*) FROM team_members
-                             WHERE team_id=?1 AND role='member' AND status='active'",
-                            [team.id.to_string()],
-                            |row| row.get(0),
-                        )
-                        .map_err(storage_error)?;
-                    if active_workers >= i64::try_from(limit).unwrap_or(i64::MAX) {
+                    let active_workers = active_worker_count(&tx, team.id)?;
+                    if active_workers >= limit {
                         return Err(RpcError::new(CONFLICT, "team member limit reached")
                             .with_data(json!({
                                 "code": "team_member_limit_reached",
@@ -7126,20 +7129,12 @@ impl Storage {
             if used_elsewhere != 0 {
                 return Err(team_message_operation_reused());
             }
-            let active_workers: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM team_members
-                     WHERE team_id=?1 AND role='member' AND status='active'",
-                    [team.id.to_string()],
-                    |row| row.get(0),
-                )
-                .map_err(storage_error)?;
-            let active_workers_usize = usize::try_from(active_workers).unwrap_or(usize::MAX);
-            if active_workers_usize >= limit {
+            let active_workers = active_worker_count(&tx, team.id)?;
+            if active_workers >= limit {
                 return Err(
                     RpcError::new(CONFLICT, "team member limit reached").with_data(json!({
                         "code": "team_member_limit_reached",
-                        "active_workers": active_workers_usize,
+                        "active_workers": active_workers,
                         "max_team_members": limit,
                     })),
                 );
@@ -7218,29 +7213,14 @@ impl Storage {
         self.business_result(result)
     }
 
-    /// Compact roster of active child agents for tool responses so the lead
-    /// does not need a separate member-listing tool call.
-    pub fn team_roster_summary(
+    /// Use the same count as admission without loading every member on each change.
+    pub(crate) fn team_member_quota(
         &self,
-        session: Uuid,
-    ) -> std::result::Result<(Vec<Value>, usize), RpcError> {
-        let members = self.members(session)?;
-        let busy = self.busy_member_ids(session)?;
-        let roster: Vec<Value> = members
-            .into_iter()
-            .filter(|m| m.role == MEMBER_ROLE_MEMBER && m.status == MEMBER_STATUS_ACTIVE)
-            .map(|m| {
-                json!({
-                    "member_id": m.id,
-                    "name": m.name,
-                    "busy": busy.contains(&m.id),
-                    "model_selection": m.model_selection,
-                    "thinking_level": m.thinking_level,
-                })
-            })
-            .collect();
-        let active = roster.len();
-        Ok((roster, active))
+        team_id: Uuid,
+        max_members: usize,
+    ) -> std::result::Result<Value, RpcError> {
+        let active = active_worker_count(&self.db, team_id)?;
+        Ok(json!({"active": active, "max": max_members}))
     }
 
     pub fn team_view(&self, session: Uuid) -> std::result::Result<TeamView, RpcError> {

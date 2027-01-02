@@ -330,6 +330,11 @@ fn taskless_completion_and_wait_preserve_200k_report_and_bound_multi_member_snap
         .find(|c| c.run_id == run.id)
         .expect("completion row");
     assert!(completion.has_full_report);
+    assert_eq!(completion.summary, "r".repeat(1024));
+    let notice = storage.team_message_source(session, completion.id).unwrap();
+    let body: Value = serde_json::from_str(&notice.content).unwrap();
+    assert!(body.get("untrusted_summary").is_none());
+    assert_eq!(body["untrusted_report"], large_report);
     assert_eq!(
         storage.completion_report(session, completion.id).unwrap(),
         Some((large_report.clone(), false))
@@ -344,6 +349,40 @@ fn taskless_completion_and_wait_preserve_200k_report_and_bound_multi_member_snap
             .get("untrusted_text_truncated")
             .is_none()
     );
+}
+
+#[test]
+fn team_wait_lists_idle_workers_and_keeps_stopped_and_archived_workers_addressable() {
+    let (_temp, mut storage, session, first) = fixture();
+    let second = storage.create_member(session, "beta", None, "").unwrap();
+    let both = storage.team_wait_snapshot(session, None, 2).unwrap();
+    assert_eq!(both["members"].as_array().unwrap().len(), 2);
+    assert_eq!(both["members"][0]["status"], "idle");
+    assert_eq!(
+        both["quota"],
+        storage.team_member_quota(first.team_id, 2).unwrap()
+    );
+
+    storage.stop_member(session, first.id).unwrap();
+    let remaining = storage.team_wait_snapshot(session, None, 2).unwrap();
+    assert_eq!(remaining["members"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["members"][0]["member_id"], json!(second.id));
+    assert_eq!(remaining["quota"], json!({"active":1,"max":2}));
+    storage.archive_idle_member(session, second.id).unwrap();
+    let empty = storage.team_wait_snapshot(session, None, 2).unwrap();
+    assert_eq!(empty["members"], json!([]));
+    assert_eq!(
+        empty["quota"],
+        storage.team_member_quota(first.team_id, 2).unwrap()
+    );
+    let selected = storage
+        .team_wait_snapshot(session, Some(&[first.id, second.id]), 2)
+        .unwrap();
+    assert_eq!(selected["quota"], json!({"active":0,"max":2}));
+    for (index, id) in [first.id, second.id].iter().enumerate() {
+        assert_eq!(selected["members"][index]["member_id"], json!(id));
+        assert_eq!(selected["members"][index]["member_status"], "stopped");
+    }
 }
 
 #[test]

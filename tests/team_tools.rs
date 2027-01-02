@@ -3822,7 +3822,8 @@ async fn leader_wait_timeout_leaves_the_child_running_for_background_completion(
     assert_eq!(payload["kind"], "member_message_completion");
     assert_eq!(payload["run_id"], completion["run_id"]);
     assert_eq!(payload["status"], completion["status"]);
-    assert_eq!(payload["untrusted_summary"], completion["summary"]);
+    assert_eq!(payload["untrusted_report"], completion["summary"]);
+    assert!(payload.get("untrusted_summary").is_none());
 
     // The next main request reaches the mock only after the input's snapshot commits.
     let state = f
@@ -4294,10 +4295,14 @@ async fn leader_team_stop_cancels_busy_member_and_is_idempotent() {
     assert_eq!(busy["result"]["status"], "stopped");
     assert_eq!(busy["result"]["was_busy"], true);
     assert_eq!(busy["result"]["member_id"], json!(member));
+    assert_eq!(busy["result"]["quota"]["active"], 1);
+    assert!(busy["result"].get("roster").is_none());
     let idle = chat_tool_result(&leader, "stop-idle");
     assert_eq!(idle["status"], "completed");
     assert_eq!(idle["result"]["status"], "stopped");
     assert_eq!(idle["result"]["was_busy"], false);
+    assert_eq!(idle["result"]["quota"], busy["result"]["quota"]);
+    assert!(idle["result"].get("roster").is_none());
 
     let team = f
         .call("team.get", json!({"session_id":session}))
@@ -4542,6 +4547,11 @@ async fn minimal_four_tool_team_parallel_spawn_wait_message_and_archive() {
     assert_eq!(over_res["result"]["code"], "team_member_limit_reached");
     let deep_id: Uuid = serde_json::from_value(deep_res["result"]["member_id"].clone()).unwrap();
     let plain_id: Uuid = serde_json::from_value(plain_res["result"]["member_id"].clone()).unwrap();
+    assert!(deep_res["result"].get("roster").is_none());
+    assert!(plain_res["result"].get("roster").is_none());
+    assert_eq!(deep_res["result"]["model_selection"]["model_id"], "deep");
+    assert_eq!(deep_res["result"]["thinking_level"], "high");
+    assert_eq!(deep_res["result"]["quota"], json!({"active": 1, "max": 2}));
     assert_eq!(plain_res["result"]["quota"], json!({"active": 2, "max": 2}));
 
     let deep_req = (1..f.mock.count())
@@ -4683,6 +4693,10 @@ async fn minimal_four_tool_team_parallel_spawn_wait_message_and_archive() {
     assert_eq!(peek["status"], "completed");
     assert_eq!(peek["result"]["status"], "running");
     assert_eq!(peek["result"]["quota"], json!({"active": 2, "max": 2}));
+    let members = peek["result"]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert!(members.iter().any(|m| m["member_id"] == json!(deep_id)));
+    assert!(members.iter().any(|m| m["member_id"] == json!(plain_id)));
     let busy_arch = chat_tool_result(after_peek, "archive-busy");
     assert_eq!(busy_arch["status"], "failed");
     assert_eq!(busy_arch["result"]["code"], "team_member_busy");
@@ -4714,6 +4728,8 @@ async fn minimal_four_tool_team_parallel_spawn_wait_message_and_archive() {
     let arch_ok = chat_tool_result(after_archive, "archive-idle");
     assert_eq!(arch_ok["status"], "completed");
     assert_eq!(arch_ok["result"]["status"], "archived");
+    assert_eq!(arch_ok["result"]["member_id"], json!(plain_id));
+    assert!(arch_ok["result"].get("roster").is_none());
     assert_eq!(arch_ok["result"]["quota"], json!({"active": 1, "max": 2}));
     let respawn = chat_tool_result(after_archive, "respawn-slot");
     assert_eq!(respawn["status"], "completed");
@@ -4723,4 +4739,7 @@ async fn minimal_four_tool_team_parallel_spawn_wait_message_and_archive() {
     let msg_ok = chat_tool_result(after_archive, "followup-deep");
     assert_eq!(msg_ok["status"], "completed");
     assert_eq!(msg_ok["result"]["status"], "queued");
+    assert_eq!(msg_ok["result"]["member_id"], json!(deep_id));
+    assert!(msg_ok["result"]["message_id"].is_string());
+    assert!(msg_ok["result"].get("roster").is_none());
 }

@@ -219,12 +219,22 @@ function noticePretty(doc,parsed) {
     const preview=parsed.untrusted_report_preview===true;
     noticeSection(doc,box,'完整报告',preview?[noticeChip(doc,'预览（完整报告见成员运行详情）','is-warn')]
       :parsed.untrusted_report_truncated===true?[noticeChip(doc,'已截断','is-warn')]:[]);
+    // A new member notice can carry only the report. Show its opening once,
+    // keeping the rest lazy and treating the report as plain text.
+    let excerptNode=null;
+    if(!summary.trim()&&parsed.kind==='member_message_completion'){
+      const excerpt=report.match(/^.{1,1024}/su)?.[0]??'';
+      excerptNode=el(doc,'pre','tool-pretty-pre',excerpt);
+      box.append(excerptNode);
+      if(excerpt===report)return box;
+    }
     const details=el(doc,'details','system-notice-report');
     const label='展开完整报告（'+report.length+' 字符）';
     const toggle=el(doc,'summary','',label);
     const pre=el(doc,'pre','tool-pretty-pre system-notice-report-body','');
     let loaded=false;
     const load=()=>{
+      if(excerptNode)excerptNode.hidden=details.open;
       if(!details.open||loaded)return;
       loaded=true;
       // Render the untrusted report only as inert plain text, and only after

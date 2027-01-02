@@ -43,7 +43,7 @@ pub(super) fn wait_definition() -> Value {
                 "minItems":1,
                 "maxItems":MAX_WAIT_MEMBERS,
                 "items":{"type":"string"},
-                "description":"Optional child member UUIDs to watch; omit to watch all active child agents."
+                "description":"Omit for all active children, including idle ones. Specify UUIDs to also inspect stopped or archived members."
             },
             "mode":{
                 "type":"string",
@@ -205,16 +205,14 @@ pub(super) async fn call_leader(
         async {
             match command {
                 Command::Send(send) => {
-                    let (sent, roster) = runtime
+                    let sent = runtime
                         .db(move |store| {
-                            let sent = store.send_leader_message_from_main(
+                            store.send_leader_message_from_main(
                                 session,
                                 send.member_id,
                                 &send.content,
                                 operation,
-                            )?;
-                            let (roster, _) = store.team_roster_summary(session)?;
-                            Ok((sent, roster))
+                            )
                         })
                         .await?;
                     runtime.member_message_committed(session, &sent.message, sent.inserted);
@@ -223,7 +221,6 @@ pub(super) async fn call_leader(
                         "message_id": sent.message.id,
                         "member_id": sent.message.recipient_member_id,
                         "status": "queued",
-                        "roster": roster,
                     }))
                 }
                 Command::Wait {

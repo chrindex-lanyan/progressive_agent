@@ -80,7 +80,7 @@ pub(super) fn archive_definition() -> Value {
 pub(super) fn stop_definition() -> Value {
     json!({"type":"function","function":{
         "name":STOP_TOOL,
-        "description":"Stop a child agent and cancel its active run without affecting the main session or other members. Idempotent for an already stopped member. Use team_archive to retire an idle member permanently.",
+        "description":"Stop a child agent and cancel its active run without affecting the main session or other members. Idempotent for an already stopped member. Use team_archive to release an idle member's slot.",
         "parameters":{"type":"object","additionalProperties":false,"required":["member_id"],"properties":{
             "member_id":{"type":"string","description":"UUID of a child agent; the team leader cannot be stopped."}
         }}
@@ -273,7 +273,7 @@ async fn call_team_spawn(
         },
         async {
             let pinned_selection = explicit_selection.unwrap_or_else(|| step.model.selection.clone());
-            let (saved, message, inserted, roster, active_workers) = runtime
+            let (saved, message, inserted, quota) = runtime
                 .db(move |store| {
                     let (saved, message, inserted) = store.spawn_member_from_main(
                         session,
@@ -285,8 +285,8 @@ async fn call_team_spawn(
                         max_members,
                         operation,
                     )?;
-                    let (roster, active) = store.team_roster_summary(session)?;
-                    Ok((saved, message, inserted, roster, active))
+                    let quota = store.team_member_quota(saved.team_id, max_members)?;
+                    Ok((saved, message, inserted, quota))
                 })
                 .await?;
             let _ = runtime.events.send(crate::wire::notification(
@@ -302,8 +302,7 @@ async fn call_team_spawn(
                 "status": "running",
                 "model_selection": saved.model_selection,
                 "thinking_level": saved.thinking_level,
-                "quota": {"active": active_workers, "max": max_members},
-                "roster": roster,
+                "quota": quota,
             }))
         },
     )
@@ -381,11 +380,11 @@ async fn call_team_archive(
             timeout: super::plan_tools::PLAN_TOOL_TIMEOUT,
         },
         async {
-            let (archived, roster, active_workers) = runtime
+            let (archived, quota) = runtime
                 .db(move |store| {
                     let archived = store.archive_idle_member_from_main(session, member_id)?;
-                    let (roster, active) = store.team_roster_summary(session)?;
-                    Ok((archived, roster, active))
+                    let quota = store.team_member_quota(archived.team_id, max_members)?;
+                    Ok((archived, quota))
                 })
                 .await?;
             let _ = runtime.events.send(crate::wire::notification(
@@ -400,8 +399,7 @@ async fn call_team_archive(
                 "member_id": archived.id,
                 "name": archived.name,
                 "status": "archived",
-                "quota": {"active": active_workers, "max": max_members},
-                "roster": roster,
+                "quota": quota,
             }))
         },
     )
@@ -488,10 +486,10 @@ async fn call_team_stop(
         },
         async {
             let runs = runtime.team_member_runs.get().cloned();
-            let (member, was_busy, roster, active_workers) = runtime
+            let (member, was_busy, quota) = runtime
                 .db(move |store| {
                     let was_busy = store.busy_member_ids(session)?.contains(&member_id);
-                    let outcome = if let Some(runs) = runs.as_ref() {
+                    let (member, _) = if let Some(runs) = runs.as_ref() {
                         runs.with_terminal_gate(|| {
                             let outcome =
                                 store.stop_member_from_leader_with_change(session, member_id)?;
@@ -502,8 +500,8 @@ async fn call_team_stop(
                     } else {
                         store.stop_member_from_leader_with_change(session, member_id)?
                     };
-                    let (roster, active) = store.team_roster_summary(session)?;
-                    Ok((outcome.0, was_busy, roster, active))
+                    let quota = store.team_member_quota(member.team_id, max_members)?;
+                    Ok((member, was_busy, quota))
                 })
                 .await?;
             if let Some(runs) = runtime.team_member_runs.get() {
@@ -519,8 +517,7 @@ async fn call_team_stop(
                 "name": member.name,
                 "status": "stopped",
                 "was_busy": was_busy,
-                "quota": {"active": active_workers, "max": max_members},
-                "roster": roster,
+                "quota": quota,
             }))
         },
     )

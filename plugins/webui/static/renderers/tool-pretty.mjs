@@ -293,24 +293,28 @@ function renderFileRead(doc,parent,args,env){
   const chips=[];
   if(path)chips.push(chip(doc,String(path),'is-path'));
   const totalLines=[p?.total_lines,p?.line_count,p?.lines].find(Number.isSafeInteger)??null;
-  const start=totalLines===0?null:p?.start_line??a?.start_line;
-  const end=p?.end_line===undefined?a?.end_line:p.end_line;
-  const offset=p?.offset??a?.offset;
-  const limit=a?.max_lines;
+  const byteSize=Number.isSafeInteger(p?.bytes)?p.bytes:Number.isSafeInteger(p?.size)?p.size:null;
+  const emptyFile=byteSize===0||totalLines===0;
+  const truncated=p?.truncated===true||p?.preview_truncated===true;
+  const content=typeof p?.content==='string'?p.content:typeof p?.text==='string'?p.text:typeof p?.preview==='string'?p.preview:null;
+  // Older successful reads can have text but no range in the receipt.
+  const legacy=content&&!truncated&&env.ok!==false?a:null;
+  const start=emptyFile?null:p?.start_line??legacy?.start_line;
+  const end=p?.end_line===undefined?legacy?.end_line:p.end_line;
+  const offset=p?.offset??legacy?.offset;
+  const limit=legacy?.max_lines;
   if(Number.isSafeInteger(start)&&Number.isSafeInteger(end))chips.push(chip(doc,`L${start}–L${end}`));
   else if(Number.isSafeInteger(start)&&end===null)chips.push(chip(doc,`L${start}（部分）`));
   else if(Number.isSafeInteger(start)&&Number.isSafeInteger(limit))chips.push(chip(doc,`L${start} (+${limit})`));
   else if(Number.isSafeInteger(start))chips.push(chip(doc,`从 L${start}`));
   else if(Number.isSafeInteger(offset)&&offset>0)chips.push(chip(doc,`字节偏移 ${offset}`));
   if(totalLines!==null)chips.push(chip(doc,`共 ${totalLines} 行`));
-  const byteSize=Number.isSafeInteger(p?.bytes)?p.bytes:Number.isSafeInteger(p?.size)?p.size:null;
   if(byteSize!==null)chips.push(chip(doc,formatBytes(byteSize)));
-  if(p?.truncated===true||p?.preview_truncated===true)chips.push(chip(doc,'已截断','is-warn'));
+  if(truncated)chips.push(chip(doc,'已截断','is-warn'));
   if(chips.length){const row=el(doc,'div','tool-pretty-chips');row.append(...chips);parent.append(row);}
   if(env.ok===false){appendErrorCallout(doc,parent,env.error,env.obj);return;}
-  const content=typeof p?.content==='string'?p.content:typeof p?.text==='string'?p.text:typeof p?.preview==='string'?p.preview:null;
   if(content!==null){
-    if(!content.length)parent.append(el(doc,'p','tool-pretty-empty','（空文件）'));
+    if(!content.length)parent.append(el(doc,'p','tool-pretty-empty',emptyFile?'（空文件）':'（本页无内容）'));
     else{
       const ext=extOf(path);
       const pre=ext?codePreview(doc,content,ext):boundedPre(doc,content,'tool-pretty-pre');

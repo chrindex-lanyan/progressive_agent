@@ -878,6 +878,8 @@ pub enum FsTextSlice {
     Lines {
         start_line: usize,
         end_line: usize,
+        /// Exclusive byte end of the requested lines, even on a partial page.
+        end: usize,
         truncated: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         next_offset: Option<usize>,

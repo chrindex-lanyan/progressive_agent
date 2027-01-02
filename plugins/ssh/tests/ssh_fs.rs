@@ -489,9 +489,9 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
     assert_eq!(selected["result"]["sha256"], sha2);
 
     // Resume a line that is wider than the helper page, including a UTF-8
-    // character straddling the limit. The cursor is absolute within the file.
+    // character straddling the limit. Neither page should include the next line.
     let limit = pa_plugin_protocol::workspace::MAX_TEXT_SLICE_BYTES;
-    let text = format!("first\r\n{}中\n", "a".repeat(limit - 1));
+    let text = format!("first\r\n{}中\nTAIL\n", "a".repeat(limit - 1));
     let long = workspace.join("large-line.txt");
     fs::write(&long, &text).unwrap();
     let read_page = |selection: Value| {
@@ -511,17 +511,32 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
     let first = &page["result"]["slice"];
     assert_eq!(first["truncated"], true);
     assert_eq!(first["end_line"], 1);
-    assert_eq!(first["next_offset"], "first\r\n".len() + limit - 1);
+    let offset = first["next_offset"].as_u64().unwrap() as usize;
+    let end = first["end"].as_u64().unwrap() as usize;
+    assert_eq!(offset, "first\r\n".len() + limit - 1);
+    assert_eq!(end, text.len() - "TAIL\n".len());
+    assert_eq!(first["content"], &text["first\r\n".len()..offset]);
     let rest = rpc(
         &rt,
         202,
         METHOD_FS_READ_TEXT,
-        read_page(json!({"kind":"bytes","offset":first["next_offset"],"limit":limit})),
+        read_page(json!({"kind":"bytes","offset":offset,"limit":end-offset})),
     )
     .await;
     assert_eq!(rest["result"]["sha256"], page["result"]["sha256"]);
     assert_eq!(rest["result"]["slice"]["content"], "中\n");
-    assert_eq!(rest["result"]["slice"]["truncated"], false);
+    assert_eq!(rest["result"]["slice"]["next_offset"], end);
+    assert_eq!(rest["result"]["slice"]["truncated"], true);
+    let tail = rpc(
+        &rt,
+        203,
+        METHOD_FS_READ_TEXT,
+        read_page(json!({"kind":"bytes","offset":end,"limit":limit})),
+    )
+    .await;
+    assert_eq!(tail["result"]["slice"]["content"], "TAIL\n");
+    assert_eq!(tail["result"]["slice"]["next_offset"], text.len());
+    assert_eq!(tail["result"]["slice"]["truncated"], false);
     fs::remove_file(long).unwrap();
 
     let escaped = rpc(

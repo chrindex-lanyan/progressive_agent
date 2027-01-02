@@ -911,6 +911,9 @@ impl ReadArgs {
                     .get(offset..)
                     .ok_or_else(|| format_err("invalid_range"))?;
                 let selected = &rest[..rest.floor_char_boundary(self.limit.unwrap_or(rest.len()))];
+                if selected.is_empty() && !rest.is_empty() {
+                    return Err(format_err("limit_too_small_for_utf8"));
+                }
                 (
                     offset,
                     selected,
@@ -1472,10 +1475,10 @@ pub(crate) fn file_definitions(read_max: usize, write_max: usize) -> [Value; 6] 
     directory_path["default"] = json!(".");
     [
         json!({"type":"function","function":{"name":"file.read",
-            "description":"Read UTF-8 by bytes, inclusive 1-based lines or metadata_only. Resume with start_line=next_line or offset=next_offset.",
+            "description":"Read UTF-8 by bytes, inclusive 1-based lines or metadata_only. If truncated, use start_line=next_line with the requested end_line or offset=next_offset with limit=end-next_offset if end is given.",
             "parameters":{"type":"object","additionalProperties":false,"required":["path"],"properties":{
                 "path":path,"offset":{"type":"integer","minimum":0,"maximum":read_max,"description":"UTF-8 byte boundary, default 0. Omit line ranges."},
-                "limit":{"type":"integer","minimum":1,"maximum":read_max,"description":"Maximum bytes."},
+                "limit":{"type":"integer","minimum":1,"maximum":read_max,"description":"Maximum bytes. Must fit the first character."},
                 "start_line":{"type":"integer","minimum":1,"maximum":read_max,"description":"First line, default 1."},
                 "end_line":{"type":"integer","minimum":1,"maximum":read_max,"description":"Last line, default EOF."},
                 "metadata_only":{"type":"boolean","description":"Return only size, line count, encoding and SHA-256. Do not combine with a range."}}}}}),
@@ -2065,6 +2068,28 @@ pub(crate) fn preview_head_tail(text: &str, limit: usize) -> (String, bool) {
 #[cfg(test)]
 mod preview_head_tail_tests {
     use super::preview_head_tail;
+
+    #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
+    #[test]
+    fn file_read_distinguishes_byte_limits_from_preview_budgets_and_eof() {
+        let bytes = "x界".as_bytes();
+        let read = |offset: usize, limit: usize, budget| {
+            super::decode::<super::ReadArgs>(
+                &serde_json::json!({"path":"f","offset":offset,"limit":limit}),
+            )
+            .unwrap()
+            .text_result(bytes, budget)
+        };
+        assert!(matches!(read(1, 2, 4), Err(error) if error.code == "limit_too_small_for_utf8"));
+        let page = read(1, 3, 1).unwrap();
+        assert_eq!(page.result["preview_truncated"], true);
+        assert!(page.result.get("next_offset").is_none());
+        assert_eq!(page.artifacts[0].bytes, &bytes[1..]);
+        let eof = read(bytes.len(), 1, 1).unwrap();
+        assert_eq!(eof.result["preview"], "");
+        assert_eq!(eof.result["preview_truncated"], false);
+        assert!(eof.artifacts.is_empty());
+    }
 
     #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
     #[test]

@@ -88,7 +88,7 @@ fn add_file_help_tips(tools: &mut [Value]) {
         let params = &tool["function"]["parameters"];
         let tip = match tool["function"]["name"].as_str().map(super::core_tool_name) {
             Some("file.read") => {
-                " Use workspace-relative paths. For byte paging, resume at offset=next_offset without line parameters. When end is present, cap limit at end minus next_offset."
+                " Use workspace-relative paths. Resume truncated pages at offset=next_offset without line parameters. Stop at the original end even if the file continues."
             }
             Some(name @ ("command.execute" | "job.start")) => {
                 if crate::prompts::windows_executor(params) {

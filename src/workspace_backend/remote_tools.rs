@@ -1209,8 +1209,11 @@ fn outcome_from_rpc_error(err: RpcError, default_effect: &str) -> ToolOutcome {
     let code = rpc_error_code(&err);
     let effect = rpc_error_effect(&err, default_effect);
     let message = super::remote_recovery_hint(&code).unwrap_or(&err.message);
-    let mut result =
-        json!({"code":code,"message":message,"format_error":code=="invalid_utf8_boundary"});
+    let format_error = matches!(
+        code.as_str(),
+        "invalid_utf8_boundary" | "limit_too_small_for_utf8"
+    );
+    let mut result = json!({"code":code,"message":message,"format_error":format_error});
     if effect == "none"
         && matches!(
             code.as_str(),
@@ -1675,13 +1678,14 @@ pub async fn execute_remote_tool(
                 FsTextSlice::Lines {
                     start_line,
                     end_line,
+                    end,
                     truncated,
                     next_offset,
                     content,
                 } => {
                     let mut result = json!({
                         "path":path,"bytes":bytes,"lines":lines,"sha256":sha256,
-                        "truncated":truncated,"content":content
+                        "end":end,"truncated":truncated,"content":content
                     });
                     crate::tools::set_visible_lines(&mut result, start_line, end_line, truncated);
                     if let Some(offset) = next_offset {
@@ -3033,6 +3037,7 @@ for raw in sys.stdin:
         lines = data.splitlines(True)
         if s["kind"] == "lines":
             part.update(start_line=s["start"],end_line=min(len(lines),s["end"]),truncated=False,
+                        end=sum(map(len, lines[:s["end"]])),
                         content=b"".join(lines[s["start"]-1:s["end"]]).decode())
         elif s["kind"] == "bytes":
             off = s["offset"]
@@ -3496,6 +3501,7 @@ for raw in sys.stdin:
         )
         .await;
         assert_eq!(lines.result["content"], "beta\n");
+        assert_eq!(lines.result["end"], "alpha\nbeta\n".len());
         assert_eq!(lines.result["sha256"], sha);
         let bytes = run_tool(
             "file.read",

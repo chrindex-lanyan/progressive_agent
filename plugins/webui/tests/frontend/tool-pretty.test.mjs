@@ -248,9 +248,29 @@ test('file.read distinguishes partial long lines, byte offsets and legacy ranges
   assert.match(next, /字节偏移 131072/);
   assert.doesNotMatch(next, /L131072/);
   assert.match(read(range, {preview: 'legacy'}), /L3–L900/);
+  assert.doesNotMatch(read(range, {preview: 'clipped', preview_truncated: true}), /L3|900/);
   const empty = read({start_line: 1}, {start_line: 1, end_line: 0, lines: 0, content: ''});
-  assert.match(empty, /共 0 行/);
+  assert.match(empty, /共 0 行.*空文件/);
   assert.doesNotMatch(empty, /L1/);
+  for (const page of [
+    {offset: 1, bytes: 1, lines: 1, next_offset: 1, truncated: false, content: ''},
+    {offset: 1, size: 1, end: 1, preview_truncated: false, preview: ''},
+  ]) {
+    const eof = read({offset: 1}, page);
+    assert.match(eof, /字节偏移 1.*本页无内容/);
+    assert.doesNotMatch(eof, /空文件/);
+  }
+});
+
+test('file.read does not present the request as a returned range without a readable result', () => {
+  for (const resultValue of [undefined, '{"result":{"content":"clipped', {status:'failed',result:{code:'invalid_range'}}]) {
+    const text = allText(renderToolPretty(makeDoc(), {
+      call: {function: {name: 'file_read'}}, args: {path:'f.txt',start_line:2,end_line:99},
+      hasResult: resultValue!==undefined, resultValue, callLazy: false, resultLazy: false,
+    }));
+    assert.match(text, /f\.txt/);
+    assert.doesNotMatch(text, /L2|L99/);
+  }
 });
 
 test('renderToolPretty renders Core file.edit old/new diffs, change_count, and directory/search count listings', () => {

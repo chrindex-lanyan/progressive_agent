@@ -630,6 +630,12 @@ pub fn read_text(root_canon: &Path, params: FsTextParams) -> Result<FsTextResult
             }
             let end = text
                 .floor_char_boundary((offset + limit.min(MAX_TEXT_SLICE_BYTES)).min(text.len()));
+            if end == offset && offset < text.len() {
+                return Err(read_error(
+                    "limit_too_small_for_utf8",
+                    "increase limit to fit the next UTF-8 character",
+                ));
+            }
             FsTextSlice::Bytes {
                 offset,
                 next_offset: end,
@@ -645,6 +651,7 @@ pub fn read_text(root_canon: &Path, params: FsTextParams) -> Result<FsTextResult
             FsTextSlice::Lines {
                 start_line: start,
                 end_line: page.end_line,
+                end: page.offset + page.selected.len(),
                 truncated,
                 next_offset: truncated.then_some(page.offset + page.visible.len()),
                 content: page.visible.to_owned(),
@@ -1260,8 +1267,8 @@ mod tests {
         let first = select(FsTextSelection::Lines { start: 2, end: 3 }).unwrap();
         let offset = "ab\r\n第2行\n".len();
         assert!(matches!(first.slice,
-            FsTextSlice::Lines { content, truncated: true, end_line: 2, next_offset: Some(n), .. }
-            if n == offset && content == "第2行\n"
+            FsTextSlice::Lines { content, truncated: true, end_line: 2, next_offset: Some(n), end, .. }
+            if n == offset && end == data.len() && content == "第2行\n"
         ));
         let long = select(FsTextSelection::Lines { start: 3, end: 3 }).unwrap();
         assert!(matches!(long.slice,
@@ -1291,6 +1298,25 @@ mod tests {
             .unwrap()["code"],
             "invalid_utf8_boundary"
         );
+        assert_eq!(
+            select(FsTextSelection::Bytes {
+                offset: 4,
+                limit: 2
+            })
+            .unwrap_err()
+            .data
+            .unwrap()["code"],
+            "limit_too_small_for_utf8"
+        );
+        let eof = select(FsTextSelection::Bytes {
+            offset: data.len(),
+            limit: 1,
+        })
+        .unwrap();
+        assert!(matches!(eof.slice,
+            FsTextSlice::Bytes { next_offset, truncated: false, content, .. }
+            if next_offset == data.len() && content.is_empty()
+        ));
         assert_eq!(
             select(FsTextSelection::Edit).unwrap_err().data.unwrap()["code"],
             "file_too_large"

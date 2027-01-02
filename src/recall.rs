@@ -411,7 +411,7 @@ fn canonical(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     source: &Source<'_>,
 ) -> Result<String, RpcError> {
-    let message = crate::projection::message_from_reader(read, source.event)?;
+    let message = crate::projection::model_message_from_reader(read, source.event)?;
     if message["role"] != source.role {
         return Err(fail("recall_source_invalid"));
     }

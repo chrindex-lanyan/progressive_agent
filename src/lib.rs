@@ -45,6 +45,7 @@ pub mod storage;
 pub(crate) use storage::workspace_note;
 mod task_validation;
 pub mod team;
+mod tool_receipts;
 pub mod tools;
 mod web_read;
 pub mod wire;

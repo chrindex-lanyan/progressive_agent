@@ -794,7 +794,7 @@ impl RuntimeService {
                     .iter()
                     .filter(|event| live_history(event))
                 {
-                    let message = message_from(store, event)?;
+                    let message = model_message_from(store, event)?;
                     if message["role"] != "tool" {
                         current_tool_tail = running.is_some_and(|run| {
                             event.kind == "model.response" && event.payload["run_id"] == json!(run)

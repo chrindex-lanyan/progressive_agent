@@ -2352,6 +2352,15 @@ impl RuntimeService {
         if let Some(scopes) = instruction_scopes {
             payload["instruction_scopes"] = scopes;
         }
+        // Freeze both views in this one primary result. The original remains the
+        // receipt for the operator and for job acknowledgement after a restart.
+        if let Some(text) = crate::tool_receipts::model_content(&slot.name, &normalized) {
+            if text.len() > 65536 {
+                payload["model_content_asset"] = json!(self.asset(text.into_bytes()).await?);
+            } else {
+                payload["model_content"] = Value::String(text);
+            }
+        }
         self.attach_message(&mut payload, message).await?;
         Ok(PreparedResult {
             payload,

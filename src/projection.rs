@@ -69,6 +69,29 @@ pub(crate) fn message_from_reader(
     message_and_original_from_reader(read, event).map(|(message, _)| message)
 }
 
+/// Live requests, snapshot replay and recall must use the same byte offsets.
+/// Older receipts have only the original message, as do UI and audit reads.
+pub(crate) fn model_message_from_reader(
+    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
+    event: &JournalEvent,
+) -> Result<Value, RpcError> {
+    let p = &event.payload;
+    if event.kind == "tool.result" {
+        let content = if let Some(text) = p.get("model_content").and_then(Value::as_str) {
+            text.to_owned()
+        } else if let Some(asset) = p.get("model_content_asset") {
+            String::from_utf8(verified_asset(read, &parse(asset.clone())?)?)
+                .map_err(|_| problem("invalid tool receipt text"))?
+        } else {
+            return message_from_reader(read, event);
+        };
+        let mut message = json!({"role":"tool","tool_call_id":p["provider_tool_id"]});
+        message["content"] = Value::String(content);
+        return Ok(message);
+    }
+    message_from_reader(read, event)
+}
+
 /// The original is returned only after the canonical frozen message and its
 /// associated source records have passed the same checks as replay.
 pub(crate) fn message_and_original_from_reader(
@@ -1437,7 +1460,7 @@ fn project_snapshot_inner(
             return Err(problem("snapshot references future event"));
         }
         crate::recall::validate_frozen(read, event, history)?;
-        let message = message_from_reader(read, event)?;
+        let message = model_message_from_reader(read, event)?;
         crate::context_policy::validate_response(event, &message, history)?;
         messages.push(message);
         if version == 4 {

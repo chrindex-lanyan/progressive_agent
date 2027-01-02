@@ -783,7 +783,7 @@ impl RuntimeService {
                             let event = retained
                                 .find(|e| e.event_id == *id)
                                 .ok_or_else(|| problem("missing retained history"))?;
-                            message_from(s, event)?
+                            model_message_from(s, event)?
                         },
                     );
                 }
@@ -796,7 +796,7 @@ impl RuntimeService {
                         }))
             }) {
                 ids.push(event.event_id);
-                messages.push(message_from(s, event)?);
+                messages.push(model_message_from(s, event)?);
             }
             if let Some(config) = projection_config {
                 flags.pre_stripped_continuation =

@@ -1772,11 +1772,16 @@ impl Engine {
         let mut replan = false;
         for (slot, (outcome, uncertain)) in batch.iter().zip(outcomes) {
             replan |= uncertain;
+            let outcome = outcome?;
+            let content = match crate::tool_receipts::model_content(&slot.name, &outcome) {
+                Some(text) => text,
+                None => serde_json::to_string(&outcome)
+                    .map_err(|_| problem("member tool result encoding failed"))?,
+            };
             self.messages.push(json!({
                 "role":"tool",
                 "tool_call_id":slot.provider_tool_id,
-                "content":serde_json::to_string(&outcome?)
-                    .map_err(|_| problem("member tool result encoding failed"))?,
+                "content":content,
             }));
         }
         Ok(replan)

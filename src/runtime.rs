@@ -684,6 +684,9 @@ impl TeamInputAuthority {
 fn message_from(store: &Storage, event: &JournalEvent) -> Result<Value, RpcError> {
     message_from_reader(&|reference| store.read_asset(reference), event)
 }
+fn model_message_from(store: &Storage, event: &JournalEvent) -> Result<Value, RpcError> {
+    crate::projection::model_message_from_reader(&|reference| store.read_asset(reference), event)
+}
 fn presentation_message(message: &Value, operator_model_response: bool) -> (Value, bool) {
     let (value, truncated, _) =
         presentation_message_sections(message, operator_model_response, None);

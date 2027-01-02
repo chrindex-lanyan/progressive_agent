@@ -1,0 +1,293 @@
+//! What the model sees. The durable receipt still owns the exact execution
+//! evidence used by recovery, job acknowledgements, the operator and exports.
+use serde_json::{Map, Value};
+
+/// Leave unrelated tools, rejected calls and uncertain foreground effects intact.
+pub(crate) fn model_content(name: &str, normalized: &Value) -> Option<String> {
+    if normalized["status"] != "completed" || normalized["effect"] == "unknown" {
+        return None;
+    }
+    let source = &normalized["result"];
+    let result = match name {
+        "command.execute" if source["code"] != "job_accepted" => {
+            source["scripts"].as_array()?;
+            command(source, None)?
+        }
+        "job.start" | "job.read" | "command.execute" => job(source)?,
+        _ => return None,
+    };
+    let mut receipt = without(normalized, &["result"])?;
+    receipt.insert("result".into(), Value::Object(result));
+    serde_json::to_string(&receipt).ok()
+}
+
+// Copy only the retained fields. In particular, don't clone then discard large
+// command lines, encoded job chunks or the previews of already paged output.
+fn without(value: &Value, omit: &[&str]) -> Option<Map<String, Value>> {
+    let mut fields = Map::new();
+    for (key, value) in value.as_object()? {
+        if omit.contains(&key.as_str())
+            || (matches!(key.as_str(), "artifacts" | "not_started")
+                && value.as_array().is_some_and(Vec::is_empty))
+        {
+            continue;
+        }
+        fields.insert(key.clone(), value.clone());
+    }
+    Some(fields)
+}
+
+fn job(source: &Value) -> Option<Map<String, Value>> {
+    let mut result = without(source, &["job", "output"])?;
+    let job = &source["job"];
+    let mut state = without(
+        job,
+        &[
+            "request",
+            "result",
+            "session_id",
+            "created_at",
+            "updated_at",
+            "finished_at",
+        ],
+    )?;
+    if job["reason"].is_null() {
+        state.remove("reason");
+    }
+    if !job["result"].is_null() {
+        let terminal = &job["result"];
+        // A failed log write may leave the process preview as the only copy.
+        let page = source
+            .get("output")
+            .filter(|_| terminal["code"] != "output_persistence_failed");
+        let mut outcome = command(terminal, page)?;
+        if let Some(success) = outcome.remove("business_success") {
+            // Successful observation of a finished job need not imply exit 0.
+            result.insert("business_success".into(), success);
+        }
+        state.insert("result".into(), Value::Object(outcome));
+    }
+    result.insert("job".into(), Value::Object(state));
+    if let Some(page) = source.get("output") {
+        // The job row and page are one snapshot. Keep the counters on job,
+        // the cursor and the requested log range on output.
+        let mut output = without(
+            page,
+            &[
+                "session_id",
+                "job_id",
+                "output_bytes",
+                "output_truncated",
+                "chunks",
+            ],
+        )?;
+        let chunks = page["chunks"].as_array()?;
+        let mut shown = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            chunk["text"].as_str()?;
+            shown.push(Value::Object(without(
+                chunk,
+                &["created_at", "data_base64"],
+            )?));
+        }
+        output.insert("chunks".into(), Value::Array(shown));
+        result.insert("output".into(), Value::Object(output));
+    }
+    Some(result)
+}
+
+fn command(source: &Value, page: Option<&Value>) -> Option<Map<String, Value>> {
+    let mut result = without(source, &["scripts"])?;
+    let Some(scripts) = source.get("scripts") else {
+        return Some(result);
+    };
+    let scripts = scripts.as_array()?;
+    let mut shown = Vec::with_capacity(scripts.len());
+    for script in scripts {
+        let mut row = without(script, &["stdout", "stderr"])?;
+        row.retain(|key, value| match key.as_str() {
+            "signal" | "code" => !value.is_null(),
+            "timed_out" | "cancelled" | "stdout_truncated" | "stderr_truncated" => value != false,
+            "timeout_ms" | "batch_timeout_ms" => script["timed_out"] == true,
+            "business_success" => scripts.len() > 1,
+            _ => true,
+        });
+        for (key, flag) in [
+            ("stdout", "stdout_truncated"),
+            ("stderr", "stderr_truncated"),
+        ] {
+            let Some(stream) = script.get(key) else {
+                continue;
+            };
+            // Local logs are append-only. On capture overflow the final
+            // preview also has a rolling tail that is absent from the log.
+            let omit_preview = page.is_some_and(|p| p["has_more"] == true || script[flag] != true);
+            if let Some(text) = stream.as_str() {
+                if !text.is_empty() && !omit_preview {
+                    row.insert(key.into(), stream.clone());
+                }
+            } else if !omit_preview || stream.get("artifact").is_some() {
+                let mut output = without(stream, &["sha256", "bytes", "preview"])?;
+                if !omit_preview && stream["preview"] != "" {
+                    output.insert("preview".into(), stream.get("preview")?.clone());
+                }
+                output.retain(|key, value| match key.as_str() {
+                    "encoding" => value != "utf-8",
+                    "preview_truncated" => !omit_preview && value != false,
+                    "complete" => value != true || stream.get("artifact").is_some(),
+                    _ => true,
+                });
+                if !output.is_empty() {
+                    row.insert(key.into(), Value::Object(output));
+                }
+            }
+        }
+        shown.push(Value::Object(row));
+    }
+    result.insert("scripts".into(), Value::Array(shown));
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn shown(name: &str, receipt: &Value) -> Value {
+        let text = model_content(name, receipt).unwrap();
+        assert!(text.len() < receipt.to_string().len());
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn foreground_keeps_local_previews_and_ssh_exit_evidence() {
+        let local = json!({"status":"completed","effect":"confirmed","artifacts":[],
+        "result":{"business_success":true,"output_complete":true,"scripts":[{
+            "ordinal":0,"exit_code":0,"reaped":true,"business_success":true,
+            "execution_boundary":"host_no_os_sandbox","timed_out":false,"timeout_ms":30000,
+            "stdout":{"preview":"done","bytes":4,"sha256":"digest","complete":true,
+                "encoding":"utf-8","preview_truncated":false},
+            "stderr":{"preview":"","bytes":0,"complete":true,"encoding":"utf-8"}
+        }]}});
+        let model = shown("command.execute", &local);
+        let row = &model["result"]["scripts"][0];
+        assert_eq!(row["stdout"], json!({"preview":"done"}));
+        assert!(row.get("stderr").is_none() && row.get("timeout_ms").is_none());
+        assert_eq!(row["exit_code"], 0);
+        assert_eq!(model["result"]["business_success"], true);
+        assert_eq!(model["effect"], "confirmed");
+
+        let ssh = json!({"status":"completed","effect":"read","artifacts":[],
+            "result":{"business_success":false,"output_complete":false,"scripts":[{
+                "ordinal":0,"exit_code":7,"stdout":"","stderr":"compile failed",
+                "stderr_truncated":true,"signal":null,"hint":"check cwd"
+            }],"not_started":[{"ordinal":1,"code":"previous_business_failure"}]}});
+        let model = shown("command.execute", &ssh);
+        let row = &model["result"]["scripts"][0];
+        assert_eq!(row["exit_code"], 7);
+        assert_eq!(row["stderr"], "compile failed");
+        assert_eq!(row["stderr_truncated"], true);
+        assert_eq!(row["hint"], "check cwd");
+        assert_eq!(model["result"]["not_started"], ssh["result"]["not_started"]);
+        assert_eq!(model["result"]["business_success"], false);
+        assert_eq!(model["result"]["output_complete"], false);
+    }
+
+    #[test]
+    fn job_reads_do_not_repeat_earlier_pages_or_the_request() {
+        let mut receipt = json!({"status":"completed","effect":"read","artifacts":[],"result":{
+        "timed_out":false,"process_inspection":{"group_state":"unverifiable"},
+        "job":{"id":"job","session_id":"session","status":"completed","effect":"confirmed",
+            "reason":"nonzero_exit","request":{"arguments":{"command":"original command"}},
+            "output_bytes":8,"output_truncated":false,
+            "result":{"business_success":false,"reaped":true,"output_complete":true,
+                "scripts":[{"exit_code":7,"stdout":{"preview":"old\nnew\n","complete":true}}]}},
+        "output":{"next_seq":2,"has_more":false,"chunks":[
+            {"seq":2,"offset":4,"stream":"stdout","text":"new\n","data_base64":"bmV3Cg=="}
+        ]}}});
+        let model = shown("job.read", &receipt);
+        let result = &model["result"];
+        assert_eq!(result["business_success"], false);
+        assert_eq!(result["job"]["result"]["scripts"][0]["exit_code"], 7);
+        assert_eq!(result["job"]["result"]["reaped"], true);
+        assert_eq!(result["process_inspection"]["group_state"], "unverifiable");
+        assert_eq!(result["output"]["next_seq"], 2);
+        assert_eq!(result["output"]["has_more"], false);
+        assert_eq!(result["output"]["chunks"][0]["text"], "new\n");
+        assert!(result["output"]["chunks"][0].get("data_base64").is_none());
+        assert!(result["job"].get("request").is_none());
+        assert!(!model.to_string().contains("old"));
+        receipt["result"]["output"]["chunks"] = json!([]);
+        let empty = shown("job.read", &receipt);
+        assert_eq!(empty["result"]["output"]["chunks"], json!([]));
+        assert!(!empty.to_string().contains("new"));
+    }
+
+    #[test]
+    fn truncated_job_keeps_rolling_tail_and_artifact_outside_the_append_only_log() {
+        let mut receipt = json!({"status":"completed","effect":"read","artifacts":[],"result":{
+            "timed_out":false,"hint":"verify before retry",
+            "job":{"status":"failed","effect":"unknown","request":{},"output_truncated":true,
+                "result":{"code":"timeout","output_complete":false,"reaped":true,"scripts":[{
+                    "timed_out":true,"timeout_ms":2000,"signal":9,"stdout_truncated":true,
+                    "stdout":{"preview":"head...tail","complete":false,
+                        "preview_truncated":true,"artifact":{"sha256":"artifact"}}
+                }]}},
+            "output":{"next_seq":1,"has_more":false,"chunks":[]}}});
+        let model = shown("job.read", &receipt);
+        let result = &model["result"];
+        let script = &result["job"]["result"]["scripts"][0];
+        assert_eq!(result["timed_out"], false);
+        assert_eq!(result["job"]["effect"], "unknown");
+        assert_eq!(result["hint"], "verify before retry");
+        assert_eq!(script["timed_out"], true);
+        assert_eq!(script["signal"], 9);
+        assert_eq!(script["stdout"]["preview"], "head...tail");
+        assert_eq!(script["stdout"]["artifact"]["sha256"], "artifact");
+        receipt["result"]["output"]["has_more"] = json!(true);
+        let first = shown("job.read", &receipt);
+        assert!(!first.to_string().contains("head...tail"));
+        assert_eq!(first["result"]["job"]["output_truncated"], true);
+    }
+
+    #[test]
+    fn failed_job_log_write_keeps_the_only_process_preview() {
+        let receipt = json!({"status":"completed","effect":"read","artifacts":[],"result":{
+            "job":{"status":"failed","effect":"unknown","request":{},
+                "result":{"code":"output_persistence_failed","business_success":false,
+                    "output_complete":false,"scripts":[{"stderr":{"preview":"only evidence"}}]}},
+            "output":{"next_seq":0,"has_more":false,"chunks":[]}}});
+        let model = shown("job.read", &receipt);
+        let outcome = &model["result"]["job"]["result"];
+        assert_eq!(outcome["code"], "output_persistence_failed");
+        assert_eq!(outcome["scripts"][0]["stderr"]["preview"], "only evidence");
+        assert_eq!(outcome["output_complete"], false);
+    }
+
+    #[test]
+    fn acceptance_and_handoff_are_not_process_success() {
+        for name in ["command.execute", "job.start"] {
+            let receipt = json!({"status":"completed","effect":"confirmed","artifacts":[],
+                "result":{"code":"job_accepted","hint":"Do not rerun","business_success":null,
+                    "promoted_from_foreground":name=="command.execute",
+                    "job":{"id":"job","status":"starting","request":{"scripts":["large"]},"result":null}}});
+            let model = shown(name, &receipt);
+            let result = &model["result"];
+            assert_eq!(result["code"], "job_accepted");
+            assert_eq!(result["hint"], "Do not rerun");
+            assert_eq!(result.get("business_success"), Some(&Value::Null));
+            assert_eq!(result["job"], json!({"id":"job","status":"starting"}));
+        }
+    }
+
+    #[test]
+    fn unrelated_or_uncertain_results_stay_verbatim() {
+        let receipt = json!({"status":"completed","effect":"unknown","result":{"scripts":[]}});
+        assert!(model_content("command.execute", &receipt).is_none());
+        let receipt = json!({"status":"failed","effect":"none","result":{"format_error":true}});
+        assert!(model_content("job.start", &receipt).is_none());
+        let receipt = json!({"status":"completed","effect":"read","result":{"scripts":[]}});
+        assert!(model_content("file.read", &receipt).is_none());
+        assert!(model_content("job.read", &receipt).is_none());
+    }
+}

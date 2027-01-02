@@ -4399,7 +4399,7 @@ fn background_jobs_v18_output_cursor_limits_cancel_and_recovery() {
         b"first\n"
     );
     let rest = storage
-        .background_job_output(session, job, first, 32)
+        .background_job_output(session, job, first, 2)
         .unwrap();
     assert_eq!(rest.chunks.len(), 2);
     assert_eq!(rest.next_seq, third);
@@ -4410,6 +4410,7 @@ fn background_jobs_v18_output_cursor_limits_cancel_and_recovery() {
         .unwrap();
     assert!(empty.chunks.is_empty());
     assert_eq!(empty.next_seq, third);
+    assert!(!empty.has_more);
     storage
         .request_background_cancel(job, "user_cancelled")
         .unwrap();

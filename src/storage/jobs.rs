@@ -592,54 +592,31 @@ impl Storage {
              WHERE job_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
             )
             .map_err(storage_error)?;
-        let rows = statement
-            .query_map(
-                params![id.to_string(), after_seq.to_string(), (limit + 1) as i64],
-                |row| {
-                    let bytes: Vec<u8> = row.get(3)?;
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        bytes,
-                        row.get::<_, String>(4)?,
-                    ))
-                },
-            )
+        let mut rows = statement
+            .query(params![id.to_string(), after_seq.to_string(), limit + 1])
             .map_err(storage_error)?;
         let mut chunks = Vec::new();
-        for row in rows {
-            let (seq, stream, offset, bytes, created_at) = row.map_err(storage_error)?;
+        let mut has_more = false;
+        while let Some(row) = rows.next().map_err(storage_error)? {
+            // The extra row proves another page exists. Leave its bytes and
+            // sequence for the next read.
             if chunks.len() == limit {
+                has_more = true;
                 break;
             }
+            let bytes: Vec<u8> = row.get(3).map_err(storage_error)?;
             chunks.push(BackgroundJobOutput {
-                seq: u64::try_from(seq).map_err(|_| storage_error("invalid output sequence"))?,
-                stream,
-                offset: u64::try_from(offset)
-                    .map_err(|_| storage_error("invalid output offset"))?,
+                seq: row.get(0).map_err(storage_error)?,
+                stream: row.get(1).map_err(storage_error)?,
+                offset: row.get(2).map_err(storage_error)?,
                 data_base64: base64::Engine::encode(
                     &base64::engine::general_purpose::STANDARD,
                     &bytes,
                 ),
-                created_at,
+                created_at: row.get(4).map_err(storage_error)?,
             });
             observe_bytes(bytes);
         }
-        let has_more = self
-            .db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM background_job_output WHERE job_id=?1 AND seq>?2)",
-                params![
-                    id.to_string(),
-                    chunks
-                        .last()
-                        .map_or(after_seq, |chunk| chunk.seq)
-                        .to_string()
-                ],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(storage_error)?;
         let page = BackgroundJobOutputPage {
             session_id: session,
             job_id: id,

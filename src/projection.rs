@@ -497,6 +497,27 @@ pub(crate) fn is_history(event: &JournalEvent) -> bool {
     ) || (event.kind == "model.response" && event.payload["purpose"] != "auto_approval")
 }
 
+/// Main requests also need non-message evidence for the prefix, reminder
+/// delivery, goal preemption, recall and compaction. Keep journal order and
+/// original sequence numbers. This subset is not a replay or recovery log.
+pub(crate) fn required_for_main(event: &JournalEvent) -> bool {
+    is_history(event)
+        || matches!(
+            event.kind.as_str(),
+            "session.created"
+                | crate::team::MODE_EVENT
+                | "skill.selection"
+                | "injection.delivered"
+                | "goal.changed"
+                | "tool.intent"
+                | "request.snapshot"
+                | CHECKPOINT_KIND
+                | crate::compaction::L2_CANDIDATE_EVENT
+                | "context.summary"
+        )
+        || event.payload.get("root_image").is_some()
+}
+
 /// Fields frozen by both the snapshot reminder metadata and the durable
 /// reminder event. Keeping one list prevents bundle verification and live
 /// effective-history filtering from drifting apart.
@@ -2108,6 +2129,60 @@ where
     }
     let loaded = load_selected_tool_images(selected, read)?;
     Ok(apply_tool_images(messages, loaded))
+}
+
+#[test]
+fn main_subset_preserves_preemption_and_observation_across_sequence_gaps() {
+    let row = |n: u64, kind: &str, payload| JournalEvent {
+        schema_version: 1,
+        event_id: Uuid::from_u128(n.into()),
+        session_id: Uuid::nil(),
+        seq: n.to_string(),
+        kind: kind.into(),
+        created_at: String::new(),
+        payload,
+        checksum: None,
+    };
+    let result = row(7, "tool.result", json!({"effect":"unknown"}));
+    let result_id = result.event_id;
+    let snapshot = row(
+        8,
+        "request.snapshot",
+        json!({
+            "purpose":"main", "run_id":"r", "step_id":"s", "context_event_ids":[result.event_id]
+        }),
+    );
+    let response = row(
+        10,
+        "model.response",
+        json!({
+            "purpose":"main", "run_id":"r", "step_id":"s", "snapshot_event_id":snapshot.event_id
+        }),
+    );
+    let mut rows = vec![
+        row(1, "session.created", json!({})),
+        row(2, "goal.round", json!({"step_id":"old"})),
+        row(3, "goal.changed", json!({"preempted_step_id":"old"})),
+        row(4, "user.message", json!({})),
+        row(5, "tool.intent", json!({})),
+        row(6, "approval.decided", json!({})),
+        result,
+        snapshot,
+        row(9, "model.request.started", json!({})),
+        response,
+    ];
+    let visible = |rows: &[JournalEvent]| {
+        let live = live_model_history(rows);
+        rows.iter()
+            .filter(|e| live(e))
+            .map(|e| e.seq.clone())
+            .collect::<Vec<_>>()
+    };
+    let expected = visible(&rows);
+    rows.retain(required_for_main);
+    assert_eq!(rows.len(), 8);
+    assert_eq!(visible(&rows), expected);
+    assert_eq!(observed_unknown_results(&rows), HashSet::from([result_id]));
 }
 
 #[cfg(test)]

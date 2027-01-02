@@ -497,7 +497,7 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
         "context.summary",
         json!({"covered_event_ids":ids}),
     );
-    let (history, committed_body) = store.main_request_history(session, true).unwrap();
+    let (history, committed_body, _) = store.main_request_history(session, true).unwrap();
     assert!(committed_body);
     let find = |id| history.iter().find(|e| e.event_id == id).unwrap();
     assert_eq!(
@@ -518,7 +518,7 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
         "tool.intent",
         json!({"run_id":recall_run,"plan":{"name":"context.search"}}),
     );
-    let (scoped, committed_body) = store.main_request_history(session, true).unwrap();
+    let (scoped, committed_body, _) = store.main_request_history(session, true).unwrap();
     assert!(!committed_body);
     let find = |id| scoped.iter().find(|e| e.event_id == id).unwrap();
     assert_eq!(find(target.event_id).payload, target.payload);
@@ -538,7 +538,8 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
         json!({"plan":{"name":"context.search"}}),
     );
     let original = store.observed_journal(session).unwrap();
-    let (private, committed_body) = store.main_request_history(session, true).unwrap();
+    let (private, committed_body, total) = store.main_request_history(session, true).unwrap();
+    assert_eq!(total, original.len());
     assert!(!committed_body);
     assert_eq!(
         serde_json::to_value(private).unwrap(),
@@ -553,6 +554,25 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
 fn long_history_across_cache_budget() {
     use std::{io::BufWriter, time::Instant};
 
+    fn assert_visible(rows: &[JournalEvent], expected: &[Uuid]) {
+        let visible = crate::projection::live_model_history(rows);
+        assert!(
+            rows.iter()
+                .filter(|row| visible(row))
+                .map(|row| row.event_id)
+                .eq(expected.iter().copied())
+        );
+    }
+
+    fn last_snapshot(rows: &[JournalEvent]) -> &JournalEvent {
+        rows.iter()
+            .rfind(|row| row.kind == "request.snapshot")
+            .unwrap()
+    }
+
+    // In addition to the original audit-heavy series, replace six of each
+    // ten rows by two file-read intent/start/result sequences.
+    const TOOL_HEAVY: usize = 40_000;
     for (count, mib) in [
         (13_000, 64),
         (15_000, 64),
@@ -564,6 +584,7 @@ fn long_history_across_cache_budget() {
         (26_000, 80),
         (26_000, 128),
         (26_000, 256),
+        (TOOL_HEAVY, 64),
         (100_000, 64),
     ] {
         println!("start events={count} mib={mib}");
@@ -585,6 +606,7 @@ fn long_history_across_cache_budget() {
         let stamp = now_timestamp();
         let mut ids = Vec::new();
         let mut snapshot = Uuid::nil();
+        let mut call_id = Uuid::nil();
         for seq in 2..=count {
             let id = Uuid::new_v4();
             let (kind, payload) = match seq % 10 {
@@ -613,6 +635,23 @@ fn long_history_across_cache_budget() {
                         "message":{"role":"tool","content":"b".repeat(3800)}}),
                     )
                 }
+                3 | 6 if count == TOOL_HEAVY => {
+                    call_id = id;
+                    (
+                        "tool.intent",
+                        json!({"call_id":call_id,"instruction_scopes":[],
+                        "plan":{"name":"file.read","arguments":{"path":"src/lib.rs"}}}),
+                    )
+                }
+                4 | 7 if count == TOOL_HEAVY => ("tool.started", json!({"call_id":call_id})),
+                5 | 8 if count == TOOL_HEAVY => {
+                    ids.push(id);
+                    (
+                        "tool.result",
+                        json!({"call_id":call_id,"status":"completed","effect":"none",
+                        "message":{"role":"tool","content":"f".repeat(3800)}}),
+                    )
+                }
                 _ => (
                     "audit.note",
                     json!({"text":"x".repeat(2200),"action":"fixture"}),
@@ -634,6 +673,7 @@ fn long_history_across_cache_budget() {
         }
         file.flush().unwrap();
         drop(file);
+        println!("stage=reopen");
         let mut store = Storage::open_with_settings(
             &data,
             root.path(),
@@ -642,11 +682,27 @@ fn long_history_across_cache_budget() {
             },
         )
         .unwrap();
-        append_index_note(&mut store, session);
-        let (rows, _) = store.main_request_history(session, true).unwrap();
-        assert_eq!(rows.len(), count + 1);
-        assert_eq!(rows[count - 1].payload["skills"]["catalog"], json!(catalog));
+        println!("stage=initial");
+        let audit = append_index_note(&mut store, session);
+        let (rows, _, total) = store.main_request_history(session, true).unwrap();
+        assert_eq!(total, count + 1);
+        let returned = rows.len();
+        assert_visible(&rows, &ids);
+        let first = rows
+            .iter()
+            .find(|row| row.kind == "request.snapshot")
+            .unwrap();
+        assert_eq!(first.payload["context_event_ids"], json!([]));
+        assert!(first.payload.get("skills").is_none());
+        let latest = last_snapshot(&rows);
+        assert_eq!(latest.event_id, snapshot);
+        assert_eq!(latest.payload["skills"]["catalog"], json!(catalog));
+        assert_eq!(
+            latest.payload["context_event_ids"],
+            json!(&ids[ids.len() - 420..])
+        );
         drop(rows);
+        println!("stage=pages");
         let before = journal_scan_count_for_test();
         let start = Instant::now();
         for _ in 0..3 {
@@ -665,6 +721,7 @@ fn long_history_across_cache_budget() {
         let scans = journal_scan_count_for_test() - before;
         let index = store.verified_offsets(session).unwrap();
         let hot = index.map(|idx| idx.hot_rows().count());
+        let cold_main = index.map(|idx| idx.cold_main_count());
         let charged = index
             .map(|idx| idx.charge())
             .unwrap_or_else(|| store.journal_cache.iter().map(|c| c.accounted_bytes).sum());
@@ -675,18 +732,19 @@ fn long_history_across_cache_budget() {
             scans, 0,
             "repeated point and tail reads scanned the journal"
         );
+        println!("stage=steps");
         let before = journal_scan_count_for_test();
         let start = Instant::now();
         for i in 0..3 {
-            let tail = append_index_note(&mut store, session);
-            let (rows, _) = store.main_request_history(session, true).unwrap();
-            assert_eq!(rows.len(), count + 2 + i);
-            assert_eq!(rows.last().unwrap().event_id, tail.event_id);
+            append_index_note(&mut store, session);
+            let (rows, _, total) = store.main_request_history(session, true).unwrap();
+            assert_eq!(total, count + 2 + i);
+            assert_eq!(last_snapshot(&rows).event_id, snapshot);
             drop(rows);
             let _ = store.team_mode(session).unwrap();
         }
         println!(
-            "events={count} mib={mib} bytes={} full={full} hot={hot:?} charged={charged} reads_ms={ms} read_scans={scans} steps_ms={} step_scans={}",
+            "events={count} mib={mib} bytes={} full={full} hot={hot:?} charged={charged} reads_ms={ms} read_scans={scans} steps_ms={} step_scans={} returned={returned} cold_main={cold_main:?}",
             path.metadata().unwrap().len(),
             start.elapsed().as_millis(),
             journal_scan_count_for_test() - before
@@ -695,6 +753,7 @@ fn long_history_across_cache_budget() {
         // distributions visible without a timing threshold tied to this host.
         #[cfg(any(target_os = "linux", windows))]
         if count == 22_000 {
+            println!("stage=growth");
             let scans = journal_scan_count_for_test();
             let mut phases = [Vec::new(), Vec::new()];
             for _ in 0..96 {
@@ -709,13 +768,16 @@ fn long_history_across_cache_budget() {
                 let AppendOutcome::Committed(tail) = result else {
                     panic!("append failed")
                 };
-                let (rows, _) = store.main_request_history(session, true).unwrap();
-                assert_eq!(rows.last().unwrap().event_id, tail.event_id);
-                assert_eq!(rows[count - 1].event_id, snapshot);
+                let (rows, _, total) = store.main_request_history(session, true).unwrap();
+                assert_eq!(total.to_string(), tail.seq);
+                assert_eq!(last_snapshot(&rows).event_id, snapshot);
                 drop(rows);
                 let elapsed = started.elapsed().as_micros();
                 let idx = store.verified_offsets(session).unwrap().unwrap();
                 assert!(idx.charge() <= store.journal_cache_max_bytes);
+                if idx.partial() && phases[1].is_empty() {
+                    println!("stage=eviction");
+                }
                 phases[usize::from(idx.partial())].push(elapsed);
             }
             assert_eq!(journal_scan_count_for_test(), scans);
@@ -732,5 +794,33 @@ fn long_history_across_cache_budget() {
                 );
             }
         }
+        println!("stage=increment");
+        let AppendOutcome::Committed(next) = store.append(EventDraft {
+            event_id: Uuid::new_v4(),
+            session_id: session,
+            kind: "user.message".into(),
+            created_at: now_timestamp(),
+            payload: json!({"message":{"role":"user","content":"continue"}}),
+        }) else {
+            panic!("test message did not commit");
+        };
+        let (rows, _, total) = store.main_request_history(session, true).unwrap();
+        assert_eq!(total.to_string(), next.seq);
+        let last = rows.last().unwrap();
+        assert_eq!(last.event_id, next.event_id);
+        assert_eq!(last.payload, next.payload);
+        ids.push(next.event_id);
+        assert_visible(&rows, &ids);
+        drop(rows);
+        let (raw, _, _) = store.event_page(session, count as u64, 1, true).unwrap();
+        assert_eq!(raw[0].event_id, audit.event_id);
+        let (raw, _, _) = store.event_page(session, 9, 1, true).unwrap();
+        assert_eq!(raw[0].payload["skills"]["catalog"], json!(catalog));
+        assert!(
+            !raw[0].payload["context_event_ids"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 }

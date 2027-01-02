@@ -143,7 +143,7 @@ impl Storage {
             &dyn Fn(&AssetRef) -> std::result::Result<Vec<u8>, RpcError>,
         ) -> std::result::Result<Value, RpcError>,
     ) -> std::result::Result<Value, RpcError> {
-        let index = self.take_live_index(session)?;
+        let index = self.take_live_index(session, None)?;
         let version = match &index {
             Some(idx) => (idx.partial() || idx.charge() > self.journal_cache_max_bytes)
                 .then(|| idx.version.clone()),

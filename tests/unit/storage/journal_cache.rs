@@ -155,11 +155,12 @@ fn verified_append_supplies_the_next_main_and_ui_reads_without_a_scan() {
     for _ in 0..2 {
         let tail = append_audit(&mut store, session, "new");
         let before = journal_scan_count_for_test();
-        let (main, _) = store.main_request_history(session, true).unwrap();
-        assert_eq!(main.last().unwrap().event_id, tail.event_id);
+        let (main, _, total) = store.main_request_history(session, true).unwrap();
+        assert_eq!(main.len(), 1);
         store
             .with_live_observation(session, |_, all| {
-                assert_eq!(all.len(), main.len());
+                assert_eq!(all.len(), total);
+                assert_eq!(all.last().unwrap().event_id, tail.event_id);
                 Ok(())
             })
             .unwrap();
@@ -191,17 +192,18 @@ fn live_history_spills_snapshot_lists_but_preserves_raw_pages_and_counts() {
     // Like a long conversation: raw bytes fit, decoded snapshot lists do not.
     assert!(fs::metadata(&path).unwrap().len() < store.journal_cache_max_bytes as u64);
     assert!(store.journal_cache.is_empty());
-    let (initial, _) = store.main_request_history(session, true).unwrap();
-    assert_eq!(initial[2].payload["context_event_ids"], json!([]));
-    assert_eq!(initial[6].payload["context_event_ids"], json!(ids));
+    let (initial, _, _) = store.main_request_history(session, true).unwrap();
+    assert_eq!(initial[1].payload["context_event_ids"], json!([]));
+    assert_eq!(initial[5].payload["context_event_ids"], json!(ids));
     assert!(store.live_index.is_some());
     append_audit(&mut store, session, "suffix");
     let before = journal_scan_count_for_test();
     let reads = read_results(session);
     store.try_append_read_results(&reads).unwrap().unwrap();
-    let (next, _) = store.main_request_history(session, true).unwrap();
-    assert_eq!(next.len(), 10);
-    assert_eq!(next[9].event_id, reads[1].event_id);
+    let (next, _, total) = store.main_request_history(session, true).unwrap();
+    assert_eq!(total, 10);
+    assert_eq!(next.len(), 8);
+    assert_eq!(next.last().unwrap().event_id, reads[1].event_id);
     let mut counts = Vec::new();
     store
         .visit_state_history(session, true, |_, n| counts.extend(n))
@@ -264,7 +266,7 @@ fn live_history_loads_retired_catalogs_for_donors_recall_and_exact_reads() {
         }
         snapshots.push(append(&mut store, "request.snapshot", payload));
     }
-    let (history, _) = store.main_request_history(session, true).unwrap();
+    let (history, _, _) = store.main_request_history(session, true).unwrap();
     assert!(history[1].payload.get("skills").is_none());
     assert_eq!(
         history[1].payload["project_instructions"]["system_offset"],
@@ -287,7 +289,7 @@ fn live_history_loads_retired_catalogs_for_donors_recall_and_exact_reads() {
         crate::projection::CHECKPOINT_KIND,
         json!({"purpose":"main", "context_checkpoint_snapshot_id":snapshots[1].event_id}),
     );
-    let (checkpoint, _) = store.main_request_history(session, true).unwrap();
+    let (checkpoint, _, _) = store.main_request_history(session, true).unwrap();
     assert_eq!(checkpoint[2].payload, snapshots[1].payload);
     assert_eq!(checkpoint[6].payload, snapshots[5].payload);
     append(
@@ -295,7 +297,7 @@ fn live_history_loads_retired_catalogs_for_donors_recall_and_exact_reads() {
         "tool.intent",
         json!({"run_id":run,"plan":{"name":"context.search"}}),
     );
-    let (recalled, _) = store.main_request_history(session, true).unwrap();
+    let (recalled, _, _) = store.main_request_history(session, true).unwrap();
     assert_eq!(recalled[1].payload, snapshots[0].payload);
     assert!(recalled[3].payload.get("skills").is_none());
     append(
@@ -303,7 +305,7 @@ fn live_history_loads_retired_catalogs_for_donors_recall_and_exact_reads() {
         "request.snapshot",
         json!({"purpose":"main","root_image_projection":{}}),
     );
-    let (exact, _) = store.main_request_history(session, true).unwrap();
+    let (exact, _, _) = store.main_request_history(session, true).unwrap();
     for (event, original) in exact[1..].iter().zip(&snapshots) {
         assert_eq!(event.payload, original.payload);
     }
@@ -380,7 +382,7 @@ fn hot_suffix_preserves_step_facts_and_raw_records_across_eviction_and_restart()
         json!({"purpose":"main","context_event_ids":[scoped.event_id],"skills":{"catalog":"last"}}),
     );
     let original = store.verified_journal(session).unwrap();
-    let (full, _) = store.main_request_history(session, true).unwrap();
+    let (full, _, _) = store.main_request_history(session, true).unwrap();
     assert!(full[4].payload.get("skills").is_none());
     assert_eq!(full[4].payload["project_instructions"]["system_offset"], 13);
     assert_eq!(
@@ -389,7 +391,7 @@ fn hot_suffix_preserves_step_facts_and_raw_records_across_eviction_and_restart()
     );
     store.clear_journal_caches();
     store.journal_cache_max_bytes = 24 * 1024;
-    let (partial, _) = store.main_request_history(session, true).unwrap();
+    let (partial, _, _) = store.main_request_history(session, true).unwrap();
     assert_eq!(
         serde_json::to_value(partial).unwrap(),
         serde_json::to_value(full).unwrap()
@@ -424,8 +426,9 @@ fn hot_suffix_preserves_step_facts_and_raw_records_across_eviction_and_restart()
     let before = journal_scan_count_for_test();
     for _ in 0..24 {
         let last = append_audit(&mut store, session, &"z".repeat(2300));
-        let (rows, _) = store.main_request_history(session, true).unwrap();
-        assert_eq!(rows.last().unwrap().event_id, last.event_id);
+        let (rows, _, total) = store.main_request_history(session, true).unwrap();
+        assert_eq!(total.to_string(), last.seq);
+        assert_eq!(rows.len(), original.len());
         assert_eq!(rows[4].payload["context_event_ids"], json!([]));
         assert!(
             store.verified_offsets(session).unwrap().unwrap().charge()
@@ -488,10 +491,10 @@ fn live_index_keeps_positions_when_even_trimmed_events_exceed_budget() {
         tail.event_id
     );
     assert_eq!(journal_scan_count_for_test(), scans);
-    let (all, _) = store.main_request_history(session, true).unwrap();
-    assert_eq!(all.len(), 3);
-    assert_eq!(all[1].payload, large.payload);
-    assert_eq!(all[2].event_id, tail.event_id);
+    let (main, _, total) = store.main_request_history(session, true).unwrap();
+    assert_eq!(total, 3);
+    assert_eq!(main.len(), 1);
+    assert_eq!(main[0].kind, "session.created");
     assert_eq!(journal_scan_count_for_test() - scans, 0);
     let selected = Uuid::new_v4();
     let outcome = store.append(EventDraft {
@@ -1137,4 +1140,59 @@ fn journal_cache_misses_when_durable_receipt_changes() {
     assert_eq!(next.seq, "6");
     assert_eq!(store.journal_full_scan_count(), 2);
     assert_eq!(store.events(session, 0, 1000).unwrap().len(), 6);
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn sparse_history_restores_checkpoint_and_late_image_after_eviction() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store.create_session(Uuid::new_v4(), "sparse").unwrap().id;
+    let snapshot = |store: &mut Storage, payload| {
+        let AppendOutcome::Committed(row) = store.append(EventDraft {
+            session_id: session,
+            event_id: Uuid::new_v4(),
+            kind: "request.snapshot".into(),
+            created_at: now_timestamp(),
+            payload,
+        }) else {
+            panic!("snapshot append")
+        };
+        row
+    };
+    let marker = append_audit(&mut store, session, "gap");
+    let donor = snapshot(
+        &mut store,
+        json!({"purpose":"main","context_event_ids":[marker.event_id],"skills":{"catalog":"keep"}}),
+    );
+    append_audit(&mut store, session, &"x".repeat(300_000));
+    let latest = snapshot(
+        &mut store,
+        json!({"purpose":"main","context_checkpoint_snapshot_id":donor.event_id}),
+    );
+    store.clear_journal_caches();
+    store.journal_cache_max_bytes = 16 * 1024;
+    for _ in 0..2 {
+        let (rows, _, total) = store.main_request_history(session, true).unwrap();
+        assert_eq!((total, rows.len()), (5, 3));
+        assert_eq!(rows[1].payload, donor.payload);
+        assert_eq!(rows[2].event_id, latest.event_id);
+        let index = store.verified_offsets(session).unwrap().unwrap();
+        assert_eq!(index.cold_main_count(), 2);
+    }
+    snapshot(
+        &mut store,
+        json!({"purpose":"main","shared_image_projection":{}}),
+    );
+    let original = store.verified_journal(session).unwrap();
+    for _ in 0..2 {
+        let (rows, compact, total) = store.main_request_history(session, true).unwrap();
+        assert!(!compact);
+        assert_eq!(total, original.len());
+        assert_eq!(
+            serde_json::to_value(rows).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
+        store.clear_journal_caches();
+    }
 }

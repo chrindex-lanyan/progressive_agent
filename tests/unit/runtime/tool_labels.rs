@@ -326,7 +326,7 @@ async fn main_prefix_reuses_the_verified_views_creation_generation() {
     history[0].payload[tool_description::VERSION_FIELD] = json!(1);
     let prefix = f
         .runtime
-        .main_prefix_from_history(f.session, &step, &history)
+        .main_prefix_from_history(f.session, &step, &mut history)
         .await
         .unwrap();
     let read = prefix
@@ -343,13 +343,13 @@ async fn main_prefix_reuses_the_verified_views_creation_generation() {
     history[0].payload[tool_description::VERSION_FIELD] = json!(99);
     assert!(
         f.runtime
-            .main_prefix_from_history(f.session, &step, &history)
+            .main_prefix_from_history(f.session, &step, &mut history)
             .await
             .is_err()
     );
     assert!(
         f.runtime
-            .main_prefix_from_history(f.session, &step, &[])
+            .main_prefix_from_history(f.session, &step, &mut Vec::new())
             .await
             .is_err()
     );

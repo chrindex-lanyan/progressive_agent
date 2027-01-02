@@ -2,6 +2,7 @@
 //! context IDs and old skill catalogs stay on disk until an exact read.
 //! Recovery, audit and replay continue to read the original journal.
 use super::*;
+use crate::projection::required_for_main;
 
 struct Deferred {
     index: usize,
@@ -20,6 +21,7 @@ struct History {
     last_main: Option<usize>,
     // Rows are a contiguous suffix. Offsets and deferred positions are absolute.
     cold_end: usize,
+    cold_main: Vec<usize>,
     skill_calls: HashSet<Uuid>,
 }
 
@@ -96,6 +98,7 @@ impl LiveIndex {
             + (h.rows.capacity() + self.step_events.as_ref().map_or(0, Vec::capacity))
                 * std::mem::size_of::<JournalEvent>()
             + h.offsets.capacity() * 8
+            + h.cold_main.capacity() * size_of::<usize>()
             + h.deferred.capacity() * std::mem::size_of::<Deferred>()
             + (h.retained.capacity() + h.recall_runs.capacity() + h.skill_calls.capacity()) * 32
     }
@@ -121,6 +124,9 @@ impl LiveIndex {
                 h.heap = 0;
                 break;
             };
+            if !h.exact && required_for_main(&row) {
+                h.cold_main.push(h.cold_end);
+            }
             h.cold_end += 1;
             h.heap -= event_heap_bytes(&row).unwrap_or_default();
             if let Some(facts) = &mut self.step_events
@@ -155,10 +161,28 @@ impl LiveIndex {
     }
 
     // The generation and committed head are checked around this read, just as
-    // for raw cursor pages. Read adjacent cold rows together, never the hot tail.
+    // for raw cursor pages. Batch adjacent cold rows and skip decoding gaps.
     pub(super) fn visit_cold(
         &self,
         file: &mut File,
+        visit: impl FnMut(usize, JournalEvent),
+    ) -> Result<()> {
+        self.visit_indices(file, 0..self.history.cold_end, visit)
+    }
+
+    #[cfg(test)]
+    pub(super) fn cold_main_count(&self) -> usize {
+        if self.history.exact {
+            self.history.cold_end
+        } else {
+            self.history.cold_main.len()
+        }
+    }
+
+    fn visit_indices(
+        &self,
+        file: &mut File,
+        indices: impl Iterator<Item = usize>,
         mut visit: impl FnMut(usize, JournalEvent),
     ) -> Result<()> {
         if !self.partial() {
@@ -172,25 +196,53 @@ impl LiveIndex {
             .unwrap_or_else(|| self.version.point.file.bytes());
         // Batch sequential reads only. Random lookups keep their small buffer.
         let capacity = cold_bytes.min(256 * 1024) as usize;
-        let mut reader = BufReader::with_capacity(capacity, file.take(cold_bytes));
+        let mut reader = BufReader::with_capacity(capacity, file);
         let mut bytes = Vec::new();
-        for i in 0..h.cold_end {
+        let mut position = 0;
+        for i in indices {
+            let skip = h.offsets[i] - position;
+            if skip != 0 {
+                reader.seek_relative(skip as i64)?;
+            }
             let end = h.offsets.get(i + 1).copied().unwrap_or(cold_bytes);
             bytes.resize((end - h.offsets[i]) as usize, 0);
             reader.read_exact(&mut bytes)?;
+            position = end;
             let mut row: JournalEvent = serde_json::from_slice(&bytes)?;
             if !h.exact {
                 trim_observation(&mut row, &h.retained);
-                if row.kind == "request.snapshot"
-                    && row.payload["purpose"] == "main"
-                    && h.last_main != Some(i)
-                {
-                    retire_catalog(&mut row);
-                }
+                h.retire_if_old(i, &mut row);
             }
             visit(i, row);
         }
         Ok(())
+    }
+
+    fn main_rows(
+        &mut self,
+        file: &mut File,
+        limit: usize,
+        mut rows: Vec<JournalEvent>,
+    ) -> Result<Vec<JournalEvent>> {
+        let h = &self.history;
+        if h.exact {
+            // An image or legacy recall marker can appear after eviction.
+            drop(rows);
+            return self.hydrated_rows(file, limit);
+        }
+        let hot = h.rows.iter().filter(|row| required_for_main(row));
+        if rows.is_empty() {
+            rows.reserve_exact(h.cold_main.len() + hot.clone().count());
+            self.visit_indices(file, h.cold_main.iter().copied(), |_, row| rows.push(row))?;
+        } else {
+            // During the first scan a snapshot may have left the deque
+            // before its successor arrived. Both lists are in eviction order.
+            for (&index, row) in h.cold_main.iter().zip(&mut rows) {
+                h.retire_if_old(index, row);
+            }
+        }
+        rows.extend(hot.cloned());
+        Ok(rows)
     }
 
     pub(super) fn hydrated_rows(
@@ -200,7 +252,7 @@ impl LiveIndex {
     ) -> Result<Vec<JournalEvent>> {
         let mut rows = Vec::with_capacity(self.len());
         self.visit_cold(file, |_, row| rows.push(row))?;
-        // On the first read, move evicted rows straight into the request.
+        // On the first full read, move evicted rows straight into the result.
         // Only the retained suffix needs both a live and a cached copy.
         self.trim_to(limit, |row| rows.push(row));
         rows.extend(self.history.rows.iter().cloned());
@@ -237,6 +289,15 @@ fn retire_catalog(row: &mut JournalEvent) {
 }
 
 impl History {
+    fn retire_if_old(&self, index: usize, row: &mut JournalEvent) {
+        if row.kind == "request.snapshot"
+            && row.payload["purpose"] == "main"
+            && self.last_main != Some(index)
+        {
+            retire_catalog(row);
+        }
+    }
+
     // The state panel uses only the newest main snapshot. Protected prefixes
     // also inspect older system offsets and tool mappings, so keep those.
     fn retire_main(&mut self) {
@@ -256,10 +317,8 @@ impl History {
 
     // Copy only fields the live view retains. The cache keeps the complete
     // originals for replay, checkpoint ancestry, recall and image projections.
-    fn push_cached(&mut self, source: &JournalEvent, retired: bool) {
-        if self.exact
-            || source.payload.get("root_image_projection").is_some()
-            || source.payload.get("shared_image_projection").is_some()
+    fn push_cached(&mut self, index: usize, source: &JournalEvent, retired: bool) {
+        if has_image_projection(source)
             || !(crate::projection::is_main_projection(source) || source.kind == "context.summary")
         {
             self.push(None, source.clone());
@@ -269,7 +328,6 @@ impl History {
             self.push(None, source.clone());
             return;
         };
-        let index = self.rows.len();
         let mut changed = false;
         let mut payload = serde_json::Map::new();
         for (key, value) in fields {
@@ -315,8 +373,7 @@ impl History {
 
     fn push(&mut self, offset: Option<u64>, mut event: JournalEvent) {
         if !self.exact {
-            self.exact = event.payload.get("root_image_projection").is_some()
-                || event.payload.get("shared_image_projection").is_some();
+            self.exact = has_image_projection(&event);
             if event.kind == "tool.intent"
                 && event.payload["plan"]["name"]
                     .as_str()
@@ -392,7 +449,8 @@ impl History {
         mut restore: impl FnMut(usize, &mut JournalEvent) -> Result<()>,
         mut history: Vec<JournalEvent>,
         checkpoint_enabled: bool,
-    ) -> std::result::Result<(Vec<JournalEvent>, bool), RpcError> {
+        journal_len: usize,
+    ) -> std::result::Result<(Vec<JournalEvent>, bool, usize), RpcError> {
         if self.exact {
             for row in &self.deferred {
                 restore(row.index, &mut history[row.index]).map_err(storage_error)?;
@@ -402,11 +460,10 @@ impl History {
             // recall run need their original lists.
             let mut latest = checkpoint_enabled;
             let mut ancestors = HashSet::new();
-            for index in (0..history.len()).rev() {
+            for event in history.iter_mut().rev() {
                 if !latest && ancestors.is_empty() && self.recall_runs.is_empty() {
                     break;
                 }
-                let event = &history[index];
                 let main = crate::projection::is_main_projection(event);
                 let current = main && std::mem::take(&mut latest);
                 let recalled = main
@@ -419,14 +476,16 @@ impl History {
                 if !ancestors.remove(&event.event_id) && !current && !recalled {
                     continue;
                 }
+                // Deferred positions refer to the original, verified journal.
+                let index = event.seq.parse::<usize>().map_err(storage_error)? - 1;
                 if self
                     .deferred
                     .binary_search_by_key(&index, |d| d.index)
                     .is_ok()
                 {
-                    restore(index, &mut history[index]).map_err(storage_error)?;
+                    restore(index, event).map_err(storage_error)?;
                 }
-                if let Some(parent) = history[index]
+                if let Some(parent) = event
                     .payload
                     .get(crate::projection::CHECKPOINT_FIELD)
                     .and_then(Value::as_str)
@@ -436,8 +495,17 @@ impl History {
                 }
             }
         }
-        Ok((history, !self.exact && self.recall_runs.is_empty()))
+        Ok((
+            history,
+            !self.exact && self.recall_runs.is_empty(),
+            journal_len,
+        ))
     }
+}
+
+fn has_image_projection(event: &JournalEvent) -> bool {
+    event.payload.get("root_image_projection").is_some()
+        || event.payload.get("shared_image_projection").is_some()
 }
 
 fn retained_id(value: &Value, retained: &HashSet<Uuid>) -> bool {
@@ -599,11 +667,12 @@ impl Storage {
         Ok(Some(row))
     }
 
-    // Borrow the compact prefix by ownership so a cold projection can use it
-    // even when it will not fit in the cache. Never scan twice for one read.
+    // Transfer the verified index to the reader, including any fresh suffix
+    // that will be trimmed before the index is returned to the cache.
     pub(super) fn take_live_index(
         &mut self,
         session: Uuid,
+        mut main: Option<&mut Vec<JournalEvent>>,
     ) -> std::result::Result<Option<LiveIndex>, RpcError> {
         if self.journal_cache_max_bytes == 0 || self.cached_journal_index(session).is_some() {
             return Ok(None);
@@ -639,8 +708,20 @@ impl Storage {
             history: History::default(),
             step_events: Some(Vec::new()),
         };
+        let limit = self.journal_cache_max_bytes;
         self.visit_observed_file(session, |offset, _, event| {
             index.history.push(Some(offset), event);
+            // Move evicted inputs into the first request as we scan. The UI
+            // still consumes a complete history, including non-model records.
+            if !index.history.exact
+                && let Some(rows) = main.as_deref_mut()
+            {
+                index.trim_to(limit, |row| {
+                    if required_for_main(&row) {
+                        rows.push(row);
+                    }
+                });
+            }
             Ok(())
         })?;
         if self.live_version(session)?.as_ref() != Some(&index.version) {
@@ -653,8 +734,9 @@ impl Storage {
         &mut self,
         session: Uuid,
         checkpoint_enabled: bool,
-    ) -> std::result::Result<(Vec<JournalEvent>, bool), RpcError> {
-        if let Some(mut idx) = self.take_live_index(session)? {
+    ) -> std::result::Result<(Vec<JournalEvent>, bool, usize), RpcError> {
+        let mut rows = Vec::new();
+        if let Some(mut idx) = self.take_live_index(session, Some(&mut rows))? {
             let path = self.journal_path(session);
             let mut file = open_journal_for_read(&path).map_err(storage_error)?;
             let originals = if idx.history.exact {
@@ -663,7 +745,7 @@ impl Storage {
                 0
             };
             let rows = idx
-                .hydrated_rows(&mut file, self.journal_cache_max_bytes)
+                .main_rows(&mut file, self.journal_cache_max_bytes, rows)
                 .map_err(storage_error)?;
             let result = idx.history.project(
                 |i, row| {
@@ -675,6 +757,7 @@ impl Storage {
                 },
                 rows,
                 checkpoint_enabled,
+                idx.len(),
             )?;
             self.confirm_observation(
                 &path,
@@ -690,9 +773,15 @@ impl Storage {
             let latest = cached.events.iter().rposition(|row| {
                 row.kind == "request.snapshot" && row.payload["purpose"] == "main"
             });
-            h.rows.reserve_exact(cached.events.len());
+            let total = cached.events.len();
             for (i, event) in cached.events.iter().enumerate() {
-                h.push_cached(event, latest.is_some_and(|last| i < last));
+                if required_for_main(event) || has_image_projection(event) {
+                    h.push_cached(i, event, latest.is_some_and(|last| i < last));
+                    if h.exact {
+                        drop(h);
+                        return Ok((cached.events.clone(), false, total));
+                    }
+                }
             }
             let rows = Vec::from(std::mem::take(&mut h.rows));
             return h.project(
@@ -702,17 +791,22 @@ impl Storage {
                 },
                 rows,
                 checkpoint_enabled,
+                total,
             );
         }
         let mut file = self.visit_observed_file(session, |offset, _, event| {
             h.push(Some(offset), event);
             Ok(())
         })?;
-        let rows = Vec::from(std::mem::take(&mut h.rows));
+        let mut rows = Vec::from(std::mem::take(&mut h.rows));
+        if !h.exact {
+            rows.retain(required_for_main);
+        }
         h.project(
             |i, row| h.restore(&mut file, i, row),
             rows,
             checkpoint_enabled,
+            h.offsets.len(),
         )
     }
 }

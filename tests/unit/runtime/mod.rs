@@ -786,7 +786,16 @@ async fn switching_to_a_protected_route_keeps_history_and_original_snapshot_ids(
         .await
         .unwrap();
     assert_eq!(protected.messages, view.messages);
-    let after = events(&f).await;
+    // The legacy continuation lookup hands the verified history to the
+    // storage worker. Planning still needs the exact same events afterwards.
+    step.model.config.provider_v2 = None;
+    let mut after = events(&f).await;
+    let before_prefix = serde_json::to_vec(&after).unwrap();
+    f.runtime
+        .prepare_main_prefix(f.session, run, &step, &mut after)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_vec(&after).unwrap(), before_prefix);
     assert_eq!(
         after
             .iter()
@@ -805,10 +814,10 @@ async fn main_prefix_keeps_ssh_environment_and_tools_consistent_across_disconnec
     drop(opening);
     Arc::get_mut(&mut f.runtime).unwrap().backend = backend.clone();
     let (run, step) = admission_owner(&f).await;
-    let history = events(&f).await;
+    let mut history = events(&f).await;
     let prefix = f
         .runtime
-        .prepare_main_prefix(f.session, run, &step, &history);
+        .prepare_main_prefix(f.session, run, &step, &mut history);
     tokio::pin!(prefix);
     {
         let _store = f.runtime.store.lock().unwrap();
@@ -860,10 +869,10 @@ async fn main_prefix_waits_for_ssh_capabilities_and_can_be_cancelled() {
         Arc::get_mut(&mut f.runtime).unwrap().backend = backend.clone();
         let (run, step) = admission_owner(&f).await;
         backend.set_connection_state(crate::workspace_backend::RemoteConnectionState::Connecting);
-        let history = events(&f).await;
+        let mut history = events(&f).await;
         let prefix = f
             .runtime
-            .prepare_main_prefix(f.session, run, &step, &history);
+            .prepare_main_prefix(f.session, run, &step, &mut history);
         tokio::pin!(prefix);
         assert!(futures_util::poll!(&mut prefix).is_pending());
         if stop {

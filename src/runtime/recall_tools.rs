@@ -17,9 +17,9 @@ pub(super) fn help_selected(args: &Value) -> bool {
 
 pub(super) fn definitions() -> Vec<Value> {
     vec![
-        json!({"type":"function","function":{"name":"context.search","description":"Search omitted history by literal query. Use source=human for the user's words. One hit per event. Continue with only cursor=next_cursor, even on empty pages. Evidence only. Shared 8 calls/128 KiB per run, charged on full receipts.","parameters":{"type":"object","additionalProperties":false,"properties":{
+        json!({"type":"function","function":{"name":"context.search","description":format!("Search omitted history by literal query or browse by source (human = user). Newest first, one per event. Continue with cursor alone, even after empty pages. Evidence only. Shared {} calls/128 KiB per run (full receipts).", crate::recall::MAX_CALLS),"parameters":{"type":"object","additionalProperties":false,"properties":{
             "source":{"type":"string","enum":["human","team","job","operator","assistant","tool"]},
-            "query":{"type":"string","description":"Literal, 1..256 UTF-8 bytes, not blank."},
+            "query":{"type":"string","description":"1..256 UTF-8 bytes, not blank."},
             "case_mode":{"type":"string","enum":["sensitive","ascii_insensitive"]},
             "event_kinds":{"type":"array","items":{"type":"string","enum":["user.message","model.response","tool.result"]}},
             "roles":{"type":"array","items":{"type":"string","enum":["user","assistant","tool"]}},
@@ -27,12 +27,12 @@ pub(super) fn definitions() -> Vec<Value> {
             "after_seq":{"type":"string","description":"Exclusive canonical decimal lower bound."},"before_seq":{"type":"string","description":"Inclusive canonical decimal upper bound."},
             "from":{"type":"string","description":"Inclusive RFC3339 time with zone."},"to":{"type":"string","description":"Exclusive RFC3339 time with zone."},
             "limit":{"type":"integer","minimum":1,"maximum":8,"default":4},"snippet_bytes":{"type":"integer","minimum":64,"maximum":2048,"default":256},
-            "neighbor_events":{"type":"integer","minimum":0,"maximum":1,"default":0,"description":"One older adjacent event within the limit."},
+            "neighbor_events":{"type":"integer","minimum":0,"maximum":1,"default":0,"description":"Add an older neighbor (query only)."},
             "view_ref":{"type":"string"},"cursor":{"type":"string"}
         }}}}),
-        json!({"type":"function","function":{"name":"context.event.get","description":"Read omitted evidence with ref from context_search or call_id from a truncation marker. Omit offset to start. If truncated, pass the returned ref and offset=next_offset. Same-run evidence only. Shares context_search budget.","parameters":{"type":"object","additionalProperties":false,"properties":{
+        json!({"type":"function","function":{"name":"context.event.get","description":"Read omitted text via context_search ref or truncation call_id. Same run and shared budget.","parameters":{"type":"object","additionalProperties":false,"properties":{
             "ref":{"type":"string"},
-            "call_id":{"type":"string"},"view_ref":{"type":"string"},"event_id":{"type":"string"},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":crate::recall::MAX_GET_BYTES,"default":crate::recall::MAX_GET_BYTES}
+            "call_id":{"type":"string"},"view_ref":{"type":"string"},"event_id":{"type":"string"},"offset":{"type":"integer","minimum":0,"description":"Original UTF-8 byte offset. Omit to start, use next_offset or jump to snippet_start."},"max_bytes":{"type":"integer","minimum":1,"maximum":crate::recall::MAX_GET_BYTES,"default":crate::recall::MAX_GET_BYTES}
         }}}}),
     ]
 }
@@ -142,7 +142,7 @@ pub(super) async fn call(
             if step.versions.recall_refs {
                 let hint = match message {
                     "invalid_recall_arguments" if slot.name == "context.search" => Some(
-                        "Pass a literal query with optional filters, or only cursor=next_cursor.",
+                        "Use query or source (no neighbors without query), or just cursor=next_cursor.",
                     ),
                     "invalid_recall_arguments" => {
                         Some("Pass ref or call_id, optionally offset and max_bytes (1..16384).")
@@ -151,8 +151,15 @@ pub(super) async fn call(
                         Some("Use a returned ref from this run, or search again.")
                     }
                     "recall_cursor_invalid" => Some("Pass only cursor=next_cursor from this run."),
-                    "offset_not_recallable" => {
-                        Some("Omit offset to start, or use next_offset until end_of_event.")
+                    "offset_not_recallable" | "offset_inside_character" => {
+                        if let Some(data) = &error.data {
+                            result["suggested_offset"] = data["suggested_offset"].clone();
+                        }
+                        Some(if message == "offset_inside_character" {
+                            "Offset splits a UTF-8 character. Use suggested_offset."
+                        } else {
+                            "Outside omitted text. Omit offset or use suggested_offset."
+                        })
                     }
                     _ => None,
                 };

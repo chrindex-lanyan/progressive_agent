@@ -114,7 +114,7 @@ pub(super) fn dynamic_get(body: &Value) -> Value {
     assert_eq!(r["matches"][0]["representation"], "summary_only");
     assert_eq!(r["matches"][0]["source"], "human");
     assert!(r.get("view_ref").is_none() && r["matches"][0].get("event_id").is_none());
-    assert_eq!(r["remaining"]["calls"], 7);
+    assert_eq!(r["remaining"]["calls"], 11);
     assert_eq!(r["instruction_authority"], "none");
     calls(&[("get-old","context.event.get",json!({"ref":r["matches"][0]["ref"],"offset":r["matches"][0]["match_start"],"max_bytes":128}))]).1
 }
@@ -361,6 +361,73 @@ async fn recall_l1_marker_reads_the_original_without_search_and_replays_after_re
 }
 
 #[tokio::test]
+async fn offline_ssh_browses_omitted_history_and_polls_team_without_a_remote_request() {
+    let mut f = fixture(
+        vec![
+            l2_reply("earlier instructions"),
+            calls(&[
+                (
+                    "history",
+                    "context.search",
+                    json!({"source":"human","limit":1}),
+                ),
+                ("status", "team.wait", json!({"timeout_ms":0})),
+            ]),
+            text("done"),
+        ],
+        settings(),
+    )
+    .await;
+    let (backend, opening) = crate::workspace_backend::tests::pending_ssh_fixture(&f._temp);
+    backend.apply_ssh_open_outcome(None);
+    drop(opening);
+    Arc::get_mut(&mut f.runtime).unwrap().backend = backend;
+    let session = f.session;
+    f.runtime
+        .set_session_team_mode(session, true)
+        .await
+        .unwrap();
+    f.runtime
+        .db(move |store| {
+            store.ensure_team(session)?;
+            store.create_member(session, "reviewer", None, "")
+        })
+        .await
+        .unwrap();
+    f.runtime.bind_session_model(session).await.unwrap();
+    for i in 0..4 {
+        let input = old_user_payload(format!("earlier {i} {}", "evidence ".repeat(800)));
+        f.runtime
+            .append(session, "user.message", input)
+            .await
+            .unwrap();
+    }
+    let coordinator = super::team_wake::install_coordinator(&f).await;
+    f.runtime.queue_compact(session).await.unwrap();
+    submit(&f).await;
+    done(&f).await;
+    assert!(coordinator.shutdown(Duration::from_secs(2)).await);
+    assert_eq!(f.runtime.replay(session).await.unwrap()["replayable"], true);
+    let bodies = f.mock.requests.lock().unwrap();
+    assert_eq!(bodies.len(), 3);
+    let result = |id: &str| {
+        let msg = bodies[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tool_call_id"] == id)
+            .unwrap();
+        let outcome: Value = serde_json::from_str(msg["content"].as_str().unwrap()).unwrap();
+        assert_eq!(outcome["status"], "completed", "{outcome}");
+        outcome["result"].clone()
+    };
+    assert_eq!(result("history")["matches"][0]["source"], "human");
+    let roster = result("status");
+    assert_eq!(roster["members"][0]["name"], "reviewer");
+    assert!(roster["members"][0].get("untrusted_text").is_none());
+}
+
+#[tokio::test]
 async fn recall_charges_full_results_and_follows_only_returned_short_links() {
     let (f, run, step, _) = seeded_extra(1).await;
     let mut bytes = crate::recall::MAX_RUN_BYTES;
@@ -406,7 +473,7 @@ async fn recall_charges_full_results_and_follows_only_returned_short_links() {
             );
             continue;
         }
-        assert_eq!(r["remaining"], json!({"calls":7-i,"bytes":bytes}));
+        assert_eq!(r["remaining"], json!({"calls":11-i,"bytes":bytes}));
         assert!(!content.contains("view_ref") && !content.contains("sha256"));
         match i {
             0 => {
@@ -436,6 +503,86 @@ async fn recall_charges_full_results_and_follows_only_returned_short_links() {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+#[tokio::test]
+async fn browse_by_source_yields_jumpable_snippets_without_keyword_offsets() {
+    let (f, run, step, _) = seeded_extra(2).await;
+    let mut args = json!({"source":"human","limit":1,"snippet_bytes":64});
+    let mut last = u64::MAX;
+    for i in 1..=2 {
+        let call = slot("context.search", args);
+        f.runtime.call(f.session, run, &step, &call).await.unwrap();
+        let h = events(&f).await;
+        let event = h
+            .iter()
+            .find(|e| e.event_id == call.primary_result_event_id)
+            .unwrap();
+        let read = |r: &AssetRef| f.runtime.store.lock().unwrap().read_asset(r);
+        crate::recall::validate_frozen(&read, event, &h).unwrap();
+        let msg = crate::projection::model_message_from_reader(&read, event).unwrap();
+        let page: Value = serde_json::from_str(msg["content"].as_str().unwrap()).unwrap();
+        let row = &page["result"]["matches"][0];
+        assert_eq!(row["source"], "human");
+        assert!(row.get("match_start").is_none() && row.get("match_end").is_none());
+        let seq = row["seq"].as_str().unwrap().parse::<u64>().unwrap();
+        assert!(seq < last);
+        last = seq;
+        assert_eq!(page["result"]["remaining"]["calls"], 12 - (i * 2 - 1));
+        assert!(
+            page["result"]["next_cursor"]
+                .as_str()
+                .unwrap()
+                .starts_with("p.")
+        );
+        args = json!({"cursor":page["result"]["next_cursor"]});
+        let jump = slot(
+            "context.event.get",
+            json!({"ref":row["ref"],
+            "offset":row["snippet_start"],"max_bytes":64}),
+        );
+        f.runtime.call(f.session, run, &step, &jump).await.unwrap();
+        let fetched = outcome(&f, &jump).await;
+        assert_eq!(fetched["result"]["text"], row["snippet"]);
+        assert_eq!(fetched["result"]["next_offset"], row["snippet_end"]);
+    }
+}
+
+#[tokio::test]
+async fn recall_distinguishes_invalid_offsets_and_suggests_readable_utf8_boundaries() {
+    let (f, run, step, _) = seeded().await;
+    let query = slot("context.search", json!({"query":"needle"}));
+    f.runtime.call(f.session, run, &step, &query).await.unwrap();
+    let hit = outcome(&f, &query).await;
+    let id = &hit["result"]["matches"][0]["event_id"];
+    let view = &hit["result"]["view_ref"];
+    let read_at = |offset| {
+        slot(
+            "context.event.get",
+            json!({
+                "event_id":id,"view_ref":view,"offset":offset,"max_bytes":3
+            }),
+        )
+    };
+    for (offset, reason, suggested, expected) in [
+        (4, "offset_inside_character", 3, "文"),
+        (9000, "offset_not_recallable", 0, "中"),
+    ] {
+        let invalid = read_at(offset);
+        f.runtime
+            .call(f.session, run, &step, &invalid)
+            .await
+            .unwrap();
+        let error = outcome(&f, &invalid).await;
+        assert_eq!(error["result"]["message"], reason);
+        assert_eq!(error["result"]["suggested_offset"], suggested);
+        assert!(encode(&error).unwrap().len() <= 256);
+        let jump = read_at(suggested);
+        f.runtime.call(f.session, run, &step, &jump).await.unwrap();
+        let result = outcome(&f, &jump).await;
+        assert_eq!(result["result"]["text"], expected);
+        assert_eq!(result["result"]["start_offset"], suggested);
     }
 }
 
@@ -606,14 +753,8 @@ async fn recall_shared_quota_counts_duplicates_and_survives_storage_reopen() {
     f.runtime.call(f.session, run, &step, &again).await.unwrap();
     assert_eq!(outcome(&f, &again).await["result"]["status"], "duplicate");
     let args = json!({"view_ref":found["result"]["view_ref"],"event_id":id});
-    for expected in [
-        "ok",
-        "duplicate",
-        "duplicate",
-        "duplicate",
-        "duplicate",
-        "duplicate",
-    ] {
+    for i in 2..12 {
+        let expected = if i == 2 { "ok" } else { "duplicate" };
         let get = slot("context.event.get", args.clone());
         f.runtime.call(f.session, run, &step, &get).await.unwrap();
         assert_eq!(outcome(&f, &get).await["result"]["status"], expected);
@@ -729,6 +870,12 @@ async fn recall_registry_is_opt_in_and_matches_named_and_generic_help() {
         let params = &get["function"]["parameters"];
         assert_eq!(params["properties"]["call_id"]["type"], "string");
         assert_eq!(params["properties"]["ref"]["type"], "string");
+        assert!(
+            params["properties"]["offset"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("UTF-8")
+        );
         assert_eq!(params["properties"]["max_bytes"]["default"], 16384);
         assert!(
             !params["required"]
@@ -764,7 +911,9 @@ async fn recall_cumulative_result_bytes_include_metadata_and_failures() {
     let (f, run, step, _) = seeded_extra(8).await;
     let mut total = 0usize;
     let mut limited = false;
-    for query in ["old", "ld", "d", "o", "ol", "old ", "ld ", "d o"] {
+    for query in [
+        "old", "ld", "d", "o", "ol", "old ", "ld ", "d o", "d ol", "old o", " old", "d old",
+    ] {
         let call = slot(
             "context.search",
             json!({"query":query,"limit":8,"snippet_bytes":2048}),
@@ -785,7 +934,7 @@ async fn recall_cumulative_result_bytes_include_metadata_and_failures() {
     }
     assert!(
         limited,
-        "fixture must exhaust bytes before admitting eight full results"
+        "fixture must exhaust bytes before exhausting the call limit"
     );
 }
 

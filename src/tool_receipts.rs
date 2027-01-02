@@ -47,7 +47,7 @@ pub(crate) fn recall_content(
                 let mut row = evidence(hit);
                 if hit["neighbor_of_event_id"].is_string() {
                     row["neighbor"] = json!(true);
-                } else {
+                } else if hit["match_start"].is_number() {
                     row["match_start"] = hit["match_start"].clone();
                     row["match_end"] = hit["match_end"].clone();
                 }

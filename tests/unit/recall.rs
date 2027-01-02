@@ -130,6 +130,10 @@ fn recall_literal_filters_visible_text_and_excludes_reasoning_auxiliary_and_raw(
     );
     let all = sources(&h, &v, &|| Ok(())).unwrap();
     for args in [
+        json!({}),
+        json!({"roles":["user"]}),
+        json!({"source":"human","query":" "}),
+        json!({"source":"human","neighbor_events":1}),
         json!({"query":" "}),
         json!({"query":"x","session_id":v.session_id}),
         json!({"query":"x","after_seq":"01"}),
@@ -260,6 +264,15 @@ fn recall_user_role_includes_injections_but_human_source_only_finds_direct_turns
     assert_eq!(human["scanned_events"], 2);
     assert_eq!(human["matches"][0]["snippet"], "direct needle");
     assert_eq!(human["matches"][1]["snippet"], "legacy needle");
+    let recent = run_search(&v, &history, json!({"source":"human"}), &[]);
+    assert_eq!(recent["match_count"], 2);
+    assert_eq!(recent["matches"][0]["snippet"], "direct needle");
+    assert_eq!(recent["matches"][1]["snippet"], "legacy needle");
+    for source in ["team", "job", "operator"] {
+        let recent = run_search(&v, &history, json!({"source":source}), &[]);
+        assert_eq!(recent["match_count"], 1);
+        assert_eq!(recent["matches"][0]["source"], source);
+    }
     let contradictory = json!({"query":"needle","roles":["assistant"],"source":"human"});
     assert_eq!(
         run_search(&v, &history, contradictory, &[])["scanned_events"],
@@ -289,6 +302,10 @@ fn recall_l1_omitted_middle_and_l2_precedence_use_original_utf8_offsets() {
     let id = h[1].event_id;
     v.raw.insert(id);
     v.l1.insert(id, (4, 5, text.len()));
+    let recent = run_search(&v, &h, json!({"source":"tool","tool_name":"job_read"}), &[]);
+    assert_eq!(recent["matches"][0]["snippet"], "中间 needle");
+    assert_eq!(recent["matches"][0]["snippet_start"], 4);
+    assert_eq!(recent["scanned_bytes"], "中间 needle".len());
     assert_eq!(
         run_search(&v, &h, json!({"query":"HEAD"}), &[])["match_count"],
         0
@@ -398,6 +415,37 @@ fn recall_l1_omitted_middle_and_l2_precedence_use_original_utf8_offsets() {
     v.l2.clear();
     v.l1.clear();
     assert!(resolve_get(json!({"call_id":call}), &all, &v, &reference).is_err());
+}
+
+#[test]
+fn recall_browses_omitted_prefixes_with_byte_and_event_limits() {
+    let mut v = test_view();
+    let mut h = vec![
+        user(&v, 1, "excluded by lower bound"),
+        user(&v, 2, "older"),
+        user(&v, 3, &"中".repeat(80)),
+        user(&v, 4, "already visible"),
+    ];
+    v.raw.insert(h[3].event_id);
+    h.extend((5..=1004).map(|n| user(&v, n, "")));
+    let args = json!({"source":"human","after_seq":"1","snippet_bytes":64});
+    let first = run_search(&v, &h, args.clone(), &[]);
+    assert_eq!(first["limit_reason"], "scan_event_limit");
+    assert_eq!(first["scanned_events"], 1000);
+    assert_eq!(first["match_count"], 0);
+    let mut next = args;
+    next["view_ref"] = first["view_ref"].clone();
+    next["cursor"] = first["next_cursor"].clone();
+    let page = run_search(&v, &h, next, &[prior(first)]);
+    assert_eq!(page["has_more"], false);
+    assert_eq!(page["match_count"], 2);
+    assert_eq!(page["scanned_bytes"], 63 + "older".len());
+    let first = &page["matches"][0];
+    assert_eq!(first["snippet"], "中".repeat(21));
+    assert_eq!(first["snippet_end"], 63);
+    assert_eq!(first["snippet_truncated"], true);
+    assert!(first["match_start"].is_null() && first["match_end"].is_null());
+    assert_eq!(page["matches"][1]["snippet"], "older");
 }
 
 #[test]
@@ -621,6 +669,13 @@ fn recall_old_occurrence_receipts_replay_and_resume_at_the_frozen_offset() {
 
 #[test]
 fn recall_short_pages_rebuild_the_query_from_the_journal_and_replay() {
+    check_short_pages(
+        json!({"query":"needle","source":"human","limit":1,"case_mode":"ascii_insensitive"}),
+    );
+    check_short_pages(json!({"source":"human","limit":1}));
+}
+
+fn check_short_pages(initial: Value) {
     let v = test_view();
     let step = Uuid::new_v4();
     let mut history = vec![
@@ -636,8 +691,6 @@ fn recall_short_pages_rebuild_the_query_from_the_journal_and_replay() {
         ),
     ];
     let v = view(&no_asset, &history, &history[3], false).unwrap();
-    let initial =
-        json!({"query":"needle","source":"human","limit":1,"case_mode":"ascii_insensitive"});
     let mut request = initial.clone();
     for (i, seq) in ["3", "2", "1"].into_iter().enumerate() {
         let (calls, _, prior) =
@@ -665,6 +718,13 @@ fn recall_short_pages_rebuild_the_query_from_the_journal_and_replay() {
             json!({"call_id":call,"model_content":"short","message":{"role":"tool","content":body.to_string()}}),
         );
         validate_frozen(&no_asset, &receipt, &history).unwrap();
+        if initial.get("query").is_none() && i == 0 {
+            let mut forged = body.clone();
+            forged["result"]["matches"][0]["match_start"] = json!(0);
+            let mut invalid = receipt.clone();
+            invalid.payload["message"]["content"] = json!(forged.to_string());
+            assert!(validate_frozen(&no_asset, &invalid, &history).is_err());
+        }
         history.push(receipt);
         request = json!({"cursor":page_ref(call)});
     }

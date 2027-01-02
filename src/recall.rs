@@ -14,7 +14,7 @@ pub(crate) use refs::{event_ref, page_ref};
 pub(crate) const NAMES: [&str; 2] = ["context.search", "context.event.get"];
 pub(crate) const MAX_RESULT: usize = 32_768;
 pub(crate) const MAX_RUN_BYTES: usize = 131_072;
-pub(crate) const MAX_CALLS: usize = 8;
+pub(crate) const MAX_CALLS: usize = 12;
 pub(crate) const MAX_GET_BYTES: usize = 16_384;
 const MAX_CURSOR_BYTES: usize = 2048;
 const MAX_EVENTS: usize = 1000;
@@ -82,7 +82,8 @@ enum SearchSource {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Search {
-    pub query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
     #[serde(default = "case_sensitive")]
     pub case_mode: String,
     #[serde(default)]
@@ -523,9 +524,11 @@ fn validate_search(args: &mut Search, all: &[Source<'_>]) -> Result<(), RpcError
     args.event_kinds.dedup();
     args.roles.sort();
     args.roles.dedup();
-    if args.query.is_empty()
-        || args.query.len() > 256
-        || args.query.trim().is_empty()
+    let invalid_query = match &args.query {
+        Some(query) => query.len() > 256 || query.trim().is_empty(),
+        None => args.source.is_none() || args.neighbor_events != 0,
+    };
+    if invalid_query
         || !matches!(args.case_mode.as_str(), "sensitive" | "ascii_insensitive")
         || !(1..=8).contains(&args.limit)
         || !(64..=2048).contains(&args.snippet_bytes)
@@ -716,16 +719,19 @@ fn hit(
     view: &View,
     text: &str,
     range: (usize, usize),
-    start: usize,
-    end: usize,
+    matched: Option<(usize, usize)>,
     limit: usize,
 ) -> Result<Value, RpcError> {
-    let padding = limit.saturating_sub(end - start) / 2;
-    let first = boundary_after(text, start.saturating_sub(padding).max(range.0));
+    let first = if let Some((start, end)) = matched {
+        let padding = limit.saturating_sub(end - start) / 2;
+        boundary_after(text, start.saturating_sub(padding).max(range.0))
+    } else {
+        range.0
+    };
     let last = boundary_before(text, first.saturating_add(limit).min(range.1));
     let mut value = source_info(source, view, text, true)?;
-    value["match_start"] = json!(start);
-    value["match_end"] = json!(end);
+    value["match_start"] = json!(matched.map(|(start, _)| start));
+    value["match_end"] = json!(matched.map(|(_, end)| end));
     value["snippet_start"] = json!(first);
     value["snippet_end"] = json!(last);
     value["snippet"] = json!(&text[first..last]);
@@ -915,79 +921,91 @@ fn search(
             next = Some(resume_at(source, pos, false));
             break;
         }
-        let begin = pos;
-        while pos + args.query.len() <= end {
-            if (pos - begin) % 1024 == 0 {
-                match check() {
-                    Ok(()) => {}
-                    Err(e) if e.message == "recall_deadline" => {
-                        scanned_bytes += pos - begin;
-                        reason = "deadline";
-                        next = Some(resume_at(source, boundary_after(&text, pos), false));
-                        break 'events;
+        if pos == range.1 {
+            index += 1;
+            continue;
+        }
+
+        let matched = if let Some(query) = &args.query {
+            let begin = pos;
+            while pos + query.len() <= end {
+                if (pos - begin) % 1024 == 0 {
+                    match check() {
+                        Ok(()) => {}
+                        Err(e) if e.message == "recall_deadline" => {
+                            scanned_bytes += pos - begin;
+                            reason = "deadline";
+                            next = Some(resume_at(source, boundary_after(&text, pos), false));
+                            break 'events;
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
                 }
-            }
-            let candidate = &text.as_bytes()[pos..pos + args.query.len()];
-            let matched = if args.case_mode == "sensitive" {
-                candidate == args.query.as_bytes()
-            } else {
-                candidate.eq_ignore_ascii_case(args.query.as_bytes())
-            };
-            if !matched {
-                pos += 1;
-                continue;
-            }
-            let matched_end = pos + args.query.len();
-            // The first match represents the entire event, including any unscanned tail.
-            let following = (index + 1 < eligible.len()).then(|| resume_at(source, range.1, true));
-            let mut size = args.snippet_bytes;
-            loop {
-                let candidate = hit(source, view, &text, range, pos, matched_end, size)?;
-                hits.push(candidate);
-                page(
-                    &mut result,
-                    &hits,
-                    following.as_ref(),
-                    reference,
-                    &filter,
-                    "match_limit",
-                    (scanned_events, scanned_bytes + matched_end - begin),
-                )?;
-                if result_bytes(&result)? <= max_bytes {
+                let candidate = &text.as_bytes()[pos..pos + query.len()];
+                let found = if args.case_mode == "sensitive" {
+                    candidate == query.as_bytes()
+                } else {
+                    candidate.eq_ignore_ascii_case(query.as_bytes())
+                };
+                if found {
                     break;
                 }
-                hits.pop();
-                if size <= 64 {
-                    reason = "response_byte_limit";
-                    next = Some(resume_at(source, pos, false));
-                    scanned_bytes += matched_end - begin;
-                    break 'events;
-                }
-                size = (size / 2).max(64);
+                pos += 1;
             }
-            neighbor_source = eligible.get(index + 1).copied();
-            scanned_bytes += matched_end - begin;
-            if hits.len() >= target {
-                next = following;
-                reason = if next.is_some() {
-                    "match_limit"
-                } else {
-                    "none"
-                };
+            let stop = pos + query.len();
+            if stop > end {
+                scanned_bytes += end - begin;
+                if end < range.1 {
+                    // Resume at the first untested start, including any partial match.
+                    next = Some(resume_at(source, boundary_after(&text, pos), false));
+                    reason = "scan_byte_limit";
+                    break;
+                }
+                index += 1;
+                continue;
+            }
+            scanned_bytes += stop - begin;
+            Some((pos, stop))
+        } else {
+            // Browsing examines just the omitted prefix. It does not search
+            // for an empty string or consume the uninspected tail.
+            let stop = boundary_before(&text, (pos + args.snippet_bytes).min(end));
+            scanned_bytes += stop - pos;
+            None
+        };
+        // A single snippet represents the entire event, even if it has an unscanned tail.
+        let following = (index + 1 < eligible.len()).then(|| resume_at(source, range.1, true));
+        let mut size = args.snippet_bytes;
+        loop {
+            hits.push(hit(source, view, &text, range, matched, size)?);
+            page(
+                &mut result,
+                &hits,
+                following.as_ref(),
+                reference,
+                &filter,
+                "match_limit",
+                (scanned_events, scanned_bytes),
+            )?;
+            if result_bytes(&result)? <= max_bytes {
+                break;
+            }
+            hits.pop();
+            if size <= 64 {
+                reason = "response_byte_limit";
+                next = Some(resume_at(source, pos, false));
                 break 'events;
             }
-            index += 1;
-            continue 'events;
+            size = (size / 2).max(64);
         }
-        scanned_bytes += end - begin;
-        if end < range.1 {
-            // Resume the first untested match start. The lookahead is bounded by
-            // query length and may be reread, but no tested start is repeated.
-            let next_start = boundary_after(&text, pos);
-            next = Some(resume_at(source, next_start, false));
-            reason = "scan_byte_limit";
+        neighbor_source = eligible.get(index + 1).copied();
+        if hits.len() >= target {
+            next = following;
+            reason = if next.is_some() {
+                "match_limit"
+            } else {
+                "none"
+            };
             break;
         }
         index += 1;
@@ -1009,10 +1027,8 @@ fn search(
                     let size = args.snippet_bytes.min(MAX_SCAN - scanned_bytes);
                     if size >= 4 && range.0 < range.1 {
                         let end = boundary_before(&text, (range.0 + size).min(range.1));
-                        let mut neighbor = hit(source, view, &text, range, range.0, range.0, size)?;
+                        let mut neighbor = hit(source, view, &text, range, None, size)?;
                         neighbor["neighbor_of_event_id"] = parent["event_id"].clone();
-                        neighbor["match_start"] = Value::Null;
-                        neighbor["match_end"] = Value::Null;
                         scanned_events += 1;
                         scanned_bytes += end - range.0;
                         hits.push(neighbor);
@@ -1101,8 +1117,12 @@ fn get(
     let text = canonical(read, source)?;
     let range = view.range(source, &text)?;
     let start = args.offset.unwrap_or(range.0);
-    if start < range.0 || start >= range.1 || !text.is_char_boundary(start) {
-        return Err(fail("offset_not_recallable"));
+    if start < range.0 || start >= range.1 {
+        return Err(fail("offset_not_recallable").with_data(json!({"suggested_offset":range.0})));
+    }
+    if !text.is_char_boundary(start) {
+        return Err(fail("offset_inside_character")
+            .with_data(json!({"suggested_offset":boundary_before(&text, start)})));
     }
     args.offset = Some(start);
     let fingerprint = digest(&json!({"tool":"context.event.get","args":args}))?;
@@ -1466,14 +1486,14 @@ pub(crate) fn validate_frozen(
                     return Err(fail("recall_evidence_invalid"));
                 }
                 metadata["neighbor_of_event_id"] = json!(parent);
-            } else {
+            } else if let Some(query) = &args.query {
                 let start = number(&hit["match_start"])?;
                 let stop = number(&hit["match_end"])?;
                 if start < first
                     || start >= end
                     || stop > range.1
                     || stop < start
-                    || stop - start != args.query.len()
+                    || stop - start != query.len()
                     || !text.is_char_boundary(start)
                     || !text.is_char_boundary(stop)
                 {
@@ -1481,12 +1501,17 @@ pub(crate) fn validate_frozen(
                 }
                 let actual = &text[start..stop];
                 if !(if args.case_mode == "sensitive" {
-                    actual == args.query
+                    actual == query
                 } else {
-                    actual.eq_ignore_ascii_case(&args.query)
+                    actual.eq_ignore_ascii_case(query)
                 }) {
                     return Err(fail("recall_evidence_invalid"));
                 }
+            } else if first != range.0
+                || !hit["match_start"].is_null()
+                || !hit["match_end"].is_null()
+            {
+                return Err(fail("recall_evidence_invalid"));
             }
             keys(
                 hit,

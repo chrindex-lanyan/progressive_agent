@@ -18,11 +18,18 @@
 | P2-2 | 后台作业 | 观察折叠、运行和完成后的查询量及通知 |
 | P2-3 | 历史搜索 | 验证分页、详情和跨工作区可见性 |
 
-可用以下命令复查存储层。第一组用 1.3 万至 10 万条合成事件覆盖不同预算，并在同一会话中比较首次淘汰前后的延迟，第二组用大块工具输出测量文件映射写满前后的延迟，第三组在 Linux 对比首次和连续五次状态查询。同时记录进程私有内存、工作集和冷历史读取量。整卷校验次数不能代表实际读取量。
+以下测试使用独立的合成会话。计时时逐项运行，同时记录进程私有内存和工作集。增量读取要分开比较新消息、重复页和空读，多会话交替要同时核对耗时和日志重扫次数。
 
 ```sh
+# 1.3 万至 10 万条历史，比较首次淘汰前后的请求构建
 cargo test --release --locked -p progressive_agent --lib long_history_across_cache_budget -- --ignored --nocapture
+# 增量读取。用 1 MiB 测试映射连续跨过内存和映射上限，另测工具密集及超长会话
+cargo test --release --locked -p progressive_agent --lib incremental_transcript_across_cache_budget -- --ignored --nocapture
+# 同一工作区交替使用一个长会话和两个短会话
+cargo test --release --locked -p progressive_agent --lib interleaved_history_across_cache_budget -- --ignored --nocapture
+# 以大块工具输出写满实际可配置的最小映射 256 MiB
 cargo test --release --locked -p progressive_agent --lib request_history_across_mapping_limit -- --ignored --nocapture
+# Linux 下比较首次和连续五次状态查询
 cargo test --locked -p progressive_agent --lib state_window_beyond_the_decoded_journal_budget -- --ignored --nocapture
 ```
 

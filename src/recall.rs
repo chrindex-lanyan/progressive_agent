@@ -296,13 +296,15 @@ fn view(
     let request: AssetRef = parse(p["request_body_asset"].clone())?;
     let checkpoint = crate::projection::context_checkpoint(read, history, snapshot)?;
     let (ids, plan) = if verify_request {
+        let copy = crate::projection::verified_asset(read, &request)?;
         let projected = crate::projection::project_with_checkpoint(
             read,
             snapshot,
             history,
             checkpoint.as_ref(),
+            Some(&copy),
         )?;
-        if encode(&projected.body)? != crate::projection::verified_asset(read, &request)? {
+        if projected.bytes != copy {
             return Err(fail("recall_view_invalid"));
         }
         (projected.ids, projected.plan)

@@ -1299,14 +1299,15 @@ pub(crate) fn validate_skills(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn project_snapshot(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     snapshot: &JournalEvent,
     history: &[JournalEvent],
 ) -> Result<Value, RpcError> {
     let checkpoint = context_checkpoint(read, history, snapshot)?;
-    Ok(project_with_checkpoint(read, snapshot, history, checkpoint.as_ref())?.body)
+    let projected = project_with_checkpoint(read, snapshot, history, checkpoint.as_ref(), None)?;
+    serde_json::from_slice(&projected.bytes).map_err(|_| problem("invalid projected request"))
 }
 
 pub(crate) fn read_context_plan(
@@ -1355,18 +1356,28 @@ fn checked_context_plan(
 fn stored_parallel_tool_calls(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     p: &Value,
+    request_copy: Option<&[u8]>,
 ) -> Option<bool> {
-    let reference = p.get("request_body_asset")?;
-    let reference = serde_json::from_value::<AssetRef>(reference.clone()).ok()?;
-    let bytes = verified_asset(read, &reference).ok()?;
-    let stored = serde_json::from_slice::<Value>(&bytes).ok()?;
-    stored.get("parallel_tool_calls").and_then(Value::as_bool)
+    #[derive(serde::Deserialize)]
+    struct Flags {
+        parallel_tool_calls: bool,
+    }
+    let bytes;
+    let copy = if let Some(copy) = request_copy {
+        copy
+    } else {
+        let reference = parse(p.get("request_body_asset")?.clone()).ok()?;
+        bytes = verified_asset(read, &reference).ok()?;
+        &bytes
+    };
+    let flags: Flags = serde_json::from_slice(copy).ok()?;
+    Some(flags.parallel_tool_calls)
 }
 
 /// Share the evidence used to reconstruct this body with recall and checkpoint
 /// resolution. None of it needs a second read or a cache across requests.
 pub(crate) struct ProjectedSnapshot {
-    pub body: Value,
+    pub bytes: Vec<u8>,
     pub ids: Vec<Uuid>,
     pub plan: Option<crate::compaction::Plan>,
     summary: Option<String>,
@@ -1377,6 +1388,7 @@ pub(crate) fn project_with_checkpoint(
     snapshot: &JournalEvent,
     history: &[JournalEvent],
     checkpoint: Option<&ContextCheckpoint>,
+    request_copy: Option<&[u8]>,
 ) -> Result<ProjectedSnapshot, RpcError> {
     let p = &snapshot.payload;
     let version = p["projection_version"]
@@ -1580,7 +1592,7 @@ pub(crate) fn project_with_checkpoint(
         return Err(problem("legacy root image snapshot cannot be projected"));
     }
     let parallel_tool_calls = config.profile == chat::Profile::OpenAiResponses
-        && stored_parallel_tool_calls(read, p).unwrap_or(false);
+        && stored_parallel_tool_calls(read, p, request_copy).unwrap_or(false);
     let hydrated = hydrate_tool_images(&config, &messages, read)?;
     let project = |preserve_duplicate_ids| {
         chat::build_request_for_snapshot(
@@ -1602,19 +1614,22 @@ pub(crate) fn project_with_checkpoint(
         )
     };
     let mut body = project(false).map_err(|_| problem("frozen request projection failed"))?;
+    let mut bytes = encode(&body)?;
     // A rejected request may have been frozen before the cross-turn ID repair.
     // Only replay the old representation if its exact digest matches, even
     // when no request-body copy is available. Never send this fallback.
     if crate::providers::responses::continuation::enabled(&config)
         && let Some(expected) = p["request_sha256"].as_str()
-        && digest(&encode(&body)?) != expected
+        && digest(&bytes) != expected
         && let Ok(legacy) = project(true)
-        && digest(&encode(&legacy)?) == expected
     {
-        body = legacy;
+        let legacy_bytes = encode(&legacy)?;
+        if digest(&legacy_bytes) == expected {
+            body = legacy;
+            bytes = legacy_bytes;
+        }
     }
     if let Some(plan) = &plan {
-        let bytes = encode(&body)?;
         if plan.gate.estimator != crate::compaction::ESTIMATOR {
             return Err(problem("frozen context request does not match its plan"));
         }
@@ -1644,7 +1659,7 @@ pub(crate) fn project_with_checkpoint(
         }
     }
     Ok(ProjectedSnapshot {
-        body,
+        bytes,
         ids,
         plan,
         summary,
@@ -1953,8 +1968,10 @@ pub(crate) fn replay_events(
         let expected = snapshot.payload["request_sha256"]
             .as_str()
             .ok_or_else(|| problem("missing snapshot request digest"))?;
-        let rebuilt = project_snapshot(read, snapshot, &history[..=index])?;
-        let hash = digest(&encode(&rebuilt)?);
+        let prior = &history[..=index];
+        let checkpoint = context_checkpoint(read, prior, snapshot)?;
+        let rebuilt = project_with_checkpoint(read, snapshot, prior, checkpoint.as_ref(), None)?;
+        let hash = digest(&rebuilt.bytes);
         versions.insert(version);
         results.push(json!({
             "snapshot_event_id": snapshot.event_id,

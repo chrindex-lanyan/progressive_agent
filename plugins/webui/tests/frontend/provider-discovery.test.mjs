@@ -277,6 +277,43 @@ test('Go public discovery never includes the pending subscription key', async t 
   assert.equal(added.thinking, false);
 });
 
+test('saved Kimi discovery distinguishes provider authentication from PA login and other failures', async t => {
+  const provider = {...editable.providers.legacy, plugin:'coding-plans', provider_version:2,
+    base_url:'https://api.kimi.com/coding/v1', api_key_env:'PLAN_KEY', models:{}};
+  let data;
+  const {f} = codingPlanFixture(t, {default:null, providers:{legacy:provider}}, () => {
+    throw Object.assign(new Error('provider model discovery failed'), {status:data ? 0 : 401, data});
+  });
+  await f.view.load();
+  f.view.open();
+  oauthControl(f, 'discover').onclick();
+  const ui = discoveryNodes(f);
+  const cases = [
+    [401, /API Key 无效或已失效/], [403, /访问权限/], [404, /接口地址/],
+    [408, /超时/], [429, /频繁/], [503, /服务商暂时不可用/],
+  ];
+  for (const [http_status, hint] of cases) {
+    data = {kind:'http', code:'http_status', http_status};
+    assert.equal(await f.view.startDiscovery(), false);
+    assert.match(ui.status.textContent, hint);
+    assert.ok(ui.status.textContent.includes('HTTP ' + http_status));
+    assert.doesNotMatch(ui.status.textContent, /登录已失效|provider model discovery failed/);
+  }
+  for (const [kind, hint] of [['transport', /网络/], ['timeout', /超时/], ['protocol', /格式/]]) {
+    data = {kind, http_status:null};
+    await f.view.startDiscovery();
+    assert.match(ui.status.textContent, hint);
+  }
+  assert.equal(f.errors.length, 0);
+  assert.equal(f.state.authenticated, true);
+  data = null;
+  await f.view.startDiscovery();
+  assert.match(ui.status.textContent, /PA 登录已失效/);
+  assert.doesNotMatch(ui.status.textContent, /API Key/);
+  assert.equal(ui.start.disabled, false);
+  assert.equal(ui.add.disabled, true);
+});
+
 test('saved MiniMax discovery uses only provider id until a replacement key is entered', async t => {
   const provider = {...editable.providers.legacy, profile:'open_ai', plugin:'coding-plans', provider_version:2,
     base_url:'https://api.minimax.cn/anthropic/v1', api_key_env:'PLAN_KEY', models:{}};
@@ -843,8 +880,7 @@ test('discovery errors never echo the one-time key into readable status', async 
   ui.keyInput.value = oneTimeSecret;
   await f.view.startDiscovery();
   assert.match(ui.status.textContent, /模型发现失败/);
-  assert.ok(ui.status.textContent.includes('[one-time key omitted]'),
-    'redacted marker missing: ' + ui.status.textContent);
+  assert.doesNotMatch(ui.status.textContent, /upstream rejected credential/);
   assert.equal(ui.status.textContent.includes(oneTimeSecret), false);
   assert.equal(ui.keyInput.value, '');
   assert.equal(JSON.stringify(f.view.draft()).includes(oneTimeSecret), false);
@@ -1029,7 +1065,8 @@ test('paste auto-discovery redacts errors, ignores stale replies/401, and cleans
   // Error redaction keeps the pasted key out of status text while leaving save available.
   const fErr = fixture(t, {
     capabilities: [...SETTINGS_CAPABILITIES, MODEL_DISCOVERY_CAPABILITY, 'provider.settings.credentials'],
-    discover: params => { throw new Error('rejected ' + params.api_key); },
+    discover: params => { throw Object.assign(new Error('rejected ' + params.api_key),
+      {status:0, data:{kind:'http', code:'http_status', http_status:401}}); },
   });
   await fErr.view.load();
   fErr.view.addProviderPreset('openai');
@@ -1041,7 +1078,8 @@ test('paste auto-discovery redacts errors, ignores stale replies/401, and cleans
   errInput.oninput({target: errInput});
   await flush();
   assert.equal(addedErr.models.length, 0);
-  assert.match(fErr.node('settings-status').textContent, /自动检测模型未成功/);
+  assert.match(fErr.node('settings-status').textContent, /自动检测模型未成功.*API Key.*HTTP 401/);
+  assert.equal(fErr.errors.length, 0);
   assert.equal(fErr.node('settings-status').textContent.includes(oneTimeSecret), false);
 });
 

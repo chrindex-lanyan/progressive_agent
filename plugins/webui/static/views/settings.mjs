@@ -1683,6 +1683,31 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     const provider = draft?.providers?.find(item => item.key === token.providerKey);
     return discoveryTargetIsCurrent(provider);
   }
+  // The provider's HTTP status is nested in RPC data. A top-level 401 belongs to PA.
+  function discoveryFailure(error) {
+    const {http_status: http, kind, code} = error?.data ?? {};
+    if (Number.isInteger(http) && http >= 300 && http <= 599) {
+      const hints = {
+        401: 'API Key 无效或已失效，请核对密钥',
+        403: '服务商拒绝访问，请检查账号或套餐的模型列表访问权限',
+        404: '未找到模型列表，请检查接口地址',
+        408: '请求超时，请稍后重试',
+        429: '请求过于频繁，请稍后重试',
+      };
+      const reason = hints[http] ?? (http < 400 ? '请求被重定向，请检查接口地址'
+        : http >= 500 ? '服务商暂时不可用，请稍后重试' : '服务商未接受请求');
+      return reason + '（HTTP ' + http + '）';
+    }
+    if (error?.status === 401) return 'PA 登录已失效，请重新登录';
+    if (error?.code === 'network_unreachable') return '无法连接 PA，请重新连接';
+    if (kind === 'timeout' || error?.code === 'timeout') return '请求超时，请稍后重试';
+    if (kind === 'transport') return '无法连接服务商，请检查网络、代理和接口地址';
+    if (code === 'discovery_response_too_large' || code === 'discovery_result_too_large') return '模型列表过大，请手动添加模型';
+    if (kind === 'protocol') return '服务商返回的模型列表格式不符合预期，请核对接口协议';
+    if (code === 'invalid_discovery_key') return 'API Key 格式不正确，请检查是否含空格或换行';
+    if (error?.message === 'provider credential unavailable') return '无法读取已保存的 API Key，请检查密钥配置';
+    return '未能获取模型列表，请检查服务商配置';
+  }
   function redactedDiscoveryError(error, oneTimeKey) {
     const message = String(error?.message ?? error).slice(0, 700);
     return oneTimeKey ? message.split(oneTimeKey).join('[one-time key omitted]') : message;
@@ -1974,7 +1999,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
           oauth.disconnect(provider.account_ref);
         }
         setDiscoveryStatus(isOpenAiOAuth(provider) ? oauthError(error)
-          : '模型发现失败：' + redactedDiscoveryError(error, oneTimeKey) + '；没有自动重试。', 'is-error');
+          : '模型发现失败：' + discoveryFailure(error) + '；没有自动重试。', 'is-error');
         renderDiscoveryResults();
       }
       return false;
@@ -2077,8 +2102,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
         return false;
       }
       if (!stillCurrent()) return false;
-      status('settings-status', '自动检测模型未成功：' + redactedDiscoveryError(error, key).slice(0, 300)
-        + '（可修正接口地址后点「发现模型」或手动「添加模型」）。');
+      status('settings-status', '自动检测模型未成功：' + discoveryFailure(error) + '。');
       return false;
     }
   }

@@ -3,6 +3,57 @@
 //! Recovery, audit and replay continue to read the original journal.
 use super::*;
 use crate::projection::required_for_main;
+use crate::storage::mapped_file::MappedFile;
+use std::ops::Range;
+
+struct ColdRow {
+    index: usize,
+    packed: Range<usize>,
+}
+
+/// Disposable compact views, scoped to this one verified index. Only the
+/// journal holds exact rows. A failed write seals the existing prefix.
+#[derive(Default)]
+struct MappedHistory {
+    capacity: u64,
+    file: Option<MappedFile>,
+}
+
+impl MappedHistory {
+    // An empty range means the original journal must be read instead.
+    fn store(&mut self, event: &JournalEvent) -> Range<usize> {
+        if self.capacity == 0 {
+            return 0..0;
+        }
+        if self.file.is_none() {
+            self.file = MappedFile::new(self.capacity)
+                .inspect_err(|error| log::debug!("journal mapping unavailable: {}", error.kind()))
+                .ok();
+        }
+        let Some(file) = self.file.as_mut() else {
+            self.capacity = 0;
+            return 0..0;
+        };
+        let Ok(packed) = rmp_serde::to_vec(event) else {
+            return 0..0;
+        };
+        let start = file.bytes().len();
+        if file.append(&packed).is_err() {
+            // No remap or eviction cascade when the file fills up.
+            self.capacity = 0;
+            return 0..0;
+        }
+        start..file.bytes().len()
+    }
+
+    fn read(&self, entry: &ColdRow) -> Option<JournalEvent> {
+        if entry.packed.is_empty() {
+            return None;
+        }
+        let packed = self.file.as_ref()?.bytes().get(entry.packed.clone())?;
+        rmp_serde::from_slice(packed).ok()
+    }
+}
 
 struct Deferred {
     index: usize,
@@ -21,7 +72,8 @@ struct History {
     last_main: Option<usize>,
     // Rows are a contiguous suffix. Offsets and deferred positions are absolute.
     cold_end: usize,
-    cold_main: Vec<usize>,
+    cold_main: Vec<ColdRow>,
+    mapped: MappedHistory,
     skill_calls: HashSet<Uuid>,
 }
 
@@ -98,7 +150,7 @@ impl LiveIndex {
             + (h.rows.capacity() + self.step_events.as_ref().map_or(0, Vec::capacity))
                 * std::mem::size_of::<JournalEvent>()
             + h.offsets.capacity() * 8
-            + h.cold_main.capacity() * size_of::<usize>()
+            + h.cold_main.capacity() * size_of::<ColdRow>()
             + h.deferred.capacity() * std::mem::size_of::<Deferred>()
             + (h.retained.capacity() + h.recall_runs.capacity() + h.skill_calls.capacity()) * 32
     }
@@ -125,7 +177,10 @@ impl LiveIndex {
                 break;
             };
             if !h.exact && required_for_main(&row) {
-                h.cold_main.push(h.cold_end);
+                h.cold_main.push(ColdRow {
+                    index: h.cold_end,
+                    packed: h.mapped.store(&row),
+                });
             }
             h.cold_end += 1;
             h.heap -= event_heap_bytes(&row).unwrap_or_default();
@@ -179,6 +234,22 @@ impl LiveIndex {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn mapped_stats(&self) -> (usize, usize) {
+        (
+            self.history
+                .cold_main
+                .iter()
+                .filter(|row| !row.packed.is_empty())
+                .count(),
+            self.history
+                .mapped
+                .file
+                .as_ref()
+                .map_or(0, |file| file.bytes().len()),
+        )
+    }
+
     fn visit_indices(
         &self,
         file: &mut File,
@@ -194,12 +265,16 @@ impl LiveIndex {
             .get(h.cold_end)
             .copied()
             .unwrap_or_else(|| self.version.point.file.bytes());
-        // Batch sequential reads only. Random lookups keep their small buffer.
-        let capacity = cold_bytes.min(256 * 1024) as usize;
-        let mut reader = BufReader::with_capacity(capacity, file);
+        // Allocate a read buffer only for a miss. Skipping a packed row
+        // leaves the journal cursor untouched, including across large gaps.
+        let file = &*file;
+        let mut reader = None;
         let mut bytes = Vec::new();
         let mut position = 0;
-        for i in indices {
+        let mut journal_row = |i: usize| -> Result<JournalEvent> {
+            let reader = reader.get_or_insert_with(|| {
+                BufReader::with_capacity(cold_bytes.min(256 * 1024) as usize, file)
+            });
             let skip = h.offsets[i] - position;
             if skip != 0 {
                 reader.seek_relative(skip as i64)?;
@@ -211,6 +286,21 @@ impl LiveIndex {
             let mut row: JournalEvent = serde_json::from_slice(&bytes)?;
             if !h.exact {
                 trim_observation(&mut row, &h.retained);
+            }
+            Ok(row)
+        };
+        // Both readers visit every cold main row in order. The UI also
+        // visits intervening records. Exact histories have no packed rows.
+        let mut main = h.cold_main.iter().peekable();
+        for i in indices {
+            let cached = main
+                .next_if(|entry| entry.index == i)
+                .and_then(|entry| h.mapped.read(entry));
+            let mut row = match cached {
+                Some(row) => row,
+                None => journal_row(i)?,
+            };
+            if !h.exact {
                 h.retire_if_old(i, &mut row);
             }
             visit(i, row);
@@ -233,12 +323,16 @@ impl LiveIndex {
         let hot = h.rows.iter().filter(|row| required_for_main(row));
         if rows.is_empty() {
             rows.reserve_exact(h.cold_main.len() + hot.clone().count());
-            self.visit_indices(file, h.cold_main.iter().copied(), |_, row| rows.push(row))?;
+            self.visit_indices(
+                file,
+                h.cold_main.iter().map(|entry| entry.index),
+                |_, row| rows.push(row),
+            )?;
         } else {
             // During the first scan a snapshot may have left the deque
             // before its successor arrived. Both lists are in eviction order.
-            for (&index, row) in h.cold_main.iter().zip(&mut rows) {
-                h.retire_if_old(index, row);
+            for (entry, row) in h.cold_main.iter().zip(&mut rows) {
+                h.retire_if_old(entry.index, row);
             }
         }
         rows.extend(hot.cloned());
@@ -387,6 +481,10 @@ impl History {
                 } else {
                     self.exact = true;
                 }
+            }
+            if self.exact {
+                self.mapped = MappedHistory::default();
+                self.cold_main = Vec::new();
             }
             if matches!(
                 event.kind.as_str(),
@@ -705,7 +803,13 @@ impl Storage {
         let mut index = LiveIndex {
             session,
             version,
-            history: History::default(),
+            history: History {
+                mapped: MappedHistory {
+                    capacity: self.journal_map_max_bytes,
+                    file: None,
+                },
+                ..History::default()
+            },
             step_events: Some(Vec::new()),
         };
         let limit = self.journal_cache_max_bytes;
@@ -808,5 +912,41 @@ impl Storage {
             checkpoint_enabled,
             h.offsets.len(),
         )
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[test]
+fn packed_history_decodes_legacy_and_current_records() {
+    let mut cache = MappedHistory {
+        capacity: 4096,
+        file: None,
+    };
+    for checksum in [None, Some("original-checksum".to_string())] {
+        let original = JournalEvent {
+            schema_version: if checksum.is_some() {
+                SCHEMA_VERSION
+            } else {
+                1
+            },
+            event_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            seq: "7".into(),
+            kind: "request.snapshot".into(),
+            created_at: now_timestamp(),
+            checksum,
+            payload: json!({"purpose":"main","ids":[u64::MAX, -4, 1.5, true, null, "中文"]}),
+        };
+        let mut entry = ColdRow {
+            index: 6,
+            packed: cache.store(&original),
+        };
+        let decoded = cache.read(&entry).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&decoded).unwrap(),
+            serde_json::to_vec(&original).unwrap()
+        );
+        entry.packed.end -= 1;
+        assert!(cache.read(&entry).is_none());
     }
 }

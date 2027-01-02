@@ -558,6 +558,7 @@ async fn transcript_page_and_preview_recheck_original_asset_after_a_cached_read(
         temp.path(),
         crate::storage::StorageSettings {
             journal_cache_max_bytes: 192 * 1024,
+            ..Default::default()
         },
     )
     .unwrap();

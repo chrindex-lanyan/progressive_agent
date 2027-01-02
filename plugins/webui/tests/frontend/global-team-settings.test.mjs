@@ -685,7 +685,7 @@ test('web_read_proxy validates, normalizes, saves, clears, and stays hidden on l
   assert.equal(legacy.node('global-settings-web-read-proxy').disabled, true);
 });
 
-test('history cache validates the MiB range, preserves the active budget and can inherit again', async t => {
+test('a host with only a memory budget hides mapping and allows inheriting cache defaults again', async t => {
   let current = {...settings(0, false), journal_cache_mib: null, journal_cache_base_bytes: 67108864,
     journal_cache_active_bytes: 67108864, journal_cache_env: false};
   const f = fixture(t, (method, params) => {
@@ -696,7 +696,9 @@ test('history cache validates the MiB range, preserves the active budget and can
   const input = f.node('global-settings-journal-cache');
   const change = value => { input.value = value; input.oninput(); };
   assert.equal(f.node('global-settings-performance').hidden, false);
-  assert.match(input.placeholder, /64 MiB/);
+  assert.equal(f.node('global-settings-map-field').hidden, true);
+  assert.equal(f.node('global-settings-journal-map').disabled, true);
+  assert.match(input.placeholder, /64 MB/);
   assert.equal(input.value, '');
   for (const invalid of ['15', '1025', '63.5', '1e2']) {
     change(invalid);
@@ -710,20 +712,110 @@ test('history cache validates the MiB range, preserves the active budget and can
   change('1024');
   assert.equal(await f.submit.onclick(), true);
   assert.deepEqual(f.requests.at(-1).params, {expected_revision: 0, journal_cache_mib: 1024});
-  assert.match(f.node('global-settings-cache-hint').textContent, /64 MiB/);
+  assert.match(f.node('global-settings-cache-hint').textContent, /64 MB/);
   assert.match(f.message.textContent, /重启/);
   change('');
   assert.equal(await f.submit.onclick(), true);
   assert.deepEqual(f.requests.at(-1).params, {expected_revision: 1, journal_cache_mib: null});
 });
 
+const withBudgets = {
+  journal_cache_mib: null, journal_cache_base_bytes: 64 * 1024 ** 2, journal_cache_active_bytes: 64 * 1024 ** 2, journal_cache_env: false,
+  journal_map_mib: null, journal_map_base_bytes: 4096 * 1024 ** 2, journal_map_active_bytes: 4096 * 1024 ** 2, journal_map_env: false,
+};
+
+test('file mapping validates independently and saves only changed limits in MB', async t => {
+  let current = {...settings(0, false), ...withBudgets};
+  const f = fixture(t, (method, {expected_revision, ...patch}) => {
+    if (method === save) current = {...current, ...patch, revision: expected_revision + 1};
+    return {result: current};
+  });
+  await f.view.open();
+  const input = f.node('global-settings-journal-map');
+  const hint = f.node('global-settings-map-hint'), error = f.node('global-settings-map-validation');
+  const change = value => {input.value = value; input.oninput();};
+  assert.equal(f.node('global-settings-map-field').hidden, false);
+  assert.equal(input.disabled, false);
+  assert.match(input.placeholder, /4096 MB/);
+  assert.match(hint.textContent, /按需/);
+  f.change(true);
+  for (const invalid of ['0', '255', '32769', '512.5', '4e3', '4096MB']) {
+    change(invalid);
+    assert.equal(f.submit.disabled, true);
+    assert.equal(error.hidden, false);
+    assert.match(error.textContent, /256–32768/);
+    assert.equal(await f.submit.onclick(), false);
+  }
+  assert.equal(f.requests.length, 1);
+  change('256');
+  assert.equal(error.hidden, true);
+  f.node('global-settings-discard').onclick();
+  assert.equal(input.value, '');
+  change('32768');
+  assert.equal(await f.submit.onclick(), true);
+  assert.deepEqual(f.requests.at(-1).params, {expected_revision: 0, journal_map_mib: 32768});
+  assert.match(f.message.textContent, /重启/);
+  assert.match(hint.textContent, /4096 MB/);
+  change('256');
+  const cache = f.node('global-settings-journal-cache');
+  cache.value = '128';
+  cache.oninput();
+  assert.equal(await f.submit.onclick(), true);
+  assert.deepEqual(f.requests.at(-1).params, {expected_revision: 1, journal_cache_mib: 128, journal_map_mib: 256});
+  change('');
+  assert.equal(await f.submit.onclick(), true);
+  assert.deepEqual(f.requests.at(-1).params, {expected_revision: 2, journal_map_mib: null});
+});
+
+test('a conflicting mapping edit retains the draft and reads the new memory budget before saving', async t => {
+  let current = {...settings(0, false), ...withBudgets};
+  const f = fixture(t, (method, params) => {
+    if (method === save && current.revision === 0) {
+      current = {...current, revision: 1, journal_cache_mib: 512, journal_map_mib: 2048};
+      return failure(-32009, {code:'settings_revision_mismatch', current_revision:1});
+    }
+    if (method === save) current = {...current, revision: 2, journal_map_mib: params.journal_map_mib};
+    return {result: current};
+  });
+  await f.view.open();
+  const input = f.node('global-settings-journal-map');
+  input.value = '8192';
+  input.oninput();
+  assert.equal(await f.submit.onclick(), false);
+  assert.equal(f.submit.disabled, true);
+  assert.equal(await f.reload.onclick(), true);
+  assert.equal(input.value, '8192');
+  assert.equal(f.node('global-settings-journal-cache').value, '512');
+  assert.match(f.message.textContent, /文件映射.*2048 MB/);
+  assert.equal(await f.submit.onclick(), true);
+  assert.deepEqual(f.requests.at(-1).params, {expected_revision: 1, journal_map_mib: 8192});
+  assert.equal(f.view.hasDirty(), false);
+});
+
+test('an environment mapping limit locks only its own input', async t => {
+  const f = fixture(t, method => ({result: {...settings(method === save ? 1 : 0, false), ...withBudgets,
+    journal_map_mib: 256, journal_map_env: true, journal_cache_mib: method === save ? 32 : null}}));
+  await f.view.open();
+  const map = f.node('global-settings-journal-map');
+  assert.equal(map.disabled, true);
+  assert.equal(map.value, '');
+  assert.match(map.placeholder, /4096 MB/);
+  assert.match(f.node('global-settings-map-hint').textContent, /PA_STORAGE_JOURNAL_MAP_MAX_BYTES/);
+  const cache = f.node('global-settings-journal-cache');
+  cache.value = '32';
+  cache.oninput();
+  assert.equal(await f.submit.onclick(), true);
+  assert.deepEqual(f.requests.at(-1).params, {expected_revision: 0, journal_cache_mib: 32});
+});
+
 test('an environment budget overrides the saved cache and unrelated saves leave it alone', async t => {
-  const f = fixture(t, method => ({result: {...settings(method === save ? 1 : 0, method === save),
+  const f = fixture(t, method => ({result: {...settings(method === save ? 1 : 0, method === save), ...withBudgets,
     journal_cache_mib: 64, journal_cache_active_bytes: 0, journal_cache_base_bytes: 0, journal_cache_env: true}}));
   await f.view.open();
   const input = f.node('global-settings-journal-cache');
   assert.equal(input.disabled, true);
   assert.match(input.placeholder, /已关闭/);
+  assert.match(f.node('global-settings-map-hint').textContent, /暂不使用/);
   f.change(true);
   assert.equal(await f.submit.onclick(), true);
   assert.deepEqual(f.requests.at(-1).params, {expected_revision: 0, team_enabled_by_default: true});

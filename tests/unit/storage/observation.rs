@@ -679,12 +679,15 @@ fn long_history_across_cache_budget() {
             root.path(),
             StorageSettings {
                 journal_cache_max_bytes: mib * 1024 * 1024,
+                ..Default::default()
             },
         )
         .unwrap();
         println!("stage=initial");
+        let initial = Instant::now();
         let audit = append_index_note(&mut store, session);
         let (rows, _, total) = store.main_request_history(session, true).unwrap();
+        println!("initial_ms={}", initial.elapsed().as_millis());
         assert_eq!(total, count + 1);
         let returned = rows.len();
         assert_visible(&rows, &ids);
@@ -722,6 +725,7 @@ fn long_history_across_cache_budget() {
         let index = store.verified_offsets(session).unwrap();
         let hot = index.map(|idx| idx.hot_rows().count());
         let cold_main = index.map(|idx| idx.cold_main_count());
+        let (mapped, mapped_bytes) = index.map(|idx| idx.mapped_stats()).unwrap_or_default();
         let charged = index
             .map(|idx| idx.charge())
             .unwrap_or_else(|| store.journal_cache.iter().map(|c| c.accounted_bytes).sum());
@@ -744,7 +748,7 @@ fn long_history_across_cache_budget() {
             let _ = store.team_mode(session).unwrap();
         }
         println!(
-            "events={count} mib={mib} bytes={} full={full} hot={hot:?} charged={charged} reads_ms={ms} read_scans={scans} steps_ms={} step_scans={} returned={returned} cold_main={cold_main:?}",
+            "events={count} mib={mib} bytes={} full={full} hot={hot:?} charged={charged} reads_ms={ms} read_scans={scans} steps_ms={} step_scans={} returned={returned} cold_main={cold_main:?} mapped={mapped} mapped_bytes={mapped_bytes}",
             path.metadata().unwrap().len(),
             start.elapsed().as_millis(),
             journal_scan_count_for_test() - before
@@ -781,18 +785,7 @@ fn long_history_across_cache_budget() {
                 phases[usize::from(idx.partial())].push(elapsed);
             }
             assert_eq!(journal_scan_count_for_test(), scans);
-            for (phase, mut times) in phases.into_iter().enumerate() {
-                assert!(!times.is_empty());
-                let first = times[0];
-                times.sort_unstable();
-                let n = times.len();
-                println!(
-                    "phase={phase} n={n} first_us={first} p50_us={} p95_us={} max_us={}",
-                    times[n / 2],
-                    times[(n * 95).div_ceil(100) - 1],
-                    times[n - 1]
-                );
-            }
+            report_history_phases(phases);
         }
         println!("stage=increment");
         let AppendOutcome::Committed(next) = store.append(EventDraft {
@@ -823,4 +816,100 @@ fn long_history_across_cache_budget() {
                 .is_empty()
         );
     }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn report_history_phases(phases: [Vec<u128>; 2]) {
+    for (phase, mut times) in phases.into_iter().enumerate() {
+        assert!(!times.is_empty());
+        let first = times[0];
+        times.sort_unstable();
+        let n = times.len();
+        println!(
+            "phase={phase} n={n} first_us={first} p50_us={} p95_us={} max_us={}",
+            times[n / 2],
+            times[(n * 95).div_ceil(100) - 1],
+            times[n - 1]
+        );
+    }
+}
+
+// Use large tool outputs to reach the minimum production mapping size
+// without generating millions of events. Time steady reads on both sides.
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+#[ignore = "256 MiB mapping boundary; run explicitly with --release --nocapture"]
+fn request_history_across_mapping_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let settings = StorageSettings {
+        journal_cache_max_bytes: 16 << 20,
+        journal_map_max_bytes: 256 << 20,
+    };
+    let mut store =
+        Storage::open_with_settings(&root.path().join("data"), root.path(), settings).unwrap();
+    let session = store
+        .create_session(Uuid::new_v4(), "map boundary")
+        .unwrap()
+        .id;
+    let mut phases = [Vec::new(), Vec::new()];
+    let mut sealed = None;
+    let mut slowest = (0, 0, 0, 0);
+    let body = "x".repeat(512 * 1024);
+    println!("start events=576 mib=16");
+    let mut before = 0;
+    for n in 1..=576 {
+        let draft = EventDraft {
+            event_id: Uuid::new_v4(),
+            session_id: session,
+            kind: "tool.result".into(),
+            created_at: now_timestamp(),
+            payload: json!({"status":"completed","effect":"none","message":{"role":"tool","content":body},"n":n}),
+        };
+        let start = std::time::Instant::now();
+        assert!(matches!(store.append(draft), AppendOutcome::Committed(_)));
+        if n < 510 {
+            continue;
+        }
+        let committed = start.elapsed().as_micros();
+        let (rows, _, total) = store.main_request_history(session, true).unwrap();
+        let projected = start.elapsed().as_micros();
+        assert_eq!(rows.len(), total);
+        assert!(
+            rows.iter()
+                .skip(1)
+                .enumerate()
+                .all(|(i, row)| row.payload["n"] == i + 1)
+        );
+        assert_eq!(rows.last().unwrap().payload["message"]["content"], body);
+        drop(rows);
+        let elapsed = start.elapsed().as_micros();
+        if n == 510 {
+            println!("stage=steady");
+            before = journal_scan_count_for_test();
+            continue;
+        }
+        let build = projected - committed;
+        let release = elapsed - projected;
+        slowest = slowest.max((elapsed, n, committed, build));
+        let index = store.verified_offsets(session).unwrap().unwrap();
+        let (mapped, bytes) = index.mapped_stats();
+        assert!(bytes as u64 <= settings.journal_map_max_bytes);
+        if mapped < index.cold_main_count() {
+            if sealed.is_none() {
+                println!("stage=full");
+                println!(
+                    "at={n} mapped={mapped} mapped_bytes={bytes} append_us={committed} build_us={build} check_drop_us={release}"
+                );
+            }
+            assert_eq!(*sealed.get_or_insert((mapped, bytes)), (mapped, bytes));
+        }
+        phases[usize::from(sealed.is_some())].push(elapsed);
+    }
+    assert_eq!(journal_scan_count_for_test(), before);
+    let (total, n, append, build) = slowest;
+    println!(
+        "slowest_at={n} total_us={total} append_us={append} build_us={build} check_drop_us={}",
+        total - append - build
+    );
+    report_history_phases(phases);
 }

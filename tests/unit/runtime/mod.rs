@@ -5998,6 +5998,7 @@ async fn read_batch_rejected_result_does_not_reexecute_or_strand_other_reads() {
         &mut f,
         crate::storage::StorageSettings {
             journal_cache_max_bytes: 0,
+            ..Default::default()
         },
     )
     .await;

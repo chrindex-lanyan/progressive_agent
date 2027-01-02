@@ -1389,6 +1389,7 @@ impl Storage {
             recent: Default::default(),
             journal_cache: Vec::new(),
             journal_cache_max_bytes: settings.journal_cache_max_bytes,
+            journal_map_max_bytes: settings.journal_map_max_bytes,
             oversized_journal: None,
             published_assets: Default::default(),
             live_index: None,

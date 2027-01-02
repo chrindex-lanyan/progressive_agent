@@ -18,10 +18,11 @@
 | P2-2 | 后台作业 | 观察折叠、运行和完成后的查询量及通知 |
 | P2-3 | 历史搜索 | 验证分页、详情和跨工作区可见性 |
 
-可用以下命令复查存储层。第一组用 1.3 万至 10 万条合成事件覆盖不同预算，并在同一会话中比较首次淘汰前后的延迟，第二组在 Linux 对比首次和连续五次状态查询。同时记录进程私有内存、工作集和冷历史读取量。整卷校验次数不能代表实际读取量。
+可用以下命令复查存储层。第一组用 1.3 万至 10 万条合成事件覆盖不同预算，并在同一会话中比较首次淘汰前后的延迟，第二组用大块工具输出测量文件映射写满前后的延迟，第三组在 Linux 对比首次和连续五次状态查询。同时记录进程私有内存、工作集和冷历史读取量。整卷校验次数不能代表实际读取量。
 
 ```sh
 cargo test --release --locked -p progressive_agent --lib long_history_across_cache_budget -- --ignored --nocapture
+cargo test --release --locked -p progressive_agent --lib request_history_across_mapping_limit -- --ignored --nocapture
 cargo test --locked -p progressive_agent --lib state_window_beyond_the_decoded_journal_budget -- --ignored --nocapture
 ```
 

@@ -601,13 +601,20 @@
   <details id="global-settings-performance" class="settings-advanced" hidden>
     <summary>性能</summary>
     <div class="settings-grid">
-      <div class="settings-field">
-        <label for="global-settings-journal-cache">每工作区会话历史缓存（MiB）</label>
-        <input id="global-settings-journal-cache" type="text" inputmode="numeric" autocomplete="off" placeholder="默认 64" aria-describedby="global-settings-cache-hint global-settings-cache-validation" disabled>
+      <div class="settings-field" id="global-settings-cache-field" hidden>
+        <label for="global-settings-journal-cache">历史缓存内存上限（MB）</label>
+        <input id="global-settings-journal-cache" type="text" inputmode="numeric" autocomplete="off" placeholder="默认 64" aria-describedby="global-settings-cache-hint global-settings-cache-validation global-settings-performance-hint" disabled>
         <p id="global-settings-cache-hint" class="hint"></p>
         <p id="global-settings-cache-validation" class="field-error" role="alert" hidden></p>
       </div>
+      <div class="settings-field" id="global-settings-map-field" hidden>
+        <label for="global-settings-journal-map">文件映射上限（MB）</label>
+        <input id="global-settings-journal-map" type="text" inputmode="numeric" autocomplete="off" placeholder="默认 4096" aria-describedby="global-settings-map-hint global-settings-map-validation global-settings-performance-hint" disabled>
+        <p id="global-settings-map-hint" class="hint"></p>
+        <p id="global-settings-map-validation" class="field-error" role="alert" hidden></p>
+      </div>
     </div>
+    <p id="global-settings-performance-hint" class="hint">每个工作区独立计算。留空跟随启动配置，重启 PA 后生效。</p>
   </details>
   <p id="global-settings-dirty" class="hint" hidden></p>
   <p id="global-settings-status" class="status" role="status" aria-live="polite"></p>

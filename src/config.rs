@@ -25,6 +25,10 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+pub(crate) const JOURNAL_CACHE_ENV: &str = "PA_STORAGE_JOURNAL_CACHE_MAX_BYTES";
+pub(crate) const JOURNAL_MAP_ENV: &str = "PA_STORAGE_JOURNAL_MAP_MAX_BYTES";
+pub(crate) const JOURNAL_MAP_MIB: std::ops::RangeInclusive<u16> = 256..=32768;
+
 /// Every environment variable that configuration loading may consult.
 ///
 /// The list is exhaustive by design: only these startup-domain fields can be
@@ -54,7 +58,8 @@ pub const CONFIGURATION_ENV_NAMES: &[&str] = &[
     "PA_MODEL_ID",
     "PA_INGRESS_CONFIG_JSON",
     "PA_EXPORTS_TTL_SECONDS",
-    "PA_STORAGE_JOURNAL_CACHE_MAX_BYTES",
+    JOURNAL_CACHE_ENV,
+    JOURNAL_MAP_ENV,
 ];
 
 const MAX_ENV_PATH_BYTES: usize = 8_192;
@@ -462,6 +467,11 @@ impl Config {
         if self.max_clients == 0 || self.max_clients > u32::MAX as usize {
             bail!("max_clients must be between 1 and {}", u32::MAX);
         }
+        let min = u64::from(*JOURNAL_MAP_MIB.start()) << 20;
+        let max = u64::from(*JOURNAL_MAP_MIB.end()) << 20;
+        if !(min..=max).contains(&self.storage.journal_map_max_bytes) {
+            bail!("storage.journal_map_max_bytes must be between {min} and {max}");
+        }
         validate_directory("data_dir", &self.data_dir)?;
         validate_directory("workspace_dir", &self.workspace_dir)?;
         if let Some(workspaces) = &self.workspaces {
@@ -800,10 +810,11 @@ impl Config {
         if let Some(value) = environment_unsigned::<u64>(&values, "PA_EXPORTS_TTL_SECONDS")? {
             self.exports.ttl_seconds = value;
         }
-        if let Some(value) =
-            environment_unsigned::<usize>(&values, "PA_STORAGE_JOURNAL_CACHE_MAX_BYTES")?
-        {
+        if let Some(value) = environment_unsigned::<usize>(&values, JOURNAL_CACHE_ENV)? {
             self.storage.journal_cache_max_bytes = value;
+        }
+        if let Some(value) = environment_unsigned::<u64>(&values, JOURNAL_MAP_ENV)? {
+            self.storage.journal_map_max_bytes = value;
         }
 
         Ok(())

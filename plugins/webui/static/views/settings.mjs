@@ -277,7 +277,10 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     ['blackboard_enabled_by_default', $('global-settings-blackboard-default')],
     ['ai_approval', $('global-settings-ai-approval')],
   ];
-  const cacheInput = $('global-settings-journal-cache');
+  const budgets = [
+    {name: 'cache', key: 'journal_cache_mib', label: '历史缓存', min: 16, max: 1024},
+    {name: 'map', key: 'journal_map_mib', label: '文件映射', min: 256, max: 32768},
+  ].map(spec => ({...spec, input: $('global-settings-journal-' + spec.name)}));
   const proxyInput = $('global-settings-web-read-proxy');
   const proxyMode = $('global-settings-proxy-mode');
   const bypass = $('global-settings-proxy-bypass');
@@ -293,13 +296,14 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
   const edits = () => Object.entries(draft).filter(([key, value]) => baseline !== null && value !== baseline.values[key]
     && (key !== 'web_read_proxy' || manual()) && (key !== 'proxy_bypass' || draft.proxy_mode !== 'direct'));
   const hasDirty = () => applyReminders || edits().length > 0;
-  const cacheSupported = () => Object.hasOwn(baseline?.values ?? {}, 'journal_cache_mib');
-  const cacheDirty = () => cacheSupported() && !baseline.cacheEnv && draft.journal_cache_mib !== baseline.values.journal_cache_mib;
-  const cacheError = () => {
-    const value = draft.journal_cache_mib;
-    return cacheDirty() && value !== '' && (!/^[1-9][0-9]*$/.test(value) || Number(value) < 16 || Number(value) > 1024)
-      ? '请输入 16–1024 之间的整数，或留空恢复启动配置。' : '';
+  const budgetDirty = ({key}) => baseline?.budgets[key]?.env === false && draft[key] !== baseline.values[key];
+  const budgetError = budget => {
+    const {key, min, max} = budget, value = draft[key];
+    return budgetDirty(budget) && value !== '' && (!/^[1-9][0-9]*$/.test(value) || Number(value) < min || Number(value) > max)
+      ? `请输入 ${min}–${max} 之间的整数，或留空恢复启动配置。` : '';
   };
+  const mb = 1024 * 1024;
+  const amount = bytes => bytes === 0 ? '已关闭' : bytes % mb ? bytes + ' B' : (bytes / mb) + ' MB';
   const proxySupported = () => Object.hasOwn(baseline?.values ?? {}, 'web_read_proxy');
   const hasModes = () => Object.hasOwn(baseline?.values ?? {}, 'proxy_mode');
   const manual = () => !hasModes() || draft.proxy_mode === 'manual';
@@ -357,24 +361,29 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     const aiField = $('global-settings-ai-approval-field');
     if (aiField) aiField.hidden = baseline !== null && !Object.hasOwn(baseline.values, 'ai_approval');
     const performance = $('global-settings-performance');
-    if (performance) performance.hidden = !cacheSupported();
-    if (cacheInput) {
-      cacheInput.disabled = !ready || !cacheSupported() || baseline.cacheEnv;
-      const text = baseline?.cacheEnv ? '' : (draft.journal_cache_mib ?? '');
-      if (cacheInput.value !== text) cacheInput.value = text;
-      if (cacheSupported()) {
-        const mib = 1024 * 1024;
-        const amount = bytes => bytes === 0 ? '已关闭' : bytes % mib ? bytes + ' B' : (bytes / mib) + ' MiB';
-        cacheInput.placeholder = (baseline.cacheEnv ? '环境变量' : '跟随启动配置') + ' · ' + amount(baseline.cacheBase);
-        const hint = $('global-settings-cache-hint');
-        if (hint) hint.textContent = baseline.cacheEnv
-          ? '由环境变量 PA_STORAGE_JOURNAL_CACHE_MAX_BYTES 指定。'
-          : '当前' + (baseline.cacheActive ? ' ' : '') + amount(baseline.cacheActive) + '。范围 16–1024，留空跟随启动配置。重启 PA 后生效。';
+    if (performance) performance.hidden = !budgets.some(({key}) => baseline?.budgets[key]);
+    for (const budget of budgets) {
+      const {name, key, min, max, input} = budget, config = baseline?.budgets[key];
+      const field = $('global-settings-' + name + '-field');
+      if (field) field.hidden = !config;
+      if (!input) continue;
+      input.disabled = !ready || !config || config.env;
+      const text = !config || config.env ? '' : draft[key];
+      if (input.value !== text) input.value = text;
+      if (!config) continue;
+      input.placeholder = (config.env ? '环境变量' : '跟随启动配置') + ' · ' + amount(config.base);
+      const hint = $('global-settings-' + name + '-hint');
+      if (hint) {
+        const source = config.env ? `由环境变量 PA_STORAGE_JOURNAL_${name.toUpperCase()}_MAX_BYTES 指定。`
+          : `当前 ${amount(config.active)} · 范围 ${min}–${max}。`;
+        const mapHint = baseline.budgets.journal_cache_mib?.active === 0
+          ? '历史缓存已关闭，文件映射暂不使用。' : '按需使用，不预占等量内存。';
+        hint.textContent = source + (name === 'map' ? mapHint : '');
       }
+      const validation = $('global-settings-' + name + '-validation'), issue = budgetError(budget);
+      input.setAttribute('aria-invalid', String(!!issue));
+      if (validation) { validation.textContent = issue; validation.hidden = !issue; }
     }
-    const cacheValidation = $('global-settings-cache-validation');
-    const cacheIssue = cacheError();
-    if (cacheValidation) { cacheValidation.textContent = cacheIssue; cacheValidation.hidden = !cacheIssue; }
     const proxyField = $('global-settings-web-read-proxy-field');
     if (proxyField) proxyField.hidden = baseline === null || !proxySupported();
     const modeField = $('global-settings-proxy-mode-field');
@@ -425,10 +434,10 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
       reloadButton.disabled = !ready;
       markBusy(reloadButton,busy?.saving === false);
     }
-    const writable = cacheDirty() || reminderPatch() || proxyDirty() || switches.some(([key]) =>
+    const writable = budgets.some(budgetDirty) || reminderPatch() || proxyDirty() || switches.some(([key]) =>
       Object.hasOwn(baseline?.values ?? {}, key) && draft[key] !== baseline.values[key]);
     if (saveButton) {
-      saveButton.disabled = !ready || needsRead || !writable || !!error || !!pError || !!cacheIssue;
+      saveButton.disabled = !ready || needsRead || !writable || !!error || !!pError || budgets.some(budgetError);
       markBusy(saveButton,busy?.saving === true);
     }
     if (discardButton) { discardButton.hidden = !hasDirty(); discardButton.disabled = busy !== null; }
@@ -453,8 +462,11 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
       throw new Error('通用设置响应无效');
     }
     const values = Object.fromEntries(switches.filter(([key]) => Object.hasOwn(result, key)).map(([key]) => [key, result[key]]));
-    if (Object.hasOwn(result, 'journal_cache_mib')) {
-      values.journal_cache_mib = String(result.journal_cache_mib ?? '');
+    const limits = {};
+    for (const {name, key} of budgets) if (Object.hasOwn(result, key)) {
+      values[key] = String(result[key] ?? '');
+      const prefix = 'journal_' + name;
+      limits[key] = {base: result[prefix + '_base_bytes'], active: result[prefix + '_active_bytes'], env: result[prefix + '_env'] === true};
     }
     if (Object.hasOwn(result, 'web_read_proxy')) values.web_read_proxy = result.web_read_proxy ?? '';
     if (Object.hasOwn(result, 'proxy_mode')) {
@@ -482,8 +494,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
         }
       }
     }
-    return {revision: result.revision, values, source, bounds, proxyStatus: result.proxy_status,
-      cacheBase: result.journal_cache_base_bytes, cacheActive: result.journal_cache_active_bytes, cacheEnv: result.journal_cache_env === true};
+    return {revision: result.revision, values, source, bounds, proxyStatus: result.proxy_status, budgets: limits};
   }
   function handleFailure(error, saving) {
     if (error?.status === 401) { onAuthError(error); return; }
@@ -503,9 +514,10 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     const changes = edits(), previous = baseline;
     const patch = saving ? Object.fromEntries(switches.filter(([key]) => Object.hasOwn(previous.values, key)
       && draft[key] !== previous.values[key]).map(([key]) => [key, draft[key]])) : {};
-    if (saving && cacheDirty()) {
-      if (cacheError()) return false;
-      patch.journal_cache_mib = draft.journal_cache_mib === '' ? null : Number(draft.journal_cache_mib);
+    if (saving) for (const budget of budgets.filter(budgetDirty)) {
+      if (budgetError(budget)) return false;
+      const {key} = budget;
+      patch[key] = draft[key] === '' ? null : Number(draft[key]);
     }
     if (saving && proxyDirty()) {
       const error = proxyError();
@@ -532,7 +544,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
       const latest = snapshot(result);
       if (saving && (latest.revision <= previous.revision
           || switches.some(([key]) => Object.hasOwn(patch, key) && latest.values[key] !== patch[key])
-          || (Object.hasOwn(patch, 'journal_cache_mib') && latest.values.journal_cache_mib !== draft.journal_cache_mib)
+          || budgets.some(({key}) => Object.hasOwn(patch, key) && latest.values[key] !== draft[key])
           || (Object.hasOwn(patch, 'web_read_proxy') && latest.values.web_read_proxy !== (patch.web_read_proxy ?? ''))
           || (patch.proxy_mode && latest.values.proxy_mode !== patch.proxy_mode)
           || (Object.hasOwn(patch, 'proxy_bypass') && latest.values.proxy_bypass !== patch.proxy_bypass)
@@ -549,7 +561,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
       if (saving) {
         const saved = patch.reminders ? '提醒设置从下一次尚未准备的主模型请求起生效。' : '';
         note('通用设置已保存。' + saved
-          + (Object.hasOwn(patch, 'journal_cache_mib') ? '会话历史缓存将在重启 PA 后生效。' : '')
+          + (budgets.some(({key}) => Object.hasOwn(patch, key)) ? '缓存设置将在重启 PA 后生效。' : '')
           + (Object.hasOwn(patch, 'team_enabled_by_default') ? '团队默认值仅对新会话生效。' : '')
           + (Object.hasOwn(patch, 'blackboard_enabled_by_default') ? '大黑板默认值仅对新会话生效。' : '')
           + (Object.hasOwn(patch, 'ai_approval') ? 'AI 自动审批从下一模型步骤生效。' : '')
@@ -563,7 +575,9 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
           + (Object.hasOwn(latest.values, 'blackboard_enabled_by_default') ? '；新会话默认启用大黑板：' + setting(latest.values.blackboard_enabled_by_default) : '')
           + (Object.hasOwn(latest.values, 'ai_approval') ? '；AI 自动审批：' + setting(latest.values.ai_approval) : '')
           + (Object.hasOwn(latest.values, 'web_read_proxy') ? '；全局代理：' + (latest.values.web_read_proxy || proxyLabels[latest.values.proxy_mode] || '直连') : '') + '。';
-        note('服务端当前：' + actual + '草稿已保留，请核对后保存或放弃。', 'is-ok', {autoClearMs: 0});
+        const limits = budgets.filter(budgetDirty).map(({key, label}) =>
+          label + '上限为' + (latest.values[key] ? latest.values[key] + ' MB' : '启动配置') + '。').join('');
+        note('服务端当前：' + actual + limits + '草稿已保留，请核对后保存或放弃。', 'is-ok', {autoClearMs: 0});
       } else {
         note();
       }
@@ -589,7 +603,8 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     if (!needsRead) note();
     update();
   };
-  for (const [field, input] of [['web_read_proxy', proxyInput], ['proxy_bypass', bypass], ['journal_cache_mib', cacheInput]]) if (input) input.oninput = () => {
+  const budgetInputs = budgets.map(({key, input}) => [key, input]);
+  for (const [field, input] of [['web_read_proxy', proxyInput], ['proxy_bypass', bypass], ...budgetInputs]) if (input) input.oninput = () => {
     if (input.disabled) return;
     draft = {...draft, [field]: input.value};
     if (!needsRead) note();

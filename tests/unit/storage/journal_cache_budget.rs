@@ -147,6 +147,7 @@ fn journal_cache_zero_and_tiny_budgets_keep_bodies_uncached_in_all_open_paths() 
             let data = temp.path().join("data");
             let settings = StorageSettings {
                 journal_cache_max_bytes: budget,
+                ..Default::default()
             };
             let mut store = match mode {
                 "fixed" => Storage::open_fixed_workspace_with_settings(

@@ -537,14 +537,22 @@ fn live_index_keeps_positions_when_even_trimmed_events_exceed_budget() {
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn grouped_read_results_recover_only_complete_lines_after_index_failure() {
-    for (streamed, torn_tail) in [(false, false), (false, true), (true, false), (true, true)] {
+    for (budget, torn_tail) in [None, Some(1), Some(16384)]
+        .into_iter()
+        .flat_map(|budget| [(budget, false), (budget, true)])
+    {
         let temp = tempfile::tempdir().unwrap();
         let mut store = open_store(&temp);
         let session = store.create_session(Uuid::new_v4(), "recovery").unwrap().id;
-        if streamed {
-            store.journal_cache_max_bytes = 1;
+        if let Some(bytes) = budget {
+            store.journal_cache_max_bytes = bytes;
         }
-        let prefix = append_audit(&mut store, session, "prefix");
+        let prefix = append_audit(&mut store, session, &"x".repeat(32768));
+        if budget == Some(16384) {
+            store.main_request_history(session, true).unwrap();
+            let index = store.verified_offsets(session).unwrap().unwrap();
+            assert_eq!(index.mapped_stats().0, 1);
+        }
         let drafts = read_results(session);
         let path = store.journal_path(session);
         store
@@ -1179,6 +1187,7 @@ fn sparse_history_restores_checkpoint_and_late_image_after_eviction() {
         assert_eq!(rows[2].event_id, latest.event_id);
         let index = store.verified_offsets(session).unwrap().unwrap();
         assert_eq!(index.cold_main_count(), 2);
+        assert_eq!(index.mapped_stats().0, index.cold_main_count());
     }
     snapshot(
         &mut store,
@@ -1190,9 +1199,115 @@ fn sparse_history_restores_checkpoint_and_late_image_after_eviction() {
         assert!(!compact);
         assert_eq!(total, original.len());
         assert_eq!(
+            store
+                .verified_offsets(session)
+                .unwrap()
+                .unwrap()
+                .mapped_stats(),
+            (0, 0)
+        );
+        assert_eq!(
             serde_json::to_value(rows).unwrap(),
             serde_json::to_value(&original).unwrap()
         );
         store.clear_journal_caches();
     }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn mapped_and_journal_rows_mix_without_changing_projection_or_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store
+        .create_session(Uuid::new_v4(), "mixed cache")
+        .unwrap()
+        .id;
+    let append = |store: &mut Storage, kind: &str, payload| {
+        let AppendOutcome::Committed(event) = store.append(EventDraft {
+            session_id: session,
+            event_id: Uuid::new_v4(),
+            kind: kind.into(),
+            created_at: now_timestamp(),
+            payload,
+        }) else {
+            panic!("fixture append")
+        };
+        event
+    };
+    let unknown = append(
+        &mut store,
+        "tool.result",
+        json!({"effect":"unknown","status":"failed"}),
+    );
+    let mut snapshots = Vec::new();
+    for i in 0..8 {
+        let note = append_audit(&mut store, session, "not a model input");
+        snapshots.push(append(&mut store, "request.snapshot", json!({
+            "purpose":"main", "context_event_ids":[unknown.event_id, note.event_id],
+            "skills":{"catalog":"s".repeat(4096)}, "project_instructions":{"system_offset":42,"text":"instructions"},
+            "extra":[i, "中文", u64::MAX, null, false, -1.5]
+        })));
+        append(
+            &mut store,
+            "model.response",
+            json!({"purpose":"main","message":{"content":i.to_string()}}),
+        );
+    }
+    // Cross the read buffer between selected events as well as the heap budget.
+    append_audit(&mut store, session, &"a".repeat(300_000));
+    append(
+        &mut store,
+        "context.summary",
+        json!({"covered_event_ids":[unknown.event_id],"covered_count":1}),
+    );
+    append_audit(&mut store, session, &"b".repeat(32_768));
+    let original = store.verified_journal(session).unwrap();
+    let projection = |store: &mut Storage| {
+        let (rows, _, total) = store.main_request_history(session, true).unwrap();
+        assert_eq!(total, original.len());
+        serde_json::to_vec(&rows).unwrap()
+    };
+    let expected = projection(&mut store);
+    store.journal_cache_max_bytes = 16 * 1024;
+    for capacity in [4_u64 << 30, 1024, 1] {
+        store.clear_journal_caches();
+        store.journal_map_max_bytes = capacity;
+        // Initial projection, repeated cold reads, raw reads and state pagination.
+        for _ in 0..2 {
+            assert_eq!(projection(&mut store), expected);
+        }
+        let index = store.verified_offsets(session).unwrap().unwrap();
+        let (mapped, bytes) = index.mapped_stats();
+        assert!(bytes as u64 <= capacity);
+        match capacity {
+            1 => assert_eq!(mapped, 0),
+            1024 => assert!((1..snapshots.len()).contains(&mapped)),
+            _ => assert_eq!(mapped, index.cold_main_count()),
+        }
+        let mut seen = Vec::new();
+        store
+            .visit_state_history(session, true, |row, count| {
+                if row.kind == "request.snapshot" {
+                    assert_eq!(count, Some(2));
+                    assert_eq!(row.payload["context_event_ids"], json!([unknown.event_id]));
+                }
+                seen.push(row.event_id);
+            })
+            .unwrap();
+        assert!(original.iter().map(|row| row.event_id).eq(seen));
+        assert_eq!(
+            store.indexed_event_at(session, 3).unwrap().unwrap().payload,
+            snapshots[0].payload
+        );
+    }
+    drop(store);
+    let mut store = open_store(&temp);
+    store.journal_cache_max_bytes = 16 * 1024;
+    assert_eq!(projection(&mut store), expected);
+    assert_eq!(projection(&mut store), expected);
+    assert_eq!(
+        serde_json::to_vec(&store.verified_journal(session).unwrap()).unwrap(),
+        serde_json::to_vec(&original).unwrap()
+    );
 }

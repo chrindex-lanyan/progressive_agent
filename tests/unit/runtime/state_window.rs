@@ -55,6 +55,7 @@ fn runtime_full_history_verifies_one_snapshot_and_rejects_changed_prefix() {
             root.path(),
             crate::storage::StorageSettings {
                 journal_cache_max_bytes: serialized,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -213,6 +214,7 @@ async fn state_window_reuses_final_summary_when_journal_facts_exceed_four_mib() 
         &workspace,
         crate::storage::StorageSettings {
             journal_cache_max_bytes: 512 * 1024,
+            ..Default::default()
         },
     )
     .unwrap();

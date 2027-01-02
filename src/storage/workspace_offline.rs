@@ -316,6 +316,7 @@ pub(super) fn open_for_relocation(data: &Path) -> Result<Storage> {
         recent: Default::default(),
         journal_cache: Vec::new(),
         journal_cache_max_bytes: 0,
+        journal_map_max_bytes: 0,
         oversized_journal: None,
         published_assets: Default::default(),
         live_index: None,

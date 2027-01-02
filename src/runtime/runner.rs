@@ -744,7 +744,7 @@ impl RuntimeService {
                     step.model.clone(),
                 );
             }
-            let inputs = self.db(move |s| s.pending_inputs(session)).await?;
+            let (inputs, new_ids) = self.db(move |s| s.pending_input_batch(session)).await?;
             {
                 let mut c = self.lock();
                 if let Some(owner) = c
@@ -797,9 +797,7 @@ impl RuntimeService {
             while let Some(input) = input_iter.next() {
                 self.wait_control(session, run, step.id).await?;
                 let id = input.id;
-                // Stable input UUID is also its user.message event identity.
-                let exists = self.db(move |s| s.event_status(session, id)).await?;
-                if exists.is_none() {
+                if new_ids.contains(&id) {
                     let injected_at = now();
                     match input.origin {
                         crate::journal::InputOrigin::TeamMessage

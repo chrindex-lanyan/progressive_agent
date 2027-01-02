@@ -894,7 +894,30 @@ impl Storage {
             .map(|cached| (&cached.version, cached.events.as_slice())))
     }
 
-    /// Only skill evidence, instruction scopes, budget and team mode.
+    /// An input may already have a committed user.message but no consuming
+    /// snapshot after a restart. Check the batch against one verified history.
+    pub(crate) fn pending_input_batch(
+        &self,
+        session: Uuid,
+    ) -> std::result::Result<(Vec<InputRecord>, HashSet<Uuid>), RpcError> {
+        let inputs = self.pending_inputs(session)?;
+        let mut new_ids = HashSet::with_capacity(inputs.len());
+        for input in &inputs {
+            self.check_event_owner(session, input.id)?;
+            new_ids.insert(input.id);
+        }
+        if !new_ids.is_empty() {
+            self.visit_step_facts(session, |event| {
+                if event.kind == "user.message" {
+                    new_ids.remove(&event.event_id);
+                }
+                Ok(())
+            })?;
+        }
+        Ok((inputs, new_ids))
+    }
+
+    /// Input identities, skill evidence, instruction scopes, budget and team mode.
     /// A spilled index retains these facts in their original order.
     pub(crate) fn visit_step_facts(
         &self,

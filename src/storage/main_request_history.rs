@@ -107,6 +107,8 @@ fn step_fact(event: &JournalEvent, skill_calls: &mut HashSet<Uuid>) -> Option<Jo
             .and_then(|s| Uuid::parse_str(s).ok())
     };
     match event.kind.as_str() {
+        // Only the stable ID is needed to resume injection before a snapshot.
+        "user.message" => return Some(with_payload(event, Value::Null)),
         "skill.selection"
         | crate::team::MODE_EVENT
         | "budget.opened"

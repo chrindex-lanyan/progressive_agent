@@ -20,6 +20,9 @@ use uuid::Uuid;
 
 const FILE: &str = "global-settings.json";
 const VERSION: u32 = 1;
+pub(super) const CACHE_ENV: &str = "PA_STORAGE_JOURNAL_CACHE_MAX_BYTES";
+const MIB: usize = 1024 * 1024;
+const CACHE_RANGE: std::ops::RangeInclusive<u16> = 16..=1024;
 const MAX_BYTES: u64 = 8192;
 const MAX_REVISION: u64 = (1 << 53) - 1;
 
@@ -30,6 +33,7 @@ fn default_blackboard_enabled() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct Snapshot {
     revision: u64,
+    journal_cache_mib: Option<u16>,
     team_enabled_by_default: bool,
     blackboard_enabled_by_default: bool,
     web_read_proxy: Option<String>,
@@ -52,6 +56,8 @@ impl Snapshot {
 struct Disk {
     version: u32,
     revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal_cache_mib: Option<u16>,
     team_enabled_by_default: bool,
     #[serde(default = "default_blackboard_enabled")]
     blackboard_enabled_by_default: bool,
@@ -72,6 +78,8 @@ struct Disk {
 #[serde(deny_unknown_fields)]
 pub(super) struct Save {
     expected_revision: u64,
+    #[serde(default, deserialize_with = "patch_value")]
+    journal_cache_mib: Option<Option<u16>>,
     #[serde(default, deserialize_with = "patch_value")]
     team_enabled_by_default: Option<bool>,
     #[serde(default, deserialize_with = "patch_value")]
@@ -139,6 +147,11 @@ impl Publication {
 }
 
 pub(super) struct Settings {
+    // Freeze at host startup so workers opened after a save have the same
+    // budget as existing workers. No live eviction or cross-workspace reload.
+    pub(super) cache_override_bytes: Option<usize>,
+    cache_base_bytes: usize,
+    cache_env: bool,
     state: Mutex<Publication>,
     // Release any retained publication fence before dropping the registry lock.
     registry: Arc<Registry>,
@@ -153,6 +166,8 @@ impl Settings {
         registry: Arc<Registry>,
         startup_team_default: bool,
         startup_blackboard_default: bool,
+        cache_base_bytes: usize,
+        cache_env: bool,
     ) -> Self {
         #[cfg(unix)]
         let loaded = registry.socket_directory().and_then(|dir| load(&dir));
@@ -163,6 +178,7 @@ impl Settings {
         let snapshot = match loaded {
             Ok(snapshot) => Some(snapshot.unwrap_or(Snapshot {
                 revision: 0,
+                journal_cache_mib: None,
                 team_enabled_by_default: startup_team_default,
                 blackboard_enabled_by_default: startup_blackboard_default,
                 web_read_proxy: None,
@@ -181,7 +197,15 @@ impl Settings {
             .as_ref()
             .is_some_and(|snapshot| snapshot.blackboard_enabled_by_default);
         let proxy = snapshot.as_ref().map(Snapshot::routes).unwrap_or_default();
+        let cache_override_bytes = snapshot
+            .as_ref()
+            .and_then(|s| s.journal_cache_mib)
+            .filter(|_| !cache_env)
+            .map(|mib| usize::from(mib) * MIB);
         Self {
+            cache_override_bytes,
+            cache_base_bytes,
+            cache_env,
             registry,
             state: Mutex::new(snapshot.map_or(Publication::Unavailable, Publication::Ready)),
             team_enabled_by_default: AtomicBool::new(team),
@@ -214,6 +238,10 @@ impl Settings {
     pub fn view(&self, snapshot: Snapshot) -> Value {
         let mut value = json!({
             "revision": snapshot.revision,
+            "journal_cache_mib": snapshot.journal_cache_mib,
+            "journal_cache_base_bytes": self.cache_base_bytes,
+            "journal_cache_env": self.cache_env,
+            "journal_cache_active_bytes": self.cache_override_bytes.unwrap_or(self.cache_base_bytes),
             "proxy_mode": snapshot.proxy_mode,
             "proxy_bypass": snapshot.proxy_bypass,
             "team_enabled_by_default": snapshot.team_enabled_by_default,
@@ -237,8 +265,15 @@ impl Settings {
             && args.web_read_proxy.is_none()
             && args.proxy_mode.is_none()
             && args.proxy_bypass.is_none()
+            && args.journal_cache_mib.is_none()
         {
             return Err(RpcError::invalid_params("global settings patch is empty"));
+        }
+        let journal_cache_mib = args.journal_cache_mib.unwrap_or(current.journal_cache_mib);
+        if journal_cache_mib.is_some_and(|mib| !CACHE_RANGE.contains(&mib)) {
+            return Err(RpcError::invalid_params(
+                "journal_cache_mib must be 16..1024 or null",
+            ));
         }
         let next_proxy_patch = match args.web_read_proxy {
             Some(raw) => Some(normalize_proxy_patch(raw)?),
@@ -287,6 +322,7 @@ impl Settings {
         }
         Ok(Snapshot {
             revision,
+            journal_cache_mib,
             proxy_bypass,
             team_enabled_by_default: args
                 .team_enabled_by_default
@@ -342,6 +378,7 @@ impl Settings {
         let bytes = serde_json::to_vec(&Disk {
             version: VERSION,
             revision,
+            journal_cache_mib: next.journal_cache_mib,
             team_enabled_by_default: next.team_enabled_by_default,
             blackboard_enabled_by_default: next.blackboard_enabled_by_default,
             web_read_proxy: next.web_read_proxy.clone(),
@@ -418,6 +455,7 @@ impl Settings {
         let bytes = serde_json::to_vec(&Disk {
             version: VERSION,
             revision,
+            journal_cache_mib: next.journal_cache_mib,
             team_enabled_by_default: next.team_enabled_by_default,
             blackboard_enabled_by_default: next.blackboard_enabled_by_default,
             web_read_proxy: next.web_read_proxy.clone(),
@@ -476,6 +514,9 @@ fn parse_settings_file(file: File, uid: u32) -> io::Result<Snapshot> {
     Ok(Snapshot {
         proxy_mode,
         proxy_bypass: disk.proxy_bypass,
+        journal_cache_mib: disk
+            .journal_cache_mib
+            .filter(|mib| CACHE_RANGE.contains(mib)),
         revision: disk.revision,
         team_enabled_by_default: disk.team_enabled_by_default,
         blackboard_enabled_by_default: disk.blackboard_enabled_by_default,
@@ -538,7 +579,7 @@ mod tests {
     }
 
     fn open(registry: Arc<Registry>, team: bool) -> Settings {
-        Settings::open(registry, team, true)
+        Settings::open(registry, team, true, 64 * MIB, false)
     }
 
     fn patch(settings: &Settings, body: Value) -> Result<Value, RpcError> {
@@ -548,13 +589,77 @@ mod tests {
     }
 
     #[test]
+    fn journal_budget_is_optional_and_applies_at_host_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        let settings = Settings::open(reg.clone(), false, true, 0, false);
+        let initial = settings.view(settings.get().unwrap());
+        assert!(initial["journal_cache_mib"].is_null());
+        assert_eq!(initial["journal_cache_active_bytes"], 0);
+        for invalid in [json!(15), json!(1025), json!(64.5), json!("64")] {
+            assert!(
+                patch(
+                    &settings,
+                    json!({"expected_revision":0, "journal_cache_mib":invalid})
+                )
+                .is_err()
+            );
+        }
+        let saved = patch(
+            &settings,
+            json!({"expected_revision":0,"journal_cache_mib":16}),
+        )
+        .unwrap();
+        assert_eq!(saved["journal_cache_active_bytes"], 0);
+        assert_eq!(saved["journal_cache_mib"], 16);
+        let reopened = open(reg.clone(), false);
+        assert_eq!(reopened.cache_override_bytes, Some(16 * MIB));
+        let saved = patch(
+            &reopened,
+            json!({"expected_revision":1,"journal_cache_mib":1024}),
+        )
+        .unwrap();
+        assert_eq!(saved["journal_cache_active_bytes"], 16 * MIB);
+        patch(
+            &reopened,
+            json!({"expected_revision":2,"team_enabled_by_default":true}),
+        )
+        .unwrap();
+        assert_eq!(
+            open(reg.clone(), false).cache_override_bytes,
+            Some(1024 * MIB)
+        );
+        let env = Settings::open(reg.clone(), false, true, 1234, true);
+        assert_eq!(env.cache_override_bytes, None);
+        let view = env.view(env.get().unwrap());
+        assert_eq!(view["journal_cache_active_bytes"], 1234);
+        assert_eq!(view["journal_cache_env"], true);
+        patch(
+            &reopened,
+            json!({"expected_revision":3,"journal_cache_mib":null}),
+        )
+        .unwrap();
+        assert_eq!(open(reg, false).cache_override_bytes, None);
+    }
+
+    #[test]
     fn persists_team_default_with_cas_and_legacy_file_compat() {
         let dir = tempfile::tempdir().unwrap();
         let reg = registry(dir.path());
         let settings = open(reg.clone(), false);
+        let expected = |revision: u64, team: bool, blackboard: bool| {
+            json!({
+                "revision": revision,
+                "team_enabled_by_default": team,
+                "blackboard_enabled_by_default": blackboard,
+                "web_read_proxy": null, "proxy_mode":"direct", "proxy_bypass":"",
+                "journal_cache_mib": null, "journal_cache_base_bytes": 64 * MIB,
+                "journal_cache_active_bytes": 64 * MIB, "journal_cache_env":false
+            })
+        };
         assert_eq!(
             settings.view(settings.get().unwrap()),
-            json!({"revision": 0, "team_enabled_by_default": false, "blackboard_enabled_by_default": true, "web_read_proxy": null, "proxy_mode":"direct","proxy_bypass":""})
+            expected(0, false, true)
         );
         assert!(settings.blackboard_enabled());
         assert_eq!(settings.web_read_proxy(), None);
@@ -563,20 +668,14 @@ mod tests {
             json!({"expected_revision": 0, "team_enabled_by_default": true}),
         )
         .unwrap();
-        assert_eq!(
-            saved,
-            json!({"revision": 1, "team_enabled_by_default": true, "blackboard_enabled_by_default": true, "web_read_proxy": null, "proxy_mode":"direct","proxy_bypass":""})
-        );
+        assert_eq!(saved, expected(1, true, true));
         assert!(settings.team_enabled());
         let saved_bb = patch(
             &settings,
             json!({"expected_revision": 1, "blackboard_enabled_by_default": false}),
         )
         .unwrap();
-        assert_eq!(
-            saved_bb,
-            json!({"revision": 2, "team_enabled_by_default": true, "blackboard_enabled_by_default": false, "web_read_proxy": null, "proxy_mode":"direct","proxy_bypass":""})
-        );
+        assert_eq!(saved_bb, expected(2, true, false));
         assert!(!settings.blackboard_enabled());
         assert_eq!(
             patch(
@@ -595,7 +694,7 @@ mod tests {
         let reopened = open(reg, false);
         assert_eq!(
             reopened.view(reopened.get().unwrap()),
-            json!({"revision": 3, "team_enabled_by_default": true, "blackboard_enabled_by_default": true, "web_read_proxy": null, "proxy_mode":"direct","proxy_bypass":""})
+            expected(3, true, true)
         );
         assert!(reopened.team_enabled());
         assert!(reopened.blackboard_enabled());
@@ -799,6 +898,7 @@ mod tests {
                     web_read_proxy: Some(Some("http://127.0.0.1:7890".into())),
                     proxy_mode: None,
                     proxy_bypass: None,
+                    journal_cache_mib: None,
                 },
                 |_| Err(io::Error::other("sync failed")),
             )

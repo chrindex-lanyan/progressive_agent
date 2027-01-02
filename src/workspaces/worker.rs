@@ -159,6 +159,9 @@ impl Worker {
             .worker_dir(record.id)
             .map_err(|_| invalid_ready())?;
         let mut command = Command::new(&host.core);
+        if let Some(bytes) = host.settings.cache_override_bytes {
+            command.env(super::settings::CACHE_ENV, bytes.to_string());
+        }
         if let Some(config) = &host.config {
             command.arg("--config").arg(config);
             if !record.default {

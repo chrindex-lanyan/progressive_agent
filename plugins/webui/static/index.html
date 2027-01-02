@@ -598,6 +598,17 @@
     <p id="global-settings-web-read-proxy-validation" class="status is-error" role="alert" hidden></p>
     <p class="hint">适用于浏览器、网页读取、服务商登录与模型请求、远程 HTTP MCP。本机和内网 IP 默认直连，服务商单独设置的代理优先。浏览器重新打开网址后生效。</p>
   </section>
+  <details id="global-settings-performance" class="settings-advanced" hidden>
+    <summary>性能</summary>
+    <div class="settings-grid">
+      <div class="settings-field">
+        <label for="global-settings-journal-cache">每工作区会话历史缓存（MiB）</label>
+        <input id="global-settings-journal-cache" type="text" inputmode="numeric" autocomplete="off" placeholder="默认 64" aria-describedby="global-settings-cache-hint global-settings-cache-validation" disabled>
+        <p id="global-settings-cache-hint" class="hint"></p>
+        <p id="global-settings-cache-validation" class="field-error" role="alert" hidden></p>
+      </div>
+    </div>
+  </details>
   <p id="global-settings-dirty" class="hint" hidden></p>
   <p id="global-settings-status" class="status" role="status" aria-live="polite"></p>
   <div class="actions"><button id="global-settings-reload" type="button">重新读取</button><button id="global-settings-discard" type="button" hidden>放弃草稿</button><button id="global-settings-save" type="button" class="primary" disabled>保存通用设置</button></div>

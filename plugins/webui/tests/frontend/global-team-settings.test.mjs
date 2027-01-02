@@ -684,3 +684,47 @@ test('web_read_proxy validates, normalizes, saves, clears, and stays hidden on l
   assert.equal(legacy.node('global-settings-web-read-proxy-field').hidden, true);
   assert.equal(legacy.node('global-settings-web-read-proxy').disabled, true);
 });
+
+test('history cache validates the MiB range, preserves the active budget and can inherit again', async t => {
+  let current = {...settings(0, false), journal_cache_mib: null, journal_cache_base_bytes: 67108864,
+    journal_cache_active_bytes: 67108864, journal_cache_env: false};
+  const f = fixture(t, (method, params) => {
+    if (method === save) current = {...current, revision: current.revision + 1, journal_cache_mib: params.journal_cache_mib};
+    return {result: current};
+  });
+  await f.view.open();
+  const input = f.node('global-settings-journal-cache');
+  const change = value => { input.value = value; input.oninput(); };
+  assert.equal(f.node('global-settings-performance').hidden, false);
+  assert.match(input.placeholder, /64 MiB/);
+  assert.equal(input.value, '');
+  for (const invalid of ['15', '1025', '63.5', '1e2']) {
+    change(invalid);
+    assert.equal(f.submit.disabled, true);
+    assert.equal(f.node('global-settings-cache-validation').hidden, false);
+  }
+  change('16');
+  assert.equal(f.submit.disabled, false);
+  f.node('global-settings-discard').onclick();
+  assert.equal(input.value, '');
+  change('1024');
+  assert.equal(await f.submit.onclick(), true);
+  assert.deepEqual(f.requests.at(-1).params, {expected_revision: 0, journal_cache_mib: 1024});
+  assert.match(f.node('global-settings-cache-hint').textContent, /64 MiB/);
+  assert.match(f.message.textContent, /重启/);
+  change('');
+  assert.equal(await f.submit.onclick(), true);
+  assert.deepEqual(f.requests.at(-1).params, {expected_revision: 1, journal_cache_mib: null});
+});
+
+test('an environment budget overrides the saved cache and unrelated saves leave it alone', async t => {
+  const f = fixture(t, method => ({result: {...settings(method === save ? 1 : 0, method === save),
+    journal_cache_mib: 64, journal_cache_active_bytes: 0, journal_cache_base_bytes: 0, journal_cache_env: true}}));
+  await f.view.open();
+  const input = f.node('global-settings-journal-cache');
+  assert.equal(input.disabled, true);
+  assert.match(input.placeholder, /已关闭/);
+  f.change(true);
+  assert.equal(await f.submit.onclick(), true);
+  assert.deepEqual(f.requests.at(-1).params, {expected_revision: 0, team_enabled_by_default: true});
+});

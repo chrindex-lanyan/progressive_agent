@@ -277,6 +277,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     ['blackboard_enabled_by_default', $('global-settings-blackboard-default')],
     ['ai_approval', $('global-settings-ai-approval')],
   ];
+  const cacheInput = $('global-settings-journal-cache');
   const proxyInput = $('global-settings-web-read-proxy');
   const proxyMode = $('global-settings-proxy-mode');
   const bypass = $('global-settings-proxy-bypass');
@@ -292,6 +293,13 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
   const edits = () => Object.entries(draft).filter(([key, value]) => baseline !== null && value !== baseline.values[key]
     && (key !== 'web_read_proxy' || manual()) && (key !== 'proxy_bypass' || draft.proxy_mode !== 'direct'));
   const hasDirty = () => applyReminders || edits().length > 0;
+  const cacheSupported = () => Object.hasOwn(baseline?.values ?? {}, 'journal_cache_mib');
+  const cacheDirty = () => cacheSupported() && !baseline.cacheEnv && draft.journal_cache_mib !== baseline.values.journal_cache_mib;
+  const cacheError = () => {
+    const value = draft.journal_cache_mib;
+    return cacheDirty() && value !== '' && (!/^[1-9][0-9]*$/.test(value) || Number(value) < 16 || Number(value) > 1024)
+      ? '请输入 16–1024 之间的整数，或留空恢复启动配置。' : '';
+  };
   const proxySupported = () => Object.hasOwn(baseline?.values ?? {}, 'web_read_proxy');
   const hasModes = () => Object.hasOwn(baseline?.values ?? {}, 'proxy_mode');
   const manual = () => !hasModes() || draft.proxy_mode === 'manual';
@@ -348,6 +356,25 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     if (bbField) bbField.hidden = baseline !== null && !Object.hasOwn(baseline.values, 'blackboard_enabled_by_default');
     const aiField = $('global-settings-ai-approval-field');
     if (aiField) aiField.hidden = baseline !== null && !Object.hasOwn(baseline.values, 'ai_approval');
+    const performance = $('global-settings-performance');
+    if (performance) performance.hidden = !cacheSupported();
+    if (cacheInput) {
+      cacheInput.disabled = !ready || !cacheSupported() || baseline.cacheEnv;
+      const text = baseline?.cacheEnv ? '' : (draft.journal_cache_mib ?? '');
+      if (cacheInput.value !== text) cacheInput.value = text;
+      if (cacheSupported()) {
+        const mib = 1024 * 1024;
+        const amount = bytes => bytes === 0 ? '已关闭' : bytes % mib ? bytes + ' B' : (bytes / mib) + ' MiB';
+        cacheInput.placeholder = (baseline.cacheEnv ? '环境变量' : '跟随启动配置') + ' · ' + amount(baseline.cacheBase);
+        const hint = $('global-settings-cache-hint');
+        if (hint) hint.textContent = baseline.cacheEnv
+          ? '由环境变量 PA_STORAGE_JOURNAL_CACHE_MAX_BYTES 指定。'
+          : '当前' + (baseline.cacheActive ? ' ' : '') + amount(baseline.cacheActive) + '。范围 16–1024，留空跟随启动配置。重启 PA 后生效。';
+      }
+    }
+    const cacheValidation = $('global-settings-cache-validation');
+    const cacheIssue = cacheError();
+    if (cacheValidation) { cacheValidation.textContent = cacheIssue; cacheValidation.hidden = !cacheIssue; }
     const proxyField = $('global-settings-web-read-proxy-field');
     if (proxyField) proxyField.hidden = baseline === null || !proxySupported();
     const modeField = $('global-settings-proxy-mode-field');
@@ -398,10 +425,10 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
       reloadButton.disabled = !ready;
       markBusy(reloadButton,busy?.saving === false);
     }
-    const writable = reminderPatch() || proxyDirty() || switches.some(([key]) =>
+    const writable = cacheDirty() || reminderPatch() || proxyDirty() || switches.some(([key]) =>
       Object.hasOwn(baseline?.values ?? {}, key) && draft[key] !== baseline.values[key]);
     if (saveButton) {
-      saveButton.disabled = !ready || needsRead || !writable || !!error || !!pError;
+      saveButton.disabled = !ready || needsRead || !writable || !!error || !!pError || !!cacheIssue;
       markBusy(saveButton,busy?.saving === true);
     }
     if (discardButton) { discardButton.hidden = !hasDirty(); discardButton.disabled = busy !== null; }
@@ -426,6 +453,9 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
       throw new Error('通用设置响应无效');
     }
     const values = Object.fromEntries(switches.filter(([key]) => Object.hasOwn(result, key)).map(([key]) => [key, result[key]]));
+    if (Object.hasOwn(result, 'journal_cache_mib')) {
+      values.journal_cache_mib = String(result.journal_cache_mib ?? '');
+    }
     if (Object.hasOwn(result, 'web_read_proxy')) values.web_read_proxy = result.web_read_proxy ?? '';
     if (Object.hasOwn(result, 'proxy_mode')) {
       if (!Object.hasOwn(proxyLabels,result.proxy_mode)) throw new Error('代理模式无效');
@@ -452,7 +482,8 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
         }
       }
     }
-    return {revision: result.revision, values, source, bounds, proxyStatus: result.proxy_status};
+    return {revision: result.revision, values, source, bounds, proxyStatus: result.proxy_status,
+      cacheBase: result.journal_cache_base_bytes, cacheActive: result.journal_cache_active_bytes, cacheEnv: result.journal_cache_env === true};
   }
   function handleFailure(error, saving) {
     if (error?.status === 401) { onAuthError(error); return; }
@@ -472,6 +503,10 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     const changes = edits(), previous = baseline;
     const patch = saving ? Object.fromEntries(switches.filter(([key]) => Object.hasOwn(previous.values, key)
       && draft[key] !== previous.values[key]).map(([key]) => [key, draft[key]])) : {};
+    if (saving && cacheDirty()) {
+      if (cacheError()) return false;
+      patch.journal_cache_mib = draft.journal_cache_mib === '' ? null : Number(draft.journal_cache_mib);
+    }
     if (saving && proxyDirty()) {
       const error = proxyError();
       if (error) { note(error, 'is-error'); return false; }
@@ -497,6 +532,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
       const latest = snapshot(result);
       if (saving && (latest.revision <= previous.revision
           || switches.some(([key]) => Object.hasOwn(patch, key) && latest.values[key] !== patch[key])
+          || (Object.hasOwn(patch, 'journal_cache_mib') && latest.values.journal_cache_mib !== draft.journal_cache_mib)
           || (Object.hasOwn(patch, 'web_read_proxy') && latest.values.web_read_proxy !== (patch.web_read_proxy ?? ''))
           || (patch.proxy_mode && latest.values.proxy_mode !== patch.proxy_mode)
           || (Object.hasOwn(patch, 'proxy_bypass') && latest.values.proxy_bypass !== patch.proxy_bypass)
@@ -513,6 +549,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
       if (saving) {
         const saved = patch.reminders ? '提醒设置从下一次尚未准备的主模型请求起生效。' : '';
         note('通用设置已保存。' + saved
+          + (Object.hasOwn(patch, 'journal_cache_mib') ? '会话历史缓存将在重启 PA 后生效。' : '')
           + (Object.hasOwn(patch, 'team_enabled_by_default') ? '团队默认值仅对新会话生效。' : '')
           + (Object.hasOwn(patch, 'blackboard_enabled_by_default') ? '大黑板默认值仅对新会话生效。' : '')
           + (Object.hasOwn(patch, 'ai_approval') ? 'AI 自动审批从下一模型步骤生效。' : '')
@@ -552,7 +589,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     if (!needsRead) note();
     update();
   };
-  for (const [field, input] of [['web_read_proxy', proxyInput], ['proxy_bypass', bypass]]) if (input) input.oninput = () => {
+  for (const [field, input] of [['web_read_proxy', proxyInput], ['proxy_bypass', bypass], ['journal_cache_mib', cacheInput]]) if (input) input.oninput = () => {
     if (input.disabled) return;
     draft = {...draft, [field]: input.value};
     if (!needsRead) note();

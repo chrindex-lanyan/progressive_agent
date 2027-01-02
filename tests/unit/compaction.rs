@@ -511,6 +511,25 @@ fn protected_set_refuses_recent_unknown_and_already_compacted_results() {
     )
     .unwrap();
     assert_eq!(recent.reason(2), Some(ProtectedReason::RecentWindow));
+    let threshold = limits().candidate_threshold();
+    assert!(!recent_results_pageable(
+        &recent_messages,
+        &recent_sources,
+        2,
+        threshold
+    ));
+    let mut pending = recent_sources.clone();
+    let result = pending[2].tool_result.as_mut().unwrap();
+    result.direct_read = true;
+    result.effect = "unknown".into();
+    assert!(recent_results_pageable(
+        &recent_messages,
+        &pending,
+        2,
+        threshold
+    ));
+    let emergency = ProtectedSet::build(&recent_messages, &pending, 0, &BTreeSet::new()).unwrap();
+    assert_eq!(emergency.reason(2), Some(ProtectedReason::UnknownEffect));
 
     let mut unknown = selectable_view(&content);
     let call = unknown.sources[2].tool_result.as_ref().unwrap().call_id;

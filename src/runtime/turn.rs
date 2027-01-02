@@ -191,7 +191,8 @@ pub(super) struct PendingCompaction {
 }
 
 /// One planning boundary shared by cache reuse, expansion and capacity retry.
-/// The source IDs and recent window stay fixed even if the preview set changes.
+/// Retries share the same sources. Only the first pass extends the normal
+/// recent window to include the entire pending batch.
 struct SummaryContext<'a> {
     session: Uuid,
     run: Uuid,
@@ -1690,14 +1691,31 @@ impl RuntimeService {
             }
             return Ok(None);
         }
-        // The configured value is an upper bound, not a promise to keep that
-        // many messages. Freeze one effective window at this planning boundary
-        // and feed the same number to L1 and L2.
-        let keep_recent_messages = crate::compaction::effective_keep_recent_messages(
+        // Try older history first even when the uncompressed view is too big.
+        // A provider overflow retry must still be able to shrink the batch.
+        // A new user turn after a stopped run can still end in an old tool
+        // group. Only the active run is waiting for its first delivery.
+        let pending_tail = if !overflow_recovery
+            && !manual
+            && (gate.is_none() || settings.l1_enabled)
+            && history
+                .iter()
+                .rev()
+                .find(|e| e.kind == "model.response" && e.payload["purpose"] == "main")
+                .is_some_and(|e| e.payload["run_id"] == json!(run))
+        {
+            crate::compaction::pending_tool_tail(&view)
+        } else {
+            0
+        };
+        // L2 can only end on a complete tool group. Its persisted window is
+        // capped at 64 messages even when one assistant issues more calls.
+        let normal_keep = crate::compaction::effective_keep_recent_messages(
             &view,
             settings.l1_keep_recent_messages,
             budget.recent_keep_budget(),
         );
+        let keep_recent_messages = normal_keep.max(pending_tail.min(64));
         let recall = prefix.tools.iter().any(|t| {
             t["function"]["name"] == "context_event_get"
                 && t["function"]["parameters"]["properties"]
@@ -1707,7 +1725,7 @@ impl RuntimeService {
         let (sources, verified) = self
             .build_l1_inputs(session, &ids, &history, recall)
             .await?;
-        let summary = SummaryContext {
+        let mut summary = SummaryContext {
             session,
             run,
             step,
@@ -1748,7 +1766,7 @@ impl RuntimeService {
             .map_or(0, |owner| owner.requests);
         let l1_anchor = Self::scan_protocol_anchor(&history, step, Some(3), checkpoint_id);
         let mut limits = settings.l1_limits();
-        limits.keep_recent_messages = keep_recent_messages;
+        limits.keep_recent_messages = keep_recent_messages.max(pending_tail);
         let contract = crate::compaction::chat_completions_v1();
         // A later child may have compacted more of the tail. If new limits
         // invalidate that set, the original manual previews may still fit.
@@ -1927,16 +1945,37 @@ impl RuntimeService {
             // outcome only when this pass can actually be retried.
             let keep_cached_prefix =
                 raw_below_trigger && !manual && !overflow_recovery && pinned_from_l2;
+            // A single file or log page may itself exceed the send limit.
+            // Only as a last resort, allow L1 previews of recent results the
+            // model can recover. Pairing, unknown effects and L2 stay protected.
+            let next_keep = if gate.is_none() || pending_tail == 0 {
+                None
+            } else if limits.keep_recent_messages > normal_keep {
+                Some(normal_keep)
+            } else if limits.keep_recent_messages > 0
+                && pending_tail >= normal_keep
+                && crate::compaction::recent_results_pageable(
+                    &pass_view,
+                    &sources,
+                    normal_keep,
+                    limits.candidate_threshold(),
+                )
+            {
+                Some(0)
+            } else {
+                None
+            };
             let can_retry_unpinned =
                 use_l1_pins && pinned_evicted && !(manual && non_blocking) && !keep_cached_prefix;
+            let can_retry = next_keep.is_some() || can_retry_unpinned;
             // Only the view is edited in place. A retry needs the same
             // journal, while the final pass can release it before inference.
-            let (pass_history, saved_for_unpinned) = if can_retry_unpinned {
+            let (pass_history, saved_for_retry) = if can_retry {
                 (Cow::Borrowed(history.as_slice()), Some(pass_view.clone()))
             } else {
                 (Cow::Owned(std::mem::take(&mut history)), None)
             };
-            let pass_non_blocking = non_blocking || can_retry_unpinned;
+            let pass_non_blocking = non_blocking || can_retry;
             let spent = self
                 .lock()
                 .sessions
@@ -2013,7 +2052,11 @@ impl RuntimeService {
                                     )
                                     .await;
                             }
-                        } else {
+                        } else if next_keep.is_none()
+                            || self
+                                .batch_fits_after_summary(&summary, &transformed, pending_tail)
+                                .await
+                        {
                             pass_pending = self
                                 .prepare_l2(
                                     &summary,
@@ -2024,7 +2067,7 @@ impl RuntimeService {
                                     failure,
                                     manual,
                                     non_blocking,
-                                    can_retry_unpinned,
+                                    can_retry,
                                     overflow_recovery,
                                     max_new_summaries,
                                     Some(&mut prior_l2_failure),
@@ -2053,8 +2096,7 @@ impl RuntimeService {
                                     manual,
                                     // L1 fits even if raw cannot be sent.
                                     true,
-                                    can_retry_unpinned
-                                        && !meets_recovery_target(after_bytes as u64),
+                                    can_retry && !meets_recovery_target(after_bytes as u64),
                                     overflow_recovery,
                                     max_new_summaries,
                                     Some(&mut prior_l2_failure),
@@ -2105,7 +2147,7 @@ impl RuntimeService {
                 }
                 return Ok(Some(pending));
             }
-            let Some(next_view) = saved_for_unpinned else {
+            let Some(next_view) = saved_for_retry else {
                 if !manual && !settings.l2_enabled && under_pressure && gate.is_none() {
                     self.automatic_compact_skipped(session, json!(step.id), "l2_disabled")
                         .await?;
@@ -2122,8 +2164,46 @@ impl RuntimeService {
                 prior_l2_failure = None;
             }
             pass_view = next_view;
-            use_l1_pins = false;
+            if let Some(keep) = next_keep {
+                limits.keep_recent_messages = keep;
+                summary.keep = normal_keep;
+            } else {
+                use_l1_pins = false;
+            }
         }
+    }
+
+    // Only needed after an over-limit request still fails with older L1
+    // previews. If even an empty summary cannot admit the new batch, relax
+    // the tail before spending a summary request on that same prefix.
+    async fn batch_fits_after_summary(
+        &self,
+        context: &SummaryContext<'_>,
+        messages: &[Value],
+        pending: usize,
+    ) -> bool {
+        let older = messages.len() - 1 - pending;
+        if older == 0 {
+            return false;
+        }
+        let step = context.step;
+        let config = &step.model.config;
+        let mut view =
+            crate::compaction::view_with_l2_summary(messages, 0..older, "", None, config);
+        let checkpoint = chat::semantic_v2::checkpoint_prefix(&view, config);
+        self.measure_main_body(
+            step,
+            &mut view,
+            &context.prefix.tools,
+            context.auxiliary,
+            checkpoint,
+            false,
+        )
+        .await
+        .is_ok_and(|(bytes, estimate)| {
+            Self::gate_failure(step, bytes, Self::body_input_tokens(config, estimate), None)
+                .is_none()
+        })
     }
 
     fn l2_input(

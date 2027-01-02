@@ -478,6 +478,45 @@ impl L1Limits {
 const RECENT_INPUT_BUDGET_PERCENT: usize = 16;
 const MIN_RECENT_KEEP: usize = 2;
 
+/// The model has not replied to this tool batch yet. An inbox message or a
+/// reminder can follow the results before the next request is prepared.
+pub(crate) fn pending_tool_tail(messages: &[Value]) -> usize {
+    let Some(call) = messages.iter().rposition(|m| m["role"] == "assistant") else {
+        return 0;
+    };
+    if !messages[call + 1..].iter().any(|m| m["role"] == "tool") {
+        return 0;
+    }
+    // Keep the initiating instruction too. Summarizing just that instruction
+    // before the model has seen any result wastes a request and loses the goal.
+    let include_prompt = call > 0 && messages[call - 1]["role"] == "user";
+    messages.len() - call + usize::from(include_prompt)
+}
+
+/// When the protected window itself cannot be sent, only expose recent
+/// candidates to L1 if it can give the model a way to retrieve every gap.
+pub(crate) fn recent_results_pageable(
+    messages: &[Value],
+    sources: &[MessageSource],
+    keep: usize,
+    threshold: usize,
+) -> bool {
+    let mut found = false;
+    for (message, source) in messages.iter().rev().zip(sources.iter().rev()).take(keep) {
+        if let Some(facts) = &source.tool_result
+            && message["content"]
+                .as_str()
+                .is_some_and(|s| s.len() >= threshold)
+        {
+            if !facts.direct_read {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
 /// Derives the effective recent-window size from the configured upper bound
 /// and the current input budget. `messages` is the full main view whose first
 /// element is the system message; history messages are estimated from the tail

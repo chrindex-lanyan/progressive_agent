@@ -93,6 +93,7 @@ mod subscription_v2;
 mod team_wake;
 #[path = "title_tools.rs"]
 mod title_tool_tests;
+mod tool_delivery;
 mod tool_feedback;
 pub(super) mod tool_labels;
 mod tool_recovery;

@@ -188,6 +188,7 @@ async fn recall_real_l2_search_get_loop_replays_and_exports_without_new_scan_or_
                 max_bytes: 8192,
             },
             call,
+            Value::Null,
             &|| Ok(()),
         )
         .unwrap_err();
@@ -288,6 +289,41 @@ async fn recall_l1_marker_reads_the_original_without_search_and_replays_after_re
         crate::projection::replay_events(session, &history, &read).unwrap()["replayable"],
         true
     );
+}
+
+#[tokio::test]
+async fn capped_recall_receipts_include_limits_and_replay_with_duplicates() {
+    let (f, run, step, id) = seeded().await;
+    let search = slot(
+        "context.search",
+        json!({"query":"needle","limit":9,"snippet_bytes":3000}),
+    );
+    f.runtime
+        .call(f.session, run, &step, &search)
+        .await
+        .unwrap();
+    let found = outcome(&f, &search).await;
+    assert_eq!(
+        found["result"]["effective"],
+        json!({"limit":8,"snippet_bytes":2048})
+    );
+    for status in ["ok", "duplicate"] {
+        let read = slot(
+            "context.event.get",
+            json!({
+                "view_ref":found["result"]["view_ref"],"event_id":id,"max_bytes":32768
+            }),
+        );
+        f.runtime.call(f.session, run, &step, &read).await.unwrap();
+        let result = outcome(&f, &read).await;
+        assert_eq!(result["result"]["status"], status);
+        assert_eq!(result["result"]["effective"], json!({"max_bytes":16384}));
+    }
+    let history = events(&f).await;
+    let read = |a: &AssetRef| f.runtime.store.lock().unwrap().read_asset(a);
+    for result in history.iter().filter(|e| e.kind == "tool.result") {
+        crate::recall::validate_frozen(&read, result, &history).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -643,7 +679,7 @@ async fn recall_ended_run_cross_run_and_archived_session_do_not_reuse_view() {
             .store
             .lock()
             .unwrap()
-            .recall(request, search.call_id, &|| Ok(()))
+            .recall(request, search.call_id, Value::Null, &|| Ok(()))
             .unwrap_err()
             .message,
         "recall_view_invalid"

@@ -1410,12 +1410,11 @@ pub(crate) fn cap_read_args(name: &str, args: &mut Value) -> Value {
             };
             cap(args, "context_lines", context);
         }
-        "context.search" => {
-            cap(args, "limit", 8);
-            cap(args, "snippet_bytes", 2048);
-            cap(args, "neighbor_events", 1);
+        "context.search" | "context.event.get" => {
+            for &(key, max) in crate::recall::argument_limits(name) {
+                cap(args, key, max);
+            }
         }
-        "context.event.get" => cap(args, "max_bytes", 16384),
         "file.list" => cap(args, "limit", MAX_LIST_ENTRIES),
         "file.glob" => cap(args, "limit", MAX_GLOB_ENTRIES),
         "job.read" => {

@@ -7,6 +7,7 @@ impl Storage {
         &self,
         mut request: Request<'_>,
         call: Uuid,
+        effective: Value,
         check: &dyn Fn() -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<Value, RpcError> {
         let (session, run, step, name) = (request.session, request.run, request.step, request.name);
@@ -53,8 +54,21 @@ impl Storage {
         }
         // Leave room for bounded diagnostic outcomes in the remaining admitted
         // slots; quota refusal itself carries no historical evidence.
-        request.max_bytes =
+        let remaining =
             (recall::MAX_RUN_BYTES - bytes).saturating_sub((recall::MAX_CALLS - calls - 1) * 256);
-        recall::execute(&read, &history, request, &previous, check)
+        request.max_bytes = request.max_bytes.min(remaining).min(recall::MAX_RESULT);
+        if !effective.is_null() {
+            // The serialized field replaces the closing brace with a comma.
+            let extra = serde_json::to_vec(&json!({"effective":effective}))
+                .map_err(storage_error)?
+                .len()
+                - 1;
+            request.max_bytes = request.max_bytes.saturating_sub(extra);
+        }
+        let mut result = recall::execute(&read, &history, request, &previous, check)?;
+        if !effective.is_null() {
+            result["effective"] = effective;
+        }
+        Ok(result)
     }
 }

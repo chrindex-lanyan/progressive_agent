@@ -17,6 +17,18 @@ const MAX_CURSOR_BYTES: usize = 2048;
 const MAX_EVENTS: usize = 1000;
 const MAX_SCAN: usize = 1024 * 1024;
 
+pub(crate) fn argument_limits(name: &str) -> &'static [(&'static str, usize)] {
+    match name {
+        "context.search" => &[
+            ("limit", 8),
+            ("snippet_bytes", 2048),
+            ("neighbor_events", 1),
+        ],
+        "context.event.get" => &[("max_bytes", MAX_GET_BYTES)],
+        _ => &[],
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/recall.rs"]
 mod tests;
@@ -1162,7 +1174,8 @@ pub(crate) fn validate_frozen(
     let text = message["content"]
         .as_str()
         .ok_or_else(|| fail("recall_evidence_invalid"))?;
-    let outcome: Value = serde_json::from_str(text).map_err(|_| fail("recall_evidence_invalid"))?;
+    let mut outcome: Value =
+        serde_json::from_str(text).map_err(|_| fail("recall_evidence_invalid"))?;
     if outcome["status"] != "completed" {
         return Ok(());
     }
@@ -1173,6 +1186,24 @@ pub(crate) fn validate_frozen(
         || text.len() > MAX_RESULT
     {
         return Err(fail("recall_evidence_invalid"));
+    }
+    // A clamped request records its effective limits beside the evidence.
+    // Check those against the admitted call before comparing the frozen body.
+    if let Some(effective) = outcome["result"]
+        .as_object_mut()
+        .and_then(|r| r.remove("effective"))
+    {
+        let limits = argument_limits(name);
+        let args = &intent.payload["plan"]["arguments"];
+        if !effective.as_object().is_some_and(|fields| {
+            !fields.is_empty()
+                && fields.iter().all(|(key, value)| {
+                    args.get(key) == Some(value)
+                        && limits.iter().any(|(k, max)| key == k && value == *max)
+                })
+        }) {
+            return Err(fail("recall_evidence_invalid"));
+        }
     }
     let result = &outcome["result"];
     let reference = result["view_ref"]

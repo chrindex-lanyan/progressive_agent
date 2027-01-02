@@ -43,7 +43,7 @@ pub(super) async fn call(
     slot: &CallSlot,
     mut args: Value,
 ) -> Result<(), RpcError> {
-    crate::tools::cap_read_args(&slot.name, &mut args);
+    let effective = crate::tools::cap_read_args(&slot.name, &mut args);
     runtime.wait_control(session, run, step.id).await?;
     let hash = crate::compaction::digest(&encode(&(slot.name.clone(), &args))?);
     runtime.append(session,"tool.intent",json!({"run_id":run,"step_id":step.id,"call_id":slot.call_id,
@@ -76,6 +76,7 @@ pub(super) async fn call(
                 max_bytes: crate::recall::MAX_RESULT,
             },
             call_id,
+            effective,
             &check,
         )
     });

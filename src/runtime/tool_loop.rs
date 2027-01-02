@@ -2224,12 +2224,7 @@ impl RuntimeService {
         }
         if matches!(
             slot.name.as_str(),
-            "file.search"
-                | "file.glob"
-                | "file.list"
-                | "job.read"
-                | "context.search"
-                | "context.event.get"
+            "file.search" | "file.glob" | "file.list" | "job.read"
         ) && let Ok(mut args) = serde_json::from_str::<Value>(&slot.raw_arguments)
         {
             let effective = crate::tools::cap_read_args(&slot.name, &mut args);

@@ -3256,6 +3256,69 @@ div.settings-toggle-row{cursor:default}
   min-width:0;
   max-width:100%;
 }
+#composer-quota-trigger{
+  font-variant-numeric:tabular-nums;
+}
+#composer-quota-trigger[data-stale="true"]{
+  text-decoration:underline dotted;
+  text-underline-offset:3px;
+}
+#composer-quota-trigger[data-exhausted="true"],.quota-row .is-error{
+  color:var(--danger);
+}
+.composer-quota-popover{
+  position:absolute;
+  bottom:calc(100% + 8px);
+  right:0;
+  z-index:70;
+  width:292px;
+  max-width:calc(100vw - 24px);
+  max-height:min(410px,calc(100dvh - 140px));
+  overflow:auto;
+  overscroll-behavior:contain;
+  padding:12px 15px;
+  border:1px solid var(--line);
+  border-radius:15px;
+  background:var(--card-bg);
+  box-shadow:var(--shadow-lg),var(--card-edge-shadow);
+  color:var(--text);
+  text-align:left;
+  line-height:1.5;
+  font-size:13px;
+  white-space:normal;
+  overflow-wrap:anywhere;
+}
+.quota-head{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+}
+#composer-quota-refresh{
+  min-width:0;
+  min-height:26px;
+  padding:0 6px;
+  margin-inline-end:-6px;
+  border:0;
+  border-radius:7px;
+  background:transparent;
+  box-shadow:none;
+  color:var(--blue);
+}
+#composer-quota-refresh:hover:not(:disabled){background:var(--state-hover)}
+.quota-row{
+  display:grid;
+  grid-template-columns:1fr auto;
+  gap:1px 8px;
+  align-items:center;
+  padding-block:8px;
+  border-top:1px solid var(--line);
+  font-variant-numeric:tabular-nums;
+}
+.quota-row small,.quota-subtle{font-size:12px;color:var(--muted)}
+.quota-row small{grid-column:1/-1}
+#composer-quota-owner{margin-bottom:9px}
+#composer-quota-note{font-size:12px;color:var(--warn);padding-block:4px}
+#composer-quota-updated:not(:empty){padding-top:8px;border-top:1px solid var(--line)}
 :root[data-style="material-design"] .composer-thinking-control{
   position:relative;
   display:inline-flex;

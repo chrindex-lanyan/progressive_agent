@@ -1,6 +1,7 @@
 //! One PA v2 process per request. The shipped catalog, not the workspace,
 //! decides which subscription endpoints may receive the key.
 mod messages;
+mod quota;
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -27,16 +28,20 @@ fn plan(url: &str) -> Result<String, &'static str> {
         .ok_or(INVALID)
 }
 
+fn api_key(params: &Value) -> Result<&str, &'static str> {
+    params["api_key"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or(INVALID)
+}
+
 fn request(
     client: &Client,
     params: &Value,
     input: &InferenceRequest,
 ) -> Result<RequestBuilder, &'static str> {
     let url = params["base_url"].as_str().ok_or(INVALID)?;
-    let key = params["api_key"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or(INVALID)?;
+    let key = api_key(params)?;
     let id = plan(url)?;
     let mut builder = client
         .post(format!("{url}/messages"))
@@ -95,9 +100,12 @@ async fn send(
         .map_err(|code| json!({"code":code}))
 }
 
-async fn infer(mut params: Value, emit: impl FnMut(Event)) -> Result<(), Value> {
+async fn dispatch(
+    method: &str,
+    mut params: Value,
+    emit: impl FnMut(Event),
+) -> Result<Value, Value> {
     let invalid = || json!({"code":INVALID});
-    let input = serde_json::from_value(params["request"].take()).map_err(|_| invalid())?;
     let timeout = |key: &str| Duration::from_millis(params[key].as_u64().unwrap_or(30000));
     let mut builder = Client::builder().no_proxy();
     if !params["proxy"].is_null() {
@@ -111,8 +119,14 @@ async fn infer(mut params: Value, emit: impl FnMut(Event)) -> Result<(), Value> 
         .user_agent(concat!("PA-Harness/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(network)?;
+    let idle = timeout("idle_timeout_ms");
+    if method == "provider.quota" {
+        return quota::query(&client, &params, idle).await;
+    }
+    let input = serde_json::from_value(params["request"].take()).map_err(|_| invalid())?;
     let builder = request(&client, &params, &input).map_err(|_| invalid())?;
-    send(builder, timeout("idle_timeout_ms"), emit).await
+    send(builder, idle, emit).await?;
+    Ok(json!({"stream_end":true}))
 }
 
 fn write(frame: Value) {
@@ -129,19 +143,19 @@ async fn main() {
             return;
         };
         let id = frame["id"].take();
-        match frame["method"].as_str() {
+        match frame["method"].take().as_str() {
             Some("initialize") => write(json!({"jsonrpc":"2.0","id":id,"result":{
                 "protocol_version":1,"provider_version":v2::VERSION,"name":"coding-plans",
-                "capabilities":["provider.infer","provider.session_id"]
+                "capabilities":["provider.infer","provider.session_id","provider.quota"]
             }})),
-            Some("provider.infer") => {
+            Some(method @ ("provider.infer" | "provider.quota")) => {
                 let emit = |event| {
                     write(
                         json!({"jsonrpc":"2.0","method":"provider.event","params":{"request_id":id,"event":event}}),
                     )
                 };
-                match infer(frame["params"].take(), emit).await {
-                    Ok(()) => write(json!({"jsonrpc":"2.0","id":id,"result":{"stream_end":true}})),
+                match dispatch(method, frame["params"].take(), emit).await {
+                    Ok(result) => write(json!({"jsonrpc":"2.0","id":id,"result":result})),
                     Err(data) => write(
                         json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"subscription request failed","data":data}}),
                     ),

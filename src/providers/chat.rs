@@ -485,11 +485,16 @@ impl ProviderError {
     /// Optional bounded retry delay parsed from an upstream `Retry-After`
     /// header on a retryable HTTP status.
     pub fn retry_after(&self) -> Option<Duration> {
+        self.retry_after.map(|delay| delay.min(MAX_RETRY_AFTER))
+    }
+
+    // Read-only account queries must respect the server's full refresh interval.
+    pub(super) fn refresh_after(&self) -> Option<Duration> {
         self.retry_after
     }
 
     pub(super) fn with_retry_after(mut self, delay: Duration) -> Self {
-        self.retry_after = Some(delay.min(MAX_RETRY_AFTER));
+        self.retry_after = Some(delay);
         self
     }
 

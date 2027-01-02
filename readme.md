@@ -47,6 +47,8 @@ PA 本身无需 Python。自行编译请看[源码构建](docs/03-详细设计/�
 
 选择 MiniMax M Plan、千问 Token Plan、Kimi Code 或 OpenCode Go，填入订阅密钥并确认模型。插件使用套餐专用地址，失败时不会自动切到按量计费的接口。[套餐与账号说明](docs/使用指南.md#subscriptions)
 
+选择 OpenAI OAuth、MiniMax M Plan 或 Kimi Code 模型后，点模型名旁的[订阅余量](docs/使用指南.md#subscription-quota)可查看各周期的剩余额度和重置时间。
+
 ### 使用 API 密钥或本地模型
 
 选择匹配的模板，核对接口地址和模型名。需要密钥时，可粘贴密钥或在高级选项中指定环境变量名、密钥文件。连接本地 Ollama 时，请确认服务已启动。自建网关要选对[接口协议](docs/使用指南.md#protocols)。

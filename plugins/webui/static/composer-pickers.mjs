@@ -2,6 +2,7 @@
 // native selects stay authoritative for Core state, permissions and save
 // handlers; this module only projects them into the compact visual controls.
 import {uiIcon} from './ui-icons.mjs';
+import {createSubscriptionQuota} from './subscription-quota.mjs';
 
 const PERMISSION_HINTS = {
   'read-only': '只读取工作区内容',
@@ -546,7 +547,7 @@ function createThinkingSlider(doc, controls) {
   return api;
 }
 
-export function createComposerPickers(doc = globalThis.document) {
+export function createComposerPickers(doc = globalThis.document, session) {
   let openPicker = null;
   const controls = {
     remember(picker) {
@@ -589,6 +590,7 @@ export function createComposerPickers(doc = globalThis.document) {
     title: '切换当前会话模型',
   }, controls);
   const thinking = createThinkingSlider(doc, controls);
+  const quota = session && createSubscriptionQuota(doc, session, controls, fitFloatingToViewport);
   doc?.addEventListener?.('click', event => {
     if (!openPicker) return;
     if (openPicker.contains(event?.target)) return;
@@ -605,6 +607,7 @@ export function createComposerPickers(doc = globalThis.document) {
       permission.sync();
       model.sync();
       thinking.sync();
+      quota?.sync();
     },
     close() {
       controls.forgetAll();
@@ -613,9 +616,11 @@ export function createComposerPickers(doc = globalThis.document) {
       permission.refit();
       model.refit();
       thinking.refit();
+      quota?.refit();
     },
     permission,
     model,
     thinking,
+    quota,
   };
 }

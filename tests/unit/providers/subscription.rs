@@ -522,6 +522,63 @@ fn oauth_preset() -> (
     (dir, plugins, catalog, selection)
 }
 
+#[tokio::test]
+#[ignore = "requires Node.js for the independent quota plugin"]
+async fn quota_shares_refreshes_and_backoff_across_saved_oauth_models() {
+    let (dir, plugins, mut catalog, selection) = oauth_preset();
+    let mut other = catalog.providers[&selection.provider_id].clone();
+    other
+        .models
+        .get_mut(&selection.model_id)
+        .unwrap()
+        .wire_model = "other".into();
+    catalog.providers.insert("second".into(), other);
+
+    let mut rows = plugins.enabled_provider_plugins();
+    let oauth = rows.iter_mut().find(|p| p.id == "openai-oauth").unwrap();
+    let program = oauth.program.as_mut().unwrap();
+    let file = "fixture-quota.mjs";
+    std::fs::write(dir.path().join(file), include_str!("fixture-quota.mjs")).unwrap();
+    program.directory = dir.path().into();
+    program.command = crate::providers::subscription_fixture::node_command()
+        .to_string_lossy()
+        .into_owned();
+    program.args = vec![file.to_owned()];
+
+    let registry =
+        ProviderRegistry::with_test_lookup(catalog, Arc::new(|_| panic!("API key lookup")))
+            .unwrap();
+    registry.set_provider_plugins(&rows);
+    registry
+        .network()
+        .set(Some("http://127.0.0.1:10101".into()));
+    let query = |id: &str, refresh: bool| {
+        let params =
+            serde_json::from_value(json!({"provider_id":id,"model_id":"model","refresh":refresh}))
+                .unwrap();
+        registry.quota(params, CancellationToken::new())
+    };
+    let calls = || std::fs::read_to_string(dir.path().join("queries")).unwrap();
+    let (first, second) = tokio::join!(query("subscription", true), query("second", true));
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert_eq!(first["windows"].as_array().unwrap().len(), 1, "{first}");
+    assert_eq!(second["windows"][1]["remaining_percent"], 24.0);
+    assert!(second["windows"][1].get("models").is_none());
+    assert!(second.get("account_ref").is_none());
+    assert_eq!(calls(), "q");
+
+    std::fs::write(dir.path().join("limit"), "").unwrap();
+    let limited = query("second", true).await.unwrap();
+    assert_eq!(limited["error"], "rate_limited");
+    assert!(limited["stale"].as_bool().unwrap());
+    assert!(!limited.to_string().contains("private"));
+    let same = query("subscription", true).await.unwrap();
+    assert_eq!(same["retry_at_ms"], limited["retry_at_ms"]);
+    assert_eq!(same["windows"].as_array().unwrap().len(), 1);
+    assert_eq!(calls(), "qq");
+}
+
 #[test]
 fn bundled_coding_plans_resolve_using_only_the_selected_subscription_key() {
     let (_dir, plugins, mut catalog, selection) = oauth_preset();
@@ -552,6 +609,14 @@ fn bundled_coding_plans_resolve_using_only_the_selected_subscription_key() {
             .validate_plugin_changes(&ProviderCatalog::default(), &rows)
             .unwrap();
         registry.set_provider_plugins(&rows);
+        let kind = match plan.id.as_str() {
+            "minimax-m-plan" | "kimi-code" => json!(plan.id),
+            _ => Value::Null,
+        };
+        assert_eq!(
+            registry.describe()["providers"][&selection.provider_id]["quota_kind"],
+            kind
+        );
         let active = registry.resolve(&selection).unwrap();
         assert_eq!(active.config.base_url, plan.base_url);
         assert_eq!(
@@ -735,6 +800,10 @@ async fn oauth_route_cannot_mix_api_credentials_hosts_or_disabled_plugins() {
     let preset = rows.iter().find(|p| p.id == "openai-oauth").unwrap();
     assert!(preset.program.as_ref().unwrap().auth_dir.is_some());
     catalog.validate().unwrap();
+    assert_eq!(
+        catalog.sanitized()["providers"][&selection.provider_id]["quota_kind"],
+        "openai-oauth"
+    );
     let provider = || {
         catalog
             .providers

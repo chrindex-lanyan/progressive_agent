@@ -102,6 +102,7 @@ pub(super) enum Operation<'a> {
     Search,
     Extract,
     Auth,
+    Quota,
 }
 
 pub(super) enum Chunk<'a> {
@@ -114,7 +115,7 @@ pub(super) enum Chunk<'a> {
 impl Operation<'_> {
     fn initialize(&self) -> Value {
         let mut params = json!({"protocol_version":1});
-        if matches!(self, Self::Auth) {
+        if matches!(self, Self::Auth | Self::Quota) {
             params["provider_versions"] = json!([v2::VERSION]);
         } else if let Self::Inference { config, .. } = self {
             params["provider_versions"] = if config.provider_v2.is_some() {
@@ -152,11 +153,15 @@ impl Operation<'_> {
             session,
         } = self
         else {
-            let method = if matches!(self, Self::Auth) {
+            let method = if matches!(self, Self::Auth | Self::Quota) {
                 if result["provider_version"] != v2::VERSION {
                     return Err(invalid());
                 }
-                "provider.auth"
+                if matches!(self, Self::Quota) {
+                    "provider.quota"
+                } else {
+                    "provider.auth"
+                }
             } else if matches!(self, Self::Extract) {
                 "web.extract"
             } else {
@@ -429,7 +434,7 @@ pub(super) fn oauth_routes(
 pub(crate) async fn provider_auth(
     registry: &crate::plugin_registry::PluginRegistry,
     params: Value,
-    routes: crate::network::ProxyRoutes,
+    providers: Option<std::sync::Arc<super::registry::ProviderRegistry>>,
     cancel: CancellationToken,
 ) -> Result<Value, crate::wire::RpcError> {
     use crate::plugin_registry::PRESET_OPENAI_OAUTH_ID;
@@ -450,6 +455,10 @@ pub(crate) async fn provider_auth(
     let requesting_device_code = args.action == "begin";
     let mut request = json!({"action":args.action});
     if matches!(args.action.as_str(), "begin" | "poll" | "models") {
+        let routes = providers
+            .as_ref()
+            .map(|registry| registry.network().snapshot())
+            .unwrap_or_default();
         oauth_routes(&mut request, &routes, args.action == "models")
             .map_err(RpcError::invalid_params)?;
     }
@@ -457,8 +466,8 @@ pub(crate) async fn provider_auth(
         "begin" => (),
         "poll" | "cancel" => request["login_id"] = args.login_id.ok_or_else(invalid)?.into(),
         "status" | "models" | "logout" => {
-            if let Some(account) = args.account_ref {
-                request["account_ref"] = account.into();
+            if let Some(account) = &args.account_ref {
+                request["account_ref"] = json!(account);
             } else if args.action != "status" {
                 return Err(invalid());
             }
@@ -474,7 +483,7 @@ pub(crate) async fn provider_auth(
         .filter(|p| p.auth_dir.is_some())
         .ok_or_else(|| error("oauth_plugin_unavailable"))?;
     let timeout = Duration::from_secs(20);
-    call(
+    let result = call(
         (&Route::Installed(program), Operation::Auth),
         request,
         timeout,
@@ -503,7 +512,16 @@ pub(crate) async fn provider_auth(
             }
             code => code,
         })
-    })
+    })?;
+    let changed = match args.action.as_str() {
+        "logout" => args.account_ref.as_deref(),
+        "poll" => result["account_ref"].as_str(),
+        _ => None,
+    };
+    if let (Some(registry), Some(account)) = (providers, changed) {
+        registry.clear_oauth_quota(account);
+    }
+    Ok(result)
 }
 
 fn plugin_error(error: &Value) -> ProviderError {
@@ -543,6 +561,8 @@ fn plugin_error(error: &Value) -> ProviderError {
         Some("timeout") => fail("timeout", "plugin_timeout"),
         Some("transport") => fail("transport", "plugin_transport"),
         Some("response_too_large") => fail("protocol", "response_too_large"),
+        Some("quota_unauthorized") => fail("configuration", "quota_unauthorized"),
+        Some("quota_invalid_response") => fail("protocol", "quota_invalid_response"),
         Some("invalid_search_response") => fail("protocol", "invalid_search_response"),
         Some("invalid_extract_response") => fail("protocol", "invalid_extract_response"),
         Some("missing_done") => fail("incomplete", "missing_done"),

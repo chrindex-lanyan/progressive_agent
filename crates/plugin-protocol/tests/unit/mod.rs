@@ -1,5 +1,16 @@
 use super::*;
 #[test]
+fn account_refresh_preserves_retry_after_without_extending_inference_retries() {
+    use inference_error::{MAX_RETRY_AFTER, retry_after, uncapped_retry_after};
+    assert_eq!(retry_after("137"), Some(MAX_RETRY_AFTER));
+    assert_eq!(
+        uncapped_retry_after("137"),
+        Some(std::time::Duration::from_secs(137))
+    );
+    assert_eq!(uncapped_retry_after("unknown"), None);
+}
+
+#[test]
 fn ids_and_envelopes() {
     assert!(validate_request(&request("x", "system.info", json!({}))).is_ok());
     assert!(validate_request(&notification("system.info", json!({}))).is_ok());

@@ -12,7 +12,7 @@ fn input() -> InferenceRequest {
     .unwrap()
 }
 
-fn routes() -> Vec<Value> {
+pub(super) fn routes() -> Vec<Value> {
     let v: Value = serde_json::from_str(CATALOG).unwrap();
     v["provides"]["providers"][0]["plans"]
         .as_array()

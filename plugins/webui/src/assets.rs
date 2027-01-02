@@ -167,6 +167,11 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/composer-pickers.mjs"),
     },
     StaticAsset {
+        path: "/static/subscription-quota.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/subscription-quota.mjs"),
+    },
+    StaticAsset {
         path: "/static/composer-sizing.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/composer-sizing.mjs"),

@@ -1371,7 +1371,7 @@ export function scrollTabIntoStrip(strip, button) {
   else return false;
   return true;
 }
-export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onProviderPluginsChanged = () => {}, onChange = () => {}, onError = fallbackOnError, listWorkbenchArchives, openArchiveManagement, changeArchive, probeProvider = null, canProbeProvider = () => false} = {}) {
+export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onProviderPluginsChanged = () => {}, onOAuthChanged, onChange = () => {}, onError = fallbackOnError, listWorkbenchArchives, openArchiveManagement, changeArchive, probeProvider = null, canProbeProvider = () => false} = {}) {
   let draft = null, loaded = false, dirty = false, busy = null, source = null, sourceFile = null;
   let requestSequence = 0, pluginRefreshSequence = 0, activeTab = 'provider', providerRevision = null, hasOpened = false;
   let credentialStates = {}, providerWarnings = [];
@@ -1395,7 +1395,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
   const doc = globalThis.document;
   const settingsScrollBody = () => doc?.querySelector?.('#settings-dialog > .settings-body');
   const callGlobalOrScoped = (method, params, timeout) => callGlobalOrScopedRpc(state, rpc, method, params, timeout, SETTINGS_CAPABILITIES);
-  const oauth = createOpenAiOAuth({doc, state, rpc, discover: openDiscovery, busy: () => !!busy,
+  const oauth = createOpenAiOAuth({doc, state, rpc, discover: openDiscovery, busy: () => !!busy, onOAuthChanged,
     changed(provider) { syncCredentialDot(provider); recomputeDirty(); }});
   function oauthAvailable() {
     return hasGlobalOrScopedCapability(state, 'provider.auth')

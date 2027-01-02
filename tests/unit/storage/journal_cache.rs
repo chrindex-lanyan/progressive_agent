@@ -332,6 +332,126 @@ fn live_history_loads_retired_catalogs_for_donors_recall_and_exact_reads() {
 
 #[cfg(any(target_os = "linux", windows))]
 #[test]
+fn hot_suffix_preserves_step_facts_and_raw_records_across_eviction_and_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store.create_session(Uuid::new_v4(), "mixed").unwrap().id;
+    let skill = Uuid::new_v4();
+    let mut append = |kind: &str, payload: Value| {
+        let AppendOutcome::Committed(row) = store.append(EventDraft {
+            session_id: session,
+            event_id: Uuid::new_v4(),
+            kind: kind.into(),
+            created_at: now_timestamp(),
+            payload,
+        }) else {
+            panic!("fixture append")
+        };
+        row
+    };
+    append(
+        "tool.intent",
+        json!({"call_id":skill, "plan":{"name":"skill.read"}}),
+    );
+    let skill_result = append(
+        "tool.result",
+        json!({"call_id":skill,"status":"completed","message":{"content":"manifest"}}),
+    );
+    let scoped = append(
+        "tool.intent",
+        json!({"instruction_scopes":[{"dir":"src"}],"plan":{"name":"file.read","arguments":{"extra":"a".repeat(5000)}}}),
+    );
+    let old = append(
+        "request.snapshot",
+        json!({"purpose":"main","skills":{"catalog":"a".repeat(6000)},"context_event_ids":[skill_result.event_id],"project_instructions":{"system_offset":13,"extra":"long"}}),
+    );
+    for _ in 0..10 {
+        append(
+            "tool.intent",
+            json!({"instruction_scopes":[],"plan":{"name":"file.read","arguments":{"extra":"a".repeat(3000)}}}),
+        );
+        append(
+            "tool.result",
+            json!({"call_id":Uuid::new_v4(),"status":"completed","message":{"content":"x".repeat(6000)}}),
+        );
+    }
+    append(
+        "request.snapshot",
+        json!({"purpose":"main","context_event_ids":[scoped.event_id],"skills":{"catalog":"last"}}),
+    );
+    let original = store.verified_journal(session).unwrap();
+    let (full, _) = store.main_request_history(session, true).unwrap();
+    assert!(full[4].payload.get("skills").is_none());
+    assert_eq!(full[4].payload["project_instructions"]["system_offset"], 13);
+    assert_eq!(
+        store.event_page(session, 4, 1, true).unwrap().0[0].payload,
+        old.payload
+    );
+    store.clear_journal_caches();
+    store.journal_cache_max_bytes = 24 * 1024;
+    let (partial, _) = store.main_request_history(session, true).unwrap();
+    assert_eq!(
+        serde_json::to_value(partial).unwrap(),
+        serde_json::to_value(full).unwrap()
+    );
+    let idx = store.verified_offsets(session).unwrap().unwrap();
+    assert!(idx.partial() && idx.hot_rows().count() > 0);
+    assert!(idx.charge() <= store.journal_cache_max_bytes);
+    let mut seen = Vec::new();
+    store
+        .visit_step_facts(session, |event| {
+            if event.event_id == scoped.event_id {
+                assert_eq!(
+                    event.payload["instruction_scopes"],
+                    scoped.payload["instruction_scopes"]
+                );
+            }
+            if event.event_id == skill_result.event_id {
+                assert_eq!(event.payload, skill_result.payload);
+            }
+            seen.push(event.event_id);
+            Ok(())
+        })
+        .unwrap();
+    assert!(seen.contains(&scoped.event_id) && seen.contains(&skill_result.event_id));
+    let mut ids = Vec::new();
+    store
+        .visit_state_history(session, true, |row, _| ids.push(row.event_id))
+        .unwrap();
+    assert!(original.iter().map(|row| row.event_id).eq(ids));
+    // The first writer must establish its own proof. Thereafter the queue can wrap.
+    append_audit(&mut store, session, "writer");
+    let before = journal_scan_count_for_test();
+    for _ in 0..24 {
+        let last = append_audit(&mut store, session, &"z".repeat(2300));
+        let (rows, _) = store.main_request_history(session, true).unwrap();
+        assert_eq!(rows.last().unwrap().event_id, last.event_id);
+        assert_eq!(rows[4].payload["context_event_ids"], json!([]));
+        assert!(
+            store.verified_offsets(session).unwrap().unwrap().charge()
+                <= store.journal_cache_max_bytes
+        );
+    }
+    assert_eq!(journal_scan_count_for_test(), before);
+    assert_eq!(
+        store
+            .live_event(session, old.event_id)
+            .unwrap()
+            .unwrap()
+            .payload,
+        old.payload
+    );
+    let expected = store.verified_journal(session).unwrap();
+    drop(store);
+    let store = open_store(&temp);
+    assert_eq!(
+        serde_json::to_value(store.verified_journal(session).unwrap()).unwrap(),
+        serde_json::to_value(expected).unwrap()
+    );
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
 fn live_index_keeps_positions_when_even_trimmed_events_exceed_budget() {
     let temp = tempfile::tempdir().unwrap();
     let mut store = open_store(&temp);
@@ -372,7 +492,7 @@ fn live_index_keeps_positions_when_even_trimmed_events_exceed_budget() {
     assert_eq!(all.len(), 3);
     assert_eq!(all[1].payload, large.payload);
     assert_eq!(all[2].event_id, tail.event_id);
-    assert_eq!(journal_scan_count_for_test() - scans, 1);
+    assert_eq!(journal_scan_count_for_test() - scans, 0);
     let selected = Uuid::new_v4();
     let outcome = store.append(EventDraft {
         event_id: selected,
@@ -577,12 +697,12 @@ fn journal_cache_live_windows_require_a_stable_read_and_recheck_the_receipt() {
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let before = journal_scan_count_for_test();
     assert_eq!(store.event_tail(session, 1).unwrap().1, "2");
-    assert_eq!(journal_scan_count_for_test() - before, 1);
+    assert_eq!(journal_scan_count_for_test() - before, 0);
     assert_eq!(store.event_tail(session, 1).unwrap().1, "2");
     assert_eq!(
         journal_scan_count_for_test() - before,
-        1,
-        "an append snapshot cannot replace the first stable physical read"
+        0,
+        "a verified complete cache already holds the raw page"
     );
     store
         .db
@@ -595,7 +715,7 @@ fn journal_cache_live_windows_require_a_stable_read_and_recheck_the_receipt() {
         store.event_tail(session, 1).unwrap_err().code,
         crate::wire::STORAGE_ERROR
     );
-    assert_eq!(journal_scan_count_for_test() - before, 2);
+    assert_eq!(journal_scan_count_for_test() - before, 1);
 }
 
 #[cfg(target_os = "linux")]

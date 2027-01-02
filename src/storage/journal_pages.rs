@@ -39,6 +39,28 @@ struct Window {
 }
 
 impl Window {
+    fn new(after: Option<u64>, limit: usize, capped: bool) -> Self {
+        Self {
+            after,
+            limit,
+            capped,
+            rows: VecDeque::new(),
+            bytes: 0,
+            next: Position::default(),
+            full: false,
+        }
+    }
+
+    fn finish(self, count: u64) -> (Vec<JournalEvent>, String, bool) {
+        let cursor = self.after.map_or(count, |a| a + self.rows.len() as u64);
+        let rows = self.rows.into_iter().map(|(_, _, event)| event).collect();
+        (
+            rows,
+            cursor.to_string(),
+            self.after.is_some() && cursor < count,
+        )
+    }
+
     fn include(&mut self, start: Position, end: Position, event: JournalEvent) -> Result<()> {
         let bytes = if self.capped {
             serde_json::to_vec(&event)?.len()
@@ -123,7 +145,8 @@ impl Storage {
     ) -> std::result::Result<Value, RpcError> {
         let index = self.take_live_index(session)?;
         let version = match &index {
-            Some(idx) => (idx.charge() > self.journal_cache_max_bytes).then(|| idx.version.clone()),
+            Some(idx) => (idx.partial() || idx.charge() > self.journal_cache_max_bytes)
+                .then(|| idx.version.clone()),
             None if self.journal_cache_max_bytes > 0
                 && self.cached_journal_index(session).is_none() =>
             {
@@ -153,7 +176,11 @@ impl Storage {
             if self.live_version(session)?.as_ref() != Some(version) {
                 return Err(observation_changed());
             }
-            return serde_json::from_slice(&page.bytes).map_err(storage_error);
+            let result = serde_json::from_slice(&page.bytes).map_err(storage_error);
+            if let Some(idx) = index {
+                self.install_live_index(idx);
+            }
+            return result;
         }
 
         let assets = std::cell::RefCell::new(Vec::new());
@@ -166,8 +193,17 @@ impl Storage {
                 Ok(bytes)
             })
         };
-        let page = if let Some(index) = index {
-            let page = render(self, index.rows())?;
+        let page = if let Some(mut index) = index {
+            let page = if index.partial() {
+                let mut file =
+                    open_journal_for_read(&self.journal_path(session)).map_err(storage_error)?;
+                let rows = index
+                    .hydrated_rows(&mut file, self.journal_cache_max_bytes)
+                    .map_err(storage_error)?;
+                render(self, &rows)?
+            } else {
+                render(self, index.rows())?
+            };
             self.confirm_observation(
                 &self.journal_path(session),
                 session,
@@ -239,6 +275,24 @@ impl Storage {
                 "events observation limit must be 1..1000",
             ));
         }
+        if let Some(cached) = self.live_cached_journal(session_id)? {
+            // A complete, verified journal already has the original (untrimmed)
+            // records. Use the same byte cap and contiguous tail as the reader.
+            let count = cached.events.len() as u64;
+            let wanted = after
+                .unwrap_or_else(|| count.saturating_sub(limit as u64))
+                .min(count);
+            let mut window = Window::new(after, limit, capped);
+            for event in &cached.events[wanted as usize..] {
+                window
+                    .include(Position::default(), Position::default(), event.clone())
+                    .map_err(storage_error)?;
+                if window.full {
+                    break;
+                }
+            }
+            return Ok(window.finish(count));
+        }
         let session = self.get_session(session_id)?;
         let path = self.journal_path(session_id);
         let operation = self.observed_creation(&session).map_err(storage_error)?;
@@ -268,15 +322,7 @@ impl Storage {
         let wanted = after
             .unwrap_or_else(|| count.saturating_sub(limit as u64))
             .min(count);
-        let mut window = Window {
-            after,
-            limit,
-            capped,
-            rows: VecDeque::new(),
-            bytes: 0,
-            next: Position::default(),
-            full: false,
-        };
+        let mut window = Window::new(after, limit, capped);
         // Raw event pages return original records, including any ID lists
         // omitted from the live projection. Seek directly to the first row.
         let indexed = self
@@ -354,7 +400,6 @@ impl Storage {
             self.confirm_observation(&path, session_id, &proof.file, &head)?;
         }
         read.map_err(storage_error)?;
-        let cursor = after.map_or(count, |a| a + window.rows.len() as u64);
         self.event_window = if hit.is_some() && window.rows.is_empty() {
             // An idle poll beyond the head supplies no new seek positions.
             available
@@ -368,8 +413,7 @@ impl Storage {
                 tail_limit: after.is_none().then_some(limit),
             })
         };
-        let rows = window.rows.into_iter().map(|(_, _, event)| event).collect();
-        Ok((rows, cursor.to_string(), after.is_some() && cursor < count))
+        Ok(window.finish(count))
     }
 
     /// Visits verified records in order. Callers build a local projection and

@@ -687,7 +687,7 @@ async fn transcript_preview_rejects_noncanonical_versioned_original() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn stable_session_event_pages_share_one_verified_scan() {
+fn stable_session_event_pages_reuse_verified_append() {
     use crate::storage::journal_scan_count_for_test;
 
     // All RPC reads and the thread-local scan counter run on the same worker.
@@ -739,8 +739,8 @@ fn stable_session_event_pages_share_one_verified_scan() {
             .unwrap();
         assert_eq!(
             after - before,
-            1,
-            "stable pages should share one physical scan"
+            0,
+            "stable pages should borrow the verified append cache"
         );
 
         let path = temp

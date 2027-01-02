@@ -553,7 +553,20 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
 fn long_history_across_cache_budget() {
     use std::{io::BufWriter, time::Instant};
 
-    for count in [13_000, 15_000, 17_000, 22_000, 26_000] {
+    for (count, mib) in [
+        (13_000, 64),
+        (15_000, 64),
+        (15_000, 128),
+        (17_000, 64),
+        (22_000, 64),
+        (26_000, 16),
+        (26_000, 64),
+        (26_000, 80),
+        (26_000, 128),
+        (26_000, 256),
+        (100_000, 64),
+    ] {
+        println!("start events={count} mib={mib}");
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("data");
         let mut store = Storage::open(&data, root.path()).unwrap();
@@ -621,7 +634,14 @@ fn long_history_across_cache_budget() {
         }
         file.flush().unwrap();
         drop(file);
-        let mut store = Storage::open(&data, root.path()).unwrap();
+        let mut store = Storage::open_with_settings(
+            &data,
+            root.path(),
+            StorageSettings {
+                journal_cache_max_bytes: mib * 1024 * 1024,
+            },
+        )
+        .unwrap();
         append_index_note(&mut store, session);
         let (rows, _) = store.main_request_history(session, true).unwrap();
         assert_eq!(rows.len(), count + 1);
@@ -643,7 +663,13 @@ fn long_history_across_cache_budget() {
         }
         let ms = start.elapsed().as_millis();
         let scans = journal_scan_count_for_test() - before;
-        let indexed = store.live_index_for(session).unwrap().is_some();
+        let index = store.verified_offsets(session).unwrap();
+        let hot = index.map(|idx| idx.hot_rows().count());
+        let charged = index
+            .map(|idx| idx.charge())
+            .unwrap_or_else(|| store.journal_cache.iter().map(|c| c.accounted_bytes).sum());
+        assert!(charged <= mib * 1024 * 1024);
+        let full = store.cached_journal_index(session).is_some();
         #[cfg(any(target_os = "linux", windows))]
         assert_eq!(
             scans, 0,
@@ -660,10 +686,51 @@ fn long_history_across_cache_budget() {
             let _ = store.team_mode(session).unwrap();
         }
         println!(
-            "events={count} bytes={} indexed={indexed} reads_ms={ms} read_scans={scans} steps_ms={} step_scans={}",
+            "events={count} mib={mib} bytes={} full={full} hot={hot:?} charged={charged} reads_ms={ms} read_scans={scans} steps_ms={} step_scans={}",
             path.metadata().unwrap().len(),
             start.elapsed().as_millis(),
             journal_scan_count_for_test() - before
         );
+        // Grow the same live session through its first eviction. Keep the
+        // distributions visible without a timing threshold tied to this host.
+        #[cfg(any(target_os = "linux", windows))]
+        if count == 22_000 {
+            let scans = journal_scan_count_for_test();
+            let mut phases = [Vec::new(), Vec::new()];
+            for _ in 0..96 {
+                let started = Instant::now();
+                let result = store.append(EventDraft {
+                    event_id: Uuid::new_v4(),
+                    session_id: session,
+                    kind: "audit.note".into(),
+                    created_at: now_timestamp(),
+                    payload: json!({"text":"x".repeat(128 * 1024)}),
+                });
+                let AppendOutcome::Committed(tail) = result else {
+                    panic!("append failed")
+                };
+                let (rows, _) = store.main_request_history(session, true).unwrap();
+                assert_eq!(rows.last().unwrap().event_id, tail.event_id);
+                assert_eq!(rows[count - 1].event_id, snapshot);
+                drop(rows);
+                let elapsed = started.elapsed().as_micros();
+                let idx = store.verified_offsets(session).unwrap().unwrap();
+                assert!(idx.charge() <= store.journal_cache_max_bytes);
+                phases[usize::from(idx.partial())].push(elapsed);
+            }
+            assert_eq!(journal_scan_count_for_test(), scans);
+            for (phase, mut times) in phases.into_iter().enumerate() {
+                assert!(!times.is_empty());
+                let first = times[0];
+                times.sort_unstable();
+                let n = times.len();
+                println!(
+                    "phase={phase} n={n} first_us={first} p50_us={} p95_us={} max_us={}",
+                    times[n / 2],
+                    times[(n * 95).div_ceil(100) - 1],
+                    times[n - 1]
+                );
+            }
+        }
     }
 }

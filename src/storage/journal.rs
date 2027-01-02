@@ -911,13 +911,10 @@ impl Storage {
         session: Uuid,
         mut visit: impl FnMut(&JournalEvent) -> std::result::Result<(), RpcError>,
     ) -> std::result::Result<(), RpcError> {
-        if let Some(idx) = self.verified_offsets(session)? {
-            if let Some(facts) = &idx.step_events {
-                return facts.iter().try_for_each(visit);
-            }
-            if !idx.rows().is_empty() {
-                return idx.rows().iter().try_for_each(visit);
-            }
+        if let Some(idx) = self.verified_offsets(session)?
+            && let Some(mut rows) = idx.step_rows()
+        {
+            return rows.try_for_each(visit);
         }
         if let Some(cached) = self.live_cached_journal(session)? {
             return cached.events.iter().try_for_each(visit);
@@ -956,8 +953,24 @@ impl Storage {
         mut visit: impl FnMut(&JournalEvent, Option<usize>),
     ) -> std::result::Result<(), RpcError> {
         if window && self.journal_cache_max_bytes > 0 {
-            if let Some(index) = self.live_index_for(session)? {
-                for (i, event) in index.rows().iter().enumerate() {
+            if let Some(index) = self
+                .verified_offsets(session)?
+                .filter(|idx| idx.step_rows().is_some())
+            {
+                if index.partial() {
+                    let path = self.journal_path(session);
+                    let mut file = open_journal_for_read(&path).map_err(storage_error)?;
+                    index
+                        .visit_cold(&mut file, |i, event| visit(&event, index.original_count(i)))
+                        .map_err(storage_error)?;
+                    self.confirm_observation(
+                        &path,
+                        session,
+                        &index.version.point.file,
+                        &index.version.point.head,
+                    )?;
+                }
+                for (i, event) in index.hot_rows() {
                     visit(event, index.original_count(i));
                 }
                 return Ok(());

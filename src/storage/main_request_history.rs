@@ -10,7 +10,7 @@ struct Deferred {
 
 #[derive(Default)]
 struct History {
-    rows: Vec<JournalEvent>,
+    rows: VecDeque<JournalEvent>,
     offsets: Vec<u64>,
     deferred: Vec<Deferred>,
     retained: HashSet<Uuid>,
@@ -18,28 +18,65 @@ struct History {
     exact: bool,
     heap: usize,
     last_main: Option<usize>,
+    // Rows are a contiguous suffix. Offsets and deferred positions are absolute.
+    cold_end: usize,
+    skill_calls: HashSet<Uuid>,
 }
 
 pub(in crate::storage) struct LiveIndex {
     pub(super) session: Uuid,
     pub(super) version: RecoveryVersion,
     history: History,
-    // Only used when all rows cannot fit. None means no such projection,
-    // including when the step facts themselves exceeded the budget.
-    pub(super) step_events: Option<Vec<JournalEvent>>,
+    // Step consumers need only these facts from the evicted prefix. None
+    // indicates that even the facts did not fit, leaving just the offsets.
+    step_events: Option<Vec<JournalEvent>>,
 }
 
-fn step_fact(event: &JournalEvent) -> bool {
-    matches!(
-        event.kind.as_str(),
+fn with_payload(source: &JournalEvent, payload: Value) -> JournalEvent {
+    JournalEvent {
+        schema_version: source.schema_version,
+        session_id: source.session_id,
+        event_id: source.event_id,
+        seq: source.seq.clone(),
+        kind: source.kind.clone(),
+        created_at: source.created_at.clone(),
+        payload,
+        checksum: source.checksum.clone(),
+    }
+}
+
+fn step_fact(event: &JournalEvent, skill_calls: &mut HashSet<Uuid>) -> Option<JournalEvent> {
+    let call = || {
+        event.payload["call_id"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+    };
+    match event.kind.as_str() {
         "skill.selection"
-            | crate::team::MODE_EVENT
-            | "budget.opened"
-            | "budget.admitted"
-            | "budget.settled"
-    ) || event.payload.get("instruction_scopes").is_some()
-        || (event.kind == "tool.intent" && event.payload["plan"]["name"] == "skill.read")
-        || (event.kind == "tool.result" && event.payload["status"] == "completed")
+        | crate::team::MODE_EVENT
+        | "budget.opened"
+        | "budget.admitted"
+        | "budget.settled" => return Some(event.clone()),
+        "tool.intent" if event.payload["plan"]["name"] == "skill.read" => {
+            skill_calls.extend(call());
+            return Some(event.clone());
+        }
+        "tool.result"
+            if event.payload["status"] == "completed"
+                && call().is_some_and(|id| skill_calls.contains(&id)) =>
+        {
+            return Some(event.clone());
+        }
+        _ => {}
+    }
+    let scopes = event.payload.get("instruction_scopes")?;
+    if scopes.as_array().is_some_and(Vec::is_empty) {
+        return None;
+    }
+    Some(with_payload(
+        event,
+        serde_json::json!({"instruction_scopes":scopes}),
+    ))
 }
 
 impl LiveIndex {
@@ -60,36 +97,111 @@ impl LiveIndex {
                 * std::mem::size_of::<JournalEvent>()
             + h.offsets.capacity() * 8
             + h.deferred.capacity() * std::mem::size_of::<Deferred>()
-            + (h.retained.capacity() + h.recall_runs.capacity()) * 32
+            + (h.retained.capacity() + h.recall_runs.capacity() + h.skill_calls.capacity()) * 32
     }
 
-    pub(super) fn rows(&self) -> &[JournalEvent] {
-        &self.history.rows
+    pub(super) fn partial(&self) -> bool {
+        self.history.cold_end != 0
     }
 
-    fn remember_step(&mut self, event: &JournalEvent, limit: usize) {
-        if !step_fact(event) || self.step_events.is_none() {
+    fn trim_to(&mut self, limit: usize, mut release: impl FnMut(JournalEvent)) {
+        if self.charge() <= limit {
             return;
         }
-        let size = event_heap_bytes(event).unwrap_or(usize::MAX);
-        if size > limit.saturating_sub(self.history.heap) {
-            self.step_events = None;
-            self.history.heap = 0;
-        } else if let Some(facts) = &mut self.step_events {
-            facts.push(event.clone());
-            self.history.heap += size;
+        let h = &mut self.history;
+        if h.rows.capacity() > h.rows.len() + h.rows.len() / 2 {
+            h.rows.shrink_to(h.rows.len() + h.rows.len() / 8);
+        }
+        while self.charge() > limit {
+            let h = &mut self.history;
+            let Some(row) = h.rows.pop_front() else {
+                // A partial skill or budget ledger must never be published.
+                self.step_events = None;
+                h.skill_calls = HashSet::new();
+                h.heap = 0;
+                break;
+            };
+            h.cold_end += 1;
+            h.heap -= event_heap_bytes(&row).unwrap_or_default();
+            if let Some(facts) = &mut self.step_events
+                && let Some(fact) = step_fact(&row, &mut h.skill_calls)
+            {
+                h.heap += event_heap_bytes(&fact).unwrap_or_default();
+                facts.push(fact);
+            }
+            release(row);
+            if h.rows.len() < h.rows.capacity() / 2 {
+                h.rows.shrink_to(h.rows.len() + h.rows.len() / 8);
+            }
         }
     }
 
-    fn spill(&mut self, rows: &[JournalEvent], limit: usize) {
-        self.history = History {
-            offsets: std::mem::take(&mut self.history.offsets),
-            ..History::default()
-        };
-        self.step_events = Some(Vec::new());
-        for row in rows {
-            self.remember_step(row, limit);
+    // A complete deque has only ever been pushed at the back.
+    pub(super) fn rows(&self) -> &[JournalEvent] {
+        if self.partial() {
+            return &[];
         }
+        self.history.rows.as_slices().0
+    }
+
+    pub(super) fn step_rows(&self) -> Option<impl Iterator<Item = &JournalEvent>> {
+        self.step_events
+            .as_ref()
+            .map(|facts| facts.iter().chain(self.history.rows.iter()))
+    }
+
+    pub(super) fn hot_rows(&self) -> impl Iterator<Item = (usize, &JournalEvent)> {
+        (self.history.cold_end..).zip(self.history.rows.iter())
+    }
+
+    // The generation and committed head are checked around this read, just as
+    // for raw cursor pages. Read adjacent cold rows together, never the hot tail.
+    pub(super) fn visit_cold(
+        &self,
+        file: &mut File,
+        mut visit: impl FnMut(usize, JournalEvent),
+    ) -> Result<()> {
+        if !self.partial() {
+            return Ok(());
+        }
+        let h = &self.history;
+        let mut reader = BufReader::new(file);
+        let mut bytes = Vec::new();
+        for i in 0..h.cold_end {
+            let end = h
+                .offsets
+                .get(i + 1)
+                .copied()
+                .unwrap_or_else(|| self.version.point.file.bytes());
+            bytes.resize((end - h.offsets[i]) as usize, 0);
+            reader.read_exact(&mut bytes)?;
+            let mut row: JournalEvent = serde_json::from_slice(&bytes)?;
+            if !h.exact {
+                trim_observation(&mut row, &h.retained);
+                if row.kind == "request.snapshot"
+                    && row.payload["purpose"] == "main"
+                    && h.last_main != Some(i)
+                {
+                    retire_catalog(&mut row);
+                }
+            }
+            visit(i, row);
+        }
+        Ok(())
+    }
+
+    pub(super) fn hydrated_rows(
+        &mut self,
+        file: &mut File,
+        limit: usize,
+    ) -> Result<Vec<JournalEvent>> {
+        let mut rows = Vec::with_capacity(self.len());
+        self.visit_cold(file, |_, row| rows.push(row))?;
+        // On the first read, move evicted rows straight into the request.
+        // Only the retained suffix needs both a live and a cached copy.
+        self.trim_to(limit, |row| rows.push(row));
+        rows.extend(self.history.rows.iter().cloned());
+        Ok(rows)
     }
 
     pub(super) fn len(&self) -> usize {
@@ -109,26 +221,92 @@ impl LiveIndex {
     }
 }
 
+fn retire_catalog(row: &mut JournalEvent) {
+    if let Some(payload) = row.payload.as_object_mut() {
+        payload.remove("skills");
+        if let Some(fields) = payload
+            .get_mut("project_instructions")
+            .and_then(Value::as_object_mut)
+        {
+            fields.retain(|key, _| key == "system_offset");
+        }
+    }
+}
+
 impl History {
     // The state panel uses only the newest main snapshot. Protected prefixes
     // also inspect older system offsets and tool mappings, so keep those.
     fn retire_main(&mut self) {
-        let Some(previous) = self.last_main.replace(self.rows.len()) else {
+        let Some(previous) = self.last_main.replace(self.offsets.len()) else {
             return;
         };
-        let row = &mut self.rows[previous];
+        let Some(index) = previous.checked_sub(self.cold_end) else {
+            return;
+        };
+        let row = &mut self.rows[index];
         let before = event_heap_bytes(row);
-        if let Some(payload) = row.payload.as_object_mut() {
-            payload.remove("skills");
-            if let Some(fields) = payload
-                .get_mut("project_instructions")
-                .and_then(Value::as_object_mut)
-            {
-                fields.retain(|key, _| key == "system_offset");
-            }
-        }
+        retire_catalog(row);
         if let (Some(before), Some(after)) = (before, event_heap_bytes(row)) {
             self.heap -= before - after;
+        }
+    }
+
+    // Copy only fields the live view retains. The cache keeps the complete
+    // originals for replay, checkpoint ancestry, recall and image projections.
+    fn push_cached(&mut self, source: &JournalEvent, retired: bool) {
+        if self.exact
+            || source.payload.get("root_image_projection").is_some()
+            || source.payload.get("shared_image_projection").is_some()
+            || !(crate::projection::is_main_projection(source) || source.kind == "context.summary")
+        {
+            self.push(None, source.clone());
+            return;
+        }
+        let Some(fields) = source.payload.as_object() else {
+            self.push(None, source.clone());
+            return;
+        };
+        let index = self.rows.len();
+        let mut changed = false;
+        let mut payload = serde_json::Map::new();
+        for (key, value) in fields {
+            let value = match (source.kind.as_str(), key.as_str()) {
+                ("context.summary", "covered_event_ids") | ("request.snapshot", "skills")
+                    if source.kind == "context.summary" || retired =>
+                {
+                    changed = true;
+                    continue;
+                }
+                ("request.snapshot", "project_instructions") if retired && value.is_object() => {
+                    changed = true;
+                    let mut fields = serde_json::Map::new();
+                    if let Some(offset) = value.get("system_offset") {
+                        fields.insert("system_offset".into(), offset.clone());
+                    }
+                    Value::Object(fields)
+                }
+                (_, "context_event_ids")
+                    if source.kind != "context.summary" && value.is_array() =>
+                {
+                    let ids = value.as_array().into_iter().flatten();
+                    let kept: Vec<_> = if self.retained.is_empty() {
+                        Vec::new()
+                    } else {
+                        ids.filter(|v| retained_id(v, &self.retained))
+                            .cloned()
+                            .collect()
+                    };
+                    changed |= value.as_array().is_some_and(|ids| kept.len() != ids.len());
+                    Value::Array(kept)
+                }
+                _ => value.clone(),
+            };
+            payload.insert(key.clone(), value);
+        }
+        let event = with_payload(source, Value::Object(payload));
+        self.rows.push_back(event);
+        if changed {
+            self.deferred.push(Deferred { index, count: None });
         }
     }
 
@@ -174,16 +352,16 @@ impl History {
                             || event.payload.get("project_instructions").is_some()))
             {
                 self.deferred.push(Deferred {
-                    index: self.rows.len(),
+                    index: self.cold_end + self.rows.len(),
                     count,
                 });
             }
         }
         if let Some(offset) = offset {
             self.offsets.push(offset);
-            self.heap += event_heap_bytes(&event).expect("resident journal record fits in memory");
+            self.heap += event_heap_bytes(&event).unwrap_or_default();
         }
-        self.rows.push(event);
+        self.rows.push_back(event);
     }
 
     fn read_original(file: &mut File, offset: u64) -> Result<JournalEvent> {
@@ -259,6 +437,13 @@ impl History {
     }
 }
 
+fn retained_id(value: &Value, retained: &HashSet<Uuid>) -> bool {
+    value
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .is_some_and(|id| retained.contains(&id))
+}
+
 // Retain the IDs needed to prove notice delivery and observation of unknown
 // tool results. L2 donors will get their exact list back below.
 fn trim_observation(event: &mut JournalEvent, retained: &HashSet<Uuid>) -> bool {
@@ -286,12 +471,7 @@ fn trim_observation(event: &mut JournalEvent, retained: &HashSet<Uuid>) -> bool 
     if retained.is_empty() {
         *ids = Vec::new();
     } else {
-        ids.retain(|value| {
-            value
-                .as_str()
-                .and_then(|s| Uuid::parse_str(s).ok())
-                .is_some_and(|id| retained.contains(&id))
-        });
+        ids.retain(|value| retained_id(value, retained));
         ids.shrink_to_fit();
     }
     ids.len() != count
@@ -326,9 +506,8 @@ impl Storage {
         };
         let mut offset = prior.bytes();
         for (event, line) in events.iter().zip(bytes.split_inclusive(|b| *b == b'\n')) {
-            if idx.rows().is_empty() {
+            if idx.step_events.is_none() {
                 idx.history.offsets.push(offset);
-                idx.remember_step(event, self.journal_cache_max_bytes);
             } else {
                 idx.history.push(Some(offset), event.clone());
             }
@@ -352,11 +531,8 @@ impl Storage {
     pub(super) fn install_live_index(&mut self, mut idx: LiveIndex) {
         // Keep the verified byte positions when the decoded rows no longer
         // fit. An offset-only index must never stand in for an empty session.
-        if !idx.rows().is_empty() && idx.charge() > self.journal_cache_max_bytes {
-            let rows = std::mem::take(&mut idx.history.rows);
-            idx.spill(&rows, self.journal_cache_max_bytes);
-        }
-        if idx.charge() > self.journal_cache_max_bytes {
+        idx.trim_to(self.journal_cache_max_bytes, drop);
+        if idx.step_events.is_none() || idx.charge() > self.journal_cache_max_bytes {
             idx.step_events = None;
             idx.history = History {
                 offsets: idx.history.offsets,
@@ -437,7 +613,7 @@ impl Storage {
             .as_ref()
             .filter(|i| i.session == session && i.version == version)
         {
-            if idx.rows().is_empty() {
+            if idx.step_events.is_none() {
                 return Ok(None);
             }
             return Ok(self.live_index.take());
@@ -458,7 +634,7 @@ impl Storage {
             session,
             version,
             history: History::default(),
-            step_events: None,
+            step_events: Some(Vec::new()),
         };
         self.visit_observed_file(session, |offset, _, event| {
             index.history.push(Some(offset), event);
@@ -478,14 +654,22 @@ impl Storage {
         if let Some(mut idx) = self.take_live_index(session)? {
             let path = self.journal_path(session);
             let mut file = open_journal_for_read(&path).map_err(storage_error)?;
-            let retain = idx.charge() <= self.journal_cache_max_bytes;
-            let rows = if retain {
-                idx.history.rows.clone()
+            let originals = if idx.history.exact {
+                idx.history.cold_end
             } else {
-                std::mem::take(&mut idx.history.rows)
+                0
             };
+            let rows = idx
+                .hydrated_rows(&mut file, self.journal_cache_max_bytes)
+                .map_err(storage_error)?;
             let result = idx.history.project(
-                |i, row| idx.history.restore(&mut file, i, row),
+                |i, row| {
+                    if i < originals {
+                        Ok(())
+                    } else {
+                        idx.history.restore(&mut file, i, row)
+                    }
+                },
                 rows,
                 checkpoint_enabled,
             )?;
@@ -495,18 +679,19 @@ impl Storage {
                 &idx.version.point.file,
                 &idx.version.point.head,
             )?;
-            if !retain {
-                idx.spill(&result.0, self.journal_cache_max_bytes);
-            }
             self.install_live_index(idx);
             return Ok(result);
         }
         let mut h = History::default();
         if let Some(cached) = self.live_cached_journal(session)? {
-            for event in &cached.events {
-                h.push(None, event.clone());
+            let latest = cached.events.iter().rposition(|row| {
+                row.kind == "request.snapshot" && row.payload["purpose"] == "main"
+            });
+            h.rows.reserve_exact(cached.events.len());
+            for (i, event) in cached.events.iter().enumerate() {
+                h.push_cached(event, latest.is_some_and(|last| i < last));
             }
-            let rows = std::mem::take(&mut h.rows);
+            let rows = Vec::from(std::mem::take(&mut h.rows));
             return h.project(
                 |i, row| {
                     *row = cached.events[i].clone();
@@ -520,7 +705,7 @@ impl Storage {
             h.push(Some(offset), event);
             Ok(())
         })?;
-        let rows = std::mem::take(&mut h.rows);
+        let rows = Vec::from(std::mem::take(&mut h.rows));
         h.project(
             |i, row| h.restore(&mut file, i, row),
             rows,

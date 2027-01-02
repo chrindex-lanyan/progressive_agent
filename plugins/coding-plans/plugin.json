@@ -10,7 +10,7 @@
   "command": "pa-provider-coding-plans",
   "args": [],
   "env_allowlist": [],
-  "capabilities": ["provider.infer", "provider.session_id"],
+  "capabilities": ["provider.infer", "provider.session_id", "provider.quota"],
   "provides": {
     "display_aware": false,
     "media_types": [],

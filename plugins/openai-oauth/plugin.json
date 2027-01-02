@@ -10,7 +10,7 @@
   "command": "pa-provider-openai-oauth",
   "args": [],
   "env_allowlist": [],
-  "capabilities": ["provider.infer", "provider.auth"],
+  "capabilities": ["provider.infer", "provider.auth", "provider.quota"],
   "provides": {
     "display_aware": false,
     "media_types": [],

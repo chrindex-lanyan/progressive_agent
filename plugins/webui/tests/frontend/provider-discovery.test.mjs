@@ -48,6 +48,7 @@ function fixture(t, {
   capabilities = [...SETTINGS_CAPABILITIES, MODEL_DISCOVERY_CAPABILITY],
   discover = () => success(),
   auth = null,
+  onOAuthChanged,
   adapters = null,
   host = null,
   getResult = null,
@@ -151,6 +152,7 @@ function fixture(t, {
   }};
   const view = createSettingsView(state, {
     rpc,
+    onOAuthChanged,
     refreshCatalog: value => refreshed.push(value),
     onError(error, target) {
       errors.push(error);
@@ -575,6 +577,7 @@ test('OpenAI OAuth retries interrupted device polls and refreshes other bindings
   t.mock.timers.enable({apis:['setTimeout']});
   let account = loggedIn;
   let polls = 0;
+  let accountChanges = 0;
   const f = await openOAuth(t, args => {
     if (args.action === 'status') return account;
     if (args.action === 'logout') return account = loggedOut;
@@ -584,7 +587,7 @@ test('OpenAI OAuth retries interrupted device polls and refreshes other bindings
     if (polls >= 2) throw new Error('oauth_login_expired');
     if (++polls === 1) throw Object.assign(new Error('network'), {data:{code:'oauth_network'}});
     return account = loggedIn;
-  });
+  }, {onOAuthChanged: () => accountChanges++});
   oauthControl(f, 'bind').onclick();
   const sibling = f.view.draft().providers.at(-1);
   const canDiscover = () => descendants(f.node('settings-providers')).some(
@@ -592,20 +595,24 @@ test('OpenAI OAuth retries interrupted device polls and refreshes other bindings
   f.view.addProviderPreset('plugin:openai-oauth');
   await flush();
   oauthControl(f, 'bind').onclick();
+  assert.equal(accountChanges, 0);
   globalThis.confirm = () => true;
   oauthControl(f, 'logout').onclick();
   await flush();
   assert.equal(canDiscover(), false);
+  assert.equal(accountChanges, 1);
   oauthControl(f, 'login').onclick();
   await flush();
   t.mock.timers.tick(1000);
   await flush();
   assert.equal(polls, 1);
+  assert.equal(accountChanges, 1);
   assert.match(allDomText(f), /ABCD-1234/);
   assert.ok(oauthControl(f, 'cancel-login'));
   t.mock.timers.tick(2000);
   await flush();
   assert.equal(polls, 2);
+  assert.equal(accountChanges, 2);
   assert.ok(oauthControl(f, 'discover'));
   assert.ok(canDiscover());
   // A failed new login must not restore an account signed out from another card.
@@ -619,6 +626,7 @@ test('OpenAI OAuth retries interrupted device polls and refreshes other bindings
   await flush();
   assert.match(allDomText(f), /设备码已过期/);
   assert.equal(canDiscover(), false);
+  assert.equal(accountChanges, 3);
 });
 
 test('OpenAI OAuth cancel and close discard pending codes, including a late begin response', async t => {

@@ -41,7 +41,7 @@ installFieldHelp();
 const desktopWindow=installDesktopWindowChrome();
 const paneResizers=installPaneResizers();
 const state=createState(),rpc=createRpc(undefined,{workspace:()=>state.workbench?state.workspaceId:undefined});
-const composerPickers=createComposerPickers(document);
+const composerPickers=createComposerPickers(document,{state,rpc});
 const composerSlash=createComposerSlash({
   doc:document,
   input:$('composer-input'),
@@ -199,7 +199,8 @@ const navigation=createSessionNavigation();
 const sidebar=createSessionSidebar({onToggle:()=>paneResizers.syncLayout()});
 let catalogRequest=0;
 const settings=createSettingsView(state,{rpc,onChange:render,onError,
-  refreshCatalog:()=>{catalogRequest++;workspace.catalog();events.schedule();},
+  refreshCatalog:()=>{catalogRequest++;workspace.catalog();composerPickers.quota.sync();events.schedule();},
+  onOAuthChanged:()=>composerPickers.quota.accountChanged(),
   onProviderPluginsChanged:()=>{void loadCatalog();void browserView.refreshCapability().then(syncBrowser);events.schedule();},
   canProbeProvider:()=>state.capabilities.has('provider.test'),probeProvider:binding=>rpc.call('provider.test',binding),
   listWorkbenchArchives:async ()=>{
@@ -600,6 +601,7 @@ async function bootstrap(){
 }
 function logoutLocal(){
   hostInfoRequest++;
+  composerPickers.quota.clear();
   document.querySelector('.browser-dependency-toast')?.remove();
   inspectorBySession.clear();
   promptDrafts.clear();
@@ -681,6 +683,7 @@ function syncBrowser(){
   inspectorSpace.sync();
 }
 document.addEventListener('visibilitychange',syncBrowser);
+document.addEventListener('visibilitychange',composerPickers.quota.sync);
 function filesPaneVisible(){return !$('inspector').hidden&&inspectorSpace.current()==='files';}
 function terminalPaneVisible(){return !$('inspector').hidden&&inspectorSpace.current()==='terminal';}
 async function openWorkspacePath(path){

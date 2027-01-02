@@ -37,7 +37,7 @@ export function oauthError(error) {
 
 // The plugin owns the login transaction and credentials. Only the account
 // reference enters the draft, even while a device code is on screen.
-export function createOpenAiOAuth({doc, state, rpc, changed, discover, busy}) {
+export function createOpenAiOAuth({doc, state, rpc, changed, discover, busy, onOAuthChanged}) {
   const panels = new Map();
   const request = (action, args = {}) => callGlobalOrScopedRpc(state, rpc, 'provider.auth',
     {plugin: OPENAI_OAUTH, action, ...args}, 60000);
@@ -132,6 +132,9 @@ export function createOpenAiOAuth({doc, state, rpc, changed, discover, busy}) {
       const args = action === 'poll' ? {login_id: panel.loginId}
         : action !== 'begin' && provider.account_ref ? {account_ref: provider.account_ref} : {};
       const result = await request(action, args);
+      // A completed credential change also affects the composer after settings close.
+      if (state.connectionEpoch === panel.epoch && ((action === 'logout' && result?.state === 'disconnected')
+          || (action === 'poll' && result?.state === 'connected'))) onOAuthChanged?.();
       if (panels.get(provider) !== panel || panel.action !== action) {
         if (action === 'begin') cancel(panel, result?.login_id);
         return;

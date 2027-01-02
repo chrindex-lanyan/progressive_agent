@@ -1967,6 +1967,7 @@ name = "pa-provider-coding-plans"
 version = "0.2.4"
 dependencies = [
  "axum",
+ "chrono",
  "pa-plugin-protocol",
  "reqwest",
  "serde_json",

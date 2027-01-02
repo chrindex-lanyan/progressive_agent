@@ -347,6 +347,56 @@ async fn coding_plan_presets_and_managed_keys_round_trip_through_a_workspace() {
 }
 
 #[tokio::test]
+async fn subscription_quota_rejects_route_overrides_and_skips_plain_api_requests() {
+    let endpoint = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    endpoint.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", endpoint.local_addr().unwrap());
+    let f = Fixture::new(&url);
+    let service = f.start().await;
+    let mut client = Client::connect(&service).await;
+    let workspace = client
+        .success(None, "workbench.add", json!({"directory":f.a}))
+        .await["workspace"]["id"]
+        .clone();
+
+    for (scope, method) in [
+        (None, "workbench.provider.quota"),
+        (Some(&workspace), "provider.quota"),
+    ] {
+        let selection = json!({"provider_id":"local","model_id":"test"});
+        let mut refresh = selection.clone();
+        refresh["refresh"] = json!(true);
+        for params in [selection.clone(), refresh] {
+            let result = client.success(scope, method, params).await;
+            assert_eq!(result["provider_id"], "local", "{result}");
+            assert_eq!(result["model_id"], "test", "{result}");
+            assert_eq!(result["error"], "unsupported", "{result}");
+            assert_eq!(result["windows"], json!([]), "{result}");
+        }
+
+        for (field, value) in [
+            ("base_url", json!(url)),
+            ("account_ref", json!("test-account")),
+            ("api_key", json!("synthetic-only")),
+            ("refresh", json!("true")),
+        ] {
+            let mut params = selection.clone();
+            params[field] = value;
+            let response = client.call(scope, method, params).await;
+            assert_eq!(
+                response["error"]["code"], -32602,
+                "{method} {field}: {response}"
+            );
+        }
+    }
+    assert_eq!(
+        endpoint.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    service.close().await;
+}
+
+#[tokio::test]
 #[ignore = "build pa-provider-openai-oauth first"]
 async fn oauth_account_is_shared_by_host_and_workspace_without_changing_api_settings() {
     let f = Fixture::new("http://127.0.0.1:9");
@@ -2202,7 +2252,7 @@ async fn host_global_settings_rpcs_work_with_zero_open_workspaces_and_persist_ac
         json!([])
     );
 
-    // workbench.info reports host_settings_dir and all 14 host capabilities.
+    // workbench.info advertises host methods before any workspace opens.
     let info = client.success(None, "workbench.info", json!({})).await;
     assert_eq!(info["ok"], true);
     assert_eq!(info["data_dir"], json!(fixture.state));
@@ -2215,6 +2265,7 @@ async fn host_global_settings_rpcs_work_with_zero_open_workspaces_and_persist_ac
         "workbench.provider.settings.save",
         "workbench.provider.settings.reset",
         "workbench.provider.models.discover",
+        "workbench.provider.quota",
         "workbench.harness.settings.get",
         "workbench.harness.settings.save",
         "workbench.harness.settings.reset",

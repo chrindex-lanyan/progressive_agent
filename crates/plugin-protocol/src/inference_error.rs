@@ -17,15 +17,19 @@ pub fn error_body_timeout(idle: Duration) -> Duration {
 
 /// Both transports report the same millisecond precision as the plugin wire.
 pub fn retry_after(value: &str) -> Option<Duration> {
+    uncapped_retry_after(value).map(|delay| delay.min(MAX_RETRY_AFTER))
+}
+
+/// A read-only refresh can wait for the full server interval without holding a turn open.
+pub fn uncapped_retry_after(value: &str) -> Option<Duration> {
     let raw = value.trim();
     if let Ok(seconds) = raw.parse::<u64>() {
-        return Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER));
+        return Some(Duration::from_secs(seconds));
     }
     let delay = httpdate::parse_http_date(raw)
         .ok()?
         .duration_since(SystemTime::now())
-        .unwrap_or_default()
-        .min(MAX_RETRY_AFTER);
+        .unwrap_or_default();
     Some(Duration::from_millis(delay.as_millis() as u64))
 }
 

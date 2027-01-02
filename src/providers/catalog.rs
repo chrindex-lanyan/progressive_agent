@@ -436,6 +436,21 @@ impl ProviderDefinition {
         Ok(())
     }
 
+    pub(super) fn quota_kind(&self) -> Option<&'static str> {
+        use crate::plugin_registry::{PRESET_CODING_PLANS_ID, PRESET_OPENAI_OAUTH_ID};
+        if !self.enabled || self.provider_version != Some(2) {
+            return None;
+        }
+        match (self.plugin.as_deref()?, self.base_url.trim_end_matches('/')) {
+            (PRESET_OPENAI_OAUTH_ID, _) => Some("openai-oauth"),
+            (PRESET_CODING_PLANS_ID, "https://api.minimax.cn/anthropic/v1") => {
+                Some("minimax-m-plan")
+            }
+            (PRESET_CODING_PLANS_ID, "https://api.kimi.com/coding/v1") => Some("kimi-code"),
+            _ => None,
+        }
+    }
+
     fn sanitized(&self) -> Value {
         let models: BTreeMap<_, _> = self
             .models
@@ -449,6 +464,9 @@ impl ProviderDefinition {
             "connect_timeout_ms": self.connect_timeout_ms, "idle_timeout_ms": self.idle_timeout_ms,
             "total_timeout_ms": self.total_timeout_ms,
             "transport": self.transport().sanitized(), "models": models });
+        if let Some(kind) = self.quota_kind() {
+            value["quota_kind"] = json!(kind);
+        }
         if let Some(version) = self.provider_version {
             value["provider_version"] = json!(version);
         }

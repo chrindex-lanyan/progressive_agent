@@ -1,6 +1,8 @@
 //! Immutable M1 catalog plus lazily constructed, per-selection clients.
 //! Saving configuration requires restart; selection and authorization belong to Core.
 
+pub(crate) mod quota;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -63,6 +65,7 @@ pub struct ProviderRegistry {
     // search must also observe a plugin disabled while awaiting approval.
     plugins: OnceLock<Arc<RwLock<Vec<PluginCapabilities>>>>,
     clients: Mutex<BTreeMap<ClientCacheKey, Arc<ChatClient>>>,
+    quota: quota::Cache,
     // One ENV resolver for credentials and transport; injection stays pure until resolution.
     key_lookup: KeyLookup,
     // Legacy absence of a client is authoritative, even if ENV later changes.
@@ -237,6 +240,7 @@ impl ProviderRegistry {
             plugins: OnceLock::new(),
             clients: Mutex::new(BTreeMap::new()),
             key_lookup,
+            quota: Default::default(),
             legacy: false,
             credential_protection: Default::default(),
         })
@@ -265,6 +269,7 @@ impl ProviderRegistry {
             plugins: OnceLock::new(),
             clients: Mutex::new(clients),
             key_lookup: Arc::new(|_| None),
+            quota: Default::default(),
             legacy: true,
             credential_protection: Default::default(),
         }

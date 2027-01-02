@@ -1,6 +1,7 @@
 //! A PA oneshot provider. Only this process reads or rotates OAuth tokens.
 mod auth;
 mod infer;
+mod quota;
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use infer::Failure;
 
 const INVALID: &str = "oauth_invalid_request";
 const EXPIRED: &str = "oauth_session_expired";
+const CODEX_BASE: &str = "https://chatgpt.com/backend-api/codex";
 
 fn send(frame: Value) {
     let mut out = io::stdout().lock();
@@ -41,8 +43,15 @@ async fn run(
             return auth::action(dir, auth_client, &params).await;
         }
         "provider.auth" => None,
+        "provider.quota" if params["base_url"] == CODEX_BASE => {
+            let models = params["models"].as_array().ok_or(INVALID)?;
+            let account = params["account_ref"].as_str().ok_or(INVALID)?;
+            let credentials = auth::credentials(dir, auth_client, account).await?;
+            // A refusal from the usage endpoint says nothing about access to inference.
+            return quota::fetch(client.get(quota::USAGE), &credentials, models).await;
+        }
         "provider.infer"
-            if params["base_url"] == "https://chatgpt.com/backend-api/codex"
+            if params["base_url"] == CODEX_BASE
                 && params.get("api_key").is_none()
                 && params["headers"].as_object().is_none_or(|h| h.is_empty()) =>
         {
@@ -130,7 +139,7 @@ async fn main() {
         if method == "initialize" {
             send(json!({"jsonrpc":"2.0","id":id,"result":{
                 "protocol_version":1,"provider_version":v2::VERSION,"name":"openai-oauth",
-                "capabilities":["provider.infer","provider.auth"]
+                "capabilities":["provider.infer","provider.auth","provider.quota"]
             }}));
             continue;
         }

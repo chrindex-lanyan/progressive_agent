@@ -1043,7 +1043,7 @@ impl RuntimeService {
     /// Clones the current immutable catalog snapshot. A concurrent swap keeps
     /// this `Arc` alive for the caller's whole operation, so one request never
     /// observes two different catalogs.
-    fn registry(&self) -> Arc<ProviderRegistry> {
+    pub(crate) fn registry(&self) -> Arc<ProviderRegistry> {
         self.registry
             .read()
             .unwrap_or_else(|error| error.into_inner())

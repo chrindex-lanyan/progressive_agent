@@ -2550,6 +2550,9 @@ impl Core {
                     capabilities.extend(crate::plugin_registry::CAPABILITIES);
                     if operator {
                         capabilities.push("provider.auth");
+                        if self.runtime.get().is_some() {
+                            capabilities.push("provider.quota");
+                        }
                     }
                 }
                 if self.plugin_supervisor.get().is_some() {
@@ -3052,6 +3055,17 @@ impl Core {
                 let args: ResetWorkspaceSettings = object(params)?;
                 self.workspace_settings_reset(args.expected_revision).await
             }
+            "provider.quota" if operator => {
+                let runtime = self.runtime()?;
+                let registry = runtime.registry();
+                let report = registry
+                    .quota(object(params)?, tokio_util::sync::CancellationToken::new())
+                    .await?;
+                if !Arc::ptr_eq(&registry, &runtime.registry()) {
+                    return Err(RpcError::new(wire::CONFLICT, "provider settings changed"));
+                }
+                Ok(report)
+            }
             "provider.auth" if operator => {
                 let registry = self
                     .plugin_registry
@@ -3060,10 +3074,7 @@ impl Core {
                 crate::providers::plugin::provider_auth(
                     registry,
                     params,
-                    self.runtime
-                        .get()
-                        .map(|runtime| runtime.proxy_routes())
-                        .unwrap_or_default(),
+                    self.runtime.get().map(|runtime| runtime.registry()),
                     tokio_util::sync::CancellationToken::new(),
                 )
                 .await

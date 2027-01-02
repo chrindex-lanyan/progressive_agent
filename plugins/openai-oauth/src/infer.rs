@@ -60,6 +60,13 @@ impl From<&'static str> for Failure {
 }
 
 pub(crate) fn http_error(response: &Response) -> Failure {
+    http_error_with_retry(response, retry_after)
+}
+
+fn http_error_with_retry(
+    response: &Response,
+    parse_retry: fn(&str) -> Option<Duration>,
+) -> Failure {
     let status = response.status().as_u16();
     let code = match status {
         401 => "oauth_unauthorized",
@@ -72,8 +79,8 @@ pub(crate) fn http_error(response: &Response) -> Failure {
         .headers()
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-        .and_then(retry_after)
-        .map(|delay| delay.as_millis() as u64);
+        .and_then(parse_retry)
+        .and_then(|delay| u64::try_from(delay.as_millis()).ok());
     Failure {
         code,
         http_status: Some(status),
@@ -93,19 +100,35 @@ pub(crate) async fn read_json(mut response: Response, limit: usize) -> Result<Va
     serde_json::from_slice(&bytes).map_err(|_| "invalid_json")
 }
 
-pub async fn models(
-    client: &Client,
+pub(crate) async fn get_json(
+    request: RequestBuilder,
     credentials: &Credentials,
-) -> Result<(Value, BTreeSet<String>), Failure> {
-    let response = authorize(client.get(MODELS), credentials)
+    limit: usize,
+    parse_retry: fn(&str) -> Option<Duration>,
+) -> Result<Value, Failure> {
+    let response = authorize(request, credentials)
         .header("Accept", "application/json")
         .send()
         .await
         .map_err(network)?;
     if !response.status().is_success() {
-        return Err(http_error(&response));
+        return Err(http_error_with_retry(&response, parse_retry));
     }
-    catalog(&read_json(response, 4 * 1024 * 1024).await?).map_err(Into::into)
+    read_json(response, limit).await.map_err(Into::into)
+}
+
+pub async fn models(
+    client: &Client,
+    credentials: &Credentials,
+) -> Result<(Value, BTreeSet<String>), Failure> {
+    let body = get_json(
+        client.get(MODELS),
+        credentials,
+        4 * 1024 * 1024,
+        retry_after,
+    )
+    .await?;
+    catalog(&body).map_err(Into::into)
 }
 
 fn catalog(body: &Value) -> Result<(Value, BTreeSet<String>), &'static str> {

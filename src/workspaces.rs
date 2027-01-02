@@ -647,6 +647,7 @@ impl Host {
             "workbench.settings.get",
             "workbench.settings.save",
             "workbench.provider.auth",
+            "workbench.provider.quota",
             "workbench.provider.settings.get",
             "workbench.provider.settings.save",
             "workbench.provider.settings.reset",
@@ -1113,10 +1114,21 @@ impl Host {
                 crate::providers::plugin::provider_auth(
                     self.plugin_supervisor.registry(),
                     params,
-                    self.settings.network.snapshot(),
+                    Some(self.provider.registry()),
                     client.closed.clone(),
                 )
                 .await
+            }
+            "provider.quota" => {
+                self.provider.check_available(&self.stop)?;
+                let registry = self.provider.registry();
+                let report = registry
+                    .quota(parse(params)?, client.closed.clone())
+                    .await?;
+                if !Arc::ptr_eq(&registry, &self.provider.registry()) {
+                    return Err(RpcError::new(wire::CONFLICT, "provider settings changed"));
+                }
+                Ok(report)
             }
             "provider.settings.get" => {
                 parse::<Empty>(params)?;
@@ -1923,6 +1935,7 @@ fn is_shared_settings_method(method: &str) -> bool {
         || matches!(
             method,
             "provider.auth"
+                | "provider.quota"
                 | "provider.settings.get"
                 | "provider.settings.save"
                 | "provider.settings.reset"

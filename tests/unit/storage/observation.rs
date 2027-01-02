@@ -547,48 +547,19 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
     );
 }
 
-/// Exercise the decoded-size limit separately from the size of the JSONL file.
-/// Timings are for comparison on the same machine, never pass/fail thresholds.
-#[test]
-#[ignore = "long synthetic history; run explicitly with --nocapture"]
-fn long_history_across_cache_budget() {
-    use std::{io::BufWriter, time::Instant};
+// In addition to the original audit-heavy series, replace six of each
+// ten rows by two file-read intent/start/result sequences.
+const TOOL_HEAVY: usize = 40_000;
 
-    fn assert_visible(rows: &[JournalEvent], expected: &[Uuid]) {
-        let visible = crate::projection::live_model_history(rows);
-        assert!(
-            rows.iter()
-                .filter(|row| visible(row))
-                .map(|row| row.event_id)
-                .eq(expected.iter().copied())
-        );
-    }
+struct LongHistory {
+    session: Uuid,
+    ids: Vec<Uuid>,
+    snapshot: Uuid,
+    catalog: Vec<Value>,
+}
 
-    fn last_snapshot(rows: &[JournalEvent]) -> &JournalEvent {
-        rows.iter()
-            .rfind(|row| row.kind == "request.snapshot")
-            .unwrap()
-    }
-
-    // In addition to the original audit-heavy series, replace six of each
-    // ten rows by two file-read intent/start/result sequences.
-    const TOOL_HEAVY: usize = 40_000;
-    for (count, mib) in [
-        (13_000, 64),
-        (15_000, 64),
-        (15_000, 128),
-        (17_000, 64),
-        (22_000, 64),
-        (26_000, 16),
-        (26_000, 64),
-        (26_000, 80),
-        (26_000, 128),
-        (26_000, 256),
-        (TOOL_HEAVY, 64),
-        (100_000, 64),
-    ] {
-        println!("start events={count} mib={mib}");
-        let root = tempfile::tempdir().unwrap();
+impl LongHistory {
+    fn seed(root: &tempfile::TempDir, count: usize) -> Self {
         let data = root.path().join("data");
         let mut store = Storage::open(&data, root.path()).unwrap();
         let session = store
@@ -597,7 +568,8 @@ fn long_history_across_cache_budget() {
             .id;
         let path = store.journal_path(session);
         drop(store);
-        let mut file = BufWriter::new(OpenOptions::new().append(true).open(&path).unwrap());
+        let mut file =
+            std::io::BufWriter::new(OpenOptions::new().append(true).open(&path).unwrap());
         let catalog = vec![
             json!({"name":"fixture","description":"s".repeat(64),
             "source":"project","enabled":true});
@@ -672,7 +644,61 @@ fn long_history_across_cache_budget() {
             file.write_all(b"\n").unwrap();
         }
         file.flush().unwrap();
-        drop(file);
+        Self {
+            session,
+            ids,
+            snapshot,
+            catalog,
+        }
+    }
+}
+
+/// Exercise the decoded-size limit separately from the size of the JSONL file.
+/// Timings are for comparison on the same machine, never pass/fail thresholds.
+#[test]
+#[ignore = "long synthetic history; run explicitly with --nocapture"]
+fn long_history_across_cache_budget() {
+    use std::time::Instant;
+
+    fn assert_visible(rows: &[JournalEvent], expected: &[Uuid]) {
+        let visible = crate::projection::live_model_history(rows);
+        assert!(
+            rows.iter()
+                .filter(|row| visible(row))
+                .map(|row| row.event_id)
+                .eq(expected.iter().copied())
+        );
+    }
+
+    fn last_snapshot(rows: &[JournalEvent]) -> &JournalEvent {
+        rows.iter()
+            .rfind(|row| row.kind == "request.snapshot")
+            .unwrap()
+    }
+
+    for (count, mib) in [
+        (13_000, 64),
+        (15_000, 64),
+        (15_000, 128),
+        (17_000, 64),
+        (22_000, 64),
+        (26_000, 16),
+        (26_000, 64),
+        (26_000, 80),
+        (26_000, 128),
+        (26_000, 256),
+        (TOOL_HEAVY, 64),
+        (100_000, 64),
+    ] {
+        println!("start events={count} mib={mib}");
+        let root = tempfile::tempdir().unwrap();
+        let LongHistory {
+            session,
+            mut ids,
+            snapshot,
+            catalog,
+        } = LongHistory::seed(&root, count);
+        let data = root.path().join("data");
         println!("stage=reopen");
         let mut store = Storage::open_with_settings(
             &data,
@@ -683,6 +709,7 @@ fn long_history_across_cache_budget() {
             },
         )
         .unwrap();
+        let path = store.journal_path(session);
         println!("stage=initial");
         let initial = Instant::now();
         let audit = append_index_note(&mut store, session);
@@ -815,6 +842,137 @@ fn long_history_across_cache_budget() {
                 .unwrap()
                 .is_empty()
         );
+    }
+}
+
+/// Use the actual UI read path. Appending and storage diagnostics stay outside
+/// each sample. The smaller mapping in the growth case isolates both transitions.
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+#[ignore = "long incremental transcript timing; run with --release --nocapture"]
+async fn incremental_transcript_across_cache_budget() {
+    use crate::runtime::{RuntimeService, RuntimeSettings};
+    use crate::tools::{ToolHost, ToolSettings};
+    use std::{collections::BTreeMap, sync::Mutex, time::Instant};
+
+    for count in [22_000, TOOL_HEAVY, 100_000] {
+        println!("start events={count} mib=64");
+        let root = tempfile::tempdir().unwrap();
+        let session = LongHistory::seed(&root, count).session;
+        let growing = count == 22_000;
+        let mut settings = StorageSettings::default();
+        if growing {
+            settings.journal_map_max_bytes = 1 << 20;
+        }
+        let mut store =
+            Storage::open_with_settings(&root.path().join("data"), root.path(), settings).unwrap();
+        let mut end = append_index_note(&mut store, session).seq.parse().unwrap();
+        drop(store.main_request_history(session, true).unwrap());
+        let store = Arc::new(Mutex::new(store));
+        let runtime = RuntimeService::new(
+            store.clone(),
+            Arc::new(ToolHost::new(root.path(), ToolSettings::default()).unwrap()),
+            None,
+            None,
+            RuntimeSettings::default(),
+            tokio::sync::broadcast::channel(16).0,
+        );
+        let append = |kind: &str, payload| {
+            let AppendOutcome::Committed(event) = store.lock().unwrap().append(EventDraft {
+                session_id: session,
+                event_id: Uuid::new_v4(),
+                kind: kind.into(),
+                created_at: now_timestamp(),
+                payload,
+            }) else {
+                panic!("failed to append {kind}")
+            };
+            event
+        };
+        let mut samples = BTreeMap::<_, Vec<_>>::new();
+        println!("stage=increment");
+        for n in 0..if growing { 64 } else { 16 } {
+            if growing {
+                append("audit.note", json!({"text":"x".repeat(256 * 1024)}));
+            }
+            let event = if n % 2 == 0 {
+                let snapshot = append(
+                    "request.snapshot",
+                    json!({"purpose":"main","context_event_ids":[]}),
+                );
+                append(
+                    "model.response",
+                    json!({"purpose":"main","snapshot_event_id":snapshot.event_id,
+                    "message":{"role":"assistant","content":"reply"}}),
+                )
+            } else {
+                let call = Uuid::new_v4();
+                append(
+                    "tool.intent",
+                    json!({"call_id":call,"plan":{"name":"file.read"}}),
+                );
+                append("tool.started", json!({"call_id":call}));
+                append(
+                    "tool.result",
+                    json!({"call_id":call,"status":"completed","effect":"none",
+                    "timing":{"execution_ms":1},"message":{"role":"tool","content":"done"}}),
+                )
+            };
+            let start = Instant::now();
+            let page = runtime
+                .transcript_after(session, end, 128, true)
+                .await
+                .unwrap();
+            let new_us = start.elapsed().as_micros();
+            assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(page["messages"][0]["event_id"], json!(event.event_id));
+            assert_eq!(page["next_seq"], event.seq);
+            let start = Instant::now();
+            let repeat = runtime
+                .transcript_after(session, end, 128, true)
+                .await
+                .unwrap();
+            let repeat_us = start.elapsed().as_micros();
+            assert_eq!(page, repeat);
+            end = event.seq.parse().unwrap();
+            let start = Instant::now();
+            let idle = runtime
+                .transcript_after(session, end, 128, true)
+                .await
+                .unwrap();
+            let idle_us = start.elapsed().as_micros();
+            assert_eq!(idle["messages"], json!([]));
+            let guard = store.lock().unwrap();
+            let index = guard.verified_offsets(session).unwrap().unwrap();
+            let phase = if !index.partial() {
+                "hot"
+            } else if index.mapped_stats().0 < index.cold_main_count() {
+                "overflow"
+            } else {
+                "mapped"
+            };
+            samples
+                .entry((phase, event.kind))
+                .or_default()
+                .push([new_us, repeat_us, idle_us]);
+        }
+        if growing {
+            for expected in ["hot", "mapped", "overflow"] {
+                assert!(samples.keys().any(|(phase, _)| *phase == expected));
+            }
+        }
+        for ((phase, kind), mut series) in samples {
+            let n = series.len();
+            for (i, op) in ["new", "repeat", "idle"].iter().enumerate() {
+                series.sort_unstable_by_key(|times| times[i]);
+                println!(
+                    "events={count} phase={phase} kind={kind} op={op} n={n} p50_us={} p95_us={} max_us={}",
+                    series[n / 2][i],
+                    series[(n * 95).div_ceil(100) - 1][i],
+                    series[n - 1][i]
+                );
+            }
+        }
     }
 }
 

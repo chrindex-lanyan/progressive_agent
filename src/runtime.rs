@@ -2473,47 +2473,42 @@ impl RuntimeService {
                 Ok(json!({"session_id":session,"messages":[],"next_seq":after.to_string(),"has_more":false,
                     "late_messages":[],"late_messages_truncated":false}))
             }
-            _ => store.with_transcript_page(session, cursor, limit, operator, |journal, read| {
-            let size = journal.len() as u64;
+            _ => store.with_transcript_page(session, cursor, limit, operator, |page, read| {
+            let size = page.len() as u64;
+            let journal = page.rows;
             // Verified journals have contiguous, one-based sequence numbers.
             let (mut scanned, backwards) = match cursor {
                 TranscriptCursor::After(after) => (after.min(size), false),
                 TranscriptCursor::Earlier(before) => (before.unwrap_or(size + 1).clamp(1, size + 1), true),
             };
-            let window = if backwards {
-                let end = (scanned - 1) as usize;
-                &journal[end.saturating_sub(limit)..end]
-            } else {
-                let tail = &journal[scanned as usize..];
-                &tail[..limit.min(tail.len())]
-            };
+            let window = page.window;
             let events: Vec<_> = window.iter().collect();
             // Index only possible binding targets. A response can name thousands
             // of context events; walking the journal for each ID was quadratic.
             let mut references = HashMap::new();
             let mut tools = crate::storage::TranscriptTools::new(window);
-            let mut turn_indexes = HashMap::new();
-            let mut turns = Vec::new();
+            let mut turns = page.earlier_turns.to_vec();
             for (index, event) in journal.iter().enumerate() {
                 match event.kind.as_str() {
                     "request.snapshot" | "reminder.injected" | "progress.reminder" | crate::context::CLOCK_NOTICE_EVENT => {
                         references.insert(event.event_id, event);
                     }
                     // Only direct user messages consume a round number.
-                    "user.message" if event.payload.get("origin").and_then(Value::as_str).is_none_or(|origin| origin == "user") => {
-                        turns.push((index as u64 + 1, event));
-                        turn_indexes.insert(event.event_id, turns.len() as u64);
+                    "user.message" if crate::projection::is_direct_turn(event) => {
+                        turns.push(((page.offset + index) as u64 + 1, event.event_id));
                     }
                     "tool.intent" | "tool.started" | "tool.result" => tools.visit(event),
                     _ => {}
                 }
             }
+            let turn_indexes: HashMap<_,_> = turns.iter().enumerate()
+                .map(|(index, (_, id))| (*id, index as u64 + 1)).collect();
             let lookup = |id| references.get(&id).copied();
             let bound = crate::projection::observation_bound_history(journal.iter(), &events, lookup);
             let with_turns = |mut page: Value, first: u64, last: u64| {
                 const LIMIT: usize = 10;
-                let marker = |(_, event): &(u64, &JournalEvent)| {
-                    json!({"event_id":event.event_id,"seq":event.seq,"turn_index":turn_indexes[&event.event_id]})
+                let marker = |(seq, id): &(u64, Uuid)| {
+                    json!({"event_id":id,"seq":seq.to_string(),"turn_index":turn_indexes[id]})
                 };
                 let recent = if last == size && !turns.is_empty() {
                     let start = turns.len().saturating_sub(LIMIT);
@@ -3346,6 +3341,10 @@ mod batch_limit_tests {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/unit/runtime/mod.rs"]
 mod tests;
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[path = "../tests/unit/runtime/transcript_pages.rs"]
+mod transcript_pages;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/unit/runtime/settings.rs"]

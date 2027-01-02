@@ -1011,6 +1011,47 @@ fn journal_cache_bounds_sessions_and_keeps_interleaved_ones_warm() {
 
 #[cfg(any(target_os = "linux", windows))]
 #[test]
+fn legacy_progress_in_the_cold_prefix_does_not_force_a_full_transcript() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = open_store(&temp);
+    let session = store.create_session(Uuid::new_v4(), "old").unwrap().id;
+    let [mut reminder, mut response] = read_results(session);
+    reminder.kind = "progress.reminder".into();
+    reminder.payload = json!({"message":{"role":"user","content":"legacy"}});
+    response.kind = "model.response".into();
+    response.payload = json!({"purpose":"main","message":{"role":"assistant","content":"ready"}});
+    assert!(matches!(
+        store.append(reminder),
+        AppendOutcome::Committed(_)
+    ));
+    let gap = append_audit(&mut store, session, &"x".repeat(64 * 1024));
+    assert!(matches!(
+        store.append(response),
+        AppendOutcome::Committed(_)
+    ));
+    drop(store);
+    let mut store = open_store(&temp);
+    store.journal_cache_max_bytes = 32 * 1024;
+    store.main_request_history(session, true).unwrap();
+    let after = gap.seq.parse().unwrap();
+    store
+        .with_transcript_page(
+            session,
+            TranscriptCursor::After(after),
+            128,
+            true,
+            |view, _| {
+                assert_eq!(view.offset, after as usize);
+                assert_eq!(view.window.len(), 1);
+                assert_eq!(view.window[0].kind, "model.response");
+                Ok(json!({}))
+            },
+        )
+        .unwrap();
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
 fn journal_cache_invalidates_on_in_place_journal_change() {
     for budget in [StorageSettings::default().journal_cache_max_bytes, 1] {
         check_in_place_journal_change(budget);

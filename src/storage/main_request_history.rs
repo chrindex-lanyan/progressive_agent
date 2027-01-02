@@ -73,6 +73,7 @@ struct History {
     // Rows are a contiguous suffix. Offsets and deferred positions are absolute.
     cold_end: usize,
     cold_main: Vec<ColdRow>,
+    transcript: super::pages::TranscriptPrefix,
     mapped: MappedHistory,
     skill_calls: HashSet<Uuid>,
 }
@@ -151,6 +152,7 @@ impl LiveIndex {
                 * std::mem::size_of::<JournalEvent>()
             + h.offsets.capacity() * 8
             + h.cold_main.capacity() * size_of::<ColdRow>()
+            + h.transcript.charge()
             + h.deferred.capacity() * std::mem::size_of::<Deferred>()
             + (h.retained.capacity() + h.recall_runs.capacity() + h.skill_calls.capacity()) * 32
     }
@@ -182,6 +184,7 @@ impl LiveIndex {
                     packed: h.mapped.store(&row),
                 });
             }
+            h.transcript.observe(h.cold_end, &row);
             h.cold_end += 1;
             h.heap -= event_heap_bytes(&row).unwrap_or_default();
             if let Some(facts) = &mut self.step_events
@@ -213,6 +216,17 @@ impl LiveIndex {
 
     pub(super) fn hot_rows(&self) -> impl Iterator<Item = (usize, &JournalEvent)> {
         (self.history.cold_end..).zip(self.history.rows.iter())
+    }
+
+    pub(super) fn transcript_rows(
+        &mut self,
+        range: Range<usize>,
+    ) -> Option<super::pages::TranscriptRows<'_>> {
+        let h = &mut self.history;
+        let start = range.start.checked_sub(h.cold_end)?;
+        let rows = h.rows.make_contiguous();
+        h.transcript
+            .view(rows, h.cold_end, start..range.end - h.cold_end)
     }
 
     // The generation and committed head are checked around this read, just as

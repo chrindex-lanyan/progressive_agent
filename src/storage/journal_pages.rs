@@ -3,6 +3,118 @@
 //! sequential reads without retaining event bodies or indexing every record.
 use super::*;
 
+impl TranscriptCursor {
+    fn range(self, count: usize, limit: usize) -> std::ops::Range<usize> {
+        match self {
+            Self::After(after) => {
+                let start = after.min(count as u64) as usize;
+                start..count.min(start.saturating_add(limit))
+            }
+            Self::Earlier(before) => {
+                let end = before.map_or(count, |n| n.saturating_sub(1).min(count as u64) as usize);
+                end.saturating_sub(limit)..end
+            }
+        }
+    }
+}
+
+/// The projector needs context outside the requested window, but ordinarily
+/// that context is in the same hot suffix. Keep absolute journal coordinates.
+pub(crate) struct TranscriptRows<'a> {
+    pub(crate) rows: &'a [JournalEvent],
+    pub(crate) window: &'a [JournalEvent],
+    pub(crate) offset: usize,
+    pub(crate) earlier_turns: &'a [(u64, Uuid)],
+}
+
+impl<'a> TranscriptRows<'a> {
+    fn full(rows: &'a [JournalEvent], cursor: TranscriptCursor, limit: usize) -> Self {
+        Self {
+            rows,
+            window: &rows[cursor.range(rows.len(), limit)],
+            offset: 0,
+            earlier_turns: &[],
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.offset + self.rows.len()
+    }
+}
+
+/// Only positions of direct user turns and identifiers that can link a new
+/// page to older evidence. Decisions about visibility stay in the projector.
+#[derive(Default)]
+pub(super) struct TranscriptPrefix {
+    turns: Vec<(u64, Uuid)>,
+    links: HashSet<Uuid>,
+    unscoped_notice: bool,
+}
+
+impl TranscriptPrefix {
+    pub(super) fn charge(&self) -> usize {
+        self.turns.capacity() * size_of::<(u64, Uuid)>() + self.links.capacity() * 32
+    }
+
+    pub(super) fn observe(&mut self, index: usize, event: &JournalEvent) {
+        let key = match event.kind.as_str() {
+            "user.message" if crate::projection::is_direct_turn(event) => {
+                self.turns.push((index as u64 + 1, event.event_id));
+                return;
+            }
+            "request.snapshot" => Some(event.event_id),
+            "tool.intent" | "tool.started" | "tool.result" => session_artifacts::event_call(event),
+            _ if crate::projection::is_gated_periodic_notice(event) => {
+                let step = event.payload["step_id"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok());
+                self.unscoped_notice |=
+                    step.is_none() || crate::projection::is_legacy_periodic_notice(event);
+                step
+            }
+            _ => None,
+        };
+        self.links.extend(key);
+    }
+
+    pub(super) fn view<'a>(
+        &'a self,
+        rows: &'a [JournalEvent],
+        offset: usize,
+        range: std::ops::Range<usize>,
+    ) -> Option<TranscriptRows<'a>> {
+        let window = &rows[range];
+        let linked = |value: &Value| {
+            value
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .is_some_and(|id| self.links.contains(&id))
+        };
+        // A cold witness must participate in the original ordered checks.
+        // Older periodic notices can bind across steps; modern ones cannot.
+        if offset != 0
+            && window.iter().any(|event| match event.kind.as_str() {
+                "tool.result" => linked(&event.payload["call_id"]),
+                "model.response" => {
+                    linked(&event.payload["snapshot_event_id"])
+                        || self.unscoped_notice
+                        || linked(&event.payload["step_id"])
+                }
+                "reminder.injected" | "injection.delivered" => true,
+                _ => false,
+            })
+        {
+            return None;
+        }
+        Some(TranscriptRows {
+            rows,
+            window,
+            offset,
+            earlier_turns: &self.turns,
+        })
+    }
+}
+
 pub(in crate::storage) struct CheckedTranscriptPage {
     session: Uuid,
     cursor: TranscriptCursor,
@@ -139,7 +251,7 @@ impl Storage {
         limit: usize,
         operator: bool,
         project: impl FnOnce(
-            &[JournalEvent],
+            TranscriptRows<'_>,
             &dyn Fn(&AssetRef) -> std::result::Result<Vec<u8>, RpcError>,
         ) -> std::result::Result<Value, RpcError>,
     ) -> std::result::Result<Value, RpcError> {
@@ -184,7 +296,7 @@ impl Storage {
         }
 
         let assets = std::cell::RefCell::new(Vec::new());
-        let render = |store: &Storage, journal: &[JournalEvent]| {
+        let render = |store: &Storage, journal: TranscriptRows<'_>| {
             project(journal, &|reference| {
                 let bytes = store.read_asset(reference)?;
                 if version.is_some() {
@@ -194,15 +306,15 @@ impl Storage {
             })
         };
         let page = if let Some(mut index) = index {
-            let page = if index.partial() {
+            let page = if let Some(rows) = index.transcript_rows(cursor.range(index.len(), limit)) {
+                render(self, rows)?
+            } else {
                 let mut file =
                     open_journal_for_read(&self.journal_path(session)).map_err(storage_error)?;
                 let rows = index
                     .hydrated_rows(&mut file, self.journal_cache_max_bytes)
                     .map_err(storage_error)?;
-                render(self, &rows)?
-            } else {
-                render(self, index.rows())?
+                render(self, TranscriptRows::full(&rows, cursor, limit))?
             };
             self.confirm_observation(
                 &self.journal_path(session),
@@ -213,7 +325,9 @@ impl Storage {
             self.install_live_index(index);
             page
         } else {
-            self.with_live_observation(session, render)?
+            self.with_live_observation(session, |store, rows| {
+                render(store, TranscriptRows::full(rows, cursor, limit))
+            })?
         };
         if let Some(version) = version
             && self.cached_journal_index(session).is_none()

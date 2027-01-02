@@ -480,6 +480,13 @@ pub(crate) fn message_and_original_from_reader(
     }
     Ok((message, original_user))
 }
+pub(crate) fn is_direct_turn(event: &JournalEvent) -> bool {
+    event.kind == "user.message"
+        && event.payload["origin"]
+            .as_str()
+            .is_none_or(|origin| origin == "user")
+}
+
 pub(crate) fn is_history(event: &JournalEvent) -> bool {
     if event.kind == crate::team::MODE_EVENT {
         return !event.payload["message"].is_null();
@@ -559,11 +566,11 @@ pub(crate) fn interval_metadata_matches(
 
 const PERIODIC_NOTICE_KINDS: [&str; 2] = [crate::context::CLOCK_NOTICE_EVENT, "progress.reminder"];
 
-fn is_legacy_periodic_notice(event: &JournalEvent) -> bool {
+pub(crate) fn is_legacy_periodic_notice(event: &JournalEvent) -> bool {
     event.payload.get("requires_binding").is_none() && event.payload.get("checkpoint").is_none()
 }
 
-fn is_gated_periodic_notice(event: &JournalEvent) -> bool {
+pub(crate) fn is_gated_periodic_notice(event: &JournalEvent) -> bool {
     event.kind == crate::context::CLOCK_NOTICE_EVENT
         || (event.kind == "progress.reminder" && !is_legacy_periodic_notice(event))
 }

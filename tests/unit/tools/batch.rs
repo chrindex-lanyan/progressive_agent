@@ -64,12 +64,16 @@ async fn script_ids_and_nonzero_exits_survive_foreground_and_background_batches(
         for (keep_going, last_exit) in [(false, 0), (true, 0), (true, 9)] {
             let mut args = json!({"scripts":[
                 {"id":"检查","executor":"test","args":exit(7)},
-                {"id":"inspect","executor":"test","args":exit(last_exit)}
+                {"id":"inspect","executor":"test","args":exit(last_exit),"continue_on_error":true}
             ]});
             if keep_going {
                 args["scripts"][0]["continue_on_error"] = json!(true);
             }
             let plan = host.prepare(Uuid::new_v4(), tool, args).unwrap();
+            assert_eq!(
+                plan.summary.contains("continue after nonzero exit"),
+                keep_going
+            );
             let cancel = CancellationToken::new();
             let start: StartFn = Box::new(|| Ok(()));
             let outcome = if tool == "command.execute" {

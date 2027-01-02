@@ -111,7 +111,7 @@ fn command_summary(
     {
         summary.push_str(". Workspace writes in this read-only session require one-time human approval; the Bubblewrap boundary remains in effect");
     }
-    if scripts.len() > 1 && scripts.iter().any(|s| s.continue_on_error) {
+    if scripts.windows(2).any(|pair| pair[0].continue_on_error) {
         summary.push_str(". Marked scripts can continue after nonzero exit");
     }
     summary

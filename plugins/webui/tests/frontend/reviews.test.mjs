@@ -144,7 +144,10 @@ test('member approvals share the dock, with the applicant, queue count and exact
 
 test('exact detail is explicit, scope-bound and cleared when history is hidden', async t => {
   const calls=[];
-  const display={description:'检查合成文档',commands:[{id:'report',continue_on_error:true,executor:'shell',argv:['-c','printf a b',''],cwd:'/bound/local',execution_boundary:'host_no_os_sandbox'}],
+  const display={description:'检查合成文档',commands:[
+    {id:'report',continue_on_error:true,executor:'shell',argv:['-c','printf a b',''],cwd:'/bound/local',execution_boundary:'host_no_os_sandbox'},
+    {id:'verify',executor:'shell',argv:['-c','test -f report.txt'],cwd:'/bound/local',execution_boundary:'host_no_os_sandbox'}
+  ],
     ssh:{host:'fixture.invalid',port:2222,user:'fixture-user',id:'fixture-ssh'},root:{id:'root-1',path:'/bound/root'}};
   const f=fixture(t,{inspectApproval:async(id,opts)=>{
     calls.push({id,...opts});
@@ -172,7 +175,8 @@ test('exact detail is explicit, scope-bound and cleared when history is hidden',
     assert.deepEqual(JSON.parse(row.querySelector('.approval-command').textContent),['-c','printf a b','']);
     const text=descendants(row).map(n=>n.textContent).join(' ');
     assert.match(text,/未隔离的宿主机执行/);
-    assert.match(text,/report/);assert.match(text,/继续执行后续脚本/);
+    assert.match(row.textContent,/report.*继续执行后续脚本.*verify/s);
+    assert.equal(row.textContent.match(/继续执行后续脚本/g)?.length,1);
     assert.match(text,/检查合成文档/);assert.match(text,/fixture-user/);assert.match(text,/bound\/root/);assert.match(text,/bound\/local/);
     assert.doesNotMatch(text,/DO-NOT-DISPLAY|TOP-SECRET-PAYLOAD/);
   }

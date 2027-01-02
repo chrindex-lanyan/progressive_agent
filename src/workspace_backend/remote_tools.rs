@@ -1018,7 +1018,7 @@ pub fn prepare_remote_tool(
                     if read_only { "read-only" } else { "writable" }
                 )
             };
-            if scripts.len() > 1 && scripts.iter().any(|s| s.continue_on_error) {
+            if scripts.windows(2).any(|pair| pair[0].continue_on_error) {
                 summary.push_str(". Marked scripts can continue after nonzero exit");
             }
             let (risk, confined, risk_reasons) = match &escalation {
@@ -2811,6 +2811,18 @@ pub(crate) mod tests {
         let plan = prepare(direct).unwrap();
         let batch = json!({"scripts":[single],"timeout_ms":12000,"escalate":"network","justification":"Fetch dependencies"});
         let previous = prepare(batch.clone()).unwrap();
+        for first_continues in [true, false] {
+            let options = json!({"scripts":[
+                {"executor":"sh","args":["-c","false"],"continue_on_error":first_continues},
+                {"executor":"sh","args":["-c","true"],"continue_on_error":true}
+            ]});
+            let prepared = prepare(options.clone()).unwrap();
+            assert_eq!(prepared.arguments, options);
+            assert_eq!(
+                prepared.summary.contains("continue after nonzero exit"),
+                first_continues
+            );
+        }
         assert_eq!(plan.arguments, batch);
         assert_eq!(plan.digest, previous.digest);
         assert_eq!(plan.command_cwds, ["/srv/app/src"]);

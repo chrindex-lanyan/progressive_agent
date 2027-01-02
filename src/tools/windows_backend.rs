@@ -1960,7 +1960,7 @@ fn command_summary(name: &str, scripts: &[Script], mode: Option<PermissionMode>)
     } else {
         summary.push_str(" and require human approval");
     }
-    if scripts.len() > 1 && scripts.iter().any(|s| s.continue_on_error) {
+    if scripts.windows(2).any(|pair| pair[0].continue_on_error) {
         summary.push_str(". Marked scripts can continue after nonzero exit");
     }
     summary

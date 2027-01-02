@@ -539,6 +539,15 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
     assert_eq!(tail["result"]["slice"]["content"], "TAIL\n");
     assert_eq!(tail["result"]["slice"]["next_offset"], text.len());
     assert_eq!(tail["result"]["slice"]["truncated"], false);
+    fs::write(&long, "short").unwrap();
+    let stale = rpc(
+        &rt,
+        204,
+        METHOD_FS_READ_TEXT,
+        read_page(json!({"kind":"bytes","offset":end,"limit":limit})),
+    )
+    .await;
+    assert_eq!(stale["error"]["data"]["code"], "invalid_range");
     fs::remove_file(long).unwrap();
 
     let escaped = rpc(

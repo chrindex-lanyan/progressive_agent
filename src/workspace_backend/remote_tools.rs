@@ -1209,7 +1209,7 @@ fn outcome_from_rpc_error(err: RpcError, default_effect: &str) -> ToolOutcome {
     let message = super::remote_recovery_hint(&code).unwrap_or(&err.message);
     let format_error = matches!(
         code.as_str(),
-        "invalid_utf8_boundary" | "limit_too_small_for_utf8"
+        "invalid_range" | "invalid_utf8_boundary" | "limit_too_small_for_utf8"
     );
     let mut result = json!({"code":code,"message":message,"format_error":format_error});
     if effect == "none"

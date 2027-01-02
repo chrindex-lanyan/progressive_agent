@@ -621,7 +621,12 @@ pub fn read_text(root_canon: &Path, params: FsTextParams) -> Result<FsTextResult
             base64: BASE64.encode(&buf),
         },
         FsTextSelection::Bytes { offset, limit } => {
-            let offset = offset.min(text.len());
+            if offset > text.len() {
+                return Err(read_error(
+                    "invalid_range",
+                    "offset is past the end of the file",
+                ));
+            }
             if !text.is_char_boundary(offset) {
                 return Err(read_error(
                     "invalid_utf8_boundary",
@@ -1330,6 +1335,16 @@ mod tests {
             FsTextSlice::Bytes { next_offset, truncated: false, content, .. }
             if next_offset == data.len() && content.is_empty()
         ));
+        assert_eq!(
+            select(FsTextSelection::Bytes {
+                offset: data.len() + 1,
+                limit: 1,
+            })
+            .unwrap_err()
+            .data
+            .unwrap()["code"],
+            "invalid_range"
+        );
         assert_eq!(
             select(FsTextSelection::Edit).unwrap_err().data.unwrap()["code"],
             "file_too_large"

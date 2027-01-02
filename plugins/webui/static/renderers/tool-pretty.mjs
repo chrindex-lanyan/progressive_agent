@@ -5,6 +5,7 @@ import {el,clipped,boundedPre,codePreview,formatBytes} from './safe.mjs';
 import {browserErrors} from '../browser-errors.mjs';
 import {remoteConnectionErrors} from '../workspace-copy.mjs';
 import {jobExitCode,jobOutcome} from '../jobs.mjs';
+import {gitGroups,gitStatuses} from './change-diff.mjs';
 
 function isObject(value){
   return !!value&&typeof value==='object'&&!Array.isArray(value);
@@ -372,6 +373,34 @@ function renderFileWrite(doc,parent,args,env){
     parent.append(pre);
   }
 }
+function renderGitDiff(doc,parent,args,env){
+  const p=env.payload;
+  const base=args?.base??p?.base,head=args?.head??p?.head;
+  const label=base?`${base} → ${head??'HEAD'}`:gitGroups[args?.group??p?.group]||'工作区';
+  const files=p?.files;
+  const more=Number.isSafeInteger(p?.next_offset);
+  appendSectionLabel(doc,parent,label,[
+    Array.isArray(files)&&chip(doc,`${files.length} 项`),
+    more&&chip(doc,'还有下一页'),
+    p?.list_truncated&&chip(doc,'文件列表已截断','is-warn')
+  ]);
+  if(env.ok===false){appendErrorCallout(doc,parent,env.error,env.obj);return;}
+  if(Array.isArray(files)){
+    const lines=files.map(file=>{
+      const group=gitGroups[file.group],status=gitStatuses[file.status]??file.status;
+      const path=file.old_path?`${file.old_path} → ${file.path}`:file.path;
+      const stats=file.lines?`+${file.lines.added} −${file.lines.removed}`:'';
+      return [group,group!==status&&status,path,stats].filter(Boolean).join('  ');
+    });
+    parent.append(lines.length?boundedPre(doc,lines.join('\n'),'tool-pretty-pre tool-pretty-list')
+      :el(doc,'p','tool-pretty-empty','没有可显示的改动'));
+  }else if(p?.binary){
+    parent.append(el(doc,'p','tool-pretty-empty','二进制文件'));
+  }else if(typeof p?.patch==='string'){
+    // A page can start inside a hunk. Keep its leading lines intact.
+    parent.append(boundedPre(doc,p.patch,'tool-pretty-pre'));
+  }
+}
 function renderListing(doc,parent,key,args,env){
   const a=parseObject(args),p=env.payload;
   const chips=[];
@@ -488,6 +517,8 @@ export function renderToolPretty(doc,{call,args,resultValue,hasResult,callLazy,r
     renderFileEdit(doc,box,activeArgs,env);
   }else if(['file_write','root_file_write','ssh_write'].includes(key)){
     renderFileWrite(doc,box,activeArgs,env);
+  }else if(key==='git_diff'){
+    renderGitDiff(doc,box,activeArgs,env);
   }else if(['file_search','root_file_search','file_glob','root_file_glob','file_list','root_file_list','ssh_list'].includes(key)){
     renderListing(doc,box,key,activeArgs,env);
   }else if(['task_plan_set','task_plan_get'].includes(key)){

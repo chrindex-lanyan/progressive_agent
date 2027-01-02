@@ -412,10 +412,9 @@ async fn search_without_a_replacement_reads_the_enumerated_file() {
 }
 
 #[test]
-fn schemas_and_help_publish_exactly_fourteen_tools_and_validate_ranges() {
+fn schemas_and_help_publish_the_same_tools_and_validate_ranges() {
     let (_d, host) = fixture();
     let definitions = host.definitions();
-    assert_eq!(definitions.len(), 11);
     let names: Vec<&str> = definitions
         .iter()
         .map(|definition| definition["function"]["name"].as_str().unwrap())
@@ -430,6 +429,7 @@ fn schemas_and_help_publish_exactly_fourteen_tools_and_validate_ranges() {
             "file.glob",
             "file.search",
             "file.edit",
+            "git_diff",
             "command.execute",
             "job.start",
             "job.read",
@@ -440,10 +440,9 @@ fn schemas_and_help_publish_exactly_fourteen_tools_and_validate_ranges() {
         .iter()
         .find(|definition| definition["function"]["name"] == "help")
         .unwrap();
-    assert_eq!(
-        help["function"]["parameters"]["properties"]["names"]["maxItems"],
-        11
-    );
+    let options = &help["function"]["parameters"]["properties"]["names"];
+    assert_eq!(options["maxItems"], names.len());
+    assert_eq!(options["items"]["enum"], json!(names));
     let mut invalid = Vec::new();
     for (name, args) in [
         ("file.glob", json!({"pattern":""})),

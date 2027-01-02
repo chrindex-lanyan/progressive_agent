@@ -583,12 +583,18 @@ async fn generic_help_index_includes_the_leader_plan_tools() {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert_eq!(names.len(), 15);
-    assert!(names.contains(&"get_system_time"));
+    // This legacy call has no request snapshot. It adds the two plan tools,
+    // user_question and skill_read to the built-in host tools.
+    let builtins = f.runtime.backend.definitions();
+    assert_eq!(names.len(), builtins.len() + 4);
+    for tool in &builtins {
+        assert!(names.contains(&wire_tool_name(tool["function"]["name"].as_str().unwrap())));
+    }
+    assert!(names.contains(&"git_diff"));
     assert!(names.contains(&"task_plan_get"));
     assert!(names.contains(&"task_plan_set"));
     assert!(names.contains(&"user_question"));
-    assert!(names.contains(&"file_read"));
+    assert!(names.contains(&"skill_read"));
 }
 
 #[tokio::test]

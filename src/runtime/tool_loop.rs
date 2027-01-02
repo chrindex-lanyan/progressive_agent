@@ -127,6 +127,9 @@ pub(super) fn has_format_hint(code: &str) -> bool {
             | "invalid_edits"
             | "empty_edit_old"
             | "invalid_range"
+            | "git_invalid_revision"
+            | "git_invalid_group"
+            | "git_invalid_path"
             | "invalid_glob"
             | "invalid_pattern"
             | "invalid_exclude_glob"
@@ -207,6 +210,9 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
             }
             return Some(hint);
         }
+        crate::tools::GIT_DIFF_TOOL => return Some(
+            "Use git_diff with base and optional head for commits, or group for workspace changes. List first, then pass the exact path.".into()
+        ),
         "file_read" if code == "invalid_range" => return Some(
             "Use file_read with path and one mode: offset/limit in bytes, 1-based start_line/end_line in order, or metadata_only=true.".into()
         ),

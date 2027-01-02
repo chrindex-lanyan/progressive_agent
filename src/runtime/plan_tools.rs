@@ -119,6 +119,9 @@ fn add_file_help_tips(tools: &mut [Value]) {
             }
             Some("file.list") => " Use this instead of ls to inspect one directory.",
             Some("file.glob") => " Use **/*.rs (not *.rs) to find Rust files recursively.",
+            Some(crate::tools::GIT_DIFF_TOOL) => {
+                " Set base to HEAD~1 to review the last commit. Use the returned base and head to keep the comparison fixed."
+            }
             Some("file.search") => {
                 " Omit path for the workspace root. Use path for one file, glob for a directory filter, mode=regex for regular expressions."
             }
@@ -697,6 +700,7 @@ fn canonical_help_name(name: &str) -> Option<String> {
     if canonical == "task.plan.get"
         || canonical == "task.plan.set"
         || super::wire_tool_name(&canonical) != canonical
+        || canonical == crate::tools::GIT_DIFF_TOOL
         || canonical == "help"
     {
         Some(canonical)

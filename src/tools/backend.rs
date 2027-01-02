@@ -197,6 +197,7 @@ enum SearchTarget {
 
 enum Plan {
     GetSystemTime,
+    GitDiff(git_diff::DiffQuery),
     List {
         args: ListArgs,
         target: DirectoryTarget,
@@ -577,7 +578,7 @@ fn plan_binding(plan: &Plan) -> Value {
                     if let Some(code) = s.root_rejection { binding["workspace_root_rejection"] = json!(code); }
                     binding
                 }).collect::<Vec<_>>()}),
-        Plan::GetSystemTime | Plan::Help { .. } => json!({}),
+        Plan::GetSystemTime | Plan::GitDiff(_) | Plan::Help { .. } => json!({}),
     }
 }
 fn instruction_scopes(plan: &Plan) -> Vec<InstructionScope> {
@@ -587,6 +588,7 @@ fn instruction_scopes(plan: &Plan) -> Vec<InstructionScope> {
         dir: path.to_string_lossy().into_owned(),
     };
     match plan {
+        Plan::GitDiff(query) => return git_diff::scopes(query),
         Plan::Read { target, .. }
         | Plan::Search {
             target: SearchTarget::File(target),

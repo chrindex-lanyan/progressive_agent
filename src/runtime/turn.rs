@@ -106,18 +106,16 @@ impl PrefixLayout {
             // Keep additive defaults (including their help entries) out of
             // an existing protected prefix. A newly configured provider or a
             // revoked tool still changes visibility and must be revalidated.
-            let clock = crate::tools::SYSTEM_TIME_TOOL;
-            let defer_clock = !frozen_names.contains(clock) && current_names.remove(clock);
-            let auto_continue = auto_continue_tools::WIRE_NAME;
-            let defer_auto =
-                !frozen_names.contains(auto_continue) && current_names.remove(auto_continue);
-            let defer_extract = frozen_names.contains("web_search")
-                && !frozen_names.contains("web_extract")
-                && current_names.remove("web_extract");
-            let additions = [defer_clock, defer_auto, defer_extract]
-                .into_iter()
-                .filter(|deferred| *deferred)
-                .count();
+            let additions = [
+                crate::tools::SYSTEM_TIME_TOOL,
+                crate::tools::GIT_DIFF_TOOL,
+                auto_continue_tools::WIRE_NAME,
+                "web_extract",
+            ]
+            .into_iter()
+            .filter(|&name| name != "web_extract" || frozen_names.contains("web_search"))
+            .filter(|&name| !frozen_names.contains(name) && current_names.remove(name))
+            .count();
             if frozen.len() + additions == current.len() && frozen_names == current_names {
                 return frozen.clone();
             }
@@ -5107,6 +5105,7 @@ pub(super) mod legacy_prefix_fixture {
         if matches!(version, Some(Version::BeforeSystemClock)) {
             let added_later = [
                 crate::tools::SYSTEM_TIME_TOOL,
+                crate::tools::GIT_DIFF_TOOL,
                 super::wire_tool_name(super::auto_continue_tools::TOOL_NAME),
             ];
             let prior = |name: &serde_json::Value| {
@@ -5222,9 +5221,11 @@ mod tests {
     }
 
     #[test]
-    fn protected_wire_tools_defer_only_the_additive_host_clock() {
+    fn protected_wire_tools_defer_additive_clock_and_git_diff() {
         let name = crate::tools::SYSTEM_TIME_TOOL;
         let clock = json!({"type":"function","function":{"name":name,"parameters":{"type":"object","additionalProperties":false,"properties":{}}}});
+        let diff = crate::tools::GIT_DIFF_TOOL;
+        let git = json!({"type":"function","function":{"name":diff,"parameters":{"type":"object","properties":{}}}});
         let read = json!({"type":"function","function":{"name":"file.read","parameters":{"type":"object","properties":{}}}});
         let write = json!({"type":"function","function":{"name":"file.write","parameters":{"type":"object","properties":{}}}});
         let help = |names| json!({"type":"function","function":{"name":"help","parameters":{"type":"object","properties":{"names":{"items":{"enum":names}}}}}});
@@ -5237,7 +5238,8 @@ mod tests {
             let current = vec![
                 clock.clone(),
                 read.clone(),
-                help(json!([name, "file.read"])),
+                git.clone(),
+                help(json!([name, "file.read", diff])),
             ];
             let current_wire = layout.wire_tools(current.clone());
             assert_eq!(
@@ -5248,18 +5250,26 @@ mod tests {
             let frozen = layout.wire_tools(vec![read.clone(), help(json!(["file.read"]))]);
             layout.frozen_tools = Some(frozen.clone());
             assert_eq!(layout.wire_tools(current.clone()), frozen);
+            let with_clock = vec![
+                clock.clone(),
+                read.clone(),
+                help(json!([name, "file.read"])),
+            ];
+            let frozen = wire_definitions_with_version(with_clock, version);
+            layout.frozen_tools = Some(frozen.clone());
+            assert_eq!(layout.wire_tools(current.clone()), frozen);
             let revoked = vec![clock.clone(), help(json!([name]))];
             assert_eq!(
                 layout.wire_tools(revoked.clone()),
                 wire_definitions_with_version(revoked, version),
-                "the clock addition cannot mask a revocation"
+                "deferred additions cannot mask a revocation"
             );
             let mut granted = current;
             granted.push(write.clone());
             assert_eq!(
                 layout.wire_tools(granted.clone()),
                 wire_definitions_with_version(granted, version),
-                "the clock addition cannot mask another grant"
+                "deferred additions cannot mask another grant"
             );
         }
     }

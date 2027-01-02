@@ -129,8 +129,14 @@ pub const MEMBER_ROLE_LEADER: &str = "leader";
 pub const MEMBER_ROLE_MEMBER: &str = "member";
 /// Tools whose durable `started` evidence has no external side effect.
 /// Shared by the member tool loop and storage terminal/recovery paths.
-pub(crate) const MEMBER_READ_ONLY_TOOL_NAMES: [&str; 5] =
-    ["file.read", "file.list", "file.glob", "file.search", "help"];
+pub(crate) const MEMBER_READ_ONLY_TOOL_NAMES: [&str; 6] = [
+    "file.read",
+    "file.list",
+    "file.glob",
+    "file.search",
+    crate::tools::GIT_DIFF_TOOL,
+    "help",
+];
 /// Member tools that may mutate the shared workspace or execute commands.
 /// Their started evidence remains `unknown` until a completed result confirms
 /// the effect; they are never treated as read-only by recovery settlement.

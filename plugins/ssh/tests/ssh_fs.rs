@@ -28,9 +28,10 @@ use pa_plugin_protocol::workspace::{
     FsRenameParams, FsSearchParams, FsStatParams, FsWriteEncoding, FsWriteParams, METHOD_FS_GLOB,
     METHOD_FS_INSTRUCTIONS, METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_READ_TEXT,
     METHOD_FS_REMOVE, METHOD_FS_RENAME, METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE,
-    METHOD_GIT_DIFF, METHOD_GIT_REVIEW, METHOD_GIT_STATUS, METHOD_GIT_WRITE, METHOD_SSH_CLOSE,
-    METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN, RemoteEffect, RemoteWorkspaceState, SshAuthRef,
-    SshCloseParams, SshInstallHelperParams, SshOpenParams, SshTarget, WorkspaceCallEnvelope,
+    METHOD_GIT_DIFF, METHOD_GIT_QUERY_DIFF, METHOD_GIT_REVIEW, METHOD_GIT_STATUS, METHOD_GIT_WRITE,
+    METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN, RemoteEffect,
+    RemoteWorkspaceState, SshAuthRef, SshCloseParams, SshInstallHelperParams, SshOpenParams,
+    SshTarget, WorkspaceCallEnvelope,
 };
 use pa_workspace_ssh::PluginRuntime;
 use russh::{
@@ -796,6 +797,21 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
         );
         let denied = rpc(&rt, 34, METHOD_GIT_DIFF, diff("escape.txt")).await;
         assert_eq!(denied["error"]["data"]["code"], "git_invalid_path");
+        fs::write(workspace.join(".env"), "hidden").unwrap();
+        let model = rpc(
+            &rt,
+            205,
+            METHOD_GIT_QUERY_DIFF,
+            env_params("fs-box", &workspace, json!({})),
+        )
+        .await;
+        let rows = model["result"]["files"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["path"] == "src/app.rs"));
+        assert!(!rows.iter().any(|r| r["path"] == ".env"));
+        let denied = rpc(&rt, 206, METHOD_GIT_QUERY_DIFF, diff(".env")).await;
+        assert_eq!(denied["error"]["data"]["code"], "git_invalid_path");
+        let page = rpc(&rt, 207, METHOD_GIT_QUERY_DIFF, diff("src/app.rs")).await;
+        assert_eq!(page["result"]["patch"], patch["result"]["patch"]);
         assert!(!workspace.join(".git/index").exists());
         for args in [
             ["config", "user.name", "Test"],

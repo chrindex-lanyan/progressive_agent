@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
@@ -224,7 +224,8 @@ where
     };
     ensure_not_protected(&joined, is_protected)?;
     let canon = joined.canonicalize().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
+        // A file replacing an ancestor also means this path no longer exists.
+        if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) {
             RpcError::new(wire::NOT_FOUND, "path not found in workspace")
         } else {
             RpcError::new(wire::NOT_READY, "unable to access workspace path")
@@ -244,7 +245,7 @@ where
 /// Deleted files and rename sources can have no current directory entry.
 /// Apply the same live protection checks to their logical paths, and verify
 /// canonical targets for any files that do still exist.
-fn check_git_path<F>(root: &Path, path: &str, is_protected: &F) -> Result<(), RpcError>
+pub(crate) fn check_git_path<F>(root: &Path, path: &str, is_protected: &F) -> Result<(), RpcError>
 where
     F: Fn(&Path) -> Result<bool, String>,
 {
@@ -1206,6 +1207,16 @@ mod tests {
 
     fn unprotected(_: &Path) -> Result<bool, String> {
         Ok(false)
+    }
+
+    #[test]
+    fn git_rename_source_stays_visible_when_a_file_replaces_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("item"), "moved from item/source").unwrap();
+        check_git_path(&root, "item/source", &unprotected).unwrap();
+        let source = root.join("item/source");
+        assert!(check_git_path(&root, "item/source", &|p| Ok(p == source)).is_err());
     }
 
     #[cfg(target_os = "linux")]

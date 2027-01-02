@@ -285,6 +285,24 @@ test('file.read does not present the request as a returned range without a reada
   }
 });
 
+test('git_diff distinguishes workspace groups, rename stats and partial patch pages', () => {
+  const view=(args,result)=>allText(renderToolPretty(makeDoc(),{
+    call:{function:{name:'git_diff'}},args,hasResult:true,resultValue:{status:'completed',result},
+  }));
+  const list=view({}, {files:[
+    {group:'staged',status:'R',path:'new.rs',old_path:'old.rs',lines:{added:5,removed:3}},
+    {group:'unstaged',status:'M',path:'new.rs'},
+  ],next_offset:2});
+  assert.match(list,/已暂存 +重命名 +old\.rs → new\.rs +\+5 −3/);
+  assert.match(list,/未暂存 +修改 +new\.rs/);
+  assert.match(list,/还有下一页/);
+  const page=view({base:'v1',path:'new.rs',offset:120},{head:'123abc',patch:'+<div>kept</div>\n-last\n'});
+  assert.match(page,/v1 → 123abc/);
+  assert.match(page,/\+<div>kept<\/div>\n-last/);
+  assert.doesNotMatch(page,/还有下一页/);
+  assert.match(view({path:'asset.png'},{binary:true,patch:''}),/二进制文件/);
+});
+
 test('renderToolPretty renders Core file.edit old/new diffs, change_count, and directory/search count listings', () => {
   const doc = makeDoc();
   const editRoot = renderToolPretty(doc, {

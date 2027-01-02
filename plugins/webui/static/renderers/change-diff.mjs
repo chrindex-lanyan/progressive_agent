@@ -1,5 +1,8 @@
 import {detectLanguage, highlightLines} from './code-highlight.mjs';
 
+export const gitGroups = {unstaged:'未暂存', staged:'已暂存', untracked:'未跟踪', committed:''};
+export const gitStatuses = {A:'新增', M:'修改', D:'删除', R:'重命名', T:'类型变更', U:'冲突', '?':'未跟踪'};
+
 // Git supplies absolute line numbers. Tool edits usually only captured a
 // fragment, so their counters start at one and are explicitly labelled.
 export function parsePatch(patch) {

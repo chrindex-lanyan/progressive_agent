@@ -1077,6 +1077,7 @@ enum SearchTarget {
 
 enum Plan {
     GetSystemTime,
+    GitDiff(git_diff::DiffQuery),
     List {
         args: ListArgs,
         target: DirectoryTarget,
@@ -1275,7 +1276,7 @@ fn plan_binding(plan: &Plan) -> Value {
                 "execution_boundary": script.execution_boundary(),
             })).collect::<Vec<_>>(),
         }),
-        Plan::GetSystemTime | Plan::Help { .. } => json!({}),
+        Plan::GetSystemTime | Plan::GitDiff(_) | Plan::Help { .. } => json!({}),
     }
 }
 
@@ -1286,6 +1287,7 @@ fn instruction_scopes(plan: &Plan) -> Vec<InstructionScope> {
         dir: display_slash(path),
     };
     match plan {
+        Plan::GitDiff(query) => return git_diff::scopes(query),
         Plan::Read { target, .. }
         | Plan::Search {
             target: SearchTarget::File(target),
@@ -3903,6 +3905,10 @@ impl ToolHost {
                 }
                 (Plan::GetSystemTime, "Read host system time".to_owned())
             }
+            GIT_DIFF_TOOL => (
+                Plan::GitDiff(git_diff::parse(&arguments)?),
+                "Read Git changes".into(),
+            ),
             "file.read" => {
                 let a: ReadArgs = decode(&arguments)?;
                 a.validate_range(s.max_file_bytes)?;
@@ -4328,6 +4334,16 @@ impl ToolHost {
             return failure(err("prepared_plan_changed"), "none");
         }
         match prepared.plan {
+            Plan::GitDiff(query) => {
+                let host = Self {
+                    inner: self.inner.clone(),
+                };
+                git_diff::execute(host, query, move || {
+                    check_start(&cancel, not_after)?;
+                    start()
+                })
+                .await
+            }
             Plan::GetSystemTime => {
                 if let Err(error) = start() {
                     return failure(error, "none");

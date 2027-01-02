@@ -462,6 +462,7 @@ export function messageNode(doc,item,options) {
 }
 const toolLabels=new Map([
   ['file_search','查找文件中的匹配项'],['file_glob','按模式查找文件'],['file_list','列出目录'],
+  ['git_diff','查看 Git 差异'],
   ['file_read','读取文件'],['file_write','写入文件'],['file_edit','编辑文件'],
   ['command_execute','运行命令'],['job_start','启动后台作业'],['job_read','读取作业输出'],
   ['web_search','搜索网页'],['web_fetch','读取网页'],['web_read','读取网页'],['web_extract','提取网页正文'],
@@ -538,7 +539,7 @@ export function toolTitle(call,args=callArguments(call)) {
   // V2 can hide raw queries and command arguments, but safe workspace targets
   // (directories, skill ids and document paths) still make the card identifiable.
   const targetFields={
-    file_list:'path',root_file_list:'path',ssh_list:'path',
+    file_list:'path',root_file_list:'path',ssh_list:'path',git_diff:'path',
     root_file_read:'path',root_file_write:'path',root_file_edit:'path',
     ssh_read:'path',ssh_write:'path',
     document_inspect:'path',document_write:'path',root_document_inspect:'path',

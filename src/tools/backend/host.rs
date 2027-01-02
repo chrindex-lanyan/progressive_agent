@@ -476,6 +476,11 @@ impl ToolHost {
                     "Read host system time".into(),
                 )
             }
+            GIT_DIFF_TOOL => (
+                Plan::GitDiff(git_diff::parse(&arguments)?),
+                Risk::Allow,
+                "Read Git changes".into(),
+            ),
             "file.read" => {
                 let a: ReadArgs = decode(&arguments)?;
                 a.validate_range(s.max_file_bytes)?;
@@ -1087,6 +1092,17 @@ impl ToolHost {
         }
         let ExecutionAdmission { start, before_read } = admission;
         match prepared.plan {
+            Plan::GitDiff(query) => {
+                let host = Self {
+                    inner: self.inner.clone(),
+                };
+                git_diff::execute(host, query, move || {
+                    check_read_preflight(before_read, &cancel, not_after)?;
+                    check_start(&cancel, not_after)?;
+                    start()
+                })
+                .await
+            }
             Plan::GetSystemTime => {
                 if let Err(error) = start() {
                     return failure(error, "none");

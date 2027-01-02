@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn git_diff_argument_errors_use_the_visible_tool_schema() {
+    let tools = wire_definitions(vec![crate::tools::git_diff::definition()]);
+    for args in [
+        json!({"head":"HEAD"}),
+        json!({"base":"main","group":"staged"}),
+        json!({"path":"../file"}),
+    ] {
+        let slot = call_slots(&calls(&[("query", "git_diff", args.clone())]).1)
+            .unwrap()
+            .remove(0);
+        let error = crate::tools::git_diff::parse(&args).unwrap_err();
+        let result = tool_loop::preparation_result(&slot, &error, Some(&tools));
+        assert!(result["hint"].as_str().unwrap().contains("git_diff"));
+        assert!(tool_loop::preparation_result(&slot, &error, Some(&[]))["hint"].is_null());
+    }
+}
+
+#[test]
 fn feedback_only_names_visible_tools_and_leaves_ambiguous_choices_open() {
     let tool = |name: &str, fields: &[&str]| json!({"function":{"name":name,"parameters":{"required":fields}}});
     let read = tool("file_read", &["path"]);

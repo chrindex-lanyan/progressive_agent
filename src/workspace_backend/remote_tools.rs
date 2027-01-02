@@ -19,10 +19,10 @@ use pa_plugin_protocol::{
         FsWriteEncoding, FsWriteParams, FsWriteResult, HandshakeResult, JobCancelParams,
         JobReadParams, JobReadResult, JobStartParams, JobStartResult, MAX_JOB_TIMEOUT_MS,
         MAX_TEXT_FILE_BYTES as MAX_REMOTE_READ_BYTES, MAX_TEXT_SLICE_BYTES, METHOD_FS_GLOB,
-        METHOD_FS_LIST, METHOD_FS_READ_TEXT, METHOD_FS_SEARCH, METHOD_FS_WRITE, METHOD_JOB_CANCEL,
-        METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL, METHOD_PROC_EXEC,
-        METHOD_PROC_PREPARE, ProcCancelParams, ProcExecParams, ProcExecResult, ProcMount,
-        ProcPrepareParams, ProcScope, RemoteEffect,
+        METHOD_FS_LIST, METHOD_FS_READ_TEXT, METHOD_FS_SEARCH, METHOD_FS_WRITE,
+        METHOD_GIT_QUERY_DIFF, METHOD_JOB_CANCEL, METHOD_JOB_READ, METHOD_JOB_START,
+        METHOD_PROC_CANCEL, METHOD_PROC_EXEC, METHOD_PROC_PREPARE, ProcCancelParams,
+        ProcExecParams, ProcExecResult, ProcMount, ProcPrepareParams, ProcScope, RemoteEffect,
     },
 };
 use serde_json::{Value, json};
@@ -33,8 +33,9 @@ use uuid::Uuid;
 use crate::{
     permission::PermissionMode,
     tools::{
-        GlobKind, InstructionScope, InstructionScopeKind, OutputFn, Risk, SYSTEM_TIME_TOOL,
-        SearchOutput, StartFn, ToolError, ToolOutcome, not_started_rows, scripts_output_complete,
+        GIT_DIFF_TOOL, GlobKind, InstructionScope, InstructionScopeKind, OutputFn, Risk,
+        SYSTEM_TIME_TOOL, SearchOutput, StartFn, ToolError, ToolOutcome, git_diff,
+        not_started_rows, scripts_output_complete,
     },
     workspace_backend::{PluginWorkspaceBackend, WorkspaceLocation},
 };
@@ -174,6 +175,7 @@ impl PreparedScript {
 #[derive(Clone)]
 enum RemoteAction {
     SystemTime,
+    GitDiff(git_diff::DiffQuery),
     FileList {
         path: Option<String>,
         offset: usize,
@@ -486,6 +488,7 @@ pub fn remote_tool_definitions(
             MAX_REMOTE_READ_BYTES,
             MAX_REMOTE_EDIT_BYTES,
         ));
+        defs.push(git_diff::definition());
     }
 
     if handshake.has_capability("exec") {
@@ -697,6 +700,17 @@ pub fn prepare_remote_tool(
                 false,
                 false,
                 "Read host system time".to_string(),
+                Vec::new(),
+            )
+        }
+        GIT_DIFF_TOOL => {
+            require_fs()?;
+            (
+                RemoteAction::GitDiff(git_diff::parse(&arguments)?),
+                Risk::Allow,
+                false,
+                false,
+                "Read remote Git changes".into(),
                 Vec::new(),
             )
         }
@@ -1110,6 +1124,7 @@ pub fn prepare_remote_tool(
         file.rsplit_once('/').map_or(".", |(dir, _)| dir)
     }
     let instruction_scopes = match &action {
+        RemoteAction::GitDiff(query) => git_diff::scopes(query),
         RemoteAction::FileRead { path, .. } => {
             vec![scope(InstructionScopeKind::Read, parent(path))]
         }
@@ -1211,7 +1226,11 @@ fn outcome_from_rpc_error(err: RpcError, default_effect: &str) -> ToolOutcome {
         code.as_str(),
         "invalid_range" | "invalid_utf8_boundary" | "limit_too_small_for_utf8"
     );
-    let mut result = json!({"code":code,"message":message,"format_error":format_error});
+    let mut result = json!({"code":code,"format_error":format_error});
+    // A repeated code would hide the actionable tool hint in the detail view.
+    if message != code {
+        result["message"] = json!(message);
+    }
     if effect == "none"
         && matches!(
             code.as_str(),
@@ -1580,6 +1599,20 @@ pub async fn execute_remote_tool(
     }
 
     match plan.action {
+        RemoteAction::GitDiff(query) => match await_remote_rpc(
+            backend,
+            METHOD_GIT_QUERY_DIFF,
+            json!(query),
+            REMOTE_FS_RPC_TIMEOUT,
+            &cancel,
+            not_after,
+            false,
+        )
+        .await
+        {
+            Ok(result) => git_diff::success(result),
+            Err(error) => git_diff::feedback(error),
+        },
         RemoteAction::SystemTime => {
             let utc = chrono::Utc::now();
             let local = utc.with_timezone(&chrono::Local);
@@ -2354,6 +2387,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn remote_git_error_keeps_the_group_hint_visible() {
+        let error = pa_plugin_protocol::workspace::git_error("git_group_required");
+        let outcome = git_diff::feedback(outcome_from_rpc_error(error, "none"));
+        assert_eq!(outcome.result["code"], "git_group_required");
+        assert!(outcome.result.get("message").is_none());
+        assert!(outcome.result["hint"].as_str().unwrap().contains("group"));
+    }
+
+    #[test]
     fn remote_definitions_respect_capabilities_and_contain_zero_legacy_tools() {
         let full = remote_tool_definitions(
             &handshake(&["fs", "search", "exec", "job", "sandbox", "shell"]),
@@ -2371,6 +2413,7 @@ pub(crate) mod tests {
             "file.glob",
             "file.search",
             "file.edit",
+            GIT_DIFF_TOOL,
             "command.execute",
             "job.start",
             "job.read",
@@ -2408,6 +2451,7 @@ pub(crate) mod tests {
             .filter_map(|d| d["function"]["name"].as_str())
             .collect();
         assert!(fs_names.contains(&"file.read"));
+        assert!(fs_names.contains(&GIT_DIFF_TOOL));
         assert!(!fs_names.contains(&"command.execute"));
         assert!(!fs_names.contains(&"job.start"));
         assert!(fs_names.contains(&"job.read"));
@@ -2540,6 +2584,11 @@ pub(crate) mod tests {
             dir: dir.to_owned(),
         };
         for (name, args, expected) in [
+            (
+                GIT_DIFF_TOOL,
+                json!({"path":"src/core/lib.rs","base":"release"}),
+                scope(Read, "src/core"),
+            ),
             (
                 "file.read",
                 json!({"path":"src/core/lib.rs"}),
@@ -3020,6 +3069,9 @@ for raw in sys.stdin:
             "protocol": {"major": 1, "minor": 0},
             "capabilities": ["fs", "search", "exec", "job", "sandbox", "shell"],
         })
+    elif method == "git.query_diff":
+        assert p["path"] == "hello.txt" and p["base"] == "v1" and p["offset"] == 64
+        reply(rid, {"path":"hello.txt","patch":"+remote\n","truncated":False,"binary":False})
     elif method == "fs.instructions":
         scopes = p["scope_dirs"]
         rules = []
@@ -3482,6 +3534,15 @@ for raw in sys.stdin:
                     .await
             }
         };
+
+        let page = run_tool(
+            GIT_DIFF_TOOL,
+            json!({"path":"hello.txt","base":"v1","offset":64}),
+            PermissionMode::ReadOnly,
+        )
+        .await;
+        assert_eq!(page.effect, "read");
+        assert_eq!(page.result["patch"], "+remote\n");
 
         // Inspect the budget at proc.exec, without sleeping for the default 30 seconds.
         let sent = run_tool(

@@ -2,10 +2,7 @@ import {humanizeError} from '../rpc.mjs';
 import {bindTabStrip} from './tabs.mjs';
 import {createGitActions} from './git-actions.mjs';
 import {buildCodeViewer} from '../renderers/code-highlight.mjs';
-import {editSections, parsePatch, renderDiff} from '../renderers/change-diff.mjs';
-
-const groups = {unstaged:'未暂存', staged:'已暂存', untracked:'未跟踪', committed:''};
-const statuses = {A:'新增', M:'修改', D:'删除', R:'重命名', T:'类型变更', U:'冲突', '?':'未跟踪'};
+import {editSections, gitGroups as groups, gitStatuses as statuses, parsePatch, renderDiff} from '../renderers/change-diff.mjs';
 
 export function createChangesView(state, {rpc, onUnauthorized, isVisible = () => true, document: doc = globalThis.document}) {
   const get = id => doc.getElementById('changes-'+id);

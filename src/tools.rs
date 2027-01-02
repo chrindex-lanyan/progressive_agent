@@ -797,8 +797,9 @@ fn cancelled(effect: &str) -> ToolOutcome {
 }
 
 pub(crate) const SYSTEM_TIME_TOOL: &str = "get_system_time";
+pub(crate) const GIT_DIFF_TOOL: &str = "git_diff";
 
-const NAMES: [&str; 11] = [
+const NAMES: [&str; 12] = [
     SYSTEM_TIME_TOOL,
     "file.read",
     "file.write",
@@ -806,6 +807,7 @@ const NAMES: [&str; 11] = [
     "file.glob",
     "file.search",
     "file.edit",
+    GIT_DIFF_TOOL,
     "command.execute",
     "job.start",
     "job.read",
@@ -1628,6 +1630,7 @@ pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
             "parameters":{"type":"object","additionalProperties":false,"properties":{}}}}),
     ];
     definitions.extend(file_definitions(s.max_file_bytes, s.max_file_bytes));
+    definitions.push(git_diff::definition());
     let mut command = json!({"type":"function","function":{"name":"command.execute",
         "description":command_description,
         "parameters":{"type":"object","additionalProperties":false,"required":["description","scripts"],"properties":command_props}}});
@@ -1703,6 +1706,7 @@ pub(crate) fn help_index(definitions: &[Value]) -> Value {
 
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 mod backend;
+pub(crate) mod git_diff;
 mod process_observation;
 #[cfg(windows)]
 mod windows_backend;

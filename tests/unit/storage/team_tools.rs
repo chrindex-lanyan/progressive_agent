@@ -1270,7 +1270,7 @@ fn recovery_settles_open_tools_idempotently() {
         )
         .unwrap();
     let ids: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
-    let names = ["file.read", "file.read", "file.read", "team.message"];
+    let names = ["file.read", "file.read", "git_diff", "team.message"];
     for (index, id) in ids.iter().enumerate() {
         storage
             .record_member_tool_intent(

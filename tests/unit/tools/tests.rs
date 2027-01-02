@@ -1688,8 +1688,10 @@ fn settings_defaults_and_send_sync_contract() {
     assert!(executor.env_allowlist.is_empty());
     assert_eq!(serde_json::to_value(Risk::Manual).unwrap(), "manual");
     let (_, host) = fixture();
-    assert_eq!(host.definitions().len(), 11);
-    for definition in host.definitions() {
+    let definitions = host.definitions();
+    assert_eq!(definitions.len(), NAMES.len());
+    for (definition, name) in definitions.iter().zip(NAMES) {
+        assert_eq!(definition["function"]["name"], name);
         assert_eq!(definition["type"], "function");
         assert_eq!(
             definition["function"]["parameters"]["additionalProperties"],

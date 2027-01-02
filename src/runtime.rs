@@ -1081,6 +1081,7 @@ impl RuntimeService {
             "file.list",
             "file.glob",
             "file.search",
+            crate::tools::GIT_DIFF_TOOL,
             crate::tools::SYSTEM_TIME_TOOL,
             "help",
             "task.plan.get",
@@ -3552,6 +3553,7 @@ fn decode_wire_arguments(name: &str, mut arguments: Value) -> Result<Value, Tool
                         | "file_glob"
                         | "file_search"
                         | "file_edit"
+                        | crate::tools::GIT_DIFF_TOOL
                         | "command_execute"
                         | "job_start"
                         | "job_read"

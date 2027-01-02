@@ -695,6 +695,7 @@ const MEMBER_TOOLS: &[&str] = &[
     "file_list",
     "file_glob",
     "file_search",
+    "git_diff",
     "help",
     "file_write",
     "file_edit",
@@ -1201,6 +1202,7 @@ async fn explicit_read_only_member_rejects_unoffered_calls_even_with_write_autho
     );
     let offered = tool_names(&request["tools"]);
     assert!(offered.iter().any(|name| name == "file_read"));
+    assert!(offered.iter().any(|name| name == "git_diff"));
     for hidden in ["file_write", "file_edit", "command_execute"] {
         assert!(!request["tools"].to_string().contains(hidden));
     }
@@ -1224,6 +1226,60 @@ async fn explicit_read_only_member_rejects_unoffered_calls_even_with_write_autho
         .query_row("SELECT count(*) FROM approvals", [], |row| row.get(0))
         .unwrap();
     assert_eq!(approvals, 0);
+}
+
+#[tokio::test]
+async fn read_only_reviewer_reads_a_git_patch_without_a_command_or_approval() {
+    let f = fixture_with_large_context().await;
+    let init = std::process::Command::new("git")
+        .current_dir(&f.workspace)
+        .args(["init", "-q"])
+        .output();
+    if init
+        .as_ref()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return;
+    }
+    assert!(init.unwrap().status.success());
+    f.start_team().await;
+    let session = f.session().await;
+    let member = f
+        .call(
+            "team.member.create",
+            json!({
+                "session_id":session, "name":"reviewer", "read_only":true,
+                "model_selection":{"provider_id":"mock","model_id":"tools"}
+            }),
+        )
+        .await
+        .unwrap();
+    f.mock.push(calls_message(vec![
+        call("schema", "help", json!({"names":["git_diff"]})),
+        call("patch", "git_diff", json!({"path":"note.txt"})),
+    ]));
+    f.mock.push(text_message("reviewed"));
+    let result = f.call("team.member.invoke", json!({
+        "session_id":session, "member_id":member["id"], "input":"Review the patch", "tools":true,
+    })).await.unwrap();
+    let run = serde_json::from_value(result["run"]["id"].clone()).unwrap();
+    let calls = f.tool_rows(run);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["status"], "result");
+    assert!(calls[0]["result"].as_str().unwrap().contains("git_diff"));
+    assert_eq!(calls[1]["effect"], "read");
+    assert!(
+        calls[1]["result"]
+            .as_str()
+            .unwrap()
+            .contains("+note-content")
+    );
+    assert!(!f.workspace.join(".git/index").exists());
+    let count: i64 = f
+        .db()
+        .query_row("SELECT count(*) FROM approvals", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
 }
 
 #[tokio::test]

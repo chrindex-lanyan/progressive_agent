@@ -894,76 +894,72 @@ impl JobService {
         }
         // A job can finish between waiting and reading. Observe status and
         // bytes under the same storage lock so this receipt can acknowledge it.
-        let (job, page) = self
-            .db(move |store| store.background_job_snapshot(session, id, after_seq, limit))
+        let (job, page, bytes) = self
+            .db(move |store| {
+                // Keep the original page for audit. Adjust only the text input
+                // while the status, page and any boundary reads still agree.
+                let mut bytes = Vec::new();
+                let (job, page) =
+                    store.background_job_snapshot(session, id, after_seq, limit, |b| {
+                        bytes.push(b)
+                    })?;
+                for stream in ["stdout", "stderr"] {
+                    let mut chunks = page
+                        .chunks
+                        .iter()
+                        .zip(&mut bytes)
+                        .filter(|(c, _)| c.stream == stream)
+                        .peekable();
+                    if let Some((chunk, data)) = chunks.peek_mut()
+                        && chunk.offset > 0
+                        && data.first().is_some_and(|b| b & 0xc0 == 0x80)
+                    {
+                        data.splice(..0, store.background_utf8_prefix(id, stream, after_seq)?);
+                    }
+                    let mut utf16 = None;
+                    while let Some((chunk, data)) = chunks.next() {
+                        if data.starts_with(&[0xff, 0xfe]) || data.starts_with(&[0xfe, 0xff]) {
+                            utf16 = Some([data[0], data[1]]);
+                        } else if let Some(bom) = utf16 {
+                            data.splice(..0, bom);
+                        } else if let Some(end) = data.iter().rposition(|b| b & 0xc0 != 0x80)
+                            && std::str::from_utf8(&data[end..])
+                                .is_err_and(|e| e.error_len().is_none())
+                        {
+                            // Only the unfinished suffix moves, even if earlier
+                            // bytes in this chunk could not be decoded.
+                            if let Some((_, next)) = chunks.peek_mut() {
+                                if next.first().is_some_and(|b| b & 0xc0 == 0x80) {
+                                    next.splice(..0, data.drain(end..));
+                                }
+                            } else if !terminal(&job)
+                                || page.has_more
+                                    && store.background_utf8_continues(id, stream, chunk.seq)?
+                            {
+                                data.truncate(end);
+                            }
+                        }
+                    }
+                }
+                Ok((job, page, bytes))
+            })
             .await?;
         let timed_out = !timeout.is_zero() && !terminal(&job);
-        let more = page.has_more || !terminal(&job);
-        let chunk_count = page.chunks.len();
         let mut page = serde_json::to_value(page).map_err(|_| {
             self.storage_failed();
             RpcError::new(STORAGE_ERROR, "background output encoding failed")
         })?;
-        let mut stream_utf16 = HashMap::new();
-        let mut partial = HashMap::new();
-        for (index, chunk) in page["chunks"]
+        for (chunk, bytes) in page["chunks"]
             .as_array_mut()
             .into_iter()
             .flatten()
-            .enumerate()
+            .zip(bytes)
         {
-            let encoded = chunk["data_base64"].as_str().unwrap_or_default();
-            let mut bytes =
-                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
-                    .map_err(|_| {
-                        self.storage_failed();
-                        RpcError::new(STORAGE_ERROR, "background output base64 is invalid")
-                    })?;
-            let stream_name = chunk["stream"].as_str().unwrap_or_default().to_owned();
-            let decoded = if bytes.starts_with(&[0xFF, 0xFE]) {
-                stream_utf16.insert(stream_name, true);
+            chunk["text"] = Value::String(
                 crate::platform::decode_command_output(&bytes)
                     .0
-                    .into_owned()
-            } else if bytes.starts_with(&[0xFE, 0xFF]) {
-                stream_utf16.insert(stream_name, false);
-                crate::platform::decode_command_output(&bytes)
-                    .0
-                    .into_owned()
-            } else if let Some(&is_le) = stream_utf16.get(&stream_name) {
-                let mut prefixed = Vec::with_capacity(bytes.len() + 2);
-                prefixed.extend_from_slice(if is_le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
-                prefixed.extend_from_slice(&bytes);
-                crate::platform::decode_command_output(&prefixed)
-                    .0
-                    .into_owned()
-            } else {
-                // A UTF-8 character belongs to the chunk containing its last
-                // byte. Keep raw bytes, offsets and cursors exactly as stored.
-                if let Some(mut prefix) = partial.remove(&stream_name) {
-                    Vec::append(&mut prefix, &mut bytes);
-                    bytes = prefix;
-                } else if after_seq > 0 && bytes.first().is_some_and(|b| b & 0xc0 == 0x80) {
-                    let stream = stream_name.clone();
-                    let mut prefix = self
-                        .db(move |store| store.background_utf8_prefix(id, &stream, after_seq))
-                        .await?;
-                    if !prefix.is_empty() {
-                        prefix.append(&mut bytes);
-                        bytes = prefix;
-                    }
-                }
-                if (more || index + 1 < chunk_count)
-                    && let Err(error) = std::str::from_utf8(&bytes)
-                    && error.error_len().is_none()
-                {
-                    partial.insert(stream_name, bytes.split_off(error.valid_up_to()));
-                }
-                crate::platform::decode_command_output(&bytes)
-                    .0
-                    .into_owned()
-            };
-            chunk["text"] = Value::String(decoded);
+                    .into_owned(),
+            );
         }
         let mut result = json!({"job":job,"timed_out":timed_out,"output":page});
         if inspect_process {
@@ -1259,6 +1255,65 @@ impl JobService {
             }
         }
     }
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+#[tokio::test]
+async fn job_text_borrows_once_and_flushes_each_stream() -> Result<(), RpcError> {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let mut store = Storage::open(&root.path().join("data"), &workspace).unwrap();
+    let session = store
+        .create_session(Uuid::new_v4(), "stream boundaries")?
+        .id;
+    let id = Uuid::new_v4();
+    store.create_background_job(id, session, json!({"name":"job.start"}))?;
+    let prefix = [0xe4, 0xb8];
+    let cursor = store.append_background_output(id, "stdout", 0, &[0xff, 0xe4, 0xb8])?;
+    store.append_background_output(id, "stdout", 3, &[0xad])?;
+    store.append_background_output(id, "stdout", 4, &[0xad])?;
+    // A standalone CP936 character on Chinese Windows, otherwise an incomplete
+    // UTF-8 sequence. Neither another stream nor a page break should hide it.
+    let stderr_end = store.append_background_output(id, "stderr", 0, &prefix)?;
+    let end = store.append_background_output(id, "stdout", 5, b"end")?;
+    store.finish_background_job(id, "completed", "confirmed", None, json!({}), false)?;
+    let service = JobService::new(
+        Arc::new(Mutex::new(store)),
+        Arc::new(ToolHost::new(&workspace, Default::default()).unwrap()),
+        broadcast::channel(16).0,
+        Arc::new(|| {}),
+    );
+    // Earlier binary data must not change which chunk owns the split character.
+    for limit in [1, 2] {
+        let page = service
+            .read(session, id, 0, limit, Duration::ZERO, false)
+            .await?;
+        assert_eq!(
+            page["output"]["chunks"][0]["text"],
+            crate::platform::decode_command_output(&[0xff]).0.as_ref()
+        );
+    }
+    for (limit, next_seq) in [(3, stderr_end), (4, end)] {
+        let page = service
+            .read(session, id, cursor, limit, Duration::ZERO, false)
+            .await?;
+        let chunks = &page["output"]["chunks"];
+        assert_eq!(chunks[0]["text"], "中");
+        assert_eq!(chunks[0]["offset"], 3);
+        assert_eq!(chunks[0]["data_base64"], "rQ==");
+        assert_eq!(
+            chunks[1]["text"],
+            crate::platform::decode_command_output(&[0xad]).0.as_ref()
+        );
+        assert_eq!(
+            chunks[2]["text"],
+            crate::platform::decode_command_output(&prefix).0.as_ref()
+        );
+        assert_eq!(page["output"]["has_more"], limit == 3);
+        assert_eq!(page["output"]["next_seq"], next_seq);
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]

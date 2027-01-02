@@ -96,6 +96,36 @@ fn job(source: &Value) -> Option<Map<String, Value>> {
     Some(result)
 }
 
+// A Windows code page or a UTF-16 BOM may be identifiable only in the full
+// capture. Keep that decoding on the last page if the log text disagrees.
+fn needs_decoded_preview(page: &Value, key: &str, stream: &Value) -> bool {
+    if stream["encoding"].as_str().is_none_or(|e| e == "utf-8") {
+        return false;
+    }
+    let Some(mut preview) = stream["preview"].as_str().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let mut seen = false;
+    for chunk in page["chunks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter(|c| c["stream"] == key)
+    {
+        let Some(rest) = preview.strip_suffix(chunk["text"].as_str().unwrap_or_default()) else {
+            return true;
+        };
+        preview = rest;
+        seen = true;
+        if chunk["offset"] == 0 {
+            return !preview.is_empty();
+        }
+    }
+    // An earlier poll may have stopped at an apparent incomplete character.
+    !seen
+}
+
 fn command(source: &Value, page: Option<&Value>) -> Option<Map<String, Value>> {
     let mut result = without(source, &["scripts"])?;
     let Some(scripts) = source.get("scripts") else {
@@ -121,7 +151,10 @@ fn command(source: &Value, page: Option<&Value>) -> Option<Map<String, Value>> {
             };
             // Local logs are append-only. On capture overflow the final
             // preview also has a rolling tail that is absent from the log.
-            let omit_preview = page.is_some_and(|p| p["has_more"] == true || script[flag] != true);
+            let omit_preview = page.is_some_and(|p| {
+                p["has_more"] == true
+                    || (script[flag] != true && !needs_decoded_preview(p, key, stream))
+            });
             if let Some(text) = stream.as_str() {
                 if !text.is_empty() && !omit_preview {
                     row.insert(key.into(), stream.clone());
@@ -248,6 +281,30 @@ mod tests {
         let first = shown("job.read", &receipt);
         assert!(!first.to_string().contains("head...tail"));
         assert_eq!(first["result"]["job"]["output_truncated"], true);
+    }
+
+    #[test]
+    fn job_text_keeps_a_non_utf8_preview_only_when_the_page_cannot_show_it() {
+        let mut receipt = json!({"status":"completed","effect":"read","artifacts":[],"result":{
+        "job":{"status":"completed","request":{},"output_truncated":false,
+            "result":{"output_complete":true,"scripts":[{
+                "stdout":{"encoding":"utf-16le","preview":"A中","complete":true,
+                    "artifact":{"sha256":"raw"}}}]}},
+        "output":{"next_seq":2,"has_more":false,"chunks":[
+            {"seq":2,"offset":4,"stream":"stdout","text":"-N","data_base64":"LU4="}
+        ]}}});
+        let model = shown("job.read", &receipt);
+        assert_eq!(
+            model["result"]["job"]["result"]["scripts"][0]["stdout"]["preview"],
+            "A中"
+        );
+        receipt["result"]["output"]["chunks"][0]["text"] = json!("中");
+        let model = shown("job.read", &receipt);
+        assert!(
+            model["result"]["job"]["result"]["scripts"][0]["stdout"]
+                .get("preview")
+                .is_none()
+        );
     }
 
     #[test]

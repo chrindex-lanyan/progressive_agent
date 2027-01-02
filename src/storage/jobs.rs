@@ -488,7 +488,7 @@ impl Storage {
         after_seq: u64,
         limit: usize,
     ) -> std::result::Result<BackgroundJobOutputPage, RpcError> {
-        self.background_job_snapshot(session, id, after_seq, limit)
+        self.background_job_snapshot(session, id, after_seq, limit, |_| {})
             .map(|(_, page)| page)
     }
 
@@ -532,12 +532,34 @@ impl Storage {
         Ok(Vec::new())
     }
 
+    /// A page can have more rows but none for this stream. Only a continuation
+    /// byte on the same pipe can complete its pending UTF-8 suffix.
+    pub(crate) fn background_utf8_continues(
+        &self,
+        id: Uuid,
+        stream: &str,
+        seq: u64,
+    ) -> std::result::Result<bool, RpcError> {
+        let next = self
+            .db
+            .query_row(
+                "SELECT substr(bytes,1,1) FROM background_job_output
+             WHERE job_id=?1 AND stream=?2 AND seq>?3 ORDER BY seq LIMIT 1",
+                params![id.to_string(), stream, seq.to_string()],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        Ok(next.is_some_and(|bytes| bytes.first().is_some_and(|b| b & 0xc0 == 0x80)))
+    }
+
     pub(crate) fn background_job_snapshot(
         &self,
         session: Uuid,
         id: Uuid,
         after_seq: u64,
         limit: usize,
+        mut observe_bytes: impl FnMut(Vec<u8>),
     ) -> std::result::Result<(BackgroundJob, BackgroundJobOutputPage), RpcError> {
         if limit == 0 || limit > MAX_OUTPUT_CHUNKS_PER_PAGE {
             return Err(RpcError::invalid_params(
@@ -580,10 +602,11 @@ impl Storage {
                     .map_err(|_| storage_error("invalid output offset"))?,
                 data_base64: base64::Engine::encode(
                     &base64::engine::general_purpose::STANDARD,
-                    bytes,
+                    &bytes,
                 ),
                 created_at,
             });
+            observe_bytes(bytes);
         }
         let has_more = self
             .db

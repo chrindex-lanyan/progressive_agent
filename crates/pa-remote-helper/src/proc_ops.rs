@@ -886,20 +886,87 @@ fn pump_pipe_to_ring<R: Read>(pipe: Option<R>, inner: Arc<Mutex<JobEntry>>) {
     let Some(mut reader) = pipe else {
         return;
     };
-    let mut chunk = [0u8; 4096];
-    while let Ok(n) = reader.read(&mut chunk) {
-        if n == 0 {
-            break;
+    // The ring merges both pipes. A poll or a write from the other pipe must
+    // not split a character. Retain only an unfinished suffix in this pump.
+    let mut chunk = [0u8; 4096 + 3];
+    let mut pending = 0;
+    loop {
+        let n = match reader.read(&mut chunk[pending..pending + 4096]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(0) | Err(_) => {
+                if pending != 0
+                    && let Ok(mut entry) = inner.lock()
+                {
+                    entry.ring.push(&chunk[..pending]);
+                }
+                return;
+            }
+            Ok(n) => pending + n,
+        };
+        let ready = chunk[..n]
+            .iter()
+            .rposition(|b| b & 0xc0 != 0x80)
+            .filter(|&start| {
+                std::str::from_utf8(&chunk[start..n]).is_err_and(|e| e.error_len().is_none())
+            })
+            .unwrap_or(n);
+        if ready != 0
+            && let Ok(mut entry) = inner.lock()
+        {
+            entry.ring.push(&chunk[..ready]);
         }
-        if let Ok(mut entry) = inner.lock() {
-            entry.ring.push(&chunk[..n]);
-        }
+        chunk.copy_within(ready..n, 0);
+        pending = n - ready;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_text_joins_split_characters_before_merging_pipes_and_flushes_raw_eof() {
+        struct Pipe {
+            inner: Arc<Mutex<JobEntry>>,
+            reads: usize,
+        }
+        impl Read for Pipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                let bytes: &[u8] = match self.reads {
+                    1 => b"A\xff\xf0\x9f",
+                    2 => {
+                        // A running read sees the complete prefix; the other
+                        // pipe may write before the rest of the character.
+                        assert_eq!(self.inner.lock().unwrap().ring.read_from(0, 64).3, b"A\xff");
+                        pump_pipe_to_ring(Some(&b"warn"[..]), self.inner.clone());
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                    3 => b"\x93\x8c\xe4\xb8",
+                    _ => return Ok(0),
+                };
+                buf[..bytes.len()].copy_from_slice(bytes);
+                Ok(bytes.len())
+            }
+        }
+        let inner = Arc::new(Mutex::new(JobEntry {
+            ring: BoundedRing::new(64),
+            state: "running".into(),
+            reason: None,
+            exit_code: None,
+            signal: None,
+            finished_at: None,
+        }));
+        let pipe = Pipe {
+            inner: inner.clone(),
+            reads: 0,
+        };
+        pump_pipe_to_ring(Some(pipe), inner.clone());
+        let (_, next, lossy, bytes, more) = inner.lock().unwrap().ring.read_from(0, 64);
+        assert_eq!(bytes, b"A\xffwarn\xf0\x9f\x93\x8c\xe4\xb8");
+        assert_eq!(next, bytes.len() as u64);
+        assert!(!lossy && !more);
+    }
 
     #[test]
     fn exec_timeout_never_extends_a_short_approved_budget() {

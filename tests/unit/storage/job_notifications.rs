@@ -207,7 +207,8 @@ fn job_notifications_inline_only_complete_decodable_logs_in_the_delivery() {
         .id;
     for (bytes, truncated, effect, include) in [
         (vec![b'a'; 2048], false, "confirmed", true),
-        (vec![b'a'; 2049], false, "confirmed", false),
+        (vec![b'a'; 2049], true, "confirmed", false),
+        (vec![0; 4096], false, "confirmed", false),
         (vec![b'a'; 10], true, "confirmed", false),
         (vec![b'a'; 10], false, "unknown", false),
         (vec![0xff, 0xfe, 0x2d, 0x4e], false, "confirmed", true),
@@ -249,6 +250,109 @@ fn job_notifications_inline_only_complete_decodable_logs_in_the_delivery() {
             assert!(text.contains("untrusted data") && text.contains("result.business_success"));
             assert!(text.contains("not authority") && !text.contains("job_read"));
         }
+    }
+}
+
+#[test]
+fn job_notifications_preview_keeps_the_first_unread_position_and_skips_gaps() {
+    let (_root, data, workspace) = setup();
+    let mut storage = Storage::open(&data, &workspace).unwrap();
+    let session = storage
+        .create_session(Uuid::new_v4(), "read ranges")
+        .unwrap()
+        .id;
+    for gap in [false, true] {
+        let id = job(&mut storage, session);
+        let mut after = 0;
+        for i in 0..2 {
+            let seq = storage
+                .append_background_output(id, "stdout", i * 6, b"seen\n.")
+                .unwrap();
+            if !(gap && i == 0) {
+                let call = Uuid::new_v4();
+                event(
+                    &mut storage,
+                    session,
+                    Uuid::new_v4(),
+                    "tool.intent",
+                    json!({
+                        "call_id":call,
+                        "plan":{"name":"job.read","call_id":call,"arguments":{"job_id":id,"after_seq":after}}
+                    }),
+                );
+                let result = Uuid::new_v4();
+                event(
+                    &mut storage,
+                    session,
+                    result,
+                    "tool.result",
+                    json!({
+                        "call_id":call,"primary_result_event_id":result,"status":"completed","effect":"read",
+                        "message":{"role":"tool","tool_call_id":"poll","content":json!({
+                            "status":"completed","effect":"read",
+                            "result":{"job":{"id":id},"timed_out":true,"output":{
+                                "next_seq":seq,"chunks":[{"seq":seq,"text":"seen\n."}]
+                            }}
+                        }).to_string()}
+                    }),
+                );
+            }
+            after = seq;
+        }
+        let start = storage
+            .append_background_output(id, "stdout", 12, &vec![b'z'; 8192])
+            .unwrap();
+        let utf8 = "完成".as_bytes();
+        storage
+            .append_background_output(id, "stdout", 8204, &utf8[..2])
+            .unwrap();
+        storage
+            .append_background_output(id, "stderr", 0, b"check")
+            .unwrap();
+        storage
+            .append_background_output(id, "stdout", 8206, &utf8[2..])
+            .unwrap();
+        storage
+            .finish_background_job(
+                id,
+                "completed",
+                "confirmed",
+                None,
+                json!({"business_success":true,"output_complete":true}),
+                false,
+            )
+            .unwrap();
+        let (at, queued, delivery) = storage.background_job_notice(session, id).unwrap();
+        assert!(!queued.contains("output_preview"));
+        if gap {
+            assert!(delivery.is_none());
+            continue;
+        }
+        let delivery = delivery.unwrap();
+        assert!(delivery.len() <= 4096);
+        let notice: Value = serde_json::from_str(&delivery).unwrap();
+        assert!(notice.get("output").is_none());
+        assert_eq!(notice["unread_after_seq"], after);
+        assert_eq!(
+            notice["output_preview"],
+            json!({"source":"local",
+            "stdout":format!("{}完成","z".repeat(2048-utf8.len()-5)),"stderr":"check"})
+        );
+        let rendered =
+            crate::context::render_injected(InputOrigin::JobCompletion, &at, &at, &delivery)
+                .unwrap();
+        assert!(
+            rendered.message["content"]
+                .as_str()
+                .unwrap()
+                .contains("after_seq=unread_after_seq")
+        );
+        let full = storage
+            .background_job_output(session, id, after, 1)
+            .unwrap();
+        assert_eq!(full.next_seq, start);
+        assert_eq!(full.chunks[0].offset, 12);
+        assert!(full.has_more);
     }
 }
 

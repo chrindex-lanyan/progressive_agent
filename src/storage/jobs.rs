@@ -180,8 +180,7 @@ impl Storage {
     ) -> std::result::Result<(String, String, Option<String>), RpcError> {
         let job = self.background_job(session, id)?;
         let content = notice_content(&job)?;
-        let delivery =
-            crate::context::with_job_notice_output(&content, self.short_job_output(&job)?);
+        let delivery = self.job_notice_delivery(&job, &content)?;
         Ok((
             job.finished_at
                 .ok_or_else(|| storage_error("job completion has no finish time"))?,
@@ -192,13 +191,14 @@ impl Storage {
 
     // Only the contiguous tail since admission matters. If that prefix was
     // evicted, leave the cursor-based read path intact without scanning disk.
-    fn job_output_unread<'a>(
+    fn unread_after_seq<'a>(
         &self,
         job_id: Uuid,
         recent: impl Iterator<Item = &'a JournalEvent>,
-    ) -> bool {
+    ) -> Option<u64> {
         let id = job_id.to_string();
         let mut results = HashMap::new();
+        let mut pages = Vec::new();
         let receipt = |event: &JournalEvent| -> Option<Value> {
             let message =
                 crate::projection::model_message_from_reader(&|r| self.read_asset(r), event)
@@ -208,13 +208,20 @@ impl Storage {
         for event in recent {
             let p = &event.payload;
             match event.kind.as_str() {
-                "job.started" if p["job_id"] == id => return true,
+                "job.started" if p["job_id"] == id => {
+                    // Replay the read ranges in issue order. A guessed cursor
+                    // beyond the delivered prefix cannot acknowledge the gap.
+                    return pages
+                        .into_iter()
+                        .rev()
+                        .try_fold(0_u64, |seen, (after, end)| {
+                            (after <= seen).then_some(seen.max(end))
+                        });
+                }
                 "tool.result" if p["call_id"] == id => {
                     // After recovery a start may already include local previews.
                     // A terminal SSH status alone does not convey the merged log.
-                    let Some(start) = receipt(event) else {
-                        return false;
-                    };
+                    let start = receipt(event)?;
                     let scripts = &start["result"]["job"]["result"]["scripts"];
                     if scripts.as_array().is_some_and(|rows| {
                         rows.iter().any(|row| {
@@ -226,7 +233,7 @@ impl Storage {
                             })
                         })
                     }) {
-                        return false;
+                        return None;
                     }
                 }
                 "tool.result" if p["effect"] == "read" => {
@@ -245,83 +252,129 @@ impl Storage {
                     {
                         continue;
                     }
-                    // A timed-out poll can still carry output. Only a proven
-                    // empty page permits a later notice to include the log.
-                    let empty = result.and_then(receipt).is_some_and(|r| {
-                        r["result"]["job"]["id"] == id
-                            && r["result"]["output"]["chunks"]
-                                .as_array()
-                                .is_some_and(Vec::is_empty)
-                    });
-                    if !empty {
-                        return false;
+                    // Even a timed-out poll may have delivered complete chunks.
+                    let page = receipt(result?)?;
+                    if page["result"]["job"]["id"] != id {
+                        return None;
+                    }
+                    if let Some(last) = page["result"]["output"]["chunks"].as_array()?.last() {
+                        let after = p["plan"]["arguments"]["after_seq"].as_u64().unwrap_or(0);
+                        pages.push((after, last["seq"].as_u64()?));
                     }
                 }
                 _ => {}
             }
         }
-        false
+        None
     }
 
-    fn short_job_output(
+    fn job_notice_delivery(
         &self,
         job: &BackgroundJob,
-    ) -> std::result::Result<Option<JobNoticeOutput>, RpcError> {
+        content: &str,
+    ) -> std::result::Result<Option<String>, RpcError> {
         let result = job.result.as_ref().unwrap_or(&Value::Null);
         if job.status != "completed"
             || job.effect != "confirmed"
             || job.output_truncated
             || result["output_complete"] != true
             || !result["business_success"].is_boolean()
-            || !(1..=MAX_JOB_NOTICE_OUTPUT_BYTES as u64).contains(&job.output_bytes)
+            || job.output_bytes == 0
         {
             return Ok(None);
         }
-        let unread = if let Some(rows) = self.recent_index_rows(job.session_id)? {
-            self.job_output_unread(job.id, rows)
+        let cursor = if let Some(rows) = self.recent_index_rows(job.session_id)? {
+            self.unread_after_seq(job.id, rows)
         } else {
             self.live_rows(job.session_id)?
-                .is_some_and(|(_, rows)| self.job_output_unread(job.id, rows.iter().rev()))
+                .and_then(|(_, rows)| self.unread_after_seq(job.id, rows.iter().rev()))
         };
-        if !unread {
+        let Some(after) = cursor else { return Ok(None) };
+        let preview = job.output_bytes > MAX_JOB_NOTICE_OUTPUT_BYTES as u64;
+        if !preview && after != 0 {
             return Ok(None);
         }
 
-        // Page boundaries can split text. Join each pipe's durable bytes
-        // before decoding, including jobs with more than 32 tiny writes.
-        let mut statement = self.db.prepare_cached(
-            "SELECT stream,offset,bytes FROM background_job_output WHERE job_id=?1 ORDER BY seq",
-        ).map_err(storage_error)?;
-        let mut rows = statement
-            .query([job.id.to_string()])
+        // Walk the (job_id, seq) index backwards, never materializing the
+        // whole log. A preview does not advance the durable read cursor.
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT stream,offset,bytes FROM background_job_output
+             WHERE job_id=?1 AND seq>?2 ORDER BY seq DESC",
+            )
             .map_err(storage_error)?;
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        while let Some(row) = rows.next().map_err(storage_error)? {
-            let stream = match row.get::<_, String>(0).map_err(storage_error)?.as_str() {
+        let mut rows = statement
+            .query(params![job.id.to_string(), after])
+            .map_err(storage_error)?;
+        let mut stdout = (Vec::new(), None);
+        let mut stderr = (Vec::new(), None);
+        let mut remaining = MAX_JOB_NOTICE_OUTPUT_BYTES;
+        while remaining > 0
+            && let Some(row) = rows.next().map_err(storage_error)?
+        {
+            let (stream, start) = match row
+                .get_ref(0)
+                .map_err(storage_error)?
+                .as_str()
+                .map_err(storage_error)?
+            {
                 "stdout" => &mut stdout,
                 "stderr" => &mut stderr,
                 _ => return Ok(None),
             };
-            let bytes: Vec<u8> = row.get(2).map_err(storage_error)?;
-            if row.get::<_, usize>(1).map_err(storage_error)? != stream.len() {
+            let bytes = row
+                .get_ref(2)
+                .map_err(storage_error)?
+                .as_blob()
+                .map_err(storage_error)?;
+            let offset = row.get::<_, usize>(1).map_err(storage_error)?;
+            if start.is_some_and(|next| next != offset + bytes.len()) {
                 return Ok(None);
             }
-            stream.extend_from_slice(&bytes);
+            let take = remaining.min(bytes.len());
+            stream.extend(bytes.iter().rev().take(take).copied());
+            *start = Some(offset + bytes.len() - take);
+            remaining -= take;
         }
-        if (stdout.len() + stderr.len()) as u64 != job.output_bytes {
+        if !preview && (stdout.0.len() + stderr.0.len()) as u64 != job.output_bytes {
             return Ok(None);
         }
-        let (Some(stdout), Some(stderr)) = (decoded_log(&stdout), decoded_log(&stderr)) else {
+        let decode = |(mut bytes, start): (Vec<u8>, Option<usize>)| {
+            bytes.reverse();
+            if start.unwrap_or(0) != 0 {
+                if !preview {
+                    return None;
+                }
+                // The window may begin inside a UTF-8 character. Only show
+                // complete text, and don't guess a code page from a suffix.
+                let skip = bytes
+                    .iter()
+                    .take(3)
+                    .take_while(|b| **b & 0xc0 == 0x80)
+                    .count();
+                let text = std::str::from_utf8(&bytes[skip..]).ok()?;
+                return (!text.contains(['\0', '\u{fffd}'])).then(|| text.to_owned());
+            }
+            decoded_log(&bytes)
+        };
+        let (Some(stdout), Some(stderr)) = (decode(stdout), decode(stderr)) else {
             return Ok(None);
         };
-        Ok(if job.request["source"] == "ssh" {
+        let output = if job.request["source"] == "ssh" {
             // The SSH helper merges both pipes into its stdout channel.
-            stderr
-                .is_empty()
-                .then_some(JobNoticeOutput::Ssh { combined: stdout })
+            if !stderr.is_empty() {
+                return Ok(None);
+            }
+            JobNoticeOutput::Ssh { combined: stdout }
         } else {
-            Some(JobNoticeOutput::Local { stdout, stderr })
-        })
+            JobNoticeOutput::Local { stdout, stderr }
+        };
+        Ok(crate::context::with_job_notice_output(
+            content,
+            output,
+            preview.then_some(after),
+        ))
     }
 
     pub fn background_job(

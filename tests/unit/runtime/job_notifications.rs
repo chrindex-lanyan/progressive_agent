@@ -60,6 +60,7 @@ async fn job_text_is_contiguous_across_chunks_and_page_boundaries() {
 async fn job_notifications_freeze_local_output_once_across_restart() {
     let mut f = fixture(vec![], RuntimeSettings::default()).await;
     let id = Uuid::new_v4();
+    let long = Uuid::new_v4();
     let session = f.session;
     f.runtime
         .db(move |s| {
@@ -79,6 +80,19 @@ async fn job_notifications_freeze_local_output_once_across_restart() {
                 json!({"business_success":true,"output_complete":true,"scripts":[{"exit_code":0}]}),
                 false,
             )?;
+            // A merged SSH log clips in the middle of a UTF-8 character.
+            s.create_background_job(long, session, json!({"name":"job.start","source":"ssh"}))?;
+            s.mark_background_running(long)?;
+            let log = format!("{}完", "中".repeat(1365));
+            s.append_background_output(long, "stdout", 0, log.as_bytes())?;
+            s.finish_background_job(
+                long,
+                "completed",
+                "confirmed",
+                None,
+                json!({"business_success":true,"output_complete":true}),
+                false,
+            )?;
             Ok(())
         })
         .await
@@ -88,7 +102,15 @@ async fn job_notifications_freeze_local_output_once_across_restart() {
     f.runtime.activate();
     done(&f).await;
     let history = events(&f).await;
-    assert_batch(&history, &[id]);
+    assert_batch(&history, &[id, long]);
+    let preview = history.iter().find(|e| e.event_id == long).unwrap();
+    let preview: Value =
+        serde_json::from_str(preview.payload["original_content"].as_str().unwrap()).unwrap();
+    assert_eq!(preview["unread_after_seq"], 0);
+    assert_eq!(
+        preview["output_preview"],
+        json!({"source":"ssh","combined":format!("{}完","中".repeat(681))})
+    );
     let event = history.iter().find(|e| e.event_id == id).unwrap();
     let original = event.payload["original_content"].as_str().unwrap();
     let notice: Value = serde_json::from_str(original).unwrap();

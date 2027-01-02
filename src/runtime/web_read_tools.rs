@@ -29,10 +29,6 @@ pub(super) fn help_selected(args: &Value) -> bool {
         .is_some_and(|names| names.iter().any(|name| name == NAME || name == "web_read"))
 }
 
-fn main_snapshot(event: &JournalEvent) -> bool {
-    event.kind == "request.snapshot" && event.payload["purpose"] == "main"
-}
-
 fn exposed(event: &JournalEvent) -> bool {
     event.payload["tool_name_mapping"]["web_read"] == NAME
 }
@@ -64,16 +60,11 @@ pub(super) async fn visible_for_step(
     let step_id = step.id;
     runtime
         .db(move |store| {
-            let history = store.runtime_facts(session)?;
-            Ok(history
-                .iter()
-                .rev()
-                .find(|event| main_snapshot(event))
-                .is_some_and(|event| {
-                    event.payload["run_id"] == json!(run)
-                        && event.payload["step_id"] == json!(step_id)
-                        && exposed(event)
-                }))
+            store.latest_main_matches(session, |event| {
+                event.payload["run_id"] == json!(run)
+                    && event.payload["step_id"] == json!(step_id)
+                    && exposed(event)
+            })
         })
         .await
 }

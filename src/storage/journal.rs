@@ -894,16 +894,6 @@ impl Storage {
             .map(|cached| (&cached.version, cached.events.as_slice())))
     }
 
-    pub(crate) fn runtime_facts(
-        &self,
-        session: Uuid,
-    ) -> std::result::Result<std::borrow::Cow<'_, [JournalEvent]>, RpcError> {
-        match self.live_rows(session)? {
-            Some((_, rows)) => Ok(std::borrow::Cow::Borrowed(rows)),
-            None => self.observed_journal(session).map(std::borrow::Cow::Owned),
-        }
-    }
-
     /// Only skill evidence, instruction scopes, budget and team mode.
     /// A spilled index retains these facts in their original order.
     pub(crate) fn visit_step_facts(

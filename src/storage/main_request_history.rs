@@ -775,19 +775,69 @@ impl Storage {
         let Some(idx) = self.verified_offsets(session)? else {
             return Ok(None);
         };
+        self.read_indexed_event(idx, index)
+    }
+
+    fn read_indexed_event(
+        &self,
+        idx: &LiveIndex,
+        index: usize,
+    ) -> std::result::Result<Option<JournalEvent>, RpcError> {
         let Some(&offset) = idx.history.offsets.get(index) else {
             return Ok(None);
         };
-        let path = self.journal_path(session);
+        let path = self.journal_path(idx.session);
         let mut file = open_journal_for_read(&path).map_err(storage_error)?;
         let row = History::read_original(&mut file, offset).map_err(storage_error)?;
         self.confirm_observation(
             &path,
-            session,
+            idx.session,
             &idx.version.point.file,
             &idx.version.point.head,
         )?;
         Ok(Some(row))
+    }
+
+    /// Only the latest main request can offer a tool to the current step.
+    /// Its run, step and tool mapping survive snapshot compaction.
+    pub(crate) fn latest_main_matches(
+        &mut self,
+        session: Uuid,
+        matches: impl Fn(&JournalEvent) -> bool,
+    ) -> std::result::Result<bool, RpcError> {
+        if let Some(idx) = self.verified_offsets(session)?
+            && idx.step_events.is_some()
+            && !idx.history.exact
+        {
+            let Some(i) = idx.history.last_main else {
+                return Ok(false);
+            };
+            if let Some(pos) = i.checked_sub(idx.history.cold_end) {
+                return Ok(idx.history.rows.get(pos).is_some_and(matches));
+            }
+            return Ok(self
+                .read_indexed_event(idx, i)?
+                .as_ref()
+                .is_some_and(matches));
+        }
+        let main =
+            |e: &JournalEvent| e.kind == "request.snapshot" && e.payload["purpose"] == "main";
+        if let Some(cache) = self.live_cached_journal(session)? {
+            return Ok(cache
+                .events
+                .iter()
+                .rev()
+                .find(|e| main(e))
+                .is_some_and(matches));
+        }
+        // Exact legacy and offset-only histories do not track last_main.
+        let mut result = false;
+        self.visit_state_history(session, true, |event, _| {
+            if main(event) {
+                result = matches(event);
+            }
+        })?;
+        Ok(result)
     }
 
     // Transfer the verified index to the reader, including any fresh suffix

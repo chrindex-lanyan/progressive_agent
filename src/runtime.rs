@@ -3196,11 +3196,22 @@ impl ApprovalStreak {
 }
 
 /// Read-only observations; never reconstruct grants, owners or permits.
-fn approval_projection(history: &[JournalEvent]) -> Value {
-    let mut state = json!({"phase":"idle","format_failures":0,"force_manual":false,
-        "last_decision":null,"reason":null,"category":null,"fallback_reason":null,"risk_reasons":[],"recovery_reason":null});
-    let mut streak = ApprovalStreak::default();
-    for event in history {
+struct ApprovalProjection {
+    state: Value,
+    streak: ApprovalStreak,
+}
+
+impl ApprovalProjection {
+    fn new() -> Self {
+        Self {
+            state: json!({"phase":"idle","last_decision":null,"reason":null,"category":null,
+                "fallback_reason":null,"risk_reasons":[],"recovery_reason":null}),
+            streak: ApprovalStreak::default(),
+        }
+    }
+
+    fn observe(&mut self, event: &JournalEvent) {
+        let Self { state, streak } = self;
         let p = &event.payload;
         streak.observe(event);
         if event.kind == "audit.note" && p["action"] == "approval_started" {
@@ -3256,9 +3267,20 @@ fn approval_projection(history: &[JournalEvent]) -> Value {
             state["recovery_reason"] = json!("explicit_human_approval");
         }
     }
-    state["format_failures"] = json!(streak.formats);
-    state["force_manual"] = json!(streak.manual);
-    state
+
+    fn finish(mut self) -> Value {
+        self.state["format_failures"] = json!(self.streak.formats);
+        self.state["force_manual"] = json!(self.streak.manual);
+        self.state
+    }
+}
+
+fn approval_projection(history: &[JournalEvent]) -> Value {
+    let mut projection = ApprovalProjection::new();
+    for event in history {
+        projection.observe(event);
+    }
+    projection.finish()
 }
 
 fn durable_slots(store: &Storage, response: &JournalEvent) -> Result<Vec<CallSlot>, RpcError> {

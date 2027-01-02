@@ -1523,7 +1523,7 @@ async fn l1_pins_transforms_inside_l2_prefix_against_larger_tail_outputs() {
     );
 }
 
-fn structured_overflow_400() -> (u16, Value) {
+pub(super) fn structured_overflow_400() -> (u16, Value) {
     (
         400,
         json!({

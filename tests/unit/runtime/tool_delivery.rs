@@ -113,6 +113,43 @@ async fn two_batches_fit_by_compacting_only_the_first_without_a_summary_roundtri
 }
 
 #[tokio::test]
+async fn large_tool_group_does_not_summarize_its_own_prompt_before_delivery() {
+    let f = fixture(
+        vec![batch(63), text("done")],
+        RuntimeSettings {
+            context_budget_tokens: Some(50_000),
+            compaction: crate::compaction::CompactionSettings {
+                soft_trigger_pct: Some(25),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    for n in 0..63 {
+        std::fs::write(f.workspace.join(format!("file-{n}")), "short evidence").unwrap();
+    }
+    f.runtime.activate();
+    let prompt = "review the selected files ".repeat(560);
+    f.runtime
+        .submit(f.session, Uuid::new_v4(), prompt.clone())
+        .await
+        .unwrap();
+    done(&f).await;
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1]["tools"].is_array());
+    let messages = requests[1]["messages"].as_array().unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m["role"] == "user"
+                && m["content"].as_str().is_some_and(|s| s.contains(&prompt)))
+    );
+    assert_eq!(messages.iter().filter(|m| m["role"] == "tool").count(), 63);
+}
+
+#[tokio::test]
 async fn oversized_batch_needs_only_one_summary_of_older_history() {
     let f = fixture(
         vec![
@@ -154,6 +191,92 @@ async fn oversized_batch_needs_only_one_summary_of_older_history() {
             10
         );
     }
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn successful_summary_is_not_requested_twice_when_pageable_results_still_do_not_fit() {
+    for reject_full in [false, true] {
+        retry_with_pageable_results(reject_full).await;
+    }
+}
+
+async fn retry_with_pageable_results(reject_full: bool) {
+    let summary = text(
+        &json!({
+            "goal":"keep current task", "constraints":vec!["x".repeat(960); 10],
+            "completed":[], "open":[], "risks":[], "next":[]
+        })
+        .to_string(),
+    );
+    let mut replies = vec![
+        calls(&[("small", "file.list", json!({"path":"."}))]),
+        batch(2),
+    ];
+    if reject_full {
+        replies.push(super::l2_fallback::structured_overflow_400());
+    }
+    replies.extend([summary, text("done")]);
+    let (f, ()) = fixture_profile_seeded_with_output(
+        replies,
+        RuntimeSettings {
+            context_budget_tokens: Some(30_000),
+            model_retry_limit: 1,
+            compaction: crate::compaction::CompactionSettings {
+                soft_trigger_pct: Some(72),
+                l1_preview_bytes: 17_000,
+                l1_min_result_bytes: 17_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Profile::OpenAi,
+        4096,
+        None,
+        |_| (),
+    )
+    .await;
+    for i in 0..2 {
+        std::fs::write(f.workspace.join(format!("file-{i}")), "a".repeat(32_500)).unwrap();
+    }
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    f.runtime
+        .append(
+            f.session,
+            "user.message",
+            old_user_payload("z".repeat(47_000)),
+        )
+        .await
+        .unwrap();
+    submit(&f).await;
+    done(&f).await;
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        let main: Vec<_> = requests.iter().map(|r| r["tools"].is_array()).collect();
+        if reject_full {
+            assert_eq!(main, [true, true, false, false, true]);
+            assert_ne!(requests[2], requests[3]);
+        } else {
+            assert_eq!(main, [true, true, false, true]);
+        }
+        assert!(
+            requests.last().unwrap()["messages"]
+                .to_string()
+                .contains("context_event_get")
+        );
+    }
+    let history = events(&f).await;
+    let applied: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == "context.summary" && e.payload["status"] == "ok")
+        .collect();
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].payload["reused"], false);
+    assert_eq!(applied[0].payload["excerpted"] == true, reject_full);
     assert_eq!(
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true

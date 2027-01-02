@@ -1251,7 +1251,7 @@ pub(crate) struct L2Candidate {
 
 /// An extension includes the rendered output of a preceding candidate as
 /// historical data, then summarizes only the intervening original messages.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct L2Extension {
     pub previous_candidate_id: Uuid,
@@ -1821,7 +1821,7 @@ fn plan_l2_range(
     }
     let history_len = sources.len();
     if messages.len() != history_len + 1
-        || !(2..=64).contains(&keep_recent_messages)
+        || keep_recent_messages < MIN_RECENT_KEEP
         || max_input_bytes > L2_SUMMARY_INPUT_MAX_BYTES
     {
         return Err(PlanError::Limits);

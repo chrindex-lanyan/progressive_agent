@@ -787,8 +787,10 @@ impl JobService {
             Some(
                 if last.is_some_and(|row| row["signal"].is_number()) {
                     "terminated_by_signal"
-                } else if last
-                    .is_some_and(|row| row["exit_code"].as_i64().is_some_and(|code| code != 0))
+                } else if outcome.result["exit_code"]
+                    .as_i64()
+                    .or_else(|| last.and_then(|row| row["exit_code"].as_i64()))
+                    .is_some_and(|code| code != 0)
                 {
                     "nonzero_exit"
                 } else {
@@ -1441,6 +1443,48 @@ mod tests {
                 }),
             )
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn job_notifications_report_a_continued_batch_failure_after_success() {
+        let f = fixture();
+        let id = Uuid::new_v4();
+        let prepared = f
+            .tools
+            .prepare(
+                id,
+                "job.start",
+                json!({"scripts":[
+                    {"executor":"sh","args":["-c","exit 7"],"id":"failed","continue_on_error":true},
+                    {"executor":"sh","args":["-c","exit 0"],"id":"ok"}
+                ]}),
+            )
+            .unwrap();
+        f.service
+            .start(f.session, prepared, Box::new(|| Ok(())))
+            .await
+            .unwrap();
+        let page = f
+            .service
+            .wait(f.session, id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(page["job"]["reason"], "nonzero_exit", "{page}");
+        let result = &page["job"]["result"];
+        assert_eq!(result["scripts"][0]["id"], "failed");
+        assert_eq!(result["scripts"][1]["exit_code"], 0);
+        let store = f.store.lock().unwrap();
+        let listed = store.list_background_jobs(f.session).unwrap();
+        let (_, queued, _) = store.background_job_notice(f.session, id).unwrap();
+        let notice: Value = serde_json::from_str(&queued).unwrap();
+        for facts in [
+            result,
+            listed[0].result.as_ref().unwrap(),
+            &notice["result"],
+        ] {
+            assert_eq!(facts["business_success"], false);
+            assert_eq!(facts["exit_code"], 7);
+        }
     }
 
     #[tokio::test]

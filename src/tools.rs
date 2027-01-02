@@ -477,6 +477,49 @@ pub struct ToolOutcome {
     pub artifacts: Vec<Artifact>,
 }
 
+impl ToolOutcome {
+    /// Keep labels out of the process protocol. The approved order identifies
+    /// both finished scripts and those skipped after an earlier failure.
+    pub(crate) fn with_script_ids(mut self, arguments: &Value) -> Self {
+        let scripts = &arguments["scripts"];
+        for key in ["scripts", "not_started"] {
+            if let Some(rows) = self.result.get_mut(key).and_then(Value::as_array_mut) {
+                for row in rows {
+                    if let Some(index) = row["ordinal"].as_u64()
+                        && let Some(id) = scripts[index as usize].get("id")
+                    {
+                        row["id"] = id.clone();
+                    }
+                }
+            }
+        }
+        self
+    }
+}
+
+/// Called only after the supervisor has confirmed a normal process outcome.
+pub(crate) fn continue_after_exit(enabled: bool, exit_code: Option<i32>) -> bool {
+    enabled && exit_code.is_some_and(|code| code != 0)
+}
+
+/// Reaching the end of a batch does not mean that every script succeeded.
+/// Keep the last nonzero exit even if later scripts completed successfully.
+pub(crate) fn completed_batch(scripts: Vec<Value>) -> Value {
+    let failed = scripts
+        .iter()
+        .rev()
+        .find_map(|row| row["exit_code"].as_i64().filter(|code| *code != 0));
+    let mut result = json!({
+        "business_success": failed.is_none(),
+        "output_complete": scripts_output_complete(&scripts),
+    });
+    if let Some(code) = failed {
+        result["exit_code"] = json!(code);
+    }
+    result["scripts"] = Value::Array(scripts);
+    result
+}
+
 // Command receipts may exceed storage limits after JSON escaping, even
 // within the capture quota. Preserve process evidence and attachment handles.
 pub(crate) fn trim_command_output(result: &mut Value) {
@@ -833,6 +876,7 @@ pub(crate) const MAX_ENV: usize = 64;
 pub(crate) const MAX_ENV_BYTES: usize = 32_768;
 pub(crate) const MAX_PATH: usize = 4096;
 pub(crate) const MAX_SCRIPTS: usize = pa_plugin_protocol::workspace::MAX_PROC_BATCH;
+const MAX_SCRIPT_ID_CHARS: usize = 64;
 pub(crate) const MAX_ARGS: usize = 128;
 pub(crate) const MAX_ARG: usize = 16_384;
 pub(crate) const MAX_ARG_BYTES: usize = 131_072;
@@ -976,6 +1020,10 @@ pub(crate) struct WriteArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ScriptArgs {
+    #[serde(default, deserialize_with = "present")]
+    pub(crate) id: Option<String>,
+    #[serde(default)]
+    pub(crate) continue_on_error: bool,
     pub(crate) executor: String,
     pub(crate) args: Vec<String>,
     #[serde(default, deserialize_with = "present")]
@@ -1225,6 +1273,15 @@ impl CommandArgs {
         if !(1..=MAX_SCRIPTS).contains(&self.scripts.len()) || !(1..=limit).contains(&batch) {
             return Err(format_err("invalid_batch"));
         }
+        if self.scripts.iter().any(|script| {
+            script.id.as_ref().is_some_and(|id| {
+                id.trim().is_empty()
+                    || id.chars().count() > MAX_SCRIPT_ID_CHARS
+                    || id.chars().any(char::is_control)
+            })
+        }) {
+            return Err(format_err("invalid_script_id"));
+        }
         if self
             .scripts
             .iter()
@@ -1372,8 +1429,13 @@ pub(crate) fn add_single_command_fields(command: &mut Value) {
     let props = &mut parameters["properties"];
     if foreground {
         props["scripts"]["description"] = json!(
-            "A shell can mask earlier failures. Use scripts for separate exit codes. Stops on failure."
+            "A shell can mask earlier failures. Use scripts for separate exit codes. Stops on failure by default."
         );
+    }
+    if props["scripts"]["maxItems"] != 1 {
+        let fields = &mut props["scripts"]["items"]["properties"];
+        fields["id"] = json!({"type":"string","minLength":1,"maxLength":MAX_SCRIPT_ID_CHARS});
+        fields["continue_on_error"] = json!({"type":"boolean","description":"Nonzero exit only."});
     }
     props["scripts"]["items"]["properties"]["timeout_ms"]["description"] = json!(if foreground {
         "Per script. Sets the total only for one script with no top-level timeout_ms."
@@ -2058,6 +2120,13 @@ pub use unsupported::{PreparedTool, ToolHost};
 #[cfg(all(test, target_os = "linux", not(target_env = "uclibc")))]
 #[path = "../tests/unit/tools/tests.rs"]
 mod tests;
+
+#[cfg(all(
+    test,
+    any(windows, all(target_os = "linux", not(target_env = "uclibc")))
+))]
+#[path = "../tests/unit/tools/batch.rs"]
+mod batch_tests;
 
 #[cfg(all(
     test,

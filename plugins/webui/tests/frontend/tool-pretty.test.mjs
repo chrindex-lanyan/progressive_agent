@@ -129,6 +129,17 @@ test('command deadlines distinguish total, shorter steps, old requests and job w
   assert.doesNotMatch(ended,/总限时|请求限时/);
 });
 
+test('batch shows script labels, continuation policy and skipped items',()=>{
+  const text=allText(renderToolPretty(makeDoc(),{
+    call:{function:{name:'command_execute'}},hasResult:true,
+    args:{scripts:[{executor:'sh',id:'inspect',continue_on_error:true},{executor:'sh',id:'test'},{executor:'sh',id:'finish'}]},
+    resultValue:{status:'completed',result:{business_success:false,scripts:[
+      {ordinal:0,id:'inspect',exit_code:7},{ordinal:1,id:'test',exit_code:1}
+    ],not_started:[{ordinal:2,id:'finish'}]}},
+  }));
+  assert.match(text,/步骤 #1 · inspect.*非零退出时继续.*exit 7.*步骤 #2 · test.*exit 1.*步骤 #3 · finish.*未执行/s);
+});
+
 test('job read does not present an earlier successful exit as the result of a failed batch',()=>{
   const call={function:{name:'job_read'}};
   const resultValue={status:'completed',result:{job:{id:'j',status:'failed',reason:'spawn_failed',result:{

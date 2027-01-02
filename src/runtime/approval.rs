@@ -444,6 +444,12 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
                     return None;
                 }
                 let mut item = json!({"executor":executor,"argv":argv,"cwd":cwd,"env_overrides":env_overrides,"execution_boundary":execution_boundary});
+                if let Some(id) = script.get("id") {
+                    item["id"] = json!(inspect_text(id, false)?);
+                }
+                if script["continue_on_error"] == true {
+                    item["continue_on_error"] = json!(true);
+                }
                 if let Some(flags) = &network_flags {
                     item["network_access"] = json!(flags[idx]);
                 }
@@ -1794,7 +1800,7 @@ mod escalation_inspection_tests {
             "name": "command.execute",
             "arguments": {
                 "description": "Fetch crates",
-                "scripts": [{"executor": "/usr/bin/bash", "args": ["-c", "cargo fetch"]}],
+                "scripts": [{"id":"fetch", "continue_on_error":true, "executor": "/usr/bin/bash", "args": ["-c", "cargo fetch"]}],
                 "escalate": "host",
                 "justification": "download external crates"
             },
@@ -1807,6 +1813,8 @@ mod escalation_inspection_tests {
             }
         });
         let display = inspection(&valid_plan).expect("valid masked_host inspection");
+        assert_eq!(display["commands"][0]["id"], "fetch");
+        assert_eq!(display["commands"][0]["continue_on_error"], true);
         assert_eq!(display["escalation"]["scope"], "host");
         assert_eq!(
             display["escalation"]["justification"],

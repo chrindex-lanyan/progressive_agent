@@ -569,6 +569,7 @@ async fn frozen_read_only_mount_rejects_a_write_while_the_writable_control_succe
     let metadata = std::fs::metadata(&program).unwrap();
     let script = Script {
         scratch: None,
+        continue_on_error: false,
         spec: ExecutorSpec {
             program: program.clone(),
             env_allowlist: Vec::new(),

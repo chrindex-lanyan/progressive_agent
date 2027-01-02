@@ -203,7 +203,8 @@ function renderCommand(doc,parent,key,args,env,interruption){
     for(let i=0;i<count;i++){
       const req=reqScripts?.[i]??null;
       const res=resScripts?.find(r=>r.ordinal===i)??resScripts?.[i]??null;
-      if(count>1)appendSectionLabel(doc,parent,`步骤 #${i+1}`);
+      const label=res?.id??req?.id;
+      if(count>1||label)appendSectionLabel(doc,parent,`步骤 #${i+1}`+(typeof label==='string'&&label?' · '+label:''));
       const parts=formatCmdParts(req);
       if(parts.length){
         const bar=el(doc,'div','tool-pretty-cmd');
@@ -211,6 +212,8 @@ function renderCommand(doc,parent,key,args,env,interruption){
         parent.append(bar);
       }
       const sChips=[];
+      if(req?.continue_on_error===true&&i+1<count)sChips.push(chip(doc,'非零退出时继续'));
+      if(!res&&Array.isArray(p?.not_started)&&p.not_started.some(row=>row?.ordinal===i))sChips.push(chip(doc,'未执行'));
       if(Number.isFinite(res?.timeout_ms)){
         if(res.timeout_ms!==total)sChips.push(chip(doc,'步骤限时 '+formatLimit(res.timeout_ms)));
       }else if(Array.isArray(a?.scripts)&&Number.isFinite(req?.timeout_ms)){

@@ -142,7 +142,14 @@ fn notice_content(job: &BackgroundJob) -> std::result::Result<String, RpcError> 
         .and_then(|rows| rows.last())
         .filter(|row| crate::jobs::reports_last_exit(&job.status, row["business_success"] == true))
         .unwrap_or(result);
-    let code = |field: &str| last[field].as_i64().and_then(|n| i32::try_from(n).ok());
+    // A continued batch can end with a successful script after an earlier failure.
+    let code = |field: &str| {
+        result[field]
+            .as_i64()
+            .filter(|_| job.status == "completed")
+            .or_else(|| last[field].as_i64())
+            .and_then(|n| i32::try_from(n).ok())
+    };
     let outcome = crate::context::JobNoticeResult {
         business_success: result["business_success"].as_bool(),
         exit_code: code("exit_code"),
@@ -363,7 +370,8 @@ impl Storage {
                                     'spawned',result_json->'spawned','reaped',result_json->'reaped',
                                     'output_complete',result_json->'output_complete',
                                     'artifacts',result_json->'artifacts',
-                                    'exit_code',result_json->'$.scripts[#-1].exit_code',
+                                    'exit_code',coalesce(CASE WHEN status='completed' THEN result_json->>'exit_code' END,
+                                                         result_json->>'$.scripts[#-1].exit_code'),
                                     'signal',result_json->'$.scripts[#-1].signal') END,
                     updated_at,finished_at,json_type(result_json,'$.artifacts') IS NOT NULL,
                     result_json->'$.scripts[#-1].business_success' IS 'true'

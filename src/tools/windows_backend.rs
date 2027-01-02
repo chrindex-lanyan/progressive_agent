@@ -1055,6 +1055,7 @@ struct DirectoryTarget {
 
 struct Script {
     scratch: Option<Arc<Scratch>>,
+    continue_on_error: bool,
     spec: ExecutorSpec,
     args: Vec<String>,
     program_path: PathBuf,
@@ -1278,17 +1279,21 @@ fn plan_binding(plan: &Plan) -> Value {
         } => json!({
             "timeout_ms": timeout_ms,
             "permission_mode": mode,
-            "scripts": scripts.iter().map(|script| json!({
-                "spec": script.spec,
-                "program_path": script.program_path,
-                "args": script.args,
-                "cwd": directory_binding(&script.cwd),
-                "timeout_ms": script.timeout_ms,
-                "env": script.env,
-                "risk_reasons": script.risk_reasons,
-                "workspace_sandbox": false,
-                "execution_boundary": script.execution_boundary(),
-            })).collect::<Vec<_>>(),
+            "scripts": scripts.iter().map(|script| {
+                let mut binding = json!({
+                    "spec": script.spec,
+                    "program_path": script.program_path,
+                    "args": script.args,
+                    "cwd": directory_binding(&script.cwd),
+                    "timeout_ms": script.timeout_ms,
+                    "env": script.env,
+                    "risk_reasons": script.risk_reasons,
+                    "workspace_sandbox": false,
+                    "execution_boundary": script.execution_boundary(),
+                });
+                if script.continue_on_error { binding["continue_on_error"] = json!(true); }
+                binding
+            }).collect::<Vec<_>>(),
         }),
         Plan::GetSystemTime | Plan::GitDiff(_) | Plan::Help { .. } => json!({}),
     }
@@ -1954,6 +1959,9 @@ fn command_summary(name: &str, scripts: &[Script], mode: Option<PermissionMode>)
         summary.push_str(" under danger-full-access");
     } else {
         summary.push_str(" and require human approval");
+    }
+    if scripts.len() > 1 && scripts.iter().any(|s| s.continue_on_error) {
+        summary.push_str(". Marked scripts can continue after nonzero exit");
     }
     summary
 }
@@ -3163,6 +3171,11 @@ impl Inner {
                 };
             }
             if !process.business_success {
+                if ordinal + 1 < total
+                    && continue_after_exit(script.continue_on_error, process.exit_code)
+                {
+                    continue;
+                }
                 return ToolOutcome {
                     status: "completed".into(),
                     effect: "confirmed".into(),
@@ -3177,15 +3190,15 @@ impl Inner {
                 };
             }
         }
+        let mut result = completed_batch(results);
+        if result["business_success"] == false {
+            result["network"] = json!({"execution":"local","isolated":false});
+        }
         ToolOutcome {
             status: "completed".into(),
             effect: "confirmed".into(),
             artifacts,
-            result: json!({
-                "business_success": true,
-                "scripts": results,
-                "output_complete": scripts_output_complete(&results),
-            }),
+            result,
         }
     }
 }
@@ -4145,6 +4158,7 @@ impl ToolHost {
                     risk_reasons.dedup();
                     scripts.push(Script {
                         scratch: None,
+                        continue_on_error: script.continue_on_error,
                         spec: spec.clone(),
                         args: script.args,
                         program_path,
@@ -4347,7 +4361,8 @@ impl ToolHost {
     ) -> ToolOutcome {
         if let Err(error) = check_start(&cancel, not_after) {
             if let Plan::Command { scripts, .. } = &prepared.plan {
-                return command_not_started(error, vec![], vec![], 0, scripts.len());
+                return command_not_started(error, vec![], vec![], 0, scripts.len())
+                    .with_script_ids(&prepared.arguments);
             }
             return before_start_failure(error);
         }
@@ -4415,14 +4430,14 @@ impl ToolHost {
                 scripts,
                 timeout_ms,
                 ..
-            } => {
-                self.inner
-                    .clone()
-                    .commands(
-                        scripts, timeout_ms, cancel, start, not_after, revoked, background,
-                    )
-                    .await
-            }
+            } => self
+                .inner
+                .clone()
+                .commands(
+                    scripts, timeout_ms, cancel, start, not_after, revoked, background,
+                )
+                .await
+                .with_script_ids(&prepared.arguments),
             Plan::List { args, target } => {
                 let inner = self.inner.clone();
                 match tokio::task::spawn_blocking(move || {

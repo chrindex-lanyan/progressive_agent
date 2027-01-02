@@ -150,6 +150,7 @@ fn valid_remote_env_name(name: &str) -> bool {
 #[derive(Clone)]
 struct PreparedScript {
     scratch_id: Option<Uuid>,
+    continue_on_error: bool,
     mount: Option<ProcMount>,
     program: String,
     args: Vec<String>,
@@ -678,6 +679,7 @@ fn prepare_scripts(
         }
         prepared.push(PreparedScript {
             scratch_id: None,
+            continue_on_error: script.continue_on_error,
             mount: None,
             program: script.executor,
             args: script.args,
@@ -1000,7 +1002,7 @@ pub fn prepare_remote_tool(
             let (scripts, batch_timeout_ms, escalation) = prepare_scripts(a, None)?;
             let read_only = mode == PermissionMode::ReadOnly;
             let allow_network = escalation.is_some();
-            let summary = if host_once {
+            let mut summary = if host_once {
                 "Execute one unsandboxed command on the SSH host as the connected account"
                     .to_owned()
             } else if allow_network {
@@ -1016,6 +1018,9 @@ pub fn prepare_remote_tool(
                     if read_only { "read-only" } else { "writable" }
                 )
             };
+            if scripts.len() > 1 && scripts.iter().any(|s| s.continue_on_error) {
+                summary.push_str(". Marked scripts can continue after nonzero exit");
+            }
             let (risk, confined, risk_reasons) = match &escalation {
                 Some(esc) => (
                     Risk::Manual,
@@ -1597,7 +1602,7 @@ pub(super) async fn execute_remote_job(
 
 pub async fn execute_remote_tool(
     backend: &PluginWorkspaceBackend,
-    plan: RemoteToolPlan,
+    mut plan: RemoteToolPlan,
     cancel: CancellationToken,
     start: StartFn,
     not_after: Instant,
@@ -1624,6 +1629,21 @@ pub async fn execute_remote_tool(
         };
     }
 
+    let arguments = plan.arguments.take();
+    let outcome = execute_admitted(backend, plan, cancel, not_after).await;
+    if arguments.get("scripts").is_some() {
+        outcome.with_script_ids(&arguments)
+    } else {
+        outcome
+    }
+}
+
+async fn execute_admitted(
+    backend: &PluginWorkspaceBackend,
+    plan: RemoteToolPlan,
+    cancel: CancellationToken,
+    not_after: Instant,
+) -> ToolOutcome {
     match plan.action {
         RemoteAction::GitDiff(query) => match await_remote_rpc(
             backend,
@@ -2321,6 +2341,15 @@ pub async fn execute_remote_tool(
                             };
                         }
                         if business_failed {
+                            if ordinal + 1 < total
+                                && crate::tools::continue_after_exit(
+                                    script.continue_on_error,
+                                    parsed.exit_code,
+                                )
+                            {
+                                completed_effect = if read_only { "read" } else { "confirmed" };
+                                continue;
+                            }
                             return ToolOutcome {
                                 status: "completed".into(),
                                 effect: eff,
@@ -2365,13 +2394,9 @@ pub async fn execute_remote_tool(
                 }
             }
 
-            let mut result = json!({
-                "business_success": true,
-                "scripts": results,
-                "output_complete": scripts_output_complete(&results),
-            });
-            if host_once {
-                result["network"] = json!({"execution":"ssh","isolated":false});
+            let mut result = crate::tools::completed_batch(results);
+            if host_once || result["business_success"] == false {
+                result["network"] = json!({"execution":"ssh","isolated":!allow_network});
             }
             ToolOutcome {
                 status: "completed".into(),
@@ -3857,6 +3882,29 @@ for raw in sys.stdin:
             json!({"execution":"ssh","isolated":true})
         );
         assert_eq!(nz.result["output_complete"], true);
+
+        for (first, should_continue) in [("exit-nonzero", true), ("lost-reply", false)] {
+            let out = run_tool(
+                "command.execute",
+                json!({"scripts":[
+                    {"executor":first, "id":"first", "args":[], "continue_on_error":true},
+                    {"executor":"echo","id":"second","args":[]}
+                ]}),
+                PermissionMode::WorkspaceWrite,
+            )
+            .await;
+            assert_eq!(out.result["business_success"], false);
+            if should_continue {
+                assert_eq!(out.result["scripts"][0]["id"], "first");
+                assert_eq!(out.result["scripts"][1]["id"], "second");
+                assert_eq!(out.result["scripts"][1]["exit_code"], 0);
+                assert_eq!(out.result["exit_code"], 7);
+                assert_eq!(out.result["network"]["isolated"], true);
+            } else {
+                assert_eq!(out.effect, "unknown");
+                assert_eq!(out.result["not_started"][0]["id"], "second");
+            }
+        }
         for (executor, success) in [("clipped-success", true), ("clipped-failure", false)] {
             let out = run_tool(
                 "command.execute",

@@ -119,6 +119,7 @@ pub(super) fn has_format_hint(code: &str) -> bool {
             | "invalid_executor"
             | "unknown_executor"
             | "invalid_item_timeout"
+            | "invalid_script_id"
             | "expected_sha256_required"
             | "missing_expected_sha256"
             | "file_version_unavailable"
@@ -189,6 +190,7 @@ pub(super) fn format_hint(name: &str, code: &str, tools: &[Value]) -> Option<Str
         "command_execute" | "job_start" => {
             let shape = match code {
                 "invalid_item_timeout" => return Some(format!("Use a positive timeout_ms within the {wire} schema limit, or omit it.")),
+                "invalid_script_id" => return Some("Omit script id or use a nonblank single-line label up to 64 characters.".into()),
                 "remote_job_single_script_only" => "Start one job per call.",
                 "invalid_batch" => "Check scripts count and timeout_ms against the schema.",
                 "mutually_exclusive_arguments" if params["properties"]["command"].is_object() =>
@@ -370,9 +372,10 @@ fn shell_usage_hint(
         _ => return None,
     };
     let scripts = receipt["scripts"].as_array()?;
-    let row = scripts.last()?;
+    // A continued batch may finish with successful scripts after a failure.
+    let row = scripts.iter().rev().find(|row| row["exit_code"] != 0)?;
     let exit = row["exit_code"].as_i64()?;
-    if exit == 0 || row["cancelled"] == true || row["timed_out"] == true {
+    if row["cancelled"] == true || row["timed_out"] == true {
         return None;
     }
     let boundary = row["execution_boundary"].as_str().unwrap_or_default();
@@ -468,6 +471,14 @@ fn shell_usage_hint(
 
 #[test]
 fn missing_rg_feedback_requires_a_failed_command_and_a_matching_diagnostic() {
+    let continued = json!({"business_success":false,"exit_code":127,"scripts":[
+        {"ordinal":0,"exit_code":127,"stderr":"sh: 1: rg: not found"},
+        {"ordinal":1,"exit_code":0}
+    ]});
+    assert!(
+        shell_usage_hint("command.execute", "{}", &continued, || false)
+            .is_some_and(|hint| hint.contains("file_search"))
+    );
     let hint =
         |row: Value| shell_usage_hint("command.execute", "{}", &json!({"scripts":[row]}), || false);
     for (exit, stderr) in [

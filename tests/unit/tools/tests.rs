@@ -1515,7 +1515,7 @@ async fn running_item_timeout_stops_remaining_batch() {
             Uuid::new_v4(),
             "command.execute",
             json!({"timeout_ms":1000,"scripts":[
-                {"executor":"sleep","args":["1"],"timeout_ms":20},
+                {"executor":"sleep","args":["1"],"timeout_ms":20,"continue_on_error":true},
                 {"executor":"touch","args":["must-not-start"]}
             ]}),
         )

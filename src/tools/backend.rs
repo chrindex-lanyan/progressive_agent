@@ -169,6 +169,7 @@ struct DirectoryTarget {
 }
 struct Script {
     scratch: Option<Arc<Scratch>>,
+    continue_on_error: bool,
     spec: ExecutorSpec,
     args: Vec<String>,
     program_id: (u64, u64),
@@ -591,6 +592,7 @@ fn plan_binding(plan: &Plan) -> Value {
                         "workspace_mounted":s.sandbox_scope.map(|scope| scope != Scope::RuntimeOnly),
                         "allow_network":s.allow_network,
                         "execution_boundary":s.execution_boundary()});
+                    if s.continue_on_error { binding["continue_on_error"] = json!(true); }
                     if let Some(uid) = s.host_once_uid { binding["host_once_uid"] = json!(uid); }
                     if s.sandbox_scope.is_some_and(Scope::directory_only) { binding["working_directory_only"] = json!(true); }
                     if let Some(code) = s.root_rejection { binding["workspace_root_rejection"] = json!(code); }

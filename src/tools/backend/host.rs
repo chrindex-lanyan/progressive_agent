@@ -111,6 +111,9 @@ fn command_summary(
     {
         summary.push_str(". Workspace writes in this read-only session require one-time human approval; the Bubblewrap boundary remains in effect");
     }
+    if scripts.len() > 1 && scripts.iter().any(|s| s.continue_on_error) {
+        summary.push_str(". Marked scripts can continue after nonzero exit");
+    }
     summary
 }
 
@@ -845,6 +848,7 @@ impl ToolHost {
                     check_start(cancel, Some(deadline))?;
                     scripts.push(Script {
                         scratch: None,
+                        continue_on_error: script.continue_on_error,
                         spec: spec.clone(),
                         args: script.args,
                         program_id: (m.dev(), m.ino()),
@@ -1084,7 +1088,8 @@ impl ToolHost {
     ) -> ToolOutcome {
         if let Err(e) = check_start(&cancel, not_after) {
             if let Plan::Command { scripts, .. } = &prepared.plan {
-                return command_not_started(e, vec![], vec![], 0, scripts.len());
+                return command_not_started(e, vec![], vec![], 0, scripts.len())
+                    .with_script_ids(&prepared.arguments);
             }
             return before_start_failure(e);
         }
@@ -1153,22 +1158,22 @@ impl ToolHost {
                 scripts,
                 timeout_ms,
                 ..
-            } => {
-                self.inner
-                    .clone()
-                    .commands(
-                        scripts,
-                        timeout_ms,
-                        cancel,
-                        CommandExecutionOptions {
-                            start,
-                            not_after,
-                            revoked,
-                            background,
-                        },
-                    )
-                    .await
-            }
+            } => self
+                .inner
+                .clone()
+                .commands(
+                    scripts,
+                    timeout_ms,
+                    cancel,
+                    CommandExecutionOptions {
+                        start,
+                        not_after,
+                        revoked,
+                        background,
+                    },
+                )
+                .await
+                .with_script_ids(&prepared.arguments),
             Plan::List { args, target } => {
                 let inner = self.inner.clone();
                 match tokio::task::spawn_blocking(move || {

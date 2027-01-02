@@ -3824,7 +3824,7 @@ impl ToolHost {
     }
 
     pub fn definitions(&self) -> Vec<Value> {
-        definitions_for(&self.inner.settings)
+        definitions_with_sources(&self.inner.settings, &self.inner.executor_sources)
     }
 
     pub fn executor_info(&self) -> Vec<Value> {

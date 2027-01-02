@@ -134,9 +134,12 @@ fn member_tool_definitions_for(
             None => problem("member tool definitions are unavailable"),
         })?;
         if *allowed == "command.execute" {
-            if !is_remote {
-                definition["function"]["description"] =
-                    json!(crate::tools::LOCAL_COMMAND_DESCRIPTION);
+            // Members share the leader's environment but cannot promote a command.
+            if !is_remote
+                && let Value::String(text) = &mut definition["function"]["description"]
+                && let Some(base) = text.strip_suffix(crate::tools::FOREGROUND_JOB_HINT)
+            {
+                text.truncate(base.len());
             }
             let coord = runtime.lock();
             let state = coord.sessions.get(&session);

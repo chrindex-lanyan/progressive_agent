@@ -1663,16 +1663,43 @@ pub(crate) fn file_definitions(read_max: usize, write_max: usize) -> [Value; 6] 
 
 pub(crate) const WINDOWS_EXECUTOR_DESCRIPTION: &str = "Windows host executable.";
 
-pub(crate) const LOCAL_COMMAND_DESCRIPTION: &str = if cfg!(windows) {
+const LOCAL_COMMAND_DESCRIPTION: &str = if cfg!(windows) {
     "Local Windows host, Job Object, no OS sandbox. Use PA_SCRATCH for temporary files across commands. Use one executor or a scripts batch. Never mix forms. Use a workspace-relative cwd and paths relative to it. A timeout may leave side effects."
 } else {
     "Local Linux. Use one executor or a scripts batch. Never mix forms. Sandbox: fresh /tmp per script. Workspace-write: $PA_SCRATCH persists across commands. Bash (-c/-lc): read-only uses a filtered project view. Workspace-write provides a writable project mount. Use cwd=. for Git branches and commits. If root checks fail, a clean explicit child cwd may be mounted alone without the root .git. Sensitive files require approval. Unverified Bash fails without host fallback. Root or cwd is mounted at /workspace, offline by default. Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths. Unknown shell shapes are not auto-approved by workspace rules. A timeout may leave side effects."
 };
 
+pub(crate) const FOREGROUND_JOB_HINT: &str =
+    " After the 10-second foreground wait, job_accepted means the same command continues.";
+
+#[cfg(test)]
 pub(crate) fn definitions_for(s: &ToolSettings) -> Vec<Value> {
-    let command_description = format!(
-        "{LOCAL_COMMAND_DESCRIPTION} After the 10-second foreground wait, job_accepted means the same command continues."
-    );
+    definitions_with_sources(s, &BTreeMap::new())
+}
+
+fn definitions_with_sources(
+    s: &ToolSettings,
+    sources: &BTreeMap<String, &'static str>,
+) -> Vec<Value> {
+    // The startup probe covers only the built-in interpreter candidates. A
+    // configured path or a program inside a shell has no such evidence.
+    let detected: Vec<_> = sources
+        .iter()
+        .filter_map(|(name, source)| (*source == "detected").then_some(name.as_str()))
+        .collect();
+    let origin = if s.executors.is_empty() {
+        "No registered executors.".to_owned()
+    } else if detected.is_empty() {
+        "Configured executors only.".to_owned()
+    } else {
+        let other = if detected.len() < s.executors.len() {
+            " Other executors are configured."
+        } else {
+            ""
+        };
+        format!("Detected {} at startup.{other}", detected.join(", "))
+    };
+    let command_description = format!("{origin} {LOCAL_COMMAND_DESCRIPTION}{FOREGROUND_JOB_HINT}");
     let job_description = if cfg!(windows) {
         "Local Windows host, Job Object, command_execute policy, no OS sandbox or stdin. Use workspace-relative paths or PA_SCRATCH for experiments. For browser preview bind 127.0.0.1. Unread completion can wake the session."
     } else {

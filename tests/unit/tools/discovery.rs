@@ -112,6 +112,50 @@ fn windows_python_detection_checks_files_without_registering_a_launcher() {
 }
 
 #[test]
+fn command_profile_distinguishes_configured_paths_from_startup_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = path_of(&[dir.path()]);
+    for file in ["python.exe", "pwsh.exe", "cmd.exe"] {
+        std::fs::write(dir.path().join(file), b"candidate").unwrap();
+    }
+    let mut settings = ToolSettings::default();
+    let explicit = dir.path().join("user-python.exe");
+    settings.executors.insert(
+        "python3".into(),
+        ExecutorSpec {
+            program: explicit.clone(),
+            env_allowlist: vec![],
+        },
+    );
+    let found = discover_candidates(Some(&path), &CANDIDATES, true);
+    let sources = merge_discovered(&mut settings, found);
+    let registry = crate::tools::definitions_with_sources(&settings, &sources);
+    let command = &registry
+        .iter()
+        .find(|item| item["function"]["name"] == "command.execute")
+        .unwrap()["function"];
+    let description = command["description"].as_str().unwrap();
+    assert!(
+        description.starts_with("Detected cmd, pwsh at startup. Other executors are configured.")
+    );
+    assert!(description.contains(if cfg!(windows) {
+        "Local Windows"
+    } else {
+        "Local Linux"
+    }));
+    let names = command["parameters"]["properties"]["executor"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(names.contains(&serde_json::json!(explicit)));
+    assert!(!names.contains(&serde_json::json!("rg")));
+    std::fs::remove_file(dir.path().join("pwsh.exe")).unwrap();
+    assert_eq!(
+        registry,
+        crate::tools::definitions_with_sources(&settings, &sources)
+    );
+}
+
+#[test]
 fn windows_python_detection_respects_explicit_path_and_rpc_scope() {
     let dir = tempfile::tempdir().unwrap();
     let path = path_of(&[dir.path()]);

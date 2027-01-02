@@ -391,7 +391,7 @@ impl ToolHost {
                     "conditional publication coordinates in-process writers, not external editors"]})
     }
     pub fn definitions(&self) -> Vec<Value> {
-        definitions_for(&self.inner.settings)
+        definitions_with_sources(&self.inner.settings, &self.inner.executor_sources)
     }
 
     /// Read-only merged executor view for `tool.executors.discover`.

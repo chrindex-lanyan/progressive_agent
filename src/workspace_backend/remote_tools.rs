@@ -540,7 +540,7 @@ pub fn remote_tool_definitions(
             "type": "function",
             "function": {
                 "name": "command.execute",
-                "description": "SSH host. Use one executor or a scripts batch. Never mix forms. Relative cwd (. for root). Bubblewrap mounts the project or child at /workspace, offline by default. A fresh /tmp per script. Workspace-write: $PA_SCRATCH persists across commands.",
+                "description": "Linux SSH host. Use a remote executor or scripts, never both. Check tools with command -v in sh. Relative cwd (. for root). Bubblewrap at /workspace, offline by default. A fresh /tmp per script. Reuse $PA_SCRATCH in workspace-write.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -2505,6 +2505,17 @@ pub(crate) mod tests {
         for name in ["command.execute", "job.start"] {
             let f = &full.iter().find(|d| d["function"]["name"] == name).unwrap()["function"];
             assert!(f["description"].as_str().unwrap().contains("SSH host"));
+            if name == "command.execute" {
+                let description = f["description"].as_str().unwrap();
+                assert!(description.contains("Linux SSH host"));
+                assert!(description.contains("command -v in sh"));
+                assert!(!description.contains("at startup"));
+                assert!(
+                    f["parameters"]["properties"]["executor"]
+                        .get("enum")
+                        .is_none()
+                );
+            }
             let props = &f["parameters"]["properties"];
             assert!(
                 props["command"]["description"]

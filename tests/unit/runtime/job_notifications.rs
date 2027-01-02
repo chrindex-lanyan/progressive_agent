@@ -4,6 +4,59 @@ use super::*;
 use crate::journal::{InputOrigin, InputRecord, RunRecord};
 
 #[tokio::test]
+async fn job_text_is_contiguous_across_chunks_and_page_boundaries() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let jobs = crate::jobs::JobService::new(
+        f.runtime.store.clone(),
+        f.runtime.tools.clone(),
+        f.runtime.events.clone(),
+        Arc::new(|| {}),
+    );
+    let id = Uuid::new_v4();
+    let session = f.session;
+    f.runtime
+        .db(move |s| {
+            s.create_background_job(id, session, json!({"name":"job.start"}))?;
+            s.mark_background_running(id)?;
+            let text = "前中📌后".as_bytes();
+            for (n, byte) in text.iter().enumerate() {
+                s.append_background_output(id, "stdout", n as u64, &[*byte])?;
+                if n == 4 {
+                    s.append_background_output(id, "stderr", 0, b"warning")?;
+                }
+            }
+            s.finish_background_job(id, "completed", "confirmed", None, json!({}), false)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for limit in [1, 3, 32] {
+        let mut after = 0;
+        let mut text = String::new();
+        loop {
+            let page = jobs
+                .read(session, id, after, limit, Duration::ZERO, false)
+                .await
+                .unwrap();
+            for c in page["output"]["chunks"].as_array().unwrap() {
+                if c["stream"] == "stdout" {
+                    text.push_str(c["text"].as_str().unwrap());
+                } else {
+                    assert_eq!(c["text"], "warning");
+                }
+            }
+            if page["output"]["has_more"] == false {
+                break;
+            }
+            let next = page["output"]["next_seq"].as_u64().unwrap();
+            assert!(next > after);
+            after = next;
+        }
+        assert_eq!(text, "前中📌后");
+    }
+}
+
+#[tokio::test]
 async fn ssh_job_completion_wakes_without_model_polling() {
     let mut f = fixture(vec![
         calls(&[("build","job.start",json!({"description":"Build once","scripts":[{"executor":"managed-wake","args":[]}]}))]),

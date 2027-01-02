@@ -492,6 +492,46 @@ impl Storage {
             .map(|(_, page)| page)
     }
 
+    /// A page can begin inside a UTF-8 code point. At most three preceding
+    /// bytes of the same stream can contribute to that first character.
+    pub(crate) fn background_utf8_prefix(
+        &self,
+        id: Uuid,
+        stream: &str,
+        after_seq: u64,
+    ) -> std::result::Result<Vec<u8>, RpcError> {
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT substr(bytes,-3) FROM background_job_output
+             WHERE job_id=?1 AND stream=?2 AND seq<=?3 ORDER BY seq DESC LIMIT 3",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map(
+                params![id.to_string(), stream, after_seq.to_string()],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .map_err(storage_error)?;
+        let mut prefix = Vec::with_capacity(3);
+        for row in rows {
+            for byte in row.map_err(storage_error)?.into_iter().rev() {
+                prefix.push(byte);
+                if byte & 0xc0 != 0x80 || prefix.len() == 3 {
+                    prefix.reverse();
+                    return Ok(
+                        if std::str::from_utf8(&prefix).is_err_and(|e| e.error_len().is_none()) {
+                            prefix
+                        } else {
+                            Vec::new()
+                        },
+                    );
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+
     pub(crate) fn background_job_snapshot(
         &self,
         session: Uuid,

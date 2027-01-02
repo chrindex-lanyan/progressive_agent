@@ -898,19 +898,27 @@ impl JobService {
             .db(move |store| store.background_job_snapshot(session, id, after_seq, limit))
             .await?;
         let timed_out = !timeout.is_zero() && !terminal(&job);
+        let more = page.has_more || !terminal(&job);
+        let chunk_count = page.chunks.len();
         let mut page = serde_json::to_value(page).map_err(|_| {
             self.storage_failed();
             RpcError::new(STORAGE_ERROR, "background output encoding failed")
         })?;
-        let mut stream_utf16: std::collections::HashMap<String, bool> =
-            std::collections::HashMap::new();
-        for chunk in page["chunks"].as_array_mut().into_iter().flatten() {
+        let mut stream_utf16 = HashMap::new();
+        let mut partial = HashMap::new();
+        for (index, chunk) in page["chunks"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
             let encoded = chunk["data_base64"].as_str().unwrap_or_default();
-            let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
-                .map_err(|_| {
-                    self.storage_failed();
-                    RpcError::new(STORAGE_ERROR, "background output base64 is invalid")
-                })?;
+            let mut bytes =
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
+                    .map_err(|_| {
+                        self.storage_failed();
+                        RpcError::new(STORAGE_ERROR, "background output base64 is invalid")
+                    })?;
             let stream_name = chunk["stream"].as_str().unwrap_or_default().to_owned();
             let decoded = if bytes.starts_with(&[0xFF, 0xFE]) {
                 stream_utf16.insert(stream_name, true);
@@ -930,11 +938,32 @@ impl JobService {
                     .0
                     .into_owned()
             } else {
+                // A UTF-8 character belongs to the chunk containing its last
+                // byte. Keep raw bytes, offsets and cursors exactly as stored.
+                if let Some(mut prefix) = partial.remove(&stream_name) {
+                    Vec::append(&mut prefix, &mut bytes);
+                    bytes = prefix;
+                } else if after_seq > 0 && bytes.first().is_some_and(|b| b & 0xc0 == 0x80) {
+                    let stream = stream_name.clone();
+                    let mut prefix = self
+                        .db(move |store| store.background_utf8_prefix(id, &stream, after_seq))
+                        .await?;
+                    if !prefix.is_empty() {
+                        prefix.append(&mut bytes);
+                        bytes = prefix;
+                    }
+                }
+                if (more || index + 1 < chunk_count)
+                    && let Err(error) = std::str::from_utf8(&bytes)
+                    && error.error_len().is_none()
+                {
+                    partial.insert(stream_name, bytes.split_off(error.valid_up_to()));
+                }
                 crate::platform::decode_command_output(&bytes)
                     .0
                     .into_owned()
             };
-            chunk["text"] = json!(decoded);
+            chunk["text"] = Value::String(decoded);
         }
         let mut result = json!({"job":job,"timed_out":timed_out,"output":page});
         if inspect_process {

@@ -487,10 +487,14 @@ pub(crate) fn pending_tool_tail(messages: &[Value]) -> usize {
     if !messages[call + 1..].iter().any(|m| m["role"] == "tool") {
         return 0;
     }
-    // Keep the initiating instruction too. Summarizing just that instruction
-    // before the model has seen any result wastes a request and loses the goal.
-    let include_prompt = call > 0 && messages[call - 1]["role"] == "user";
-    messages.len() - call + usize::from(include_prompt)
+    // One request can consume several queued inputs. Keep the whole prompt
+    // with the first delivery of its results, including any trailing notices.
+    let inputs = messages[..call]
+        .iter()
+        .rev()
+        .take_while(|message| message["role"] == "user")
+        .count();
+    messages.len() - call + inputs
 }
 
 /// When the protected window itself cannot be sent, only expose recent

@@ -129,23 +129,34 @@ async fn large_tool_group_does_not_summarize_its_own_prompt_before_delivery() {
     for n in 0..63 {
         std::fs::write(f.workspace.join(format!("file-{n}")), "short evidence").unwrap();
     }
-    f.runtime.activate();
     let prompt = "review the selected files ".repeat(560);
     f.runtime
         .submit(f.session, Uuid::new_v4(), prompt.clone())
         .await
         .unwrap();
+    // A follow-up may already be queued when the owner starts. Both messages
+    // prompted this tool group and must survive its first delivery together.
+    f.runtime
+        .submit(f.session, Uuid::new_v4(), "Include all files.".into())
+        .await
+        .unwrap();
+    f.runtime.activate();
     done(&f).await;
     let requests = f.mock.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[1]["tools"].is_array());
-    let messages = requests[1]["messages"].as_array().unwrap();
-    assert!(
-        messages
+    let main: Vec<_> = requests.iter().map(|r| r["tools"].is_array()).collect();
+    assert_eq!(main, [true, true]);
+    for request in requests.iter() {
+        let inputs: Vec<_> = request["messages"]
+            .as_array()
+            .unwrap()
             .iter()
-            .any(|m| m["role"] == "user"
-                && m["content"].as_str().is_some_and(|s| s.contains(&prompt)))
-    );
+            .filter(|m| m["role"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        assert!(inputs.iter().any(|s| s.contains(&prompt)));
+        assert!(inputs.iter().any(|s| s.contains("Include all files.")));
+    }
+    let messages = requests[1]["messages"].as_array().unwrap();
     assert_eq!(messages.iter().filter(|m| m["role"] == "tool").count(), 63);
 }
 
